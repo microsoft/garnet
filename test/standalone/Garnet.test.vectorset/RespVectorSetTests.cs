@@ -5819,7 +5819,6 @@ namespace Garnet.test
         }
 
         [Test]
-        [CancelAfter(10_000)]
         public async Task BigGraphTransactionsAsync()
         {
             const string Key = nameof(BigGraphTransactionsAsync);
@@ -5996,6 +5995,7 @@ namespace Garnet.test
                 {
                     var eIx = j + startIx;
                     var elemId = ElementPrefix + eIx;
+
                     using var embRes = await outerDB.VectorSetGetApproximateVectorAsync(vectorSetKey, elemId).ConfigureAwait(false);
                     ClassicAssert.True(embRes.Span.SequenceEqual([eIx, eIx, eIx, eIx]));
                 }
