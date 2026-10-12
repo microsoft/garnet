@@ -204,6 +204,17 @@ namespace Garnet.server
             {
                 txnManager.LockVectorSetContextMetadata();
             }
+            else if (cmd == RespCommand.KEYS)
+            {
+                // KEYS is a terrible command that requires both consistency and traversing the whole keyspace
+                //
+                // So if we're in a transaction, lock _everything_
+                txnManager.LockEntireKeyspace();
+            }
+            else
+            {
+                txnManager.LockKeys(commandInfo, isSubCommand);
+            }
 
             txnManager.LockKeys(commandInfo, isSubCommand);
             txnManager.commandFlags |= cmd switch
