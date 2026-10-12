@@ -32,7 +32,7 @@ namespace Garnet.server
     /// <summary>
     /// Transaction manager
     /// </summary>
-    public sealed unsafe partial class TransactionManager
+    public sealed partial class TransactionManager
     {
         /// <summary>
         /// Disposable to allow <see cref="PromoteToTransaction"/> to be handled with a using block.
@@ -168,6 +168,11 @@ namespace Garnet.server
         /// </summary>
         private bool vectorContextMetadataLocked;
 
+        /// <summary>
+        /// True if we need to lock the entire keyspace rather than just a subset of keys.
+        /// </summary>
+        private bool lockEntireKeyspace;
+
         internal TransactionManager(
             StoreWrapper storeWrapper,
             RespServerSession respSession,
@@ -279,35 +284,35 @@ namespace Garnet.server
 
         internal void Reset(bool isRunning)
         {
-            try
+            if (isRunning)
             {
-                if (isRunning)
+                try
                 {
-                    try
+                    if (lockEntireKeyspace)
+                    {
+                        keyEntries.UnlockEntireKeyspace();
+                    }
+                    else
                     {
                         keyEntries.UnlockAllKeys();
-
-                        if (vectorContextMetadataLocked)
-                        {
-                            vectorManager.UnlockContextMetadata();
-                        }
-
-                        // Release contexts
-                        if ((storeTypes & TransactionStoreTypes.Main) == TransactionStoreTypes.Main)
-                            stringTransactionalContext.EndTransaction();
-                        if ((storeTypes & TransactionStoreTypes.Object) == TransactionStoreTypes.Object && !objectBasicContext.IsNull)
-                            objectTransactionalContext.EndTransaction();
-                        unifiedTransactionalContext.EndTransaction();
                     }
-                    finally
+
+                    if (vectorContextMetadataLocked)
                     {
-                        stateMachineDriver.EndTransaction(txnVersion);
+                        vectorManager.UnlockContextMetadata();
                     }
+
+                    // Release contexts
+                    if ((storeTypes & TransactionStoreTypes.Main) == TransactionStoreTypes.Main)
+                        stringTransactionalContext.EndTransaction();
+                    if ((storeTypes & TransactionStoreTypes.Object) == TransactionStoreTypes.Object && !objectBasicContext.IsNull)
+                        objectTransactionalContext.EndTransaction();
+                    unifiedTransactionalContext.EndTransaction();
                 }
-            }
-            finally
-            {
-                ReleaseFlushLocks();
+                finally
+                {
+                    stateMachineDriver.EndTransaction(txnVersion);
+                }
             }
             this.txnVersion = 0;
             this.txnStartHead = 0;
@@ -317,7 +322,7 @@ namespace Garnet.server
             functionsState.StoredProcMode = false;
             this.lockVectorManagerContextMetadata = false;
             this.vectorContextMetadataLocked = false;
-            this.commandFlags = TransactionCommandFlags.None;
+            this.lockEntireKeyspace = false;
 
             // Reset cluster key parse state
             if (clusterEnabled)
@@ -550,97 +555,104 @@ namespace Garnet.server
             if (!internal_txn)
                 watchContainer.SaveKeysToLock(this);
 
-            // Checkpoints hold flush exclusion while waiting for older transaction versions to drain.
-            if (ContainsDatabaseFlush)
-                AcquireFlushLocks();
+            // Acquire transaction version
+            txnVersion = stateMachineDriver.AcquireTransactionVersion();
 
-            try
+            // Acquire lock sessions
+            BeginTransaction();
+
+            bool lockSuccess;
+            if (fail_fast_on_lock)
             {
-                // Acquire transaction version
-                txnVersion = stateMachineDriver.AcquireTransactionVersion();
-
-                // Acquire lock sessions
-                BeginTransaction();
-
-                bool lockSuccess;
-                if (fail_fast_on_lock)
+                if (lockVectorManagerContextMetadata)
                 {
-                    if (lockVectorManagerContextMetadata)
+                    Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
+
+                    if (vectorManager.TryLockContextMetadata(lock_timeout, ref contextMetadataLocks))
                     {
-                        Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
+                        vectorContextMetadataLocked = true;
 
-                        if (vectorManager.TryLockContextMetadata(lock_timeout, ref contextMetadataLocks))
+                        keyEntries.AddKeys(contextMetadataLocks);
+
+                        if (lockEntireKeyspace)
                         {
-                            vectorContextMetadataLocked = true;
-
-                            keyEntries.AddKeys(contextMetadataLocks);
-
-                            lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                            lockSuccess = keyEntries.TryLockEntireKeyspace(lock_timeout);
                         }
                         else
                         {
-                            lockSuccess = false;
+                            lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
                         }
+                    }
+                    else
+                    {
+                        lockSuccess = false;
+                    }
+                }
+                else
+                {
+                    if (lockEntireKeyspace)
+                    {
+                        lockSuccess = keyEntries.TryLockEntireKeyspace(lock_timeout);
                     }
                     else
                     {
                         lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
                     }
                 }
+            }
+            else
+            {
+                if (lockVectorManagerContextMetadata)
+                {
+                    Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
+
+                    vectorManager.LockContextMetadata(ref contextMetadataLocks);
+
+                    vectorContextMetadataLocked = true;
+
+                    keyEntries.AddKeys(contextMetadataLocks);
+                }
+
+                if (lockEntireKeyspace)
+                {
+                    keyEntries.LockEntireKeyspace();
+                }
                 else
                 {
-                    if (lockVectorManagerContextMetadata)
-                    {
-                        Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
-
-                        vectorManager.LockContextMetadata(ref contextMetadataLocks);
-
-                        vectorContextMetadataLocked = true;
-
-                        keyEntries.AddKeys(contextMetadataLocks);
-                    }
-
                     keyEntries.LockAllKeys();
-                    lockSuccess = true;
                 }
 
-                if (!lockSuccess ||
-                    (!internal_txn && !watchContainer.ValidateWatchVersion()))
-                {
-                    if (!lockSuccess)
-                    {
-                        this.logger?.LogError("Transaction failed to acquire all the locks on keys to proceed.");
-                    }
-                    Reset(true);
-                    if (!internal_txn)
-                        watchContainer.Reset();
-                    return false;
-                }
-
-                // Verify transaction version
-                txnVersion = stateMachineDriver.VerifyTransactionVersion(txnVersion);
-
-                // Update sessions with transaction version
-                LocksAcquired(txnVersion);
-
-                // Add TxnStart Marker
-                if (PerformWrites && appendOnlyFile != null && !functionsState.StoredProcMode)
-                {
-                    ComputeSublogAccessVector(out var physicalSublogAccessVector, out var virtualSublogAccessVector, out var virtualSublogParticipantCount);
-                    appendOnlyFile.Log.EnqueueTxn(AofEntryType.TxnStart, txnVersion, stringBasicContext.Session.ID, physicalSublogAccessVector, virtualSublogAccessVector, virtualSublogParticipantCount);
-#if DEBUG
-                    ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Aof_Pause_After_TxnStart);
-#endif
-                }
-
-                state = TxnState.Running;
-                return true;
+                lockSuccess = true;
             }
-            catch when (HasDatabaseFlushLocks)
+
+            if (!lockSuccess ||
+                (!internal_txn && !watchContainer.ValidateWatchVersion()))
             {
-                Reset(txnVersion != 0);
-                throw;
+                if (!lockSuccess)
+                {
+                    this.logger?.LogError("Transaction failed to acquire all the locks on keys to proceed.");
+                }
+                Reset(true);
+                if (!internal_txn)
+                    watchContainer.Reset();
+                return false;
             }
+
+            // Verify transaction version
+            txnVersion = stateMachineDriver.VerifyTransactionVersion(txnVersion);
+
+            // Update sessions with transaction version
+            LocksAcquired(txnVersion);
+
+            // Add TxnStart Marker
+            if (PerformWrites && appendOnlyFile != null && !functionsState.StoredProcMode)
+            {
+                ComputeSublogAccessVector(out var physicalSublogAccessVector, out var virtualSublogAccessVector, out var virtualSublogParticipantCount);
+                appendOnlyFile.Log.EnqueueTxn(AofEntryType.TxnStart, txnVersion, stringBasicContext.Session.ID, physicalSublogAccessVector, virtualSublogAccessVector, virtualSublogParticipantCount);
+            }
+
+            state = TxnState.Running;
+            return true;
         }
 
         void AcquireFlushLocks()
