@@ -134,6 +134,7 @@ namespace Garnet.test
             var config = TestUtils.GetConfig(allowAdmin: true);
             config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
             using var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false);
+
             try
             {
                 var db = redis.GetDatabase(0);
