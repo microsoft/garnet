@@ -199,6 +199,12 @@ namespace Garnet.server
                 return true;
             }
 
+            // Commands which might need to update ContextMetadata on the current thread
+            if (cmd is RespCommand.VADD or RespCommand.XVCREATE)
+            {
+                txnManager.LockVectorSetContextMetadata();
+            }
+
             txnManager.LockKeys(commandInfo, isSubCommand);
             txnManager.ContainsDatabaseFlush |= cmd is RespCommand.FLUSHDB or RespCommand.FLUSHALL;
 
