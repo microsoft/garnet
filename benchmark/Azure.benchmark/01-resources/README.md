@@ -66,24 +66,6 @@ for your identity; creating the account or Owner/Contributor does not grant it. 
 optional write test uses a unique blob under `rbac-validation/` and
 deletes it before returning.
 
-## Validate Storage RBAC Readiness
-
-```powershell
-# Read-only validation: active identity, management permissions, blob read access,
-# Shared Key state, and every VMSS managed identity's blob-read role.
-.\01-resources\validate-storage-rbac.ps1 -rg <resource-group>
-
-# Also validate publisher write/delete access with a temporary blob.
-.\01-resources\validate-storage-rbac.ps1 -rg <resource-group> -TestWriteAccess
-```
-
-The validator discovers the `app=azurebench` storage account by default. Pass
-`-StorageAccount <name>` when the resource group contains no tagged account or when
-you want to validate a different account. It exits nonzero when a required RBAC or
-data-plane check fails; warnings include SFI Shared Key state that has not yet been
-remediated. The optional write test uses a unique blob under `rbac-validation/` and
-deletes it before returning.
-
 ### Actions
 
 | Action | Command | Description |
