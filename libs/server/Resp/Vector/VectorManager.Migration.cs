@@ -423,6 +423,7 @@ namespace Garnet.server
                     namespaces ??= [];
 
                     ReadIndex(indexSpan, out var context, out _, out _, out _, out _, out _, out _, out var flags, out var shallowCopyOfContext, out _);
+
                     for (var i = 0UL; i < ContextStep; i++)
                     {
                         _ = namespaces.Add(context + i);
