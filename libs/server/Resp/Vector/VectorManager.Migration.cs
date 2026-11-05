@@ -156,7 +156,8 @@ namespace Garnet.server
                 throw new GarnetException("Invalid or corrupt Vector Set index record (unexpected length)");
             }
 
-            ReadIndex(value, out var context, out var dimensions, out var reduceDims, out var quantType, out var buildExplorationFactor, out var numLinks, out var distanceMetric, out var flags, out var indexPtr);
+            ReadIndex(value, out var context, out var dimensions, out var reduceDims, out var quantType, out var buildExplorationFactor, out var numLinks, out var distanceMetric, out var flags, out _, out var indexPtr);
+
             var startPointId = ReadStartPointId(value);
 
             var invalidMigrationRecord =
@@ -393,7 +394,7 @@ namespace Garnet.server
 
                     namespaces ??= [];
 
-                    ReadIndex(indexSpan, out var context, out _, out _, out _, out _, out _, out _, out _, out _);
+                    ReadIndex(indexSpan, out var context, out _, out _, out _, out _, out _, out _, out _, out _, out _);
                     for (var i = 0UL; i < ContextStep; i++)
                     {
                         _ = namespaces.Add(context + i);
