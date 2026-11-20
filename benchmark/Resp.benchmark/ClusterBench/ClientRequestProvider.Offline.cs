@@ -313,6 +313,28 @@ namespace Resp.benchmark
             Interlocked.Add(ref keysLoaded, loaded);
         }
 
+        internal void ValidateFastLoadKeySpace()
+        {
+            var suffixLength = opts.KeyLength - keyGen.KeyPrefix.Length;
+            long capacity = 1;
+            for (var i = 0; i < suffixLength && capacity < opts.DbSize; i++)
+                capacity *= 62;
+            if (capacity < opts.DbSize)
+                throw new ArgumentException($"--keylength {opts.KeyLength} cannot encode {opts.DbSize} distinct keys for shard {shard}.");
+        }
+
+        internal void LoadDataFast(int worker, int workerCount)
+        {
+            var first = (long)opts.DbSize * worker / workerCount;
+            var limit = (long)opts.DbSize * (worker + 1) / workerCount;
+            RespPerfBench.LoadDataFastRange(opts,
+                new IPEndPoint(IPAddress.Parse(primaryAddress), primaryPort),
+                first, limit, (int)Math.Min(opts.BatchSize.First(), limit - first),
+                opts.KeyLength, opts.ValueLength == 0 ? 8 : opts.ValueLength, worker,
+                index => keyGen.GenerateKey(null, (int)index));
+            Interlocked.Add(ref keysLoaded, limit - first);
+        }
+
         /// <summary>
         /// Generate a batch of sequential keys for loading data.
         /// Always generates SET commands (one key-value pair per operation).

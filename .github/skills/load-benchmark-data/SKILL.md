@@ -37,21 +37,25 @@ Choose native options based on the actual topology:
 | --- | --- |
 | Standalone server | Ordinary offline RESP; optional supported `FastLoad: true` |
 | Cluster with one slot-owning primary covering all 16384 slots | Ordinary offline RESP with single-key SET loading (`LSet: true`), or ClusterBench |
-| Cluster with multiple slot-owning primaries | ClusterBench with shard-directed keys; do not send ordinary untagged keys directly to individual nodes |
+| Cluster with multiple slot-owning primaries | ClusterBench with shard-directed keys; optional `FastLoad: true`; do not send ordinary untagged keys directly to individual nodes |
 
-- `--fast-load`/`FastLoad` currently supports offline network RESP string loading,
-  not ClusterBench, ordinary online mode, or arbitrary operations. Check
-  `OfflineBench\RespPerfBench.LoadBulkStringFast.cs` before selecting it. A cluster
-  still needs `LSet: true`: one primary does not make cross-slot MSET valid.
-  Explain incompatible fast-load requests instead of silently ignoring the flag.
+- `--fast-load`/`FastLoad` supports offline network RESP and ClusterBench string
+  loading, not online mode or arbitrary operations. ClusterBench preserves its
+  shard-tagged keys, uses `LoadThreads` as total loading concurrency across shards,
+  and uses `BatchSize` for preload batching. Its default MSET is safe because each
+  shard's keys share a hash tag; `LSet: true` instead pipelines single-key SETs.
+  Ordinary RESP loading into a cluster still needs `LSet: true`: one primary does
+  not make cross-slot MSET valid. Explain incompatible fast-load requests instead
+  of silently ignoring the flag.
 - Current offline RESP starts IDs at zero and generates padded decimal keys.
   ClusterBench uses shard-specific hash tags and base-62 suffixes. The following
   workload must reproduce the same key bytes, not just the same numeric range.
   Check effective length defaults, generator capacity, and integer limits first.
 - ClusterBench's `DbSize` is per primary shard. It uses one value for all shards;
   do not claim heterogeneous per-instance counts are supported by that option.
-  Its non-worker-pool loader partitions with integer division: require exact
-  coverage/divisibility or an approved fixed-worker-pool load profile.
+  Its default non-worker-pool loader partitions with integer division: require
+  exact coverage/divisibility or an approved fixed-worker-pool load profile.
+  Fast-load covers the full range even when counts do not divide evenly.
 - Do not invent support for arbitrary offsets, custom prefixes, or per-node
   ranges absent from current options. Identify a genuine tooling gap before
   proposing code; do not create a replacement loader or coordinator.

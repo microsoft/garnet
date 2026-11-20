@@ -60,10 +60,10 @@ namespace Resp.benchmark
         [Option('t', "threads", Separator = ',', Default = new[] { 1, 2, 4, 8, 16, 32 }, HelpText = "Number of threads (comma separated)")]
         public IEnumerable<int> NumThreads { get; set; }
 
-        [Option("load-threads", Required = false, Default = 8, HelpText = "Number of threads used for the initial data load phase")]
+        [Option("load-threads", Required = false, Default = 8, HelpText = "Number of threads used for the initial data load phase (total across shards with --cluster-bench --fast-load)")]
         public int LoadThreads { get; set; }
 
-        [Option("fast-load", Required = false, Default = false, HelpText = "Stream the offline RESP preload with GarnetClientSession, reusing one random payload per load thread. Values require at least 8 bytes for the hexadecimal worker ID. Uses --load-threads and --lset.")]
+        [Option("fast-load", Required = false, Default = false, HelpText = "Stream the offline RESP or ClusterBench preload with GarnetClientSession, reusing one random payload per load thread. Values require at least 8 bytes for the hexadecimal worker ID. Uses --load-threads and --lset; ClusterBench retains shard-tagged keys and uses --batchsize.")]
         public bool FastLoad { get; set; }
 
         [Option('a', "auth", Required = false, Default = null, HelpText = "Authentication password")]

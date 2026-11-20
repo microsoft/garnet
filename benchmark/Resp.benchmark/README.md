@@ -226,6 +226,29 @@ dotnet $RB --op GET  --dbsize 16777216 -v 100 -t 16 -b 1024 --zipf          # sk
 dotnet $RB --cluster-bench --op GET --dbsize 16777216 -t 16 -b 1024 --zipf  # skewed keys within each shard
 ```
 
+### Fast cluster preload
+
+Add `--fast-load` to use the streaming `GarnetClientSession` loader instead of the
+existing ClusterBench loader. The default loading path is unchanged.
+
+```powershell
+dotnet $RB --cluster-bench --fast-load --host 127.0.0.1 --port 7000 --op GET `
+  --dbsize 1000000 --keylength 12 --valuelength 1024 --load-threads 8 -b 256 --runtime 0
+```
+
+`--dbsize` remains the number of keys **per primary**. `--load-threads` bounds total
+loading concurrency across all shards, independently of workload `--threads` and
+worker-pool mode. Fast loading uses `--batchsize`, reuses one random payload per
+loading worker, and retains ClusterBench's exact hash-tagged/base-62 key format.
+It covers the entire key range, including uneven worker partitions. Key lengths
+must accommodate the requested key count without suffix collisions.
+
+Writes use MSET by default (each shard's keys share a hash tag), or pipelined SET
+with `--lset`. Values must be at least eight bytes, or zero to select the eight-byte
+default. Offline string modes only; `--online` is not supported with `--fast-load`.
+For later workloads, use `--skipload` with the same keyspace options and stable
+slot ownership. Loading does not benchmark workload throughput.
+
 ## Online (latency)
 
 For ClusterBench, `--use-fixed-worker-pool` makes `--threads` the total worker count

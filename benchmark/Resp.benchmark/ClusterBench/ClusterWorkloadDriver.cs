@@ -333,6 +333,12 @@ namespace Resp.benchmark
         /// </summary>
         public void LoadData()
         {
+            if (opts.FastLoad)
+            {
+                LoadDataFast();
+                return;
+            }
+
             Console.WriteLine(" Loading keys...");
             var sw = Stopwatch.StartNew();
 
@@ -402,6 +408,35 @@ namespace Resp.benchmark
                 // Validate DBSIZE if under 1MB threshold
                 ValidateDBSize(totalKeys);
             }
+        }
+
+        private void LoadDataFast()
+        {
+            RespPerfBench.ValidateFastLoad(opts);
+            var loaders = new ClientRequestProvider[shards.Length];
+            for (var s = 0; s < shards.Length; s++)
+            {
+                loaders[s] = opts.UseFixedWorkerPool ? workers[0].GetProvider(s) : providers[s * opts.NumThreads.First()];
+                loaders[s].ValidateFastLoadKeySpace();
+            }
+
+            var loadThreads = Math.Min(opts.LoadThreads, opts.DbSize);
+            Console.WriteLine($" Fast cluster load: {(opts.LSet ? "SET" : "MSET")}, GarnetClientSession, " +
+                $"{loadThreads} workers total, {shards.Length} shards, {opts.DbSize} keys per shard, batch {opts.BatchSize.First()}");
+            var sw = Stopwatch.StartNew();
+            Parallel.For(0, loadThreads, new ParallelOptions { MaxDegreeOfParallelism = loadThreads }, worker =>
+            {
+                for (var s = 0; s < loaders.Length; s++)
+                    loaders[(worker + s) % loaders.Length].LoadDataFast(worker, loadThreads);
+            });
+            sw.Stop();
+
+            foreach (var loader in loaders)
+                Console.WriteLine($"   Loaded {loader.KeysLoaded} keys to {loader.Shard.Address}:{loader.Shard.Port}");
+            var totalKeys = loaders.Sum(loader => loader.KeysLoaded);
+            Console.WriteLine($" Total: {totalKeys} keys ({shards.Length} shards) in {sw.ElapsedMilliseconds}ms");
+            Console.WriteLine($" [Throughput]: {totalKeys / sw.Elapsed.TotalSeconds:N2} ops/sec");
+            ValidateDBSize(totalKeys);
         }
 
         /// <summary>
