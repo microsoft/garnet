@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using Tsavorite.core;
@@ -16,6 +17,24 @@ namespace Tsavorite.test
     [TestFixture]
     internal class PostOperationsTests : TestBase
     {
+        class PendingRmwVersionFunctions : SimpleIntSimpleFunctions
+        {
+            // Observes the version and record header used by the successful copy update.
+            internal Action<RMWInfo, bool> copyUpdate;
+            // Observes the final callback used by AOF logging.
+            internal Action<RMWInfo> postRmw;
+
+            public override bool CopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref int input, ref int output, ref RMWInfo rmwInfo)
+            {
+                dstLogRecord.ValueSpan.AsRef<int>() = input;
+                copyUpdate(rmwInfo, dstLogRecord.Info.IsInNewVersion);
+                return true;
+            }
+
+            public override void PostRMWOperation<TKey, TEpochAccessor>(TKey key, ref int input, ref RMWInfo rmwInfo, TEpochAccessor epochAccessor)
+                => postRmw?.Invoke(rmwInfo);
+        }
+
         class PostFunctions : SimpleIntSimpleFunctions
         {
             internal long pswAddress;
@@ -231,6 +250,88 @@ namespace Tsavorite.test
             _ = bContext.RMW(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref value);
             CompletePendingAndVerifyInsertedAddress();
             ClassicAssert.AreEqual(expectedAddress, session.functions.pcuAddress);
+        }
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("Smoke")]
+        public void PendingRmwRetryRefreshesCallbackVersion()
+        {
+            store.Log.FlushAndEvict(wait: true);
+            var functions = new PendingRmwVersionFunctions();
+            using var versionSession = store.NewSession<TestSpanByteKey, int, int, Empty, PendingRmwVersionFunctions>(functions);
+            var context = versionSession.BasicContext;
+            int key = TargetKey, input = TargetKey * 1000;
+            var keySlice = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key));
+            ClassicAssert.IsTrue(context.RMW(keySlice, ref input).IsPending);
+            ClassicAssert.IsTrue(versionSession.ReadyToCompletePendingAsync().AsTask().Wait(TimeSpan.FromSeconds(10)));
+
+            var oldState = store.stateMachineDriver.SystemState;
+            var expectedVersion = oldState.Version + 1;
+            long updaterVersion = 0, callbackVersion = 0;
+            var newVersionRecord = false;
+            var shifted = false;
+            functions.copyUpdate = (info, inNewVersion) =>
+            {
+                updaterVersion = info.Version;
+                newVersionRecord = inNewVersion;
+            };
+            functions.postRmw = info => callbackVersion = info.Version;
+
+            store.epoch.Resume();
+            HashEntryInfo hei = new(store.storeFunctions.GetKeyHashCode64(keySlice));
+            var locked = false;
+            try
+            {
+                ClassicAssert.IsTrue(store.FindTag(ref hei));
+                ClassicAssert.IsTrue(store.LockTable.TryLockExclusive(ref hei));
+                locked = true;
+
+                // The old epoch hold defers this action until the continuation refreshes after failing its first lock attempt.
+                Task.Factory.StartNew(() =>
+                {
+                    store.epoch.Resume();
+                    try
+                    {
+                        store.epoch.BumpCurrentEpoch(() =>
+                        {
+                            store.stateMachineDriver.SetSystemState(SystemState.Make(Phase.IN_PROGRESS, expectedVersion));
+                            store.LockTable.UnlockExclusive(ref hei);
+                            locked = false;
+                            shifted = true;
+                        });
+                    }
+                    finally
+                    {
+                        store.epoch.Suspend();
+                    }
+                }, default, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+
+                ClassicAssert.IsFalse(shifted, "The version must change inside ContinuePendingRMW, not before it starts.");
+                // Bypass BasicContext's entry refresh so only the retry inside the continuation can release the lock.
+                ClassicAssert.IsTrue(versionSession.UnsafeCompletePending(context.sessionFunctions, getOutputs: false, wait: true, spinWaitForCommit: false));
+                ClassicAssert.IsTrue(shifted);
+                ClassicAssert.IsTrue(versionSession.ctx.HasNoPendingRequests);
+                ClassicAssert.AreEqual(expectedVersion, versionSession.ctx.version);
+                ClassicAssert.IsTrue(newVersionRecord);
+            }
+            finally
+            {
+                if (locked)
+                    store.LockTable.UnlockExclusive(ref hei);
+                store.stateMachineDriver.SetSystemState(oldState);
+                versionSession.ctx.SessionState = oldState;
+                store.epoch.Suspend();
+            }
+
+            var (status, output) = context.Read(keySlice);
+            ClassicAssert.IsTrue(status.Found);
+            ClassicAssert.AreEqual(input, output);
+            Assert.Multiple(() =>
+            {
+                ClassicAssert.AreEqual(expectedVersion, updaterVersion, "The successful updater must use the refreshed session version.");
+                ClassicAssert.AreEqual(expectedVersion, callbackVersion, "AOF logging must use the version of the new record.");
+            });
         }
 
         [Test]

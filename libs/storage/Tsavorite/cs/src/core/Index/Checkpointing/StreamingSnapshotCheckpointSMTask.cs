@@ -44,13 +44,25 @@ namespace Tsavorite.core
 
                 case Phase.WAIT_FLUSH:
                     base.GlobalBeforeEnteringState(next, stateMachineDriver);
-                    var finalLogicalAddress = store.hlogBase.GetTailAddress();
-                    store.StreamingSnapshotScanPhase2(finalLogicalAddress);
+                    store.StreamingSnapshotScanPhase2();
                     break;
 
                 default:
                     base.GlobalBeforeEnteringState(next, stateMachineDriver);
                     break;
+            }
+        }
+
+        /// <inheritdoc />
+        public override void OnAbort(StateMachineDriver stateMachineDriver, Exception exception)
+        {
+            try
+            {
+                base.OnAbort(stateMachineDriver, exception);
+            }
+            finally
+            {
+                store.ClearStreamingSnapshotState();
             }
         }
     }

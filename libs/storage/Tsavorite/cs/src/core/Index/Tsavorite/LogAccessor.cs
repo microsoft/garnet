@@ -123,6 +123,12 @@ namespace Tsavorite.core
         /// <param name="snapToPageStart">Whether given address should be snapped to nearest earlier page start address</param>
         /// <param name="truncateLog">If true, we will also truncate the log on disk until the given BeginAddress. Truncate is a destructive operation 
         /// that can result in data loss. If false, log will be truncated after the next checkpoint.</param>
+        /// <remarks>
+        /// During streaming checkpoint phase 2, advancement past the scan's unread range is deferred, not blocked.
+        /// After the scan and its callbacks finish (including failure), the highest deferred request is applied
+        /// automatically. Compaction may therefore finish copying records before BeginAddress reaches its returned
+        /// compacted address. Physical truncation retains the boundary explicitly requested by its caller.
+        /// </remarks>
         public void ShiftBeginAddress(long untilAddress, bool snapToPageStart = false, bool truncateLog = false)
         {
             if (snapToPageStart)
@@ -290,6 +296,8 @@ namespace Tsavorite.core
         /// <remarks>
         /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
         /// which is the returned address.
+        /// <para>A streaming checkpoint can defer BeginAddress advancement until its second scan finishes.
+        /// The returned address describes completed compaction copies, not necessarily immediate reclamation.</para>
         /// <para>On failure this throws without shifting BeginAddress, so no source record is dropped. Records already copied to the tail
         /// are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
         /// reclaims the originals once it completes.</para>
@@ -307,6 +315,8 @@ namespace Tsavorite.core
         /// <remarks>
         /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
         /// which is the returned address.
+        /// <para>A streaming checkpoint can defer BeginAddress advancement until its second scan finishes.
+        /// The returned address describes completed compaction copies, not necessarily immediate reclamation.</para>
         /// <para>On failure this throws without shifting BeginAddress, so no source record is dropped. Records already copied to the tail
         /// are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
         /// reclaims the originals once it completes.</para>

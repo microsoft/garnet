@@ -119,6 +119,42 @@ The `TryInitiate*Checkpoint` APIs expose this non-blocking behavior.
 `Take*CheckpointAsync` wraps it by calling `CompleteCheckpointAsync` when
 registration succeeds.
 
+### Durability waits and streaming compaction
+
+FoldOver's `WAIT_FLUSH` phase waits for `FlushedUntilAddress` to reach its
+sampled tail, even if an earlier operation already moved `ReadOnlyAddress`
+there. Making records read-only does not mean their device writes have
+completed. Each outstanding flush notification retains its own target address.
+
+Pending RMW retries can cross a version transition. Each attempt refreshes
+`RMWInfo.Version`, so the final logging callback uses the version of the
+record that was actually written rather than the version of an earlier attempt.
+
+Before streaming phase 2 samples its ending tail, it retains the unread
+source range against `ShiftBeginAddress`. Compaction can continue copying
+records, but its begin-address advancement past that range is deferred rather
+than blocked. Blocking would deadlock a streaming callback that invokes
+compaction. The compaction return value still describes the address through
+which copies completed; `Log.BeginAddress` may temporarily be lower.
+
+Once the scan and its pending callbacks finish, the retention is released and
+the highest deferred begin-address request is applied automatically. Failure
+also releases the retention. A failed compaction does not submit its final
+shift, so partially completed copies cannot authorize deferred reclamation.
+Explicit physical truncation keeps its requested boundary, even when another
+deferred request advances the logical begin address farther.
+
+Phase 2 skips invalid records, including elided ones, before copying their
+fields, but keeps sealed, valid historical versions below its upper address.
+Once the version changes, only new-version records can be elided, so AOF replay
+on the replica recreates the key of a record elided after the tail sample.
+Streaming an elided record could also resurrect the value of a key deleted in
+the checkpoint version and re-created after the sample. Other bounded lookups,
+such as slot migration, report an elided record only if its key has a record at
+or above the bound, and skip invalid records that are not sealed.
+Disk-pending lookups honor the same exclusive upper address: a later
+compaction copy above it cannot suppress an original still needed by phase 2.
+
 `CompleteCheckpointAsync` delegates to `StateMachineDriver.CompleteAsync`,
 which awaits `stateMachineCompleted`. It cannot be called while the caller
 holds epoch protection. `CompleteCheckpointAsync` resets the index and

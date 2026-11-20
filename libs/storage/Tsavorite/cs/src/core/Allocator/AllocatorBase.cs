@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -612,8 +613,12 @@ namespace Tsavorite.core
                 epoch.Dispose();
             bufferPool.Free();
 
-            notifyFlushedUntilAddressTcs?.TrySetCanceled();
-            notifyFlushedUntilAddressTcs = null;
+            lock (flushWaiters)
+            {
+                foreach (var (_, completion) in flushWaiters)
+                    completion.TrySetCanceled();
+                flushWaiters.Clear();
+            }
 
             onReadOnlyObserver?.OnCompleted();
             onEvictionObserver?.OnCompleted();
@@ -1782,20 +1787,33 @@ namespace Tsavorite.core
         }
 
         /// <summary>Used by applications to make the current state of the database immutable quickly</summary>
+        /// <param name="tailAddress">The sampled tail address to make immutable and durable.</param>
+        /// <param name="notifyDone">A durability task, or null if the sampled tail is already flushed. May be pending even when this method returns false.</param>
+        /// <returns>Whether this call advanced the read-only address.</returns>
         public bool ShiftReadOnlyToTail(out long tailAddress, out Task notifyDone)
         {
             notifyDone = null;
             tailAddress = GetTailAddress();
             var localTailAddress = tailAddress;
-            if (MonotonicUpdate(ref ReadOnlyAddress, tailAddress, out _))
+            var moved = MonotonicUpdate(ref ReadOnlyAddress, tailAddress, out _);
+            if (Volatile.Read(ref FlushedUntilAddress) < localTailAddress)
             {
-                notifyFlushedUntilAddressTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-                notifyDone = notifyFlushedUntilAddressTcs.Task;
-                notifyFlushedUntilAddress = localTailAddress;
-                epoch.BumpCurrentEpoch(() => OnPagesMarkedReadOnly(localTailAddress));
-                return true;
+                var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                notifyDone = completion.Task;
+                lock (flushWaiters)
+                {
+                    if (disposed)
+                        completion.TrySetCanceled();
+                    else
+                        flushWaiters.Add((localTailAddress, completion));
+                }
+
+                // A flush may have completed before the registration became visible to its callback.
+                CompleteFlushWaiters();
             }
-            return false;
+            if (moved)
+                epoch.BumpCurrentEpoch(() => OnPagesMarkedReadOnly(localTailAddress));
+            return moved;
         }
 
         /// <summary>Used by applications to move read-only forward</summary>
@@ -1809,14 +1827,88 @@ namespace Tsavorite.core
             return false;
         }
 
-        /// <summary>Shift begin address</summary>
+        /// <summary>Serializes retention registration with the publication of a new BeginAddress.</summary>
+        private readonly object beginAddressRetentionLock = new();
+
+        /// <summary>The streaming scan currently retaining its unread source range, if any.</summary>
+        private BeginAddressRetention beginAddressRetention;
+
+        /// <summary>Retains the unread streaming range without blocking reentrant compaction callbacks.</summary>
+        internal IDisposable RetainBeginAddress(long untilAddress)
+        {
+            lock (beginAddressRetentionLock)
+            {
+                if (beginAddressRetention != null)
+                    throw new TsavoriteException("A streaming scan is already retaining the begin address");
+                return beginAddressRetention = new(this, Math.Max(untilAddress, BeginAddress));
+            }
+        }
+
+        sealed class BeginAddressRetention(AllocatorBase<TStoreFunctions, TAllocator> allocator, long limit) : IDisposable
+        {
+            /// <summary>Highest address that can be discarded before the streaming scan completes.</summary>
+            internal readonly long limit = limit;
+
+            /// <summary>Highest completed shift request deferred by this retention.</summary>
+            internal long deferredUntilAddress;
+
+            /// <summary>Highest explicit physical-truncation request, which can be below the deferred shift.</summary>
+            internal long deferredTruncateUntilAddress;
+
+            /// <summary>Skip flushing only if every deferred request explicitly permits it.</summary>
+            internal bool deferredNoFlush = true;
+
+            public void Dispose()
+            {
+                lock (allocator.beginAddressRetentionLock)
+                {
+                    if (allocator.beginAddressRetention != this)
+                        return;
+                    allocator.beginAddressRetention = null;
+                }
+
+                // Never hold the registration lock across flush waits, epoch drains, or application callbacks.
+                // Re-enter the normal path so an intervening streaming scan can retain the range again.
+                var acquired = allocator.epoch.ResumeIfNotProtected();
+                try
+                {
+                    if (deferredUntilAddress != 0)
+                        allocator.ShiftBeginAddress(deferredUntilAddress, truncateLog: false, deferredNoFlush);
+                    if (deferredTruncateUntilAddress != 0)
+                        allocator.ShiftBeginAddress(deferredTruncateUntilAddress, truncateLog: true, deferredNoFlush);
+                }
+                finally
+                {
+                    if (acquired)
+                        allocator.epoch.Suspend();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Shift begin address. A streaming scan can defer advancement past its unread range until phase 2
+        /// finishes, then apply the deferred request, including its original physical-truncation boundary.
+        /// </summary>
         public void ShiftBeginAddress(long newBeginAddress, bool truncateLog, bool noFlush = false)
         {
             // Recorded with the request, so the truncation is skipped if a Reset rewinds the log before it runs
             var requestResetCount = Volatile.Read(ref resetCount);
 
-            // First update the begin address
-            if (!MonotonicUpdate(ref BeginAddress, newBeginAddress, out _))
+            bool shifted;
+            lock (beginAddressRetentionLock)
+            {
+                if (beginAddressRetention is { } retention && newBeginAddress > retention.limit)
+                {
+                    retention.deferredUntilAddress = Math.Max(retention.deferredUntilAddress, newBeginAddress);
+                    if (truncateLog)
+                        retention.deferredTruncateUntilAddress = Math.Max(retention.deferredTruncateUntilAddress, newBeginAddress);
+                    retention.deferredNoFlush &= noFlush;
+                    newBeginAddress = retention.limit;
+                }
+                // Installation of a streaming limit must not race a shift already admitted past it.
+                shifted = MonotonicUpdate(ref BeginAddress, newBeginAddress, out _);
+            }
+            if (!shifted)
             {
                 if (truncateLog)
                     epoch.BumpCurrentEpoch(() => TruncateUntilAddress(newBeginAddress, requestResetCount));
@@ -2141,8 +2233,7 @@ namespace Tsavorite.core
 
                     flushEvent.Set();
 
-                    if ((oldFlushedUntilAddress < notifyFlushedUntilAddress) && (currentFlushedUntilAddress >= notifyFlushedUntilAddress))
-                        _ = notifyFlushedUntilAddressTcs?.TrySetResult(true);
+                    CompleteFlushWaiters();
                 }
             }
 
@@ -2158,11 +2249,24 @@ namespace Tsavorite.core
             }
         }
 
-        /// <summary>Address for notification of flushed-until</summary>
-        public long notifyFlushedUntilAddress;
+        /// <summary>Pairs each durability target with its completion; also serializes registration, notification, and cancellation.</summary>
+        private readonly List<(long untilAddress, TaskCompletionSource<bool> completion)> flushWaiters = [];
 
-        /// <summary>TaskCompletionSource for notification of flushed-until</summary>
-        public TaskCompletionSource<bool> notifyFlushedUntilAddressTcs;
+        private void CompleteFlushWaiters()
+        {
+            lock (flushWaiters)
+            {
+                var flushedUntilAddress = Volatile.Read(ref FlushedUntilAddress);
+                for (var index = flushWaiters.Count - 1; index >= 0; --index)
+                {
+                    var (untilAddress, completion) = flushWaiters[index];
+                    if (untilAddress > flushedUntilAddress)
+                        continue;
+                    flushWaiters.RemoveAt(index);
+                    completion.TrySetResult(true);
+                }
+            }
+        }
 
         /// <summary>Reset for recovery</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
@@ -2847,7 +2951,8 @@ namespace Tsavorite.core
                 // Initialize to "invalid record or key does not match so get previous record" address to read
                 prevAddressToRead = recordInfo.PreviousAddress;
 
-                if (recordInfo.Invalid) // includes IsNull
+                // Follow past copies outside a bounded scan even when they match the requested key.
+                if (recordInfo.Invalid || ctx.logicalAddress >= ctx.maxAddress) // Invalid includes IsNull
                     return false;
 
                 var offsetToKeyStart = dataHeader.GetOffsetToKeyStart();

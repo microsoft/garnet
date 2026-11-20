@@ -247,7 +247,6 @@ namespace Tsavorite.core
 
             RMWInfo rmwInfo = new()
             {
-                Version = sessionFunctions.Ctx.version,
                 SessionID = sessionFunctions.Ctx.sessionID
             };
 
@@ -255,6 +254,8 @@ namespace Tsavorite.core
 
             while (true)
             {
+                // Retry refreshes can advance the session's checkpoint version.
+                rmwInfo.Version = sessionFunctions.Ctx.version;
                 OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(pendingState.keyHash);
                 if (!FindOrCreateTagAndTryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out status))
                     goto CheckRetry;

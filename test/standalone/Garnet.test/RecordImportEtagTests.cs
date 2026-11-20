@@ -32,7 +32,7 @@ namespace Garnet.test
             TestUtils.OnTearDown();
         }
 
-        unsafe void ImportRecord(string source, string destination)
+        unsafe void ImportRecord(string source, string destination, bool useDefaultInput = false)
         {
             StoreWrapper storeWrapper = server.Provider.StoreWrapper;
             FunctionsState state = storeWrapper.CreateFunctionsState();
@@ -47,7 +47,7 @@ namespace Garnet.test
                 fixed (byte* recordPtr = output.SpanByteAndMemory.ReadOnlySpan)
                 {
                     LogRecord record = new(recordPtr, state.transientObjectIdMap);
-                    UnifiedInput input = new(RespCommand.SET, RespInputFlags.HasEtag, record.Expiration)
+                    UnifiedInput input = useDefaultInput ? default : new(RespCommand.SET, RespInputFlags.HasEtag, record.Expiration)
                     {
                         arg2 = record.ETag
                     };
@@ -59,6 +59,25 @@ namespace Garnet.test
             {
                 output.Dispose();
             }
+        }
+
+        [Test]
+        public void RepeatedDefaultInputImportPreservesValueAndExpiry([Values(32, 8192)] int valueLength)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var database = redis.GetDatabase();
+            database.StringSet("source", "initial", TimeSpan.FromMinutes(5));
+            database.StringSet("destination", new string('x', 128));
+            var expiration = (long)database.Execute("PEXPIRETIME", "source");
+            ImportRecord("source", "destination", useDefaultInput: true);
+            Assert.That((long)database.Execute("PEXPIRETIME", "destination"), Is.EqualTo(expiration));
+
+            var replacement = new string('v', valueLength);
+            database.StringSet("source", replacement);
+            database.Execute("PEXPIREAT", "source", expiration);
+            ImportRecord("source", "destination", useDefaultInput: true);
+            Assert.That((string)database.StringGet("destination"), Is.EqualTo(replacement));
+            Assert.That((long)database.Execute("PEXPIRETIME", "destination"), Is.EqualTo(expiration));
         }
 
         static void AssertTaggedValue(IDatabase database, string key, long tag, string value)
