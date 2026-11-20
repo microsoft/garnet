@@ -2,10 +2,12 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 #if GARNET_CLIENT_EPOCH
@@ -410,54 +412,170 @@ namespace Tsavorite.core
         /// with the prior epoch
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
-        /// <returns></returns>
+        /// <remarks>This refreshes the calling thread's epoch, which ends the protection its earlier epoch gave: for example, a log
+        /// page the thread saw as mutable may then be flushed, and one it saw in memory may be closed. Code that still uses such a
+        /// page, such as a record trigger whose operation goes on to write the record, must call
+        /// <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> instead.</remarks>
         public void BumpCurrentEpoch(Action onDrain)
         {
-            var PriorEpoch = BumpCurrentEpoch() - 1;
+            var priorEpoch = BumpCurrentEpoch() - 1;
 
-            var i = 0;
-            while (true)
+            // If no slot is empty or reclaimable, ProtectAndDrain, which should clear one or more slots.
+            while (!TryAddDrainAction(onDrain, priorEpoch))
             {
-                if (drainList[i].epoch == long.MaxValue)
+                ProtectAndDrain();
+                _ = Thread.Yield();
+            }
+
+            // Now ProtectAndDrain, which may execute the action we just added.
+            ProtectAndDrain();
+        }
+
+        /// <summary>
+        /// Increment the current epoch and associate <paramref name="onDrain"/> with the prior epoch, as
+        /// <see cref="BumpCurrentEpoch(Action)"/> does, without refreshing the calling thread's epoch.
+        /// </summary>
+        /// <param name="onDrain">Trigger action</param>
+        /// <remarks>
+        /// <para>The calling thread must be protected. It stays at the epoch it holds, so whatever that epoch protects stays protected
+        /// until the thread refreshes or suspends. Call this from code that runs inside a record operation, such as a record trigger:
+        /// there <see cref="BumpCurrentEpoch(Action)"/> would let a page flush or close run while the operation still writes the
+        /// record.</para>
+        /// <para><paramref name="onDrain"/> runs once every thread protected now, including this one, has refreshed or suspended. Like
+        /// <see cref="BumpCurrentEpoch(Action)"/>, this call may run other actions that are already safe to run.</para>
+        /// <para>If the drain list is full, <paramref name="onDrain"/> joins the queued action with the newest epoch, to run after it,
+        /// instead of waiting for a free slot: the queued actions may be waiting for this thread's own epoch, which only a refresh
+        /// would release.</para>
+        /// </remarks>
+        public void BumpCurrentEpochWithoutRefresh(Action onDrain)
+        {
+            var priorEpoch = BumpCurrentEpoch() - 1;
+
+            // This repeats only while other threads change the slots this call chose, between its reading and claiming them; each
+            // change takes a few instructions. There is nothing to block on, so yield progressively for as long as that lasts, without
+            // Sleep(1). This uses SpinWait directly because ConfiguredSpinWait is in Garnet.common, which Tsavorite does not reference.
+            var spinner = new SpinWait();
+            while (!TryAddDrainAction(onDrain, priorEpoch) && !TryJoinNewestDrainAction(onDrain, priorEpoch))
+                spinner.SpinOnce(sleep1Threshold: -1);
+        }
+
+        /// <summary>
+        /// Try once to place <paramref name="onDrain"/> in the drain list against <paramref name="priorEpoch"/>, in a slot that is
+        /// empty or whose action is safe to run; that action then runs here.
+        /// </summary>
+        /// <param name="onDrain">Trigger action</param>
+        /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
+        /// <returns>True if <paramref name="onDrain"/> was placed; false if no slot was empty or safe to reuse</returns>
+        bool TryAddDrainAction(Action onDrain, long priorEpoch)
+        {
+            for (var i = 0; i < kDrainListSize; i++)
+            {
+                var triggerEpoch = drainList[i].epoch;
+                if (triggerEpoch == long.MaxValue)
                 {
                     // This was an empty slot. If it still is, assign this action/epoch to the slot.
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, long.MaxValue) == long.MaxValue)
                     {
                         drainList[i].action = onDrain;
-                        drainList[i].epoch = PriorEpoch;
+                        drainList[i].epoch = priorEpoch;
                         _ = Interlocked.Increment(ref drainCount);
-                        break;
+                        return true;
                     }
                 }
-                else
+                else if (triggerEpoch <= SafeToReclaimEpoch)
                 {
-                    var triggerEpoch = drainList[i].epoch;
-
-                    if (triggerEpoch <= SafeToReclaimEpoch)
+                    // This was a slot with an epoch that was safe to reclaim. If it still is, assign this action/epoch to the slot,
+                    // then execute the trigger it held.
+                    if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, triggerEpoch) == triggerEpoch)
                     {
-                        // This was a slot with an epoch that was safe to reclaim. If it still is, execute its trigger, then assign this action/epoch to the slot.
-                        if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, triggerEpoch) == triggerEpoch)
-                        {
-                            var triggerAction = drainList[i].action;
-                            drainList[i].action = onDrain;
-                            drainList[i].epoch = PriorEpoch;
-                            triggerAction();
-                            break;
-                        }
+                        var triggerAction = drainList[i].action;
+                        drainList[i].action = onDrain;
+                        drainList[i].epoch = priorEpoch;
+                        triggerAction();
+                        return true;
                     }
                 }
+            }
+            return false;
+        }
 
-                if (++i == kDrainListSize)
+        /// <summary>
+        /// Join <paramref name="onDrain"/> to the queued action with the newest epoch, so that both run once the later of their
+        /// epochs is safe to reclaim.
+        /// </summary>
+        /// <param name="onDrain">Trigger action</param>
+        /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
+        /// <returns>True if <paramref name="onDrain"/> was joined; false if no slot held an action, or the chosen slot changed before
+        /// this thread could claim it</returns>
+        bool TryJoinNewestDrainAction(Action onDrain, long priorEpoch)
+        {
+            // The newest action is the one that joining delays least. Empty slots (long.MaxValue) and slots another thread has
+            // claimed (long.MaxValue - 1) hold no action to join.
+            var newest = -1;
+            var newestEpoch = long.MinValue;
+            for (var i = 0; i < kDrainListSize; i++)
+            {
+                var triggerEpoch = drainList[i].epoch;
+                if (triggerEpoch < long.MaxValue - 1 && triggerEpoch > newestEpoch)
                 {
-                    // We are at the end of the drain list and found no empty or reclaimable slot. ProtectAndDrain, which should clear one or more slots.
-                    ProtectAndDrain();
-                    i = 0;
-                    _ = Thread.Yield();
+                    newest = i;
+                    newestEpoch = triggerEpoch;
                 }
             }
 
-            // Now ProtectAndDrain, which may execute the action we just added.
-            ProtectAndDrain();
+            if (newest < 0 || Interlocked.CompareExchange(ref drainList[newest].epoch, long.MaxValue - 1, newestEpoch) != newestEpoch)
+                return false;
+
+            // Claiming the slot gives this thread sole access to it and to any JoinedDrainActions it holds: Drain and the other
+            // claimers must claim it first. The slot stays counted in drainCount, because it still holds one action.
+            var triggerAction = drainList[newest].action;
+            if (triggerAction.Target is JoinedDrainActions joined)
+                joined.Add(onDrain);
+            else
+                drainList[newest].action = new JoinedDrainActions(triggerAction, onDrain).Run;
+            drainList[newest].epoch = Math.Max(newestEpoch, priorEpoch);
+            return true;
+        }
+
+        /// <summary>
+        /// Actions that <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> joined into one drain-list slot because the list was full.
+        /// </summary>
+        /// <remarks>Only a thread that has claimed the slot holding this changes it, so it needs no synchronization. A list, rather
+        /// than each joined action wrapping the previous one, keeps <see cref="Run"/> from recursing once per action: while a long-held
+        /// epoch keeps the drain list full, any number of actions can join.</remarks>
+        sealed class JoinedDrainActions
+        {
+            /// <summary>The actions, in the order they joined.</summary>
+            readonly List<Action> actions;
+
+            /// <summary>Join <paramref name="second"/> to <paramref name="first"/>, to run after it.</summary>
+            internal JoinedDrainActions(Action first, Action second) => actions = [first, second];
+
+            /// <summary>Add <paramref name="action"/>, to run after the actions already here.</summary>
+            internal void Add(Action action) => actions.Add(action);
+
+            /// <summary>Run every action, even after one throws, so that none is lost; then rethrow what they threw.</summary>
+            internal void Run()
+            {
+                List<Exception> exceptions = null;
+                foreach (var action in actions)
+                {
+                    try
+                    {
+                        action();
+                    }
+                    catch (Exception ex)
+                    {
+                        (exceptions ??= []).Add(ex);
+                    }
+                }
+
+                if (exceptions is null)
+                    return;
+                if (exceptions.Count == 1)
+                    ExceptionDispatchInfo.Throw(exceptions[0]);
+                throw new AggregateException(exceptions);
+            }
         }
 
         /// <summary>

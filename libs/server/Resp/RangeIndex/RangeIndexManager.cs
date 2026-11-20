@@ -82,8 +82,9 @@ namespace Garnet.server
 
         /// <summary>
         /// Tsavorite store epoch, used for deferred BfTree disposal via
-        /// <c>storeEpoch.BumpCurrentEpoch(...)</c>. Ensures concurrent readers using a
-        /// TreeHandle are not affected by a concurrent DEL — the actual dispose runs
+        /// <c>storeEpoch.BumpCurrentEpochWithoutRefresh(...)</c> from record triggers, which must not refresh
+        /// the epoch of the operation they run in, and <c>storeEpoch.BumpCurrentEpoch(...)</c> elsewhere. Ensures
+        /// concurrent readers using a TreeHandle are not affected by a concurrent DEL — the actual dispose runs
         /// only after all current epoch holders move past.
         /// </summary>
         private readonly LightEpoch storeEpoch;

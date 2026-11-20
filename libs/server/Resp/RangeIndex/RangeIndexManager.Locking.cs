@@ -266,7 +266,7 @@ namespace Garnet.server
         ///
         /// <para>Race between releasing X and issuing RIRESTORE RMW: a concurrent DEL could
         /// fire, taking the X-lock, removing our entry from <see cref="liveIndexes"/>, and
-        /// queuing the bfTree for deferred disposal via <c>storeEpoch.BumpCurrentEpoch</c>. The
+        /// queuing the bfTree for deferred disposal via <c>storeEpoch.BumpCurrentEpochWithoutRefresh</c>. The
         /// deferred dispose CANNOT execute until our thread's epoch advances — i.e., until the
         /// RMW's Tsavorite session-suspend point. By that time the RMW has either:
         /// <list type="bullet">

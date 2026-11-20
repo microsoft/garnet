@@ -40,7 +40,7 @@ by `GarnetRecordTriggers`:
 | Trigger | When | What it does for RangeIndex |
 |---------|------|---------------------------|
 | `OnFlush(addr)` | Page moves to read-only | Branch on `stub.TreeHandle`: `!=0` (live) → `BfTreeService.CprSnapshotByPtr(handle, <addr:x16>.flush.bftree)` (CPR snapshot written **directly** to the per-flush file; concurrent-safe with workers via CPR); `==0` (cold, just-CAS'd at tail) → S-lock to block RestoreTree from registering mid-copy; if a live tree exists under another stub for this key → CPR snapshot via that handle, else `File.Copy(data.bftree → <addr>.flush.bftree)`. Set `IsFlushed`. Both branches replace a file already at `<addr>`, which a flush after recovery can find (see Recovery Flow). **No per-key X-lock taken.** Per-tree atomic (`TreeEntry.SnapshotInProgress`) serializes against concurrent checkpoint snapshot. |
-| `OnEvict` | Page evicted past HeadAddress | Remove entry from `liveIndexes` under per-key exclusive lock; **defer** `bfTree.Dispose()` via `storeEpoch.BumpCurrentEpoch(...)` so concurrent readers using `TreeHandle` complete before native free. Data files preserved for lazy restore |
+| `OnEvict` | Page evicted past HeadAddress | Remove entry from `liveIndexes` under per-key exclusive lock; **defer** `bfTree.Dispose()` via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)` so concurrent readers using `TreeHandle` complete before native free. Data files preserved for lazy restore |
 | `OnDiskRead` | Record loaded from disk | Zero `TreeHandle` (native pointer is stale); no file work |
 | `PostCopyToTail` | After `TryCopyToTail` CAS, before unseal | Propagate `RecordType=RangeIndexRecordType` from src to dst (CTT does not carry it). Branch on `src.TreeHandle`: `!=0` live transfer (clear src.TreeHandle); `==0` cold pre-stage (`PreStageAndRegisterPending`). Set src.`IsTransferred` so a later eviction of src does not free dst's tree / pending entry. Clear `IsFlushed` on dst. |
 | `OnTruncate(newBA)` | After device truncate | Delete `<hash>.<addr:x16>.flush.bftree` files where `addr < newBA`. |
@@ -49,7 +49,7 @@ by `GarnetRecordTriggers`:
 | `OnCheckpoint(CheckpointCompleted)` | REST | No-op — Tsavorite removes per-token snapshot dirs when `removeOutdated=true`; per-flush files cleaned by `OnTruncate` |
 | `OnRecovery(token)` | Before snapshot file recovery | Store recovered checkpoint token (used by `RebuildFromSnapshotIfPending`) |
 | `OnRecoverySnapshotRead` | Per record from snapshot file | Set `IsRecovered`; pre-stage `data.bftree` from `cpr-checkpoints/<token>/rangeindex/<hash>.bftree` and register pending entry (snapshot files may be deleted post-recovery) |
-| `OnDispose(Deleted)` | DEL/UNLINK | Remove entry from `liveIndexes` under per-key exclusive lock; **defer** `bfTree.Dispose()` + `data.bftree` + `scratch.cpr` deletion via `storeEpoch.BumpCurrentEpoch(...)`. Per-flush snapshot files (`<hash>.<addr>.flush.bftree`) are preserved (LOG-tied; cleaned by `OnTruncate` once BeginAddress passes their addr). |
+| `OnDispose(Deleted)` | DEL/UNLINK | Remove entry from `liveIndexes` under per-key exclusive lock; **defer** `bfTree.Dispose()` + `data.bftree` + `scratch.cpr` deletion via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)`. Per-flush snapshot files (`<hash>.<addr>.flush.bftree`) are preserved (LOG-tied; cleaned by `OnTruncate` once BeginAddress passes their addr). |
 
 ### File Layout (two roots)
 
@@ -173,9 +173,12 @@ The integration is built around three invariants:
 2. **Per-tree atomic** (`TreeEntry.SnapshotInProgress`) serializes `OnFlush` against
    `SnapshotAllTreesForCheckpoint` for the same tree. Bf-tree's internal CPR coordinator
    would otherwise no-op one of two concurrent calls.
-3. **Deferred disposal** via `storeEpoch.BumpCurrentEpoch(...)`: `bfTree.Dispose()` and
+3. **Deferred disposal** via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)`: `bfTree.Dispose()` and
    file deletion run only after every reader that observed the tree's `TreeHandle` has
    moved past. This protects readers using `stub.TreeHandle` from concurrent DEL/eviction.
+   The bump does not refresh the calling thread's epoch: `OnDispose` runs inside the delete,
+   which goes on to write the record, and a refresh would let a flush or page close run under
+   those writes.
 
 Compatibility note: `EnableRangeIndexPreview=true` is incompatible with
 `CopyReadsToTail=true`. Under `CopyReadsToTail`, `ReadRangeIndex` holds a per-key shared

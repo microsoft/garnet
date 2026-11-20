@@ -2551,6 +2551,41 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// <c>DisposeTreeUnderLock</c> runs in record triggers whose operation goes on to write the record, so deferring the tree's
+        /// disposal must not refresh the calling thread's epoch: a refresh would let a page flush or close run on that record. An
+        /// action that another thread queues on the store epoch, held back by this thread's epoch, shows whether the call refreshed.
+        /// </summary>
+        [Test]
+        public void RIDisposeTreeUnderLockKeepsTheCallerEpoch()
+        {
+            var rim = server.Provider.StoreWrapper.rangeIndexManager;
+            var storeEpoch = server.Provider.StoreWrapper.DefaultDatabase.Epoch;
+            var heldBack = 0;
+
+            storeEpoch.Resume();
+            try
+            {
+                var queuer = new Thread(() =>
+                {
+                    storeEpoch.Resume();
+                    storeEpoch.BumpCurrentEpoch(() => Interlocked.Increment(ref heldBack));
+                    storeEpoch.Suspend();
+                });
+                queuer.Start();
+                queuer.Join();
+                ClassicAssert.AreEqual(0, Volatile.Read(ref heldBack), "test setup: this thread's epoch must hold the action back");
+
+                // A key with no tree still defers deleting its files, as a DEL does; there is no tree to leave disposed.
+                rim.DisposeTreeUnderLock("ri-epoch-refresh"u8, new byte[RangeIndexManager.IndexSizeBytes], deleteFiles: true);
+                ClassicAssert.AreEqual(0, Volatile.Read(ref heldBack), "DisposeTreeUnderLock refreshed the calling thread's epoch");
+            }
+            finally
+            {
+                storeEpoch.Suspend();
+            }
+        }
+
+        /// <summary>
         /// Verifies that <c>EnableRangeIndexPreview=true</c> works correctly with
         /// <c>CopyReadsToTail=true</c>. RangeIndex Reads go through the dedicated
         /// <c>Read_RangeIndex</c> API which suppresses Tsavorite's automatic CTT

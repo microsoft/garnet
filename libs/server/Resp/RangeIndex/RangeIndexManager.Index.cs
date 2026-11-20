@@ -291,9 +291,11 @@ namespace Garnet.server
                 return;
             if (storeEpoch != null)
             {
+                // OnDispose calls this inside a delete that goes on to write the record, so this must not refresh the thread's
+                // epoch: a refresh would let a flush start, or the record's page close, under those writes.
                 var capturedTree = disposedTree;
                 var capturedPrefix = hashPrefix;
-                storeEpoch.BumpCurrentEpoch(() => DisposeAndDeleteFilesDeferred(capturedTree, capturedPrefix));
+                storeEpoch.BumpCurrentEpochWithoutRefresh(() => DisposeAndDeleteFilesDeferred(capturedTree, capturedPrefix));
             }
             else
             {
@@ -304,8 +306,8 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Deferred BfTree disposal + file deletion. Invoked from inside
-        /// <c>storeEpoch.BumpCurrentEpoch</c> action so it runs only after all readers that
+        /// Deferred BfTree disposal + file deletion. Invoked as the drain action that
+        /// <c>storeEpoch.BumpCurrentEpochWithoutRefresh</c> queues, so it runs only after all readers that
         /// could have observed the tree's TreeHandle have moved past.
         /// </summary>
         /// <param name="tree">The BfTree wrapper to dispose, or null.</param>

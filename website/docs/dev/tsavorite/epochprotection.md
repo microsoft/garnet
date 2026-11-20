@@ -59,4 +59,6 @@ The table has a fixed number of slots, so more threads can want protection than 
 
 4.	`Resume`: Use this when a thread needs to view a refreshed state of the shared variables to the latest state that is considered safe by all other threads. It acts as a temporal boundary to apply pending actions/writes before using the shared variables.
 
-5.	`BumpCurrentEpoch(Action)`: Use this to schedule a write or an action for later at a temporal boundary where it is safe to change the state of a shared variable. A call to this may drain actions if, during iterations, it finds values it can drain.
+5.	`BumpCurrentEpoch(Action)`: Use this to schedule a write or an action for later at a temporal boundary where it is safe to change the state of a shared variable. A call to this may drain actions if, during iterations, it finds values it can drain. It also refreshes the calling thread's epoch, as `ProtectAndDrain` does.
+
+6.	`BumpCurrentEpochWithoutRefresh(Action)`: Like `BumpCurrentEpoch(Action)`, but it does not refresh the calling thread's epoch, so whatever that epoch protects stays protected until the thread refreshes or suspends. Use it from code that runs inside a record operation, such as a record trigger, because the operation still writes the record after the call. If the drain list is full, the action joins the queued action with the newest epoch instead of waiting for a free slot, since the queued actions may be waiting for this thread's own epoch.
