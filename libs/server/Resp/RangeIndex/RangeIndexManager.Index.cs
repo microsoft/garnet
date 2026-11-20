@@ -292,7 +292,8 @@ namespace Garnet.server
             if (storeEpoch != null)
             {
                 // OnDispose calls this inside a delete that goes on to write the record, so this must not refresh the thread's
-                // epoch: a refresh would let a flush start, or the record's page close, under those writes.
+                // epoch or run other drain actions, one of which may suspend the thread: either would let a flush start, or the
+                // record's page close, under those writes.
                 var capturedTree = disposedTree;
                 var capturedPrefix = hashPrefix;
                 storeEpoch.BumpCurrentEpochWithoutRefresh(() => DisposeAndDeleteFilesDeferred(capturedTree, capturedPrefix));

@@ -413,15 +413,16 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <remarks>This refreshes the calling thread's epoch, which ends the protection its earlier epoch gave: for example, a log
-        /// page the thread saw as mutable may then be flushed, and one it saw in memory may be closed. Code that still uses such a
-        /// page, such as a record trigger whose operation goes on to write the record, must call
-        /// <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> instead.</remarks>
+        /// page the thread saw as mutable may then be flushed, and one it saw in memory may be closed. It also runs queued actions that
+        /// are safe to run, and one of those may suspend the thread, with the same effect. Code that still uses such a page, such as a
+        /// record trigger whose operation goes on to write the record, must call <see cref="BumpCurrentEpochWithoutRefresh(Action)"/>
+        /// instead.</remarks>
         public void BumpCurrentEpoch(Action onDrain)
         {
             var priorEpoch = BumpCurrentEpoch() - 1;
 
             // If no slot is empty or reclaimable, ProtectAndDrain, which should clear one or more slots.
-            while (!TryAddDrainAction(onDrain, priorEpoch))
+            while (!TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: true))
             {
                 ProtectAndDrain();
                 _ = Thread.Yield();
@@ -433,7 +434,7 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Increment the current epoch and associate <paramref name="onDrain"/> with the prior epoch, as
-        /// <see cref="BumpCurrentEpoch(Action)"/> does, without refreshing the calling thread's epoch.
+        /// <see cref="BumpCurrentEpoch(Action)"/> does, without refreshing the calling thread's epoch or running any queued action.
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <remarks>
@@ -441,32 +442,39 @@ namespace Tsavorite.core
         /// until the thread refreshes or suspends. Call this from code that runs inside a record operation, such as a record trigger:
         /// there <see cref="BumpCurrentEpoch(Action)"/> would let a page flush or close run while the operation still writes the
         /// record.</para>
-        /// <para><paramref name="onDrain"/> runs once every thread protected now, including this one, has refreshed or suspended. Like
-        /// <see cref="BumpCurrentEpoch(Action)"/>, this call may run other actions that are already safe to run.</para>
+        /// <para><paramref name="onDrain"/> runs once every thread protected now, including this one, has refreshed or suspended.</para>
+        /// <para>Unlike <see cref="BumpCurrentEpoch(Action)"/>, this runs no queued action, not even one already safe to run. An action
+        /// can suspend the thread that runs it, as the object allocator's page flush does, and that ends this thread's protection just as
+        /// a refresh would. So this neither drains nor reuses the slot of a safe action; those actions run at the next drain, which is a
+        /// refresh or Resume on any thread, or the last thread's Suspend.</para>
         /// <para>If the drain list is full, <paramref name="onDrain"/> joins the queued action with the newest epoch, to run after it,
         /// instead of waiting for a free slot: the queued actions may be waiting for this thread's own epoch, which only a refresh
         /// would release.</para>
         /// </remarks>
         public void BumpCurrentEpochWithoutRefresh(Action onDrain)
         {
-            var priorEpoch = BumpCurrentEpoch() - 1;
+            Debug.Assert(ThisInstanceProtected(), "BumpCurrentEpochWithoutRefresh must be called on a protected thread");
+
+            // Only increment the epoch: the internal BumpCurrentEpoch() would also drain.
+            var priorEpoch = Interlocked.Increment(ref CurrentEpoch) - 1;
 
             // This repeats only while other threads change the slots this call chose, between its reading and claiming them; each
             // change takes a few instructions. There is nothing to block on, so yield progressively for as long as that lasts, without
             // Sleep(1). This uses SpinWait directly because ConfiguredSpinWait is in Garnet.common, which Tsavorite does not reference.
             var spinner = new SpinWait();
-            while (!TryAddDrainAction(onDrain, priorEpoch) && !TryJoinNewestDrainAction(onDrain, priorEpoch))
+            while (!TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: false) && !TryJoinNewestDrainAction(onDrain, priorEpoch))
                 spinner.SpinOnce(sleep1Threshold: -1);
         }
 
         /// <summary>
         /// Try once to place <paramref name="onDrain"/> in the drain list against <paramref name="priorEpoch"/>, in a slot that is
-        /// empty or whose action is safe to run; that action then runs here.
+        /// empty or, if <paramref name="reuseSafeSlots"/> is set, whose action is safe to run; that action then runs here.
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
-        /// <returns>True if <paramref name="onDrain"/> was placed; false if no slot was empty or safe to reuse</returns>
-        bool TryAddDrainAction(Action onDrain, long priorEpoch)
+        /// <param name="reuseSafeSlots">Whether to reuse the slot of an action that is safe to run, running that action on this thread</param>
+        /// <returns>True if <paramref name="onDrain"/> was placed; false if no slot was empty or, when allowed, safe to reuse</returns>
+        bool TryAddDrainAction(Action onDrain, long priorEpoch, bool reuseSafeSlots)
         {
             for (var i = 0; i < kDrainListSize; i++)
             {
@@ -482,7 +490,7 @@ namespace Tsavorite.core
                         return true;
                     }
                 }
-                else if (triggerEpoch <= SafeToReclaimEpoch)
+                else if (reuseSafeSlots && triggerEpoch <= SafeToReclaimEpoch)
                 {
                     // This was a slot with an epoch that was safe to reclaim. If it still is, assign this action/epoch to the slot,
                     // then execute the trigger it held.

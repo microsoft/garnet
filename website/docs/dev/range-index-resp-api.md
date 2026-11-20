@@ -176,9 +176,9 @@ The integration is built around three invariants:
 3. **Deferred disposal** via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)`: `bfTree.Dispose()` and
    file deletion run only after every reader that observed the tree's `TreeHandle` has
    moved past. This protects readers using `stub.TreeHandle` from concurrent DEL/eviction.
-   The bump does not refresh the calling thread's epoch: `OnDispose` runs inside the delete,
-   which goes on to write the record, and a refresh would let a flush or page close run under
-   those writes.
+   The bump neither refreshes the calling thread's epoch nor runs other queued drain actions:
+   `OnDispose` runs inside the delete, which goes on to write the record, and either could let
+   a flush or page close run under those writes.
 
 Compatibility note: `EnableRangeIndexPreview=true` is incompatible with
 `CopyReadsToTail=true`. Under `CopyReadsToTail`, `ReadRangeIndex` holds a per-key shared

@@ -204,6 +204,99 @@ namespace Tsavorite.test.epoch
         }
 
         /// <summary>
+        /// <see cref="LightEpoch.BumpCurrentEpochWithoutRefresh"/> must run no queued action, not even one already safe to run. An action
+        /// can suspend the thread that runs it, as the object allocator's page flush does, and that ends the caller's protection just as a
+        /// refresh would. The call could run such an action in two ways, and this test covers both: by draining, and by reusing the slot of
+        /// an action that is already safe.
+        /// </summary>
+        /// <remarks>
+        /// To keep a safe action queued, a drainer thread runs a blocking action from slot 0 and waits inside it; the drainer has already
+        /// computed that the action in slot 1 is safe, but has not run it yet. The first call finds slot 0 empty, because a drain empties a
+        /// slot before running its action, and fills it. The second call then finds slot 0 full, so it would reach slot 1 if it reused safe
+        /// slots.
+        /// </remarks>
+        [Test]
+        public void BumpWithoutRefreshRunsNoQueuedAction()
+        {
+            var suspenderRuns = 0;
+            var suspenderThreadId = 0;
+            var queuedRuns = new int[2];
+            using var blockerEntered = new ManualResetEventSlim();
+            using var releaseBlocker = new ManualResetEventSlim();
+
+            // Resume drains: the drainer runs the blocker from slot 0 and stays in that drain until the blocker is released.
+            var drainer = new Thread(() =>
+            {
+                epoch.Resume();
+                epoch.Suspend();
+            })
+            { IsBackground = true };
+            var drainerStarted = false;
+
+            var reader = new ParkedReaderThread(epoch);
+            var thisThreadProtected = false;
+            try
+            {
+                // The reader holds both actions back. The blocker, in slot 0, blocks whichever thread drains it. The suspender, in slot 1,
+                // suspends and resumes the thread that runs it, as the object allocator's page flush does.
+                using (epoch.ProtectedScope())
+                {
+                    epoch.BumpCurrentEpoch(() =>
+                    {
+                        blockerEntered.Set();
+                        releaseBlocker.Wait();
+                    });
+                    epoch.BumpCurrentEpoch(() =>
+                    {
+                        _ = Interlocked.Increment(ref suspenderRuns);
+                        Volatile.Write(ref suspenderThreadId, Environment.CurrentManagedThreadId);
+                        epoch.SuspendResume();
+                    });
+                }
+
+                // This thread announces an epoch later than both actions' epochs, and stays protected, so the reader's exit drains nothing.
+                epoch.Resume();
+                thisThreadProtected = true;
+                reader.LeaveAndJoin();
+
+                drainerStarted = true;
+                drainer.Start();
+                Assert.That(blockerEntered.Wait(TimeSpan.FromSeconds(30)), Is.True, "setup: the drainer did not reach the blocker");
+
+                var announced = epoch.TestHookThisThreadAnnouncedEpoch();
+                for (var i = 0; i < queuedRuns.Length; i++)
+                {
+                    var index = i;
+                    epoch.BumpCurrentEpochWithoutRefresh(() => Interlocked.Increment(ref queuedRuns[index]));
+                }
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(Volatile.Read(ref suspenderRuns), Is.Zero, "a call ran the already-safe action on this thread");
+                    Assert.That(epoch.TestHookThisThreadAnnouncedEpoch(), Is.EqualTo(announced), "a call changed this thread's announced epoch");
+                    Assert.That(queuedRuns, Is.All.Zero, "an action ran while this thread's epoch still held it back");
+                });
+            }
+            finally
+            {
+                // Released in this order so that no thread is left waiting on another, even when an assertion above failed.
+                releaseBlocker.Set();
+                if (drainerStarted)
+                    drainer.Join();
+                reader.Dispose();
+                if (thisThreadProtected)
+                    epoch.Suspend();
+            }
+
+            Assert.Multiple(() =>
+            {
+                Assert.That(suspenderRuns, Is.EqualTo(1), "the already-safe action must still run, once");
+                Assert.That(suspenderThreadId, Is.Not.EqualTo(Environment.CurrentManagedThreadId), "the already-safe action ran on this thread");
+                Assert.That(queuedRuns, Is.All.EqualTo(1), $"every queued action must run exactly once; got [{string.Join(",", queuedRuns)}]");
+            });
+        }
+
+        /// <summary>
         /// When the drain list is full of actions that only this thread's epoch holds back, only a refresh would free a slot.
         /// <see cref="LightEpoch.BumpCurrentEpochWithoutRefresh"/> must not wait for one: it joins its action to a queued one, and
         /// every action still runs exactly once.
