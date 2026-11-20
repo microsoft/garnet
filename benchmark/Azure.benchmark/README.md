@@ -141,7 +141,7 @@ declared server instances.**
 ```powershell
 # Create the declared cluster, then run one benchmark instance on vm2.
 pwsh .\03-workload\cluster.ps1 --action create `
-  --definition .\templates\cluster-explicit.template.json `
+  --definition .\templates\garnet\cluster-explicit.json `
   --rg <resource-group> --vmssname <vmss-name>
 
 pwsh .\03-workload\benchmark.ps1 `
@@ -150,6 +150,11 @@ pwsh .\03-workload\benchmark.ps1 `
 ```
 
 Omit `--vmssname` to select interactively from the resource group's VMSS.
+Server templates live under `templates/garnet/` and `templates/valkey/`.
+The shared benchmark templates at `templates/` work with either server.
+Valkey has `cluster-single-process.json` for one process per VM and
+`cluster-per-core.json` for `"count": "nproc"` (one pinned process per available
+logical CPU). Both are runnable with the updated VM tools.
 See [declarative cluster definitions](03-workload/README.md#declarative-cluster-definitions)
 and [declarative benchmarks](03-workload/README.md#declarative-benchmarks) for
 template schemas, separate client/server VMSS, dry runs, stop commands, and

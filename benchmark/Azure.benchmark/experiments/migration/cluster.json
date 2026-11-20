@@ -3,10 +3,9 @@
   "Kind": "Cluster",
   "System": "garnet",
   "InstanceConfig": "..\\..\\02-platform\\tools\\config\\garnet\\garnet-cluster-diskless.conf",
-  "Port": 7000,
   "Primaries": [
-    { "VMs": ["vm0"], "Slots": [[0, 16383]] },
-    { "VMs": ["vm1"], "Slots": [] }
+    { "VMs": [{ "name": "vm0", "count": 1, "port": 7000 }], "Slots": [[0, 16383]] },
+    { "VMs": [{ "name": "vm1", "count": 1, "port": 7000 }], "Slots": [] }
   ],
   "Replicas": []
 }

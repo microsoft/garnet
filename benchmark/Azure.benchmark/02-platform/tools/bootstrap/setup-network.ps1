@@ -8,16 +8,28 @@
     ethtool, ip, iptables, sysctl, systemctl). Configures RSS/IRQ affinity,
     policy-based routing, firewall rules, TCP tuning and fd limits.
 
-    Usage: setup-network.ps1 [engine] [nodes]
+    Usage: setup-network.ps1 [engine] [nodes] [-BasePort <port>]
       engine - "valkey" or "garnet" (default: garnet)
       nodes  - number of instances (default: 1, used for valkey IRQ scaling)
 #>
 param(
     [Parameter(Position = 0)][string]$Engine = 'garnet',
-    [Parameter(Position = 1)][int]$Nodes = 1
+    [Parameter(Position = 1)][ValidateRange(1, 65535)][int]$Nodes = 1,
+    [ValidateRange(1, 65535)][int]$BasePort = 7000
 )
 
 $ErrorActionPreference = 'Stop'
+function Get-InstanceFirewallPorts {
+    param([string]$Engine, [int]$Nodes, [int]$BasePort)
+    $lastPort = [long]$BasePort + $Nodes - 1
+    if ($BasePort -lt 1 -or $Nodes -lt 1 -or $lastPort -gt 65535 -or
+        ($Engine -eq 'valkey' -and $lastPort -gt 55535)) {
+        throw 'Invalid instance or Valkey cluster bus port range.'
+    }
+    "${BasePort}:$lastPort"
+    if ($Engine -eq 'valkey') { "$($BasePort + 10000):$($lastPort + 10000)" }
+}
+$portRanges = @(Get-InstanceFirewallPorts -Engine $Engine -Nodes $Nodes -BasePort $BasePort)
 
 # --- Load shared config.env ---
 $configFile = '/opt/deploy-actions/config.env'
@@ -162,8 +174,9 @@ function Ensure-IptablesRule([string[]]$Rule) {
 Ensure-IptablesRule @('INPUT', '-p', 'icmp', '--icmp-type', 'echo-request', '-j', 'ACCEPT')
 Ensure-IptablesRule @('INPUT', '-p', 'icmp', '--icmp-type', 'echo-reply', '-j', 'ACCEPT')
 Ensure-IptablesRule @('INPUT', '-i', $IFACE, '-p', 'tcp', '--dport', '6379', '-j', 'ACCEPT')
-Ensure-IptablesRule @('INPUT', '-i', $IFACE, '-p', 'tcp', '--dport', '7000:7099', '-j', 'ACCEPT')
-Ensure-IptablesRule @('INPUT', '-i', $IFACE, '-p', 'tcp', '--dport', '17000:17099', '-j', 'ACCEPT')
+foreach ($range in $portRanges) {
+    Ensure-IptablesRule @('INPUT', '-i', $IFACE, '-p', 'tcp', '--dport', $range, '-j', 'ACCEPT')
+}
 Ensure-IptablesRule @('INPUT', '-p', 'tcp', '--dport', '22', '-s', $SUBNET, '-j', 'ACCEPT')
 
 # -------------------------------------------------------------

@@ -24,6 +24,7 @@ param(
     [string]$ConfName,
     [int]$Nodes = 0,
     [ValidateRange(0, 65535)][int]$BasePort = 0,
+    [int[]]$CpuIds = @(),
     [switch]$InstanceOnly,
     [switch]$NoCluster,
     [switch]$Tls,
@@ -50,6 +51,7 @@ if ($Help -or -not $Action) {
     Write-Host "  -ConfName    Leaf filename to use when writing -ConfContent (default: shipped.conf)"
     Write-Host "  -Nodes       Number of instances to manage"
     Write-Host "  -BasePort    Override the configured starting port"
+    Write-Host "  -CpuIds      Pin each Valkey instance to its corresponding logical CPU ID"
     Write-Host "  -InstanceOnly Limit stopping and cleanup to -Nodes instances from the base port"
     Write-Host "  -NoCluster   Disable cluster mode in generated configs"
     Write-Host "  -Tls         Enable Garnet TLS using role-specific Key Vault material"
@@ -76,6 +78,10 @@ if (-not $BASE_PORT) { $BASE_PORT = 7000 } else { $BASE_PORT = [int]$BASE_PORT }
 if ($BasePort -gt 0) { $BASE_PORT = $BasePort }
 if ($InstanceOnly -and (-not $System -or $Nodes -le 0 -or $BASE_PORT + $Nodes - 1 -gt 65535)) {
     throw '-InstanceOnly requires -System, a positive -Nodes count, and valid ports.'
+}
+if ($CpuIds.Count -and ($System -ne 'valkey' -or $CpuIds.Count -ne $Nodes -or
+    @($CpuIds | Where-Object { $_ -lt 0 }).Count -or @($CpuIds | Sort-Object -Unique).Count -ne $Nodes)) {
+    throw '-CpuIds requires Valkey and one distinct nonnegative CPU ID per instance.'
 }
 if (-not $DEPLOY_USER) { $DEPLOY_USER = "guser" }
 if (-not $RAMDISK_DIR) { $RAMDISK_DIR = "/mnt/ramdisk" }
@@ -264,8 +270,18 @@ function Resolve-Config {
             if ($Tls) { chmod 0600 "$portDir/garnet.conf" }
         } else {
             if ($BasePort -gt 0) {
-                if ($content -match '(?m)^port\s+') { $content = $content -replace '(?m)^port\s+.*', "port $port" }
-                else { $content += "`nport $port`n" }
+                $portSettings = [ordered]@{
+                    'port' = $port
+                    'cluster-port' = $port + 10000
+                    'cluster-announce-port' = $port
+                    'cluster-announce-bus-port' = $port + 10000
+                }
+                foreach ($setting in $portSettings.GetEnumerator()) {
+                    $pattern = '(?m)^[ \t]*' + [regex]::Escape($setting.Key) + '[ \t]+.*'
+                    $value = "$($setting.Key) $($setting.Value)"
+                    if ($content -match $pattern) { $content = $content -replace $pattern, $value }
+                    elseif ($setting.Key -eq 'port') { $content += "`n$value`n" }
+                }
             }
             # Handle cluster-enabled for valkey
             if ($content -match '(?m)^cluster-enabled') {
@@ -286,7 +302,7 @@ function Start-Valkey {
     $clusterDir = "$HOME/valkey-cluster"
 
     Write-Host "Applying valkey network profile ($Count instances)..."
-    sudo /opt/deploy-actions/setup-network.ps1 valkey $Count
+    sudo /opt/deploy-actions/setup-network.ps1 valkey $Count -BasePort $BASE_PORT
 
     Write-Host "Starting $Count valkey-server instances (ports ${BASE_PORT}-$($BASE_PORT + $Count - 1))..."
     for ($i = 0; $i -lt $Count; $i++) {
@@ -295,11 +311,19 @@ function Start-Valkey {
         $conf = "$dir/valkey.conf"
         if (-not (Test-Path $conf)) { throw "ERROR: $conf not found" }
 
-        $running = bash -c "pgrep -f 'valkey-server.*:${port}'" 2>$null
-        if ($running) { Write-Host "  Port ${port}: already running (skipped)" -ForegroundColor DarkGray; continue }
+        $running = @(& pgrep -f -- "[v]alkey-server.*:${port}([[:space:]]|$)")
+        if ($LASTEXITCODE -notin @(0, 1)) { throw "Process lookup failed for Valkey port $port." }
+        if ($running.Count) {
+            if ($CpuIds.Count) { throw "Valkey port $port is already running; stop it before assigning CPU affinity." }
+            Write-Host "  Port ${port}: already running (skipped)" -ForegroundColor DarkGray
+            continue
+        }
 
         Set-Location $dir
-        bash -c "valkey-server '$conf' --daemonize yes --logfile '$dir/valkey.log' --pidfile '$dir/valkey.pid'"
+        $serverArguments = @($conf, '--daemonize', 'yes', '--logfile', "$dir/valkey.log", '--pidfile', "$dir/valkey.pid")
+        if ($CpuIds.Count) { & taskset --cpu-list $CpuIds[$i] valkey-server @serverArguments }
+        else { & valkey-server @serverArguments }
+        if ($LASTEXITCODE -ne 0) { throw "Valkey startup failed on port $port (exit $LASTEXITCODE)." }
         Write-Host "  Port ${port}: started" -ForegroundColor Cyan
     }
 }
@@ -327,7 +351,7 @@ function Start-Garnet {
     $clusterDir = "$HOME/garnet-cluster"
 
     Write-Host "Applying garnet network profile..."
-    sudo /opt/deploy-actions/setup-network.ps1 garnet $Count
+    sudo /opt/deploy-actions/setup-network.ps1 garnet $Count -BasePort $BASE_PORT
 
     Write-Host "Starting $Count GarnetServer instance(s)..."
     for ($i = 0; $i -lt $Count; $i++) {

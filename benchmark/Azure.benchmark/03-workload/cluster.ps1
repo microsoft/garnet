@@ -11,8 +11,8 @@
     starts instances and forms the cluster (setup) in one step.
 
 .EXAMPLE
-    pwsh .\03-workload\cluster.ps1 --action create --definition .\templates\cluster-explicit.template.json --rg <resource-group> --vmssname d128ldsv6
-    pwsh .\03-workload\cluster.ps1 --action stop --definition .\templates\cluster-explicit.template.json --rg <resource-group>
+    pwsh .\03-workload\cluster.ps1 --action create --definition .\templates\garnet\cluster-explicit.json --rg <resource-group> --vmssname d128ldsv6
+    pwsh .\03-workload\cluster.ps1 --action stop --definition .\templates\garnet\cluster-explicit.json --rg <resource-group>
     pwsh .\03-workload\cluster.ps1 -Action start -System valkey -Conf .\02-platform\tools\config\valkey\valkey-cache.conf -InstancePerVm 2
     pwsh .\03-workload\cluster.ps1 -Action start -System valkey -Conf .\02-platform\tools\config\valkey\valkey-cache.conf -InstancePerVm 2 -Clean
     pwsh .\03-workload\cluster.ps1 -Action start -System garnet -Conf .\02-platform\tools\config\garnet\garnet-cache-replication.conf -InstancePerVm 1 -NoCluster
@@ -89,26 +89,36 @@ $ErrorActionPreference = "Stop"
 . "$PSScriptRoot\..\02-platform\tools\cluster\cluster-utils.ps1"
 
 $clusterDefinition = $null
+$clusterVmHosts = @{}
+$nprocVms = @()
 if ($Definition) {
     if ($Action -notin @('create', 'stop')) { throw '-Definition supports only create and stop.' }
     foreach ($name in @('System', 'Conf', 'InstancePerVm', 'VmCount', 'MaxScan', 'Replicas', 'Clean', 'NoCluster',
         'CreateManual', 'ServerHost', 'ForcePeerRefresh', 'PeerCacheTtlMinutes', 'ConfigFile')) {
         if ($PSBoundParameters.ContainsKey($name)) { throw "-$name cannot be combined with -Definition." }
     }
-    $clusterDefinition = Read-ClusterDefinition -Path $Definition -RequireInstanceConfig:($Action -eq 'create')
+    $clusterDefinition = Read-ClusterDefinitionDocument -Path $Definition -RequireInstanceConfig:($Action -eq 'create')
+    $nprocVms = @(Get-ClusterDefinitionVmNames -Definition $clusterDefinition -NprocOnly)
+    if (-not $nprocVms.Count) {
+        $clusterDefinition = Read-ClusterDefinition -Path $Definition -RequireInstanceConfig:($Action -eq 'create')
+    }
+    $declaredVmNames = @(Get-ClusterDefinitionVmNames -Definition $clusterDefinition)
     $System = $clusterDefinition.System
     if ($ResourceGroup -or $VmssName -or -not $clusterDefinition.VmDomain) {
         . "$PSScriptRoot\..\02-platform\vmss-utils.ps1"
         $context = Resolve-VmssExecutionContext -ResourceGroup $ResourceGroup -VmssName $VmssName `
-            -VmNames $clusterDefinition.Nodes.Vm -SshUser $SshUser -NonInteractive:$NonInteractive
+            -VmNames $declaredVmNames -SshUser $SshUser -NonInteractive:$NonInteractive
         $SshUser = $context.SshUser
         $VmssName = $context.VmssName
-        foreach ($node in $clusterDefinition.Nodes) {
-            $hostName = ($context.Nodes | Where-Object Vm -eq $node.Vm).HostName
-            $node | Add-Member -NotePropertyName HostName -NotePropertyValue $hostName -Force
-        }
+        foreach ($node in $context.Nodes) { $clusterVmHosts[$node.Vm] = $node.HostName }
     } elseif (-not $SshUser) {
         $SshUser = $clusterDefinition.SshUser
+    }
+    foreach ($vm in $declaredVmNames) {
+        if (-not $clusterVmHosts.ContainsKey($vm)) { $clusterVmHosts[$vm] = "$vm.$($clusterDefinition.VmDomain)" }
+    }
+    foreach ($node in $clusterDefinition.Nodes) {
+        $node | Add-Member -NotePropertyName HostName -NotePropertyValue $clusterVmHosts[$node.Vm] -Force
     }
     if ($Action -eq 'create') { $Conf = $clusterDefinition.InstanceConfig }
 } elseif ($Action -eq 'create') {
@@ -339,26 +349,51 @@ function Invoke-Remote {
 }
 
 function Invoke-DeclaredCluster {
-    param([object]$Cluster, [ValidateSet('create', 'stop')][string]$Operation, [switch]$UseTls)
+    param([object]$Cluster, [ValidateSet('create', 'stop')][string]$Operation, [switch]$UseTls, [string]$PlanPath)
 
     $instanceContent = if ($Operation -eq 'create') { [Convert]::ToBase64String([IO.File]::ReadAllBytes($Cluster.InstanceConfig)) } else { '' }
+    $vmGroups = @($Cluster.Nodes | Group-Object Vm)
+    $multipleInstances = @($vmGroups | Where-Object Count -gt 1).Count -gt 0
+    $pinnedInstances = @($Cluster.Nodes | Where-Object { $null -ne $_.Cpu }).Count -gt 0
+    if ($Operation -eq 'create' -and $multipleInstances -and $Cluster.System -eq 'garnet' -and
+        [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($instanceContent)).Contains('$logMemorySize')) {
+        throw 'VM-sized log memory requires exactly one Garnet instance per VM; specify a per-instance LogMemorySize.'
+    }
     $preflight = @'
 $command = Get-Command mcluster.ps1 -ErrorAction Stop
 foreach ($parameter in @('BasePort', 'InstanceOnly')) {
     if (-not $command.Parameters.ContainsKey($parameter)) { throw 'Update the VM tools before using declarative deployments.' }
 }
 '@
+    if ($Operation -eq 'create' -and $pinnedInstances) {
+        $preflight += @'
+
+if (-not $command.Parameters.ContainsKey('CpuIds')) { throw 'Update the VM tools for nproc CPU affinity.' }
+$null = Get-Command taskset -ErrorAction Stop
+'@
+    }
     if ($Operation -eq 'create') {
         $preflight += @'
 
 $deploy = Get-Command cluster-deploy.ps1 -ErrorAction Stop
 if (-not $deploy.Parameters.ContainsKey('TopologyContent')) { throw 'Update the VM tools before using declarative deployments.' }
+$network = Get-Command /opt/deploy-actions/setup-network.ps1 -ErrorAction Stop
+if (-not $network.Parameters.ContainsKey('BasePort')) { throw 'Update the VM network tools before using declarative deployments.' }
 . (Join-Path (Split-Path -Parent $deploy.Source) 'cluster-utils.ps1')
 Write-Output "CLUSTER_ADDRESS=$(Get-ClusterDataPlaneIp)"
 '@
+        if ($multipleInstances) {
+            $preflight += @'
+
+if (-not (Get-Command Get-ClusterNodeName -ErrorAction SilentlyContinue)) {
+    throw 'Update the VM tools before using multiple instances per VM.'
+}
+'@
+        }
     }
     $addresses = @{}
-    foreach ($node in $Cluster.Nodes) {
+    foreach ($group in $vmGroups) {
+        $node = $group.Group[0]
         $output = @(Invoke-Remote -Cmd $preflight -TargetHost $node.HostName -Label 'preflight' -CaptureOutput)
         if ($Operation -eq 'create') {
             $markers = @($output | Where-Object { $_ -match '^CLUSTER_ADDRESS=' })
@@ -369,21 +404,37 @@ Write-Output "CLUSTER_ADDRESS=$(Get-ClusterDataPlaneIp)"
                 throw "Invalid or duplicate eth1 address from $($node.HostName): $ip"
             }
             $addresses[$ip] = $true
-            $node.Ip = $ip
+            foreach ($instance in $group.Group) { $instance.Ip = $ip }
         }
     }
 
-    Write-Host "==== declared cluster ($Operation): $($Cluster.Nodes.Count) VM(s) ====" -ForegroundColor Cyan
-    foreach ($node in $Cluster.Nodes) {
-        $command = "mcluster.ps1 -Action $(if ($Operation -eq 'create') { 'start' } else { 'stop' }) -System $($Cluster.System) -Nodes 1 -BasePort $($Cluster.Port) -InstanceOnly"
-        if ($Operation -eq 'create') {
-            $command += " -ConfContent $instanceContent -ConfName instance.conf -Clean"
-            if ($UseTls) { $command += ' -Tls' }
+    if ($Operation -eq 'create' -and $PlanPath) { Save-ClusterPlan -Cluster $Cluster -Path $PlanPath }
+    Write-Host "==== declared cluster ($Operation): $($Cluster.Nodes.Count) instance(s) on $($vmGroups.Count) VM(s) ====" -ForegroundColor Cyan
+    foreach ($group in $vmGroups) {
+        $node = $group.Group[0]
+        $portNodes = @($group.Group | Sort-Object Port)
+        $ports = @($portNodes.Port)
+        $startPort = $ports[0]
+        $startIndex = 0
+        $count = 1
+        for ($i = 1; $i -le $ports.Count; $i++) {
+            if ($i -lt $ports.Count -and $ports[$i] -eq $ports[$i - 1] + 1) { $count++; continue }
+            $command = "mcluster.ps1 -Action $(if ($Operation -eq 'create') { 'start' } else { 'stop' }) -System $($Cluster.System) -Nodes $count -BasePort $startPort -InstanceOnly"
+            if ($Operation -eq 'create') {
+                $command += " -ConfContent $instanceContent -ConfName instance.conf -Clean"
+                if ($null -ne $portNodes[$startIndex].Cpu) {
+                    $cpus = @($portNodes[$startIndex..($i - 1)].Cpu)
+                    $command += " -CpuIds @($($cpus -join ','))"
+                }
+                if ($UseTls) { $command += ' -Tls' }
+            }
+            Invoke-Remote -Cmd $command -TargetHost $node.HostName -Label $Operation
+            if ($i -lt $ports.Count) { $startPort = $ports[$i]; $startIndex = $i; $count = 1 }
         }
-        Invoke-Remote -Cmd $command -TargetHost $node.HostName -Label $Operation
     }
     if ($Operation -eq 'create') {
         $nodes = @($Cluster.Nodes | Select-Object Vm, Role, Slots, Primary, Ip, Port)
+        if ($multipleInstances) { $nodes = @($Cluster.Nodes | Select-Object Vm, Name, Role, Slots, Primary, Ip, Port) }
         $json = ConvertTo-Json -InputObject $nodes -Depth 10 -Compress
         $content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
         $command = "cluster-deploy.ps1 -Action setup -System $($Cluster.System) -TopologyContent $content"
@@ -393,7 +444,38 @@ Write-Output "CLUSTER_ADDRESS=$(Get-ClusterDataPlaneIp)"
 }
 
 if ($clusterDefinition) {
-    Invoke-DeclaredCluster -Cluster $clusterDefinition -Operation $Action -UseTls:$Tls
+    $environmentName = if ($ResourceGroup -or $VmssName) { "$ResourceGroup|$VmssName" } else { $clusterDefinition.VmDomain }
+    $planPath = Get-ClusterPlanPath -DefinitionPath $Definition -EnvironmentName $environmentName
+    $savedPlan = Test-Path -LiteralPath $planPath
+    if ($Action -eq 'stop' -and $savedPlan) {
+        $clusterDefinition = Read-ClusterPlan -Path $planPath
+    } elseif ($Action -eq 'create' -and $savedPlan) {
+        throw "A saved cluster plan already exists. Stop that deployment before creating another: $planPath"
+    } elseif ($nprocVms.Count) {
+        if ($Action -eq 'stop') { throw "nproc stop requires the saved cluster plan: $planPath" }
+        $processorIds = @{}
+        foreach ($vm in $nprocVms) {
+            $probe = @'
+$deploy = Get-Command cluster-deploy.ps1 -ErrorAction Stop
+. (Join-Path (Split-Path -Parent $deploy.Source) 'cluster-utils.ps1')
+if (-not (Get-Command Get-ClusterProcessorIds -ErrorAction SilentlyContinue)) {
+    throw 'Update the VM tools for nproc processor discovery.'
+}
+Write-Output "CLUSTER_CPUS=$((Get-ClusterProcessorIds) -join ',')"
+'@
+            $output = @(Invoke-Remote -Cmd $probe -TargetHost $clusterVmHosts[$vm] -Label 'processors' -CaptureOutput)
+            $markers = @($output | Where-Object { $_ -match '^CLUSTER_CPUS=' })
+            if ($markers.Count -ne 1) { throw "Missing or ambiguous CPU discovery response from $vm." }
+            $processorIds[$vm] = @(ConvertFrom-ClusterCpuList -Text ($markers[0] -replace '^CLUSTER_CPUS=', ''))
+        }
+        $clusterDefinition = Read-ClusterDefinition -Path $Definition -RequireInstanceConfig -ProcessorIds $processorIds
+        foreach ($node in $clusterDefinition.Nodes) {
+            $node | Add-Member -NotePropertyName HostName -NotePropertyValue $clusterVmHosts[$node.Vm] -Force
+        }
+    }
+    $operationPlanPath = if ($Action -eq 'create' -and $nprocVms.Count) { $planPath } else { '' }
+    Invoke-DeclaredCluster -Cluster $clusterDefinition -Operation $Action -UseTls:$Tls -PlanPath $operationPlanPath
+    if ($Action -eq 'stop' -and $savedPlan) { Remove-Item -LiteralPath $planPath -ErrorAction Stop }
     Write-Host "==== declared cluster ($Action) complete ====" -ForegroundColor Green
     return
 }

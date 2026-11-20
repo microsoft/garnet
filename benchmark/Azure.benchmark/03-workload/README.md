@@ -90,18 +90,22 @@ created.
 
 ## Declarative cluster definitions
 
-`cluster.ps1` accepts the cluster JSON files in `../templates/` through `-Definition`
+`cluster.ps1` accepts the cluster JSON files in `../templates/garnet/` and
+`../templates/valkey/` through `-Definition`
 (alias `-ClusterDefinition`). Commands below run from the `Azure.benchmark` root.
 
 ```powershell
 # Destructive: stop and clean the declared instances, start them, then form the cluster.
-.\03-workload\cluster.ps1 --action create --definition .\templates\cluster-explicit.template.json --rg <resource-group> --vmssname d128ldsv6
+.\03-workload\cluster.ps1 --action create --definition .\templates\garnet\cluster-explicit.json --rg <resource-group> --vmssname d128ldsv6
 
 # Kill only the declared server instances; do not clean data or touch client vm2.
-.\03-workload\cluster.ps1 --action stop --definition .\templates\cluster-explicit.template.json --rg <resource-group> --vmssname d128ldsv6
+.\03-workload\cluster.ps1 --action stop --definition .\templates\garnet\cluster-explicit.json --rg <resource-group> --vmssname d128ldsv6
 
 # Interactive: list VMSS in the resource group, then select one by index or name.
-.\03-workload\cluster.ps1 --action create --definition .\templates\cluster-auto.template.json --rg <resource-group>
+.\03-workload\cluster.ps1 --action create --definition .\templates\garnet\cluster-auto.json --rg <resource-group>
+
+# Valkey: one primary process on vm0 and one replica process on vm1.
+.\03-workload\cluster.ps1 --action create --definition .\templates\valkey\cluster-single-process.json --rg <resource-group>
 ```
 
 Update the VM tools bundle before using these actions; it includes the shared
@@ -127,10 +131,14 @@ with legacy topology/discovery flags such as `-System`, `-Conf`, `-VmCount`,
 `-Replicas`, or `-Clean`. Existing `start`, `stop`, and `restart` usage without
 `-Definition` is unchanged.
 
-- `cluster-explicit.template.json`: primary `vm0` owns all slots (`0..16383`);
+- `garnet/cluster-explicit.json`: primary `vm0` owns all slots (`0..16383`);
   `vm1` is its replica.
-- `cluster-auto.template.json`: the same VM roles, with `auto` assigning all slots
+- `garnet/cluster-auto.json`: the same VM roles, with `auto` assigning all slots
   to the sole primary, `vm0`.
+- `valkey/cluster-single-process.json`: the same primary/replica topology, using
+  the Valkey cache profile and `count: 1` on each VM.
+- `valkey/cluster-per-core.json`: `count: "nproc"` for one CPU-pinned primary per
+  available logical CPU on `vm0`, without replicas.
 - `benchmark-cluster.json`: one cluster benchmark process on client `vm2`, targeting
   primary `vm0`, using `bench-cluster.conf`.
 - `benchmark-standalone.json`: one standalone benchmark process on client `vm2`,
@@ -158,22 +166,111 @@ traffic likewise uses the seed VM's internal data-plane address, not its public
 SSH address. SSH keys follow the existing key-resolution convention.
 
 Cluster templates use `Primaries` and `Replicas` groups. Each group has a nonempty
-`VMs` array. A primary group's `Slots` is `"auto"` or an array of inclusive ranges;
-explicit ranges require exactly one VM in the group. All VMs in a replica group
-replicate its scalar `Primary`. Replicas can be omitted or an empty array.
+`VMs` array of `{ "name": "vm0", "count": 2 }` entries. `count` is the positive
+integer number of server processes on that physical VM, or `"nproc"` for Valkey.
+Legacy VM strings remain
+supported as one instance per VM.
+
+An optional entry-level `port` is either a starting port or an array containing
+exactly `count` ports:
+
+```json
+{
+  "VMs": [
+    { "name": "vm0", "count": 2, "port": 7000 },
+    { "name": "vm1", "count": 2, "port": [7100, 7200] }
+  ],
+  "Slots": "auto"
+}
+```
+
+This assigns `vm0:7000`, `vm0:7001`, `vm1:7100`, and `vm1:7200`. Ports belong to
+each `VMs` entry, not the cluster root. Without `port`, allocation starts at 7000.
+The former top-level `Port` remains accepted as a default for legacy declarations.
+Additional object entries for the same VM continue above its highest previously
+allocated client port.
+Explicit lists preserve declaration order for slot allocation. Invalid counts,
+count/list mismatches, duplicate ports, and Valkey client/bus-port collisions
+are rejected before remote work. Valkey bus ports are client ports plus 10000.
+Guest firewall setup uses the allocated ranges; nonconsecutive ports do not open
+the gaps between them. Azure NSG rules are not changed.
+
+`InstanceConfig` remains the shared server profile, not a per-instance port list.
+Each process gets its own generated config under `~/garnet-cluster/<port>/` or
+`~/valkey-cluster/<port>/`. The assigned port overrides a fixed `Port` (Garnet)
+or `port` (Valkey) in that profile. Explicit Valkey bus and advertised-port settings
+are adjusted to match. `$eth1` resolves to the VM's data-plane IP and
+`$port` to the process's assigned port. Use `$port` in checkpoint, log, AOF, and
+cluster-state paths to keep processes independent. Other settings, including
+memory limits, apply **per process**. Garnet's `$logMemorySize` VM-sized profile
+requires exactly one instance per VM; multiple instances require an explicit
+per-process `LogMemorySize` budget.
+
+A primary group's `Slots` is `"auto"` or an array of inclusive ranges; nonempty
+explicit ranges require exactly one instance in the group. An empty array
+creates slotless instances. All instances in a replica group replicate its
+scalar `Primary`: use `"vm0:7001"` to select a particular primary process.
+A bare VM name remains valid when that VM has exactly one primary instance;
+ambiguous references fail validation. Replicas can be omitted or an empty array.
 Groups expand into the existing per-node representation. Existing `Nodes`
 definitions remain supported, but cannot be combined with grouped definitions.
 An explicit `"Slots": []` declares a primary without slots, for example a
 migration destination. Omitting `Slots` is still invalid, and the other primaries
 must cover every slot.
 
-Cluster examples run one server instance per VM. Primary slot assignments must
+The supplied templates default to one server instance per VM. Primary slot assignments must
 cover `0..16383` without overlaps or gaps; replicas reference a declared primary
 and do not own slots. The examples demonstrate all-explicit or all-`auto` primary
 assignments; mixing explicit and `auto` assignments is rejected.
-Automatic division spans all primary VMs, preserving group order and VM order
-within each group. Earlier primaries receive one extra slot if there is a
+Automatic division spans all primary instances, preserving group order, VM order,
+and per-entry port order. Earlier primaries receive one extra slot if there is a
 remainder. The single-primary auto example assigns `0..16383` to `vm0`.
+
+### Per-core placement
+
+Use `cluster-single-process.json` and `cluster-per-core.json` to name deployment
+examples by process density. `count: 1`
+continues to mean one process per VM, without a new count-related property.
+The shared benchmark templates remain at `templates/` because RESP workloads
+target either server platform.
+
+Use `"count": "nproc"`, meaning **one process per available
+logical CPU (vCPU)**, not one per physical core or one per CPU socket. Resolve it
+independently on every target VM; do not use the workstation's CPU count or assume
+all VMs have the same size. A VM using `"nproc"` must appear in exactly one
+`VMs` entry; do not combine it with other instance groups for the same VM.
+
+Before any cleanup or startup, the runner:
+
+1. Discovers each VM's allowed, online CPU IDs over SSH and checks its available CPU
+   count (`nproc`). Keep the actual IDs: an allowed set such as `2,4,6,8` is not
+   equivalent to CPUs `0..3`.
+2. Expands `count: "nproc"` to that count, validates port ranges and collisions, and
+   divides auto slots across the resulting primary processes. A scalar `port`
+   starts consecutive allocation; an explicit array must match the resolved count.
+3. Assigns process ordinal `i` to allowed CPU `cpuIds[i]` and port `basePort + i`
+   (or explicit `ports[i]`). Starts Valkey with CPU affinity using native
+   `taskset --cpu-list`, rather than merely launching N unpinned processes.
+4. Saves the resolved VM, CPU, port, role, slots, and replica relationships in
+   `.cluster-plans/` beside the definition. Plans are scoped to the definition
+   path and selected environment and are git-ignored. Stop uses this saved plan,
+   not a potentially changed CPU count. A successful stop removes the plan;
+   failed creates retain it so partially started instances can still be stopped.
+   Stop the saved deployment before creating it again. Keep its plan file and
+   use the same definition path and VMSS selection when stopping.
+
+Instance names stay `vm0:7000`, `vm0:7001`, etc.; CPU assignments are plan metadata,
+not part of endpoint identities. Keep count separate from replica placement:
+multiple primary instances still require unambiguous per-instance replica targets.
+The per-core example is primary-only rather than implying that a bare `vm0`
+selects all its primary processes.
+
+The referenced `valkey-cluster-per-core.conf` uses one I/O thread and an example
+256 MiB memory limit **per process**. Budget total memory as instance count times
+per-process memory, plus replication/client buffers and overhead; do not assign
+every process the VM's entire memory. This example does not have the same
+replication topology as `cluster-single-process.json` and is not a matched
+performance comparison.
 
 For benchmarks, the declaration owns VM placement and target endpoint.
 Those settings override the corresponding values in the referenced workload

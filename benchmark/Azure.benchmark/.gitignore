@@ -18,6 +18,8 @@
 
 # Machine-local VMSS peer inventory
 .peer-cache/
+.cluster-plans/
+**/.cluster-plans/
 
 # Benchmark results
 03-workload/results/

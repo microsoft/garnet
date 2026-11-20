@@ -1,0 +1,13 @@
+{
+  "SchemaVersion": 1,
+  "Kind": "Cluster",
+  "System": "valkey",
+  "InstanceConfig": "..\\..\\02-platform\\tools\\config\\valkey\\valkey-cluster-per-core.conf",
+  "Primaries": [
+    {
+      "VMs": [{ "name": "vm0", "count": "nproc", "port": 7000 }],
+      "Slots": "auto"
+    }
+  ],
+  "Replicas": []
+}

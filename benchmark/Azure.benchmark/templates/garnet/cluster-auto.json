@@ -1,0 +1,18 @@
+{
+  "SchemaVersion": 1,
+  "Kind": "Cluster",
+  "System": "garnet",
+  "InstanceConfig": "..\\..\\02-platform\\tools\\config\\garnet\\garnet-cluster-diskless.conf",
+  "Primaries": [
+    {
+      "VMs": [{ "name": "vm0", "count": 1, "port": 7000 }],
+      "Slots": "auto"
+    }
+  ],
+  "Replicas": [
+    {
+      "VMs": [{ "name": "vm1", "count": 1, "port": 7000 }],
+      "Primary": "vm0"
+    }
+  ]
+}
