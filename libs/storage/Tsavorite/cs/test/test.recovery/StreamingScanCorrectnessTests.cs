@@ -390,6 +390,140 @@ namespace Tsavorite.test
         }
 
         [Test]
+        public void CompactionSkipsMissingTag([Values] CompactionType compactionType, [Values] bool objectAllocator, [Values] bool evict)
+        {
+            if (objectAllocator)
+                CheckCompactionMissingTag<ObjectAllocator<ScanStoreFunctions>>((settings, functions) => new(settings, functions), compactionType, evict);
+            else
+                CheckCompactionMissingTag<SpanByteAllocator<ScanStoreFunctions>>((settings, functions) => new(settings, functions), compactionType, evict);
+        }
+
+        void CheckCompactionMissingTag<TAllocator>(Func<AllocatorSettings, ScanStoreFunctions, TAllocator> factory, CompactionType compactionType, bool evict)
+            where TAllocator : IAllocator<ScanStoreFunctions>
+        {
+            using var log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "missing-tag.log"), deleteOnClose: true);
+            using var objectLog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "missing-tag.obj.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<ScanStoreFunctions, TAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objectLog,
+                PageSize = MinKvLogPageSize,
+                LogMemorySize = 1L << 20,
+                MutableFraction = 1
+            }, StoreFunctions.Create(new ScanKeyComparer(distinct: true)), factory);
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new());
+            var basic = session.BasicContext;
+            var key = BitConverter.GetBytes(1L);
+            _ = basic.Upsert(TestSpanByteKey.FromArray(key), BitConverter.GetBytes(10L));
+            var compactUntil = store.Log.TailAddress;
+            var survivingKey = BitConverter.GetBytes(2L);
+            _ = basic.Upsert(TestSpanByteKey.FromArray(survivingKey), BitConverter.GetBytes(20L));
+            if (evict)
+                store.Log.FlushAndEvict(wait: true);
+            else
+                store.Log.Flush(wait: true);
+
+            RemoveTag(store, key);
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, compactUntil))
+            {
+                Assert.That(iter.GetNext(), Is.True);
+                Assert.That(iter.Info.Invalid || iter.Info.Tombstone, Is.False,
+                    "The regression requires a non-tombstone scan record whose tag is absent.");
+            }
+            var tail = store.Log.TailAddress;
+            Assert.That(session.Compact(compactUntil, compactionType), Is.EqualTo(compactUntil));
+            Assert.That(store.Log.BeginAddress, Is.EqualTo(compactUntil));
+            Assert.That(store.Log.TailAddress, Is.EqualTo(tail), "Compaction must not reinsert the unreachable source.");
+            Assert.That(store.FindHashBucketEntryForKey(TestSpanByteKey.FromArray(key), out _), Is.False);
+            long input = 0, output = 0;
+            Assert.That(basic.Read(TestSpanByteKey.FromArray(key), ref input, ref output).Found, Is.False);
+            var status = basic.Read(TestSpanByteKey.FromArray(survivingKey), ref input, ref output);
+            if (status.IsPending)
+            {
+                Assert.That(basic.CompletePendingWithOutputs(out var outputs, wait: true), Is.True);
+                using (outputs)
+                {
+                    Assert.That(outputs.Next(), Is.True);
+                    Assert.That(outputs.Current.Status.Found, Is.True);
+                    Assert.That(outputs.Current.Output, Is.EqualTo(20L), "The live key outside the compacted range must be preserved.");
+                }
+            }
+            else
+            {
+                Assert.That(status.Found, Is.True);
+                Assert.That(output, Is.EqualTo(20L), "The live key outside the compacted range must be preserved.");
+            }
+        }
+
+        [Test]
+        public void PendingCompactionSkipsMissingTag([Values] bool objectAllocator)
+        {
+            if (objectAllocator)
+                CheckPendingCompactionMissingTag<ObjectAllocator<ScanStoreFunctions>>((settings, functions) => new(settings, functions));
+            else
+                CheckPendingCompactionMissingTag<SpanByteAllocator<ScanStoreFunctions>>((settings, functions) => new(settings, functions));
+        }
+
+        void CheckPendingCompactionMissingTag<TAllocator>(Func<AllocatorSettings, ScanStoreFunctions, TAllocator> factory)
+            where TAllocator : IAllocator<ScanStoreFunctions>
+        {
+            using var log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "pending-missing-tag.log"), deleteOnClose: true);
+            using var objectLog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "pending-missing-tag.obj.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<ScanStoreFunctions, TAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objectLog,
+                PageSize = MinKvLogPageSize,
+                LogMemorySize = 1L << 20,
+                MutableFraction = 1
+            }, StoreFunctions.Create(new ScanKeyComparer(distinct: false)), factory);
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new());
+            var basic = session.BasicContext;
+            var key = BitConverter.GetBytes(1L);
+            _ = basic.Upsert(TestSpanByteKey.FromArray(key), BitConverter.GetBytes(10L));
+            var sourceEnd = store.Log.TailAddress;
+            _ = basic.Upsert(TestSpanByteKey.FromArray(BitConverter.GetBytes(2L)), BitConverter.GetBytes(20L));
+            store.Log.FlushAndEvict(wait: true);
+            using var iter = store.Log.Scan(store.Log.BeginAddress, sourceEnd);
+            Assert.That(iter.GetNext(), Is.True);
+            var source = (ISourceLogRecord)iter;
+            Assert.That(basic.CompactionCopyToTail(in source, iter.CurrentAddress, iter.NextAddress).IsPending, Is.True,
+                "The colliding disk record must force the conditional copy to search through IO.");
+
+            // Model the tag disappearing after the liveness search has gone pending, without changing its saved source.
+            RemoveTag(store, key);
+            var tail = store.Log.TailAddress;
+            Assert.That(basic.CompletePendingWithOutputs(out var outputs, wait: true), Is.True);
+            using (outputs)
+            {
+                Assert.That(outputs.Next(), Is.True, "The pending copy must finish successfully without inserting.");
+                Assert.That(outputs.Current.Status.IsFaulted || outputs.Current.Status.IsCanceled, Is.False);
+                Assert.That(outputs.Next(), Is.False);
+            }
+            Assert.That(store.Log.TailAddress, Is.EqualTo(tail), "The continuation must not allocate or reinsert its saved source.");
+            Assert.That(store.FindHashBucketEntryForKey(TestSpanByteKey.FromArray(key), out _), Is.False);
+        }
+
+        static void RemoveTag<TAllocator>(TsavoriteKV<ScanStoreFunctions, TAllocator> store, byte[] key)
+            where TAllocator : IAllocator<ScanStoreFunctions>
+        {
+            store.epoch.Resume();
+            try
+            {
+                HashEntryInfo hei = new(store.storeFunctions.GetKeyHashCode64(TestSpanByteKey.FromArray(key)));
+                Assert.That(store.FindTag(ref hei), Is.True);
+                Assert.That(hei.TryElide(), Is.True);
+                Assert.That(store.FindTag(ref hei), Is.False);
+            }
+            finally
+            {
+                store.epoch.Suspend();
+            }
+        }
+
+        [Test]
         public void FailedCompactionDoesNotDeferReclamation([Values] CompactionType compactionType)
         {
             using var log = new NullDevice();
