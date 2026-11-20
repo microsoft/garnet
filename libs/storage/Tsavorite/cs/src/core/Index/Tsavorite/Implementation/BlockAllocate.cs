@@ -101,18 +101,8 @@ namespace Tsavorite.core
                         return true;
 
                     // This allocation is below the necessary address so put it on the free list or abandon it, then repeat the loop.
-                    if (RevivificationManager.UseFreeRecordPool)
-                    {
-                        // Set up a simple LogRecord with specified key size and value size taking the entire non-key space (we don't have optionals now)
-                        // so revivification can read the record size.
-                        var logRecord = hlog.CreateLogRecord(newLogicalAddress, newPhysicalAddress);
-                        logRecord.InitializeForReuse(in sizeInfo);
-
-                        // Call RevivificationManager.TryAdd() directly, as here we've done InitializeForReuse of a new record so don't want OnDispose.
-                        if (RevivificationManager.TryAdd(newLogicalAddress, ref logRecord, ref sessionFunctions.Ctx.RevivificationStats))
-                            continue;
-                    }
-                    LogRecord.GetInfo(newPhysicalAddress).SetInvalid();  // Skip on log scan
+                    if (TryFreeListAbandonedAllocation(newLogicalAddress, newPhysicalAddress, in sizeInfo, ref sessionFunctions.Ctx.RevivificationStats))
+                        continue;
                     _ = Thread.Yield();
                     continue;
                 }
@@ -131,6 +121,32 @@ namespace Tsavorite.core
             }
 
             newPhysicalAddress = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Offer an allocation that cannot be inserted to the free-record pool, or leave it for log walks to skip.
+        /// </summary>
+        /// <returns>Whether the pool took the allocation.</returns>
+        [MethodImpl(MethodImplOptions.NoInlining)]  // Cold path; keep TryAllocateRecord lean
+        internal bool TryFreeListAbandonedAllocation(long logicalAddress, long physicalAddress, in RecordSizeInfo sizeInfo, ref RevivificationStats revivStats)
+        {
+            // Without the pool nothing writes a header here; the allocation's zeroed words walk as null records.
+            if (!RevivificationManager.UseFreeRecordPool)
+                return false;
+
+            // Set up a simple LogRecord with specified key size and value size taking the entire non-key space (we don't have optionals now)
+            // so revivification can read the record size.
+            var logRecord = hlog.CreateLogRecord(logicalAddress, physicalAddress);
+            logRecord.InitializeForReuse(in sizeInfo);
+
+            // Call RevivificationManager.TryAdd() directly, as here we've done InitializeForReuse of a new record so don't want OnDispose.
+            if (RevivificationManager.TryAdd(logicalAddress, ref logRecord, ref revivStats))
+                return true;
+
+            // InitializeForReuse wrote a valid header with an empty key, and the pool refuses an address below its minimum before
+            // sealing it. Invalidate the header in place; otherwise scans, compaction, and recovery treat it as a live record.
+            LogRecord.GetInfoRef(physicalAddress).SetInvalid();
             return false;
         }
 

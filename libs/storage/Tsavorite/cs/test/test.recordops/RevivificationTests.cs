@@ -1065,6 +1065,56 @@ namespace Tsavorite.test.Revivification
             ClassicAssert.Greater(store.Log.TailAddress, tailAddress);
         }
 
+        [Test]
+        [Category(RevivificationCategory)]
+        public void RefusedAbandonedAllocationIsNotLive()
+        {
+            Populate(0, 2);
+
+            // Allocate an insert's space at the tail, then let ReadOnlyAddress pass it so the free-record pool refuses it.
+            Span<byte> key = stackalloc byte[KeyLength];
+            Span<byte> value = stackalloc byte[InitialLength];
+            var input = PinnedSpanByte.FromPinnedSpan(value);
+            var sizeInfo = store.hlog.GetUpsertRecordSize(TestSpanByteKey.FromPinnedSpan(key), value, ref input, functions);
+            long logicalAddress, physicalAddress;
+            store.epoch.Resume();
+            try
+            {
+                ClassicAssert.IsTrue(store.hlogBase.TryAllocateRetryNow(sizeInfo.AllocatedInlineRecordSize, out logicalAddress));
+                physicalAddress = store.hlogBase.GetPhysicalAddress(logicalAddress);
+            }
+            finally
+            {
+                store.epoch.Suspend();
+            }
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            ClassicAssert.Less(logicalAddress, store.GetMinRevivifiableAddress());
+
+            store.epoch.Resume();
+            try
+            {
+                RevivificationStats revivStats = new();
+                ClassicAssert.IsFalse(store.TryFreeListAbandonedAllocation(logicalAddress, physicalAddress, in sizeInfo, ref revivStats));
+            }
+            finally
+            {
+                store.epoch.Suspend();
+            }
+            Populate(2, 3);
+
+            // A log scan must step over the abandoned allocation without returning it as a live record.
+            var keys = new List<byte>();
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    ClassicAssert.AreEqual(KeyLength, iter.Key.Length, $"A record with key length {iter.Key.Length} was returned at {iter.CurrentAddress}");
+                    keys.Add(iter.Key[0]);
+                }
+            }
+            CollectionAssert.AreEqual(new byte[] { 0, 1, 2 }, keys);
+        }
+
         public enum UpdateKey { Unfound, DeletedAboveRO, DeletedBelowRO, CopiedBelowRO };
 
         const byte Unfound = NumRecords + 2;
