@@ -485,7 +485,7 @@ namespace Tsavorite.core
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, long.MaxValue) == long.MaxValue)
                     {
                         drainList[i].action = onDrain;
-                        drainList[i].epoch = priorEpoch;
+                        Volatile.Write(ref drainList[i].epoch, priorEpoch);
                         _ = Interlocked.Increment(ref drainCount);
                         return true;
                     }
@@ -498,7 +498,7 @@ namespace Tsavorite.core
                     {
                         var triggerAction = drainList[i].action;
                         drainList[i].action = onDrain;
-                        drainList[i].epoch = priorEpoch;
+                        Volatile.Write(ref drainList[i].epoch, priorEpoch);
                         triggerAction();
                         return true;
                     }
@@ -536,12 +536,15 @@ namespace Tsavorite.core
 
             // Claiming the slot gives this thread sole access to it and to any JoinedDrainActions it holds: Drain and the other
             // claimers must claim it first. The slot stays counted in drainCount, because it still holds one action.
+            // Nothing here may throw while the claim is held: a slot left claimed never drains, so drainCount never reaches zero
+            // and the last thread to suspend would loop in SuspendDrain. A null action, which only a caller error can queue, is
+            // therefore joined rather than dereferenced; it throws when the slot drains, as it would have without the join.
             var triggerAction = drainList[newest].action;
-            if (triggerAction.Target is JoinedDrainActions joined)
+            if (triggerAction?.Target is JoinedDrainActions joined)
                 joined.Add(onDrain);
             else
                 drainList[newest].action = new JoinedDrainActions(triggerAction, onDrain).Run;
-            drainList[newest].epoch = Math.Max(newestEpoch, priorEpoch);
+            Volatile.Write(ref drainList[newest].epoch, Math.Max(newestEpoch, priorEpoch));
             return true;
         }
 
@@ -649,10 +652,10 @@ namespace Tsavorite.core
                 {
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, trigger_epoch) == trigger_epoch)
                     {
-                        // Store off the trigger action, then set epoch to int.MaxValue to mark this slot as "available for use".
+                        // Store off the trigger action, then set epoch to long.MaxValue to mark this slot as "available for use".
                         var trigger_action = drainList[i].action;
                         drainList[i].action = null;
-                        drainList[i].epoch = long.MaxValue;
+                        Volatile.Write(ref drainList[i].epoch, long.MaxValue);
                         _ = Interlocked.Decrement(ref drainCount);
 
                         // Execute the action
@@ -1085,6 +1088,16 @@ namespace Tsavorite.core
         /// <summary>
         /// Pair of epoch and action to be executed
         /// </summary>
+        /// <remarks>
+        /// <para><see cref="epoch"/> also holds the slot's state: long.MaxValue when the slot is empty, long.MaxValue - 1 while a thread
+        /// has claimed it, and otherwise the epoch that must be safe to reclaim before <see cref="action"/> runs. A thread claims a slot
+        /// with a CAS on <see cref="epoch"/>, which gives it sole use of <see cref="action"/>, and ends its claim by storing a new
+        /// <see cref="epoch"/>.</para>
+        /// <para>That store must be a release store (<c>Volatile.Write</c>), after the thread's last read or write of <see cref="action"/>
+        /// and of whatever the action refers to. With an ordinary store, a weakly ordered processor such as ARM64 may make the new epoch
+        /// visible first; the next claimer could then run a stale or null action, or have its own action overwritten by the late store.
+        /// The claiming CAS is a full fence, so the claimer sees everything the previous owner wrote before its release store.</para>
+        /// </remarks>
         struct EpochActionPair
         {
             public long epoch;
