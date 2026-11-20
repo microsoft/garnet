@@ -161,6 +161,8 @@ namespace Tsavorite.core
         /// <param name="recordMetadata">On output, receives metadata about the record</param>
         /// <param name="userContext">User application context passed in case the read goes pending due to IO</param>
         /// <returns><paramref name="output"/> is populated by the <see cref="ISessionFunctions{TKey, TContext}"/> implementation; this should store the key if it needs it</returns>
+        /// <remarks>If copying is enabled for this read (see <see cref="ReadCopyOptions"/>), a record read from disk is copied only if it is its key's latest version,
+        /// and only if that can be confirmed without further IO; an older version is never copied.</remarks>
         Status ReadAtAddress(long address, ref TInput input, ref TOutput output, ref ReadOptions readOptions, out RecordMetadata recordMetadata, TContext userContext = default);
 
         /// <summary>
@@ -174,6 +176,8 @@ namespace Tsavorite.core
         /// <param name="recordMetadata">On output, receives metadata about the record</param>
         /// <param name="userContext">User application context passed in case the read goes pending due to IO</param>
         /// <returns><paramref name="output"/> is populated by the <see cref="ISessionFunctions{TKey, TContext}"/> implementation; this should store the key if it needs it</returns>
+        /// <remarks>If copying is enabled for this read (see <see cref="ReadCopyOptions"/>), a record read from disk is copied only if it is its key's latest version,
+        /// and only if that can be confirmed without further IO; an older version is never copied.</remarks>
         Status ReadAtAddress(long address, TKey key, ref TInput input, ref TOutput output, ref ReadOptions readOptions, out RecordMetadata recordMetadata, TContext userContext = default);
 
         /// <summary>

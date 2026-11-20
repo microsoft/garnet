@@ -181,13 +181,23 @@ namespace Tsavorite.core
                     // See if we are copying to read cache or tail of log. If we already found the record in memory, we're done.
                     if (operationState.readCopyOptions.CopyFrom != ReadCopyFrom.None && !memoryRecord.IsSet)
                     {
+                        // A read at an address skipped the search for a newer version, so it may have read an older one; copying that
+                        // would publish it as the key's latest. Copy only if no record of the key is in memory and the key's chain
+                        // continues on disk at this address. Ruling out records between them would need IO, and copying is only an
+                        // optimization, so skip the copy then.
+                        if (operationState.IsReadAtAddress
+                                && (TryFindRecordInMemory(pendingState.DiskLogRecord, ref stackCtx, ref operationState) || stackCtx.recSrc.LogicalAddress != request.logicalAddress))
+                            return OperationStatus.SUCCESS;
+
                         // status is already OperationStatus.SUCCESS here: FindTagAndTryEphemeralSLock (at the top of the loop) returns true
                         // only after TryEphemeralSLock has set status to SUCCESS, and nothing below changes it before this point.
                         if (operationState.readCopyOptions.CopyTo == ReadCopyTo.MainLog)
                         {
                             // Plumb source logical address so PostCopyToTail can name per-flush snapshot files.
                             operationState.originalAddress = request.logicalAddress;
-                            status = ConditionalCopyToTail(sessionFunctions, ref operationState, pendingState.keyHash, in pendingState.diskLogRecord, ref stackCtx);
+
+                            // Use the hash of the record read: a read at an address leaves pendingState.keyHash unset.
+                            status = ConditionalCopyToTail(sessionFunctions, ref operationState, stackCtx.hei.hash, in pendingState.diskLogRecord, ref stackCtx);
                         }
                         else if (operationState.readCopyOptions.CopyTo == ReadCopyTo.ReadCache && !stackCtx.recSrc.HasReadCacheSrc
                                 && TryCopyToReadCache(in pendingState.diskLogRecord, sessionFunctions, ref operationState, ref stackCtx))

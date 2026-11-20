@@ -526,6 +526,70 @@ namespace Tsavorite.test.readaddress
             }
         }
 
+        sealed class ReadAtAddressCopyFunctions : Functions
+        {
+            // The base class checks addresses against its own copy settings; this test sets copy options per read and checks values instead.
+            public override void ReadCompletionCallback(ref DiskLogRecord diskLogRecord, ref ValueStruct input, ref Output output, Empty ctx, Status status, RecordMetadata recordMetadata) { }
+        }
+
+        [Test]
+        [Category("TsavoriteKV"), Category("Read")]
+        public void ReadAtAddressCopiesOnlyTheLatestVersion([Values(ReadCopyTo.MainLog, ReadCopyTo.ReadCache)] ReadCopyTo readCopyTo)
+        {
+            using var testStore = new TestStore(useReadCache: readCopyTo == ReadCopyTo.ReadCache, ReadCopyOptions.None, flush: false);
+            var store = testStore.store;
+            var functions = new ReadAtAddressCopyFunctions();
+            using var session = store.NewSession<KeyStruct, ValueStruct, Output, Empty, ReadAtAddressCopyFunctions>(functions);
+            var bContext = session.BasicContext;
+            var key = new KeyStruct(DefaultKeyToScan);
+
+            // Evict each version before writing the next, so the older version stays on disk in the key's chain instead of being elided.
+            var addresses = new long[2];
+            for (var version = 0; version < addresses.Length; ++version)
+            {
+                var value = new ValueStruct(version + 1);
+                _ = bContext.Upsert(key, SpanByte.FromPinnedVariable(ref value));
+                addresses[version] = functions.lastWriteAddress;
+                store.Log.FlushAndEvict(wait: true);
+            }
+
+            var copyOptions = new ReadCopyOptions(ReadCopyFrom.Device, readCopyTo);
+            long CopyTail() => readCopyTo == ReadCopyTo.MainLog ? store.Log.TailAddress : store.ReadCache.TailAddress;
+            long Read(long address, ReadCopyOptions options, out bool pending)
+            {
+                var input = default(ValueStruct);
+                var output = default(Output);
+                ReadOptions readOptions = new() { CopyOptions = options };
+                var status = address == LogAddress.kInvalidAddress
+                    ? bContext.Read(key, ref input, ref output, ref readOptions, out _)
+                    : bContext.ReadAtAddress(address, key, ref input, ref output, ref readOptions, out _);
+                pending = status.IsPending;
+                if (pending)
+                {
+                    _ = bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true);
+                    (status, output) = GetSinglePendingResult(completedOutputs);
+                }
+                ClassicAssert.IsTrue(status.Found, status.ToString());
+                return output.value;
+            }
+
+            // Reading the older version with copying must not publish it as the key's latest.
+            var copyTail = CopyTail();
+            ClassicAssert.AreEqual(SetReadOutput(DefaultKeyToScan, 1), Read(addresses[0], copyOptions, out _));
+            Assert.Multiple(() =>
+            {
+                ClassicAssert.AreEqual(copyTail, CopyTail(), "The older version was copied");
+                ClassicAssert.AreEqual(SetReadOutput(DefaultKeyToScan, 2), Read(LogAddress.kInvalidAddress, ReadCopyOptions.None, out _),
+                    "A later read must return the latest version");
+            });
+
+            // Reading the latest version at its address still copies it.
+            ClassicAssert.AreEqual(SetReadOutput(DefaultKeyToScan, 2), Read(addresses[1], copyOptions, out _));
+            ClassicAssert.Greater(CopyTail(), copyTail, "The latest version was not copied");
+            ClassicAssert.AreEqual(SetReadOutput(DefaultKeyToScan, 2), Read(LogAddress.kInvalidAddress, ReadCopyOptions.None, out var pending));
+            ClassicAssert.IsFalse(pending, "The copy did not serve the next read from memory");
+        }
+
         internal struct ReadCopyOptionsMerge
         {
             internal ReadCopyOptions store, Session, Read, Expected;

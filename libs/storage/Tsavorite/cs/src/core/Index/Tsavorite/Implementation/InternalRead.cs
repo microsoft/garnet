@@ -253,11 +253,10 @@ namespace Tsavorite.core
                 // Do not trace back in the pending callback if it is a key mismatch.
                 operationState.SetIsNoKey();
 
-                // keyHash=0 is intentional: ContinuePendingRead derives the hash from operationState.DiskLogRecord
-                // for IsReadAtAddress/IsNoKey, and the in-memory re-issue path (which reads operationState.keyHash)
-                // is gated on !IsReadAtAddress so it cannot fire here. initialEntryAddress / initialLatestLogicalAddress
-                // are also gated behind !IsReadAtAddress in ContinuePendingRead (TryFindRecordInMemory is skipped),
-                // so they are passed as kInvalidAddress.
+                // keyHash=0 is intentional: ContinuePendingRead hashes the record it read (pendingState.DiskLogRecord) for a read at an
+                // address, and the re-issue path, which uses pendingState.keyHash, is gated on !IsReadAtAddress so it cannot fire here.
+                // initialEntryAddress and initialLatestLogicalAddress are kInvalidAddress so that ContinuePendingRead's search for a newer
+                // version, before it copies the record, covers the whole readcache and every in-memory record.
                 CreatePendingReadContext(key, keyHash: 0L, ref input, ref output, userContext, ref operationState, sessionFunctions,
                     readAtAddress, initialEntryAddress: kInvalidAddress, initialLatestLogicalAddress: kInvalidAddress);
                 return OperationStatus.RECORD_ON_DISK;
