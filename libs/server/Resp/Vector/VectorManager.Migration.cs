@@ -316,6 +316,12 @@ namespace Garnet.server
                         contextMetadatas[contextIndex].MarkMigrationComplete(contextIndex != 0, contextValue, hashSlot);
 
                         _ = dirtyContextMetadatas.Add(contextIndex);
+
+                        // Update shallow copy back refs once the index is created
+                        if (shallowCopyOfContext != 0)
+                        {
+                            shallowCopyBackReferences[context] = shallowCopyOfContext;
+                        }
                     }
 
                     UpdateContextMetadata(ref ActiveThreadSession.vectorBasicContext);
