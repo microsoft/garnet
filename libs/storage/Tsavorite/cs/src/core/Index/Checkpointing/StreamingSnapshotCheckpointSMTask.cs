@@ -29,9 +29,11 @@ namespace Tsavorite.core
             switch (next.Phase)
             {
                 case Phase.PREPARE:
-                    base.GlobalBeforeEnteringState(next, stateMachineDriver);
+                    // Initialize before the base hook records the fuzzy-region start and BeginAddress, as FoldOver and Snapshot do;
+                    // initializing afterward would zero the start, so stale new-version bits would make old records look new.
                     store._hybridLogCheckpointToken = guid;
                     store.InitializeHybridLogCheckpoint(store._hybridLogCheckpointToken, next.Version);
+                    base.GlobalBeforeEnteringState(next, stateMachineDriver);
                     store._hybridLogCheckpoint.info.nextVersion = next.Version + 1;
                     store.StreamingSnapshotScanPhase1();
                     break;

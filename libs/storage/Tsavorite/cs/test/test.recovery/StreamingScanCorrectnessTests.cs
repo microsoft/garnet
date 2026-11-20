@@ -340,6 +340,56 @@ namespace Tsavorite.test
         }
 
         [Test]
+        public async Task StreamingCheckpointFreezesRecordsBelowItsStart()
+        {
+            using var log = new NullDevice();
+            using var store = new TsavoriteKV<ScanStoreFunctions, SpanByteAllocator<ScanStoreFunctions>>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                PageSize = MinKvLogPageSize,
+                LogMemorySize = 1L << 20,
+                MutableFraction = 1,
+                CheckpointDir = MethodTestDir
+            }, StoreFunctions.Create(new ScanKeyComparer(distinct: true)), (settings, functions) => new(settings, functions));
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new((input, value) => value + input));
+            var key = BitConverter.GetBytes(1L);
+            _ = session.BasicContext.Upsert(TestSpanByteKey.FromArray(BitConverter.GetBytes(0L)), BitConverter.GetBytes(100L));
+
+            // Writing the key during the first checkpoint's new version leaves its record with the new-version bit set.
+            var keyAddress = 0L;
+            var stream = new CollectingStream(() =>
+            {
+                keyAddress = store.Log.TailAddress;
+                _ = session.BasicContext.Upsert(TestSpanByteKey.FromArray(key), BitConverter.GetBytes(10L));
+            });
+            _ = await store.TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, streamingSnapshotIteratorFunctions: stream)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+            Assert.That(store.hlogBase._wrapper.CreateLogRecord(keyAddress).Info.IsInNewVersion, Is.True);
+
+            // Phase 2 streams key 0 first. Its callback updates the key in the second checkpoint's new version, which must
+            // copy the record rather than change the value that checkpoint captures.
+            var tailAtPrepare = store.Log.TailAddress;
+            var checkpointStart = -1L;
+            stream = new CollectingStream(() =>
+            {
+                checkpointStart = store._hybridLogCheckpoint.info.startLogicalAddress;
+                long input = 5;
+                _ = session.BasicContext.RMW(TestSpanByteKey.FromArray(key), ref input);
+            });
+            _ = await store.TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, streamingSnapshotIteratorFunctions: stream)
+                .AsTask().WaitAsync(TimeSpan.FromSeconds(15));
+            var (status, output) = session.BasicContext.Read(TestSpanByteKey.FromArray(key));
+            Assert.Multiple(() =>
+            {
+                Assert.That(checkpointStart, Is.EqualTo(tailAtPrepare), "The fuzzy region must start at the tail sampled in PREPARE.");
+                Assert.That(stream.records, Is.EquivalentTo(new Dictionary<long, long> { [0] = 100, [1] = 10 }),
+                    "The stream must carry the checkpoint version's value.");
+                Assert.That(status.Found && output == 15, Is.True, "The update must still apply after the checkpoint.");
+            });
+        }
+
+        [Test]
         public void FailedCompactionDoesNotDeferReclamation([Values] CompactionType compactionType)
         {
             using var log = new NullDevice();
