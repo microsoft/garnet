@@ -1790,6 +1790,8 @@ namespace Tsavorite.core
         /// <param name="tailAddress">The sampled tail address to make immutable and durable.</param>
         /// <param name="notifyDone">A durability task, or null if the sampled tail is already flushed. May be pending even when this method returns false.</param>
         /// <returns>Whether this call advanced the read-only address.</returns>
+        /// <remarks>This registers a durability waiter whenever the sampled tail is not yet flushed. A caller that will not wait for
+        /// <paramref name="notifyDone"/> should call <see cref="ShiftReadOnlyToTail()"/>, which registers none.</remarks>
         public bool ShiftReadOnlyToTail(out long tailAddress, out Task notifyDone)
         {
             notifyDone = null;
@@ -1814,6 +1816,23 @@ namespace Tsavorite.core
             if (moved)
                 epoch.BumpCurrentEpoch(() => OnPagesMarkedReadOnly(localTailAddress));
             return moved;
+        }
+
+        /// <summary>
+        /// Make the current state of the log immutable by shifting the read-only address to the tail, which starts its flush, with no
+        /// way to wait for that flush.
+        /// </summary>
+        /// <returns>Whether this call advanced the read-only address.</returns>
+        /// <remarks>For callers that do not wait for durability, such as <see cref="TsavoriteLog"/> commits, which with auto-commit run on
+        /// every enqueue. <see cref="ShiftReadOnlyToTail(out long, out Task)"/> allocates and registers a durability waiter whenever the
+        /// tail is not yet flushed, which such a caller would pay for on every call without using it.</remarks>
+        public bool ShiftReadOnlyToTail()
+        {
+            var tailAddress = GetTailAddress();
+            if (!MonotonicUpdate(ref ReadOnlyAddress, tailAddress, out _))
+                return false;
+            epoch.BumpCurrentEpoch(() => OnPagesMarkedReadOnly(tailAddress));
+            return true;
         }
 
         /// <summary>Used by applications to move read-only forward</summary>
@@ -2250,10 +2269,36 @@ namespace Tsavorite.core
         }
 
         /// <summary>Pairs each durability target with its completion; also serializes registration, notification, and cancellation.</summary>
+        /// <remarks>Only <see cref="ShiftReadOnlyToTail(out long, out Task)"/> registers waiters, and its callers wait rarely: a FoldOver
+        /// checkpoint registers one per checkpoint. So the list is normally empty.</remarks>
         private readonly List<(long untilAddress, TaskCompletionSource<bool> completion)> flushWaiters = [];
 
+        /// <summary>The number of durability waiters not yet completed or cancelled. For tests.</summary>
+        internal int FlushWaiterCount
+        {
+            get
+            {
+                lock (flushWaiters)
+                    return flushWaiters.Count;
+            }
+        }
+
+        /// <summary>
+        /// Complete and remove every waiter whose target <see cref="FlushedUntilAddress"/> has reached. <see cref="ShiftFlushedUntilAddress"/>
+        /// calls this after each advance of <see cref="FlushedUntilAddress"/>, and registration calls it in case a flush completed before
+        /// the new waiter became visible to that callback.
+        /// </summary>
         private void CompleteFlushWaiters()
         {
+            // Return without the lock when no waiter is registered, the usual case. A waiter registered concurrently is still completed:
+            // registration adds its waiter and then calls this, which acquires the lock before reading FlushedUntilAddress, while a flush
+            // callback advances FlushedUntilAddress with a CAS before reading the count here. Acquiring the lock and the CAS are both full
+            // fences, so at least one of the two threads sees the other's write: the callback finds the waiter, or the registering thread
+            // finds the new address and completes its own waiter. If the count reads zero on the registering thread, its waiter has
+            // already been completed or cancelled.
+            if (flushWaiters.Count == 0)
+                return;
+
             lock (flushWaiters)
             {
                 var flushedUntilAddress = Volatile.Read(ref FlushedUntilAddress);

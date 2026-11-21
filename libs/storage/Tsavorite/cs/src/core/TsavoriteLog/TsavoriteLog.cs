@@ -139,6 +139,9 @@ namespace Tsavorite.core
         /// </summary>
         internal CompletionEvent FlushEvent => allocator.flushEvent;
 
+        /// <summary>The allocator's durability waiters not yet completed or cancelled. For tests.</summary>
+        internal int AllocatorFlushWaiterCount => allocator.FlushWaiterCount;
+
         /// <summary>
         /// Committed view of commitMetadataVersion
         /// </summary>
@@ -792,7 +795,7 @@ namespace Tsavorite.core
             {
                 if (!isProtected)
                     epoch.Resume();
-                if (!allocator.ShiftReadOnlyToTail(out _, out _))
+                if (!allocator.ShiftReadOnlyToTail())
                     CommitMetadataOnly(ref info);
             }
             finally
@@ -3544,7 +3547,7 @@ namespace Tsavorite.core
                 epoch.Resume();
             try
             {
-                if (!allocator.ShiftReadOnlyToTail(out _, out _))
+                if (!allocator.ShiftReadOnlyToTail())
                     CommitMetadataOnly(ref info);
             }
             finally

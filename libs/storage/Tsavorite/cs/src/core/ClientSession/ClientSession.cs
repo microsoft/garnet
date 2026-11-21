@@ -534,7 +534,7 @@ namespace Tsavorite.core
         ///     the pending IO process.</param>
         /// <param name="endAddress">A specific end address; otherwise we scan until we hit the current TailAddress, which may yield duplicates in the event of RCUs.
         ///     This may be set to the TailAddress at the start of the scan, which may lose records that are RCU'd during the scan (because they are moved above the starting
-        ///     TailAddress). A snapshot can be taken by calling ShiftReadOnlyToTail() and then using that TailAddress as endAddress and maxAddress.</param>
+        ///     TailAddress). A snapshot can be taken by calling ShiftReadOnlyToTail(out long tailAddress, out Task notifyDone) and then using that tailAddress as endAddress and maxAddress.</param>
         /// <param name="validateCursor">If true, validate that the cursor is on a valid address boundary, and snap it to the highest lower address if it is not.</param>
         /// <param name="maxAddress">Maximum address for determining liveness, records after this address are not considered when checking validity.</param>
         /// <param name="resetCursor">Whether to set cursor to zero at the end of iteration.</param>

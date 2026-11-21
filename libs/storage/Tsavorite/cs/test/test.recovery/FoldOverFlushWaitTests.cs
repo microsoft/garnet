@@ -321,5 +321,40 @@ namespace Tsavorite.test.recovery
             Assert.That(status.Found, Is.True);
             Assert.That(output.value.numClicks, Is.EqualTo(10));
         }
+
+        /// <summary>
+        /// A <see cref="TsavoriteLog"/> commit shifts the read-only address to the tail but never waits for that flush, and with
+        /// auto-commit it runs on every enqueue, so it must not register a durability waiter. With the commit's flush held at the
+        /// device, none may be registered.
+        /// </summary>
+        [Test]
+        public async Task TsavoriteLogCommitsRegisterNoFlushWaiter()
+        {
+            using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
+            using var log = new TsavoriteLog(new TsavoriteLogSettings
+            {
+                LogDevice = device,
+                PageSizeBits = 12,
+                MemorySizeBits = 14,
+                LogCommitDir = Path.Join(TestUtils.MethodTestDir, "commits"),
+                TryRecoverLatest = false
+            });
+
+            _ = log.Enqueue(new byte[64]);
+            log.Commit();
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "The commit's flush did not reach the device");
+            try
+            {
+                Assert.That(log.FlushedUntilAddress, Is.LessThan(log.TailAddress), "test setup: the commit's flush must still be held");
+                Assert.That(log.AllocatorFlushWaiterCount, Is.Zero, "A TsavoriteLog commit registered a durability waiter that nothing awaits");
+            }
+            finally
+            {
+                var flushed = log.FlushEvent.WaitAsync();
+                device.Release(0);
+                await flushed.WaitAsync(Timeout);
+            }
+            Assert.That(log.FlushedUntilAddress, Is.EqualTo(log.TailAddress));
+        }
     }
 }
