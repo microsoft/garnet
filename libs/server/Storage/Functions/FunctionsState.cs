@@ -37,6 +37,14 @@ namespace Garnet.server
         public bool StoredProcMode;
         public readonly VectorManager vectorManager;
 
+        /// <summary>
+        /// Set while RENAME deletes its old key, whose value the new key now holds: a clone of an object, which shares the object's
+        /// collections, or the same overflow array. The delete reports the value as handed over (<see cref="DeleteInfo.ValueHandedOver"/>),
+        /// so that a checkpoint that still needs the old key's value captures it before the new key can change it. A session is used by one
+        /// thread at a time, so a field suffices.
+        /// </summary>
+        internal bool deleteHandsOverValue;
+
         internal ReadOnlySpan<byte> nilResp => respProtocolVersion >= 3 ? CmdStrings.RESP3_NULL_REPLY : CmdStrings.RESP_ERRNOTFOUND;
 
         public FunctionsState(GarnetAppendOnlyFile appendOnlyFile, WatchVersionMap watchVersionMap, StoreWrapper storeWrapper,

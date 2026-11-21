@@ -219,6 +219,14 @@ namespace Tsavorite.core
         /// User-defined byte of data associated with the operation
         /// </summary>
         public byte UserData { get; set; }
+
+        /// <summary>
+        /// Set by InitialDeleter when another record now holds the deleted record's out-of-line value, as when RENAME has given the old key's
+        /// value to the new key: a shallow clone of its object, which shares the object's collections, or the same overflow array. A Snapshot
+        /// checkpoint that still needs the deleted record's <c>(v)</c> value then captures it at the delete, before the other record can
+        /// change it. A FoldOver or streaming checkpoint does not capture it yet.
+        /// </summary>
+        public bool ValueHandedOver { get; set; }
     }
 
     /// <summary>

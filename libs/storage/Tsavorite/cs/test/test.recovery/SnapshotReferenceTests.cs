@@ -1534,6 +1534,76 @@ namespace Tsavorite.test.recovery
             }
         }
 
+        /// <summary>
+        /// A Delete whose InitialDeleter reports the value as handed over, as RENAME's delete of its old key does, captures the source's (v)
+        /// value during a Snapshot checkpoint. A later change through the record that now holds a clone of the source's object, which shares
+        /// its list, then does not reach the checkpoint: recovery returns the deleted key's (v) value.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task DeleteOfAHandedOverValueCapturesIt([Values] bool overflowKeys)
+        {
+            var key = new TestObjectKey { key = 1 };
+            var newKey = new TestObjectKey { key = 2 };
+            Guid token;
+            long sourceAddress;
+            var store = CreateStore(overflowKeys);
+            try
+            {
+                // A first record, so that the source's address is the tail its upsert reads.
+                _ = UpsertSource(store, new TestObjectKey { key = 3 });
+                sourceAddress = UpsertSource(store, key);
+                var sourceObject = (SharedListHeapObject)store.hlogBase._wrapper.CreateLogRecord(sourceAddress).ValueObject;
+
+                var pause = new PauseAtPhase(Phase.WAIT_INDEX_CHECKPOINT);
+                store.stateMachineDriver.UnsafeRegisterCallback(pause);
+                try
+                {
+                    Assert.That(store.TryInitiateFullCheckpoint(out token, CheckpointType.Snapshot), Is.True);
+                    Assert.That(pause.Reached.Wait(TimeSpan.FromSeconds(30)), Is.True, "The checkpoint did not reach IN_PROGRESS");
+
+                    // As RENAME does: give another key a clone of the source's object, which shares its list, then delete the source's key,
+                    // reporting its value as handed over.
+                    using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, HandOverFunctions>(new HandOverFunctions()))
+                    {
+                        _ = session.BasicContext.Upsert(newKey, (SharedListHeapObject)sourceObject.Clone(), Empty.Default);
+                        _ = session.BasicContext.Delete(key);
+                    }
+                    Assert.That(SourceIsMarked(store, sourceAddress), Is.True, "The delete did not capture the handed-over value");
+
+                    // Change the list through the other key, in place: its record is mutable and in the new version.
+                    using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+                    {
+                        TestObjectInput input = new() { value = RmwValue };
+                        TestObjectOutput output = new();
+                        _ = session.BasicContext.RMW(newKey, ref input, ref output);
+                    }
+                    Assert.That(sourceObject.Items, Has.Count.EqualTo(InitialCount + 1), "Precondition: the change reached the source's list");
+                }
+                finally
+                {
+                    pause.Release.Set();
+                }
+                await store.CompleteCheckpointAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                store.Dispose();
+            }
+
+            store = CreateStore(overflowKeys);
+            try
+            {
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+                ReadSourceVersion(store, key, sourceAddress, "a delete that handed its value over");
+            }
+            finally
+            {
+                store.Dispose();
+            }
+        }
+
         /// <summary>Run a (v+1) CopyUpdate of the source at <paramref name="sourceAddress"/>, and check what it left in the source record.</summary>
         /// <param name="store">The store</param>
         /// <param name="sourceAddress">The source record's address</param>
@@ -1675,6 +1745,17 @@ namespace Tsavorite.test.recovery
                 items.Add(ii);
             _ = session.BasicContext.Upsert(key, new SharedListHeapObject(items), Empty.Default);
             return sourceAddress;
+        }
+
+        /// <summary>Functions whose deletes report the deleted record's value as handed over to another record, as RENAME's delete of its
+        /// old key does.</summary>
+        sealed class HandOverFunctions : SharedListFunctions
+        {
+            public override bool InitialDeleter(ref LogRecord dstLogRecord, ref DeleteInfo deleteInfo)
+            {
+                deleteInfo.ValueHandedOver = true;
+                return base.InitialDeleter(ref dstLogRecord, ref deleteInfo);
+            }
         }
 
         /// <summary>Functions whose PostCopyUpdater throws before it changes anything, as a faulty application's might, after the CopyUpdate has

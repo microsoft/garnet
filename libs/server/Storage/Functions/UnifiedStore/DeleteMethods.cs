@@ -15,6 +15,8 @@ namespace Garnet.server
             if (!logRecord.DataHeader.ValueIsObject)
                 functionsState.watchVersionMap.IncrementVersion(deleteInfo.KeyHash);
 
+            // RENAME's delete of its old key, whose value the new key now holds.
+            deleteInfo.ValueHandedOver = functionsState.deleteHandsOverValue;
             return true;
         }
 

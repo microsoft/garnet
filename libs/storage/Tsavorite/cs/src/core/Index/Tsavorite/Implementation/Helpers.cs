@@ -262,6 +262,47 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// For a Snapshot checkpoint that still needs the <c>(v)</c> value of a source that a Delete supersedes, and that another record now
+        /// holds (<see cref="DeleteInfo.ValueHandedOver"/>), capture the value into the checkpoint's object log now, before the other record can
+        /// change it.
+        /// </summary>
+        /// <remarks>
+        /// <para>RENAME gives the new key a shallow clone of the old record's object, which shares its collections, or the old record's overflow
+        /// array, then deletes the old key, holding both keys' locks throughout. Once it ends, a write to the new key may change the collections
+        /// or the array in place, and a flush of the old record would write the changed value as the old key's <c>(v)</c> image. So the delete
+        /// captures that image as a CopyUpdate captures its source, under the same conditions (see <see cref="BeginCopyUpdateSourceCapture"/>):
+        /// the tombstone is in the new version, the checkpoint needs the source's image, and the source is not durable. Nothing runs between
+        /// the capture's begin and its completion.</para>
+        /// <para>The caller then releases a captured source as deleted, which waits, as for a captured CopyUpdate source that PostCopyUpdater
+        /// expires, until no flush of the checkpoint still reads it.</para>
+        /// </remarks>
+        /// <returns>The checkpoint that captured the value, or null.</returns>
+        private SnapshotObjectLogState CaptureHandedOverValue(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref LogRecord source,
+            RecordInfo newRecordInfo)
+        {
+            var address = stackCtx.recSrc.LogicalAddress;
+            if (!newRecordInfo.IsInNewVersion || !CheckpointNeedsSourceImage(address, source.Info) || hlogBase.ActiveSnapshotObjectLog is not { } captures
+                    || (!hlogBase.IsNullDevice && address < hlogBase.FlushedUntilAddress))
+                return null;
+
+            CopyUpdateCapture capture;
+            if (source.DataHeader.ValueIsObject)
+            {
+                if (source.ValueObject is not HeapObjectBase)
+                    return null;
+                hlogBase.BeginCopyUpdateCapture(captures, ref source, address, out capture);
+            }
+            else if (source.DataHeader.ValueIsOverflow)
+                hlogBase.BeginCopyUpdateOverflowCapture(captures, ref source, address, out capture);
+            else
+                return null;
+
+            if (capture.Claimed)
+                hlogBase.CompleteCopyUpdateCapture(ref source, ref capture);
+            return capture.Captured ? capture.Captures : null;
+        }
+
+        /// <summary>
         /// Charge the size tracker with the overflow key of a new record that is committed: in the chain, and no longer invalidated if the
         /// operation throws. Session functions track only in-place changes to values.
         /// </summary>

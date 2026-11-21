@@ -264,6 +264,12 @@ namespace Tsavorite.core
                 stackCtx.ClearNewRecord();
                 ChargeNewRecordKey(ref newLogRecord);
 
+                // A value that another record now holds, as RENAME's new key holds the old key's, may change through that record, so a Snapshot
+                // checkpoint that still needs this source's (v) value captures it now.
+                var capturingSnapshot = deleteInfo.ValueHandedOver && stackCtx.recSrc.HasMainLogSrc
+                    ? CaptureHandedOverValue(ref stackCtx, ref srcLogRecord, newLogRecord.Info)
+                    : null;
+
                 // Success should always Seal the old record. This may be readcache or readonly, which is OK.
                 if (allocOptions.elideSourceRecord)
                 {
@@ -272,13 +278,13 @@ namespace Tsavorite.core
                     // keyed on deletion (e.g. range-index file cleanup and Vector Set deletion) still run; that releases and
                     // un-accounts the value, or marks that for later if the source is frozen. Then elide it, which credits the key, or
                     // seal it if it must stay valid.
-                    var disposalDeferred = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord, deleted: true);
+                    var disposalDeferred = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord, deleted: true, capturingSnapshot);
                     _ = DetachBypassedSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord, disposalDeferred);
                 }
                 else if (stackCtx.recSrc.HasMainLogSrc)
                 {
                     // Dispose the deleted source record's resources, or mark that for later if a checkpoint or an in-flight flush has frozen it.
-                    _ = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord, deleted: true);
+                    _ = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord, deleted: true, capturingSnapshot);
                     srcLogRecord.InfoRef.Seal();    // Not elided so Seal without invalidate
                 }
 

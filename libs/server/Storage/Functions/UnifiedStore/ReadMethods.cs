@@ -247,6 +247,16 @@ namespace Garnet.server
                     // and invalidated record does; the read holds this record's bucket lock and found it valid.
                     if (!logRecord.TryRemapOverPinnedTransientMemory(srcLogRecord.ObjectIdMap, functionsState.transientObjectIdMap))
                         Debug.Fail("RENAME's source record lost its overflow key while it was read");
+
+                    // Give the new key a clone of an object value, not the old record's object. An object's publication phase describes the
+                    // record that holds it, and the old record may already have been flushed, so a checkpoint would take the new record for
+                    // a flushed one and capture nothing. The clone shares the object's collections, so the old key's delete asks a checkpoint
+                    // that still needs the old value to capture it (see RENAME in UnifiedStoreOps). An overflow array is handed over as is:
+                    // its phase names the record it describes. The remap rewrote the record's ids for the transient map, so the clone goes
+                    // through a record over that map.
+                    var transientRecord = new LogRecord(recordPtr, functionsState.transientObjectIdMap);
+                    if (transientRecord.DataHeader.ValueIsObject && transientRecord.ValueObject is { } valueObject)
+                        _ = transientRecord.TrySetValueObject(valueObject.Clone());
                 }
             }
             return true;

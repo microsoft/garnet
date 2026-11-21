@@ -426,8 +426,17 @@ namespace Garnet.server
                             }
                         }
 
-                        // Delete the old key
-                        _ = DELETE(oldKey, ref context);
+                        // Delete the old key. The new key holds its value, so a checkpoint that still needs the old key's value captures it at
+                        // this delete, before the new key can change it.
+                        functionsState.deleteHandsOverValue = true;
+                        try
+                        {
+                            _ = DELETE(oldKey, ref context);
+                        }
+                        finally
+                        {
+                            functionsState.deleteHandsOverValue = false;
+                        }
                         return GarnetStatus.OK;
                     }
 

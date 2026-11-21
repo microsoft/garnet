@@ -1519,6 +1519,14 @@ are the addresses section 13.1 defines.
     trigger and points the value's slot at a placeholder, or marks the disposal to run later while a flush or the
     checkpoint may still read the source; `WrongType` -> the new record keeps the value `CopyUpdater` gave it, whose heap
     is charged as on success, and the source's value is kept
+- `InternalDelete.CreateNewRecordDelete(...)`: a Delete whose `InitialDeleter` set `DeleteInfo.ValueHandedOver`, as
+  Garnet's RENAME does for its old key, after the tombstone's compare-and-swap and `stackCtx.ClearNewRecord()`
+  - `CaptureHandedOverValue(ref stackCtx, ref source, tombstone's RecordInfo)`: under a CopyUpdate capture's conditions
+    (the tombstone is `(v+1)`, the checkpoint needs the source's `(v)` image, the source is not durable, and
+    `ActiveSnapshotObjectLog` is set) -> `BeginCopyUpdateCapture` or `BeginCopyUpdateOverflowCapture`, then at once
+    `CompleteCopyUpdateCapture`
+  - `ReleaseSupersededSource(..., deleted: true, capturingSnapshot)`: a captured source's disposal waits until no flush of
+    the checkpoint reads it
 - `SnapshotCheckpointSMTask.GlobalBeforeEnteringState(PERSISTENCE_CALLBACK)`, after sampling `M`
   - `ObjectLog_OnSnapshotReferencesEnd()`: `L = M`; `captures.CloseAndDrain()` stops admission, waits for the captures
     in flight, and disposes the writers they kept; a recorded failure -> throw; `L = min(LowestMainLogAddress, M)`
@@ -2252,6 +2260,17 @@ the `(v)` value already.
 **Captures apply to `HeapObjectBase` values while the checkpoint's object log is published**
 (`ActiveSnapshotObjectLog`); a checkpoint whose object-log device is a `NullDevice` publishes none. Otherwise the
 CopyUpdate caches the `(v)` bytes with `CacheSerializedObjectData`, as for FoldOver, and `R` keeps `O`.
+
+**RENAME hands its value to the new key.** Garnet's RENAME reads the old key's record `R`, writes the new key from it,
+and deletes the old key, holding both keys' locks throughout. The new key gets a shallow clone of `O` (`HandleRename`),
+never `O` itself: `O`'s phase describes `R`, which a ReadOnly flush may already have published, and a capture of the new
+record would take that phase for its own and capture nothing. An overflow value is handed over as its array `A`, whose
+owner already scopes its phase to `R` (section 13.10). The clone, or `A`, still shares `R`'s data, which a later in-place
+write to the new key changes. So the old key's delete reports the value as handed over (`DeleteInfo.ValueHandedOver`),
+and a Snapshot checkpoint that still needs `R`'s `(v)` value captures it at the delete, as a CopyUpdate captures its
+source, with nothing to wait for between the capture's begin and its completion. `R` is then released as deleted, which
+waits until no flush of the checkpoint reads it. A FoldOver or streaming checkpoint does not capture at the delete, so a
+write to the new key during such a checkpoint can still change the old key's `(v)` image.
 
 **A FoldOver or streaming checkpoint's source keeps `O`.** Those checkpoints do not capture: `CacheSerializedObjectData`
 caches the `(v)` bytes in `O`, which the FoldOver flush or the streaming scan writes, so `R` keeps `O` until eviction.
