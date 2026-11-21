@@ -526,12 +526,18 @@ namespace Tsavorite.test.readaddress
             }
         }
 
+        /// <summary>Functions whose read completion skips the base class's address checks, which assume the store's own copy settings.</summary>
         sealed class ReadAtAddressCopyFunctions : Functions
         {
             // The base class checks addresses against its own copy settings; this test sets copy options per read and checks values instead.
             public override void ReadCompletionCallback(ref DiskLogRecord diskLogRecord, ref ValueStruct input, ref Output output, Empty ctx, Status status, RecordMetadata recordMetadata) { }
         }
 
+        /// <summary>
+        /// A read at an address with copying enabled must copy the record only if it is the key's latest version. Copying an older version to
+        /// the main-log tail or the read cache would make later reads of the key return that version. The latest version is still copied.
+        /// </summary>
+        /// <param name="readCopyTo">Copy to the main-log tail or to the read cache.</param>
         [Test]
         [Category("TsavoriteKV"), Category("Read")]
         public void ReadAtAddressCopiesOnlyTheLatestVersion([Values(ReadCopyTo.MainLog, ReadCopyTo.ReadCache)] ReadCopyTo readCopyTo)
@@ -554,7 +560,11 @@ namespace Tsavorite.test.readaddress
             }
 
             var copyOptions = new ReadCopyOptions(ReadCopyFrom.Device, readCopyTo);
+
+            // The tail of the log that copies go to; it grows only when a read copies its record.
             long CopyTail() => readCopyTo == ReadCopyTo.MainLog ? store.Log.TailAddress : store.ReadCache.TailAddress;
+
+            // Reads the key at an address, or its latest version for kInvalidAddress, completing any IO; returns the value read.
             long Read(long address, ReadCopyOptions options, out bool pending)
             {
                 var input = default(ValueStruct);

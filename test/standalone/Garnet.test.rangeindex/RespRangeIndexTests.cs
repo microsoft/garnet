@@ -2565,6 +2565,8 @@ namespace Garnet.test
             storeEpoch.Resume();
             try
             {
+                // Another thread queues an action on the store epoch; this thread's earlier epoch keeps it from running until this thread
+                // refreshes or suspends.
                 var queuer = new Thread(() =>
                 {
                     storeEpoch.Resume();

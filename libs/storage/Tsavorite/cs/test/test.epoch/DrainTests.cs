@@ -144,6 +144,11 @@ namespace Tsavorite.test.epoch
             Assert.That(order.ToArray(), Is.EqualTo(Enumerable.Range(0, ActionCount).ToArray()), "actions registered against increasing epochs must drain in that order");
         }
 
+        /// <summary>
+        /// Many threads queueing actions concurrently, with or without refreshing their epoch, must have every action run exactly once.
+        /// </summary>
+        /// <param name="refresh">Queue with <see cref="LightEpoch.BumpCurrentEpoch(Action)"/>, which refreshes the thread's epoch, rather than
+        /// with <see cref="LightEpoch.BumpCurrentEpochWithoutRefresh"/>.</param>
         [Test]
         public void ManyThreadsRegisteringActionsAllRunExactlyOnce([Values] bool refresh)
         {
@@ -310,6 +315,8 @@ namespace Tsavorite.test.epoch
             var runs = 0;
             var ranWhileProtected = -1;
 
+            // The registrar's own epoch holds back every action it queues, so once the drain list is full, each further action must join a
+            // queued one. Each action records the order in which it ran.
             var registrar = new Thread(() =>
             {
                 using (epoch.ProtectedScope())
@@ -407,6 +414,7 @@ namespace Tsavorite.test.epoch
 
             using (var reader = new ParkedReaderThread(epoch))
             {
+                // The parked reader's epoch holds back every action, so the drain list fills and the threads join actions concurrently.
                 for (var t = 0; t < ThreadCount; t++)
                 {
                     var threadIndex = t;

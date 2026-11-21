@@ -17,6 +17,7 @@ namespace Tsavorite.test
     [TestFixture]
     internal class PostOperationsTests : TestBase
     {
+        /// <summary>Functions that report the version a pending RMW's copy update and its <c>PostRMWOperation</c> receive.</summary>
         class PendingRmwVersionFunctions : SimpleIntSimpleFunctions
         {
             // Observes the version and record header used by the successful copy update.
@@ -252,11 +253,18 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(expectedAddress, session.functions.pcuAddress);
         }
 
+        /// <summary>
+        /// A pending RMW whose continuation retries after the version changes must give its callbacks the new version. The retry refreshes
+        /// the session, which moves it from version v to v+1, so the record the RMW writes is a v+1 record. <c>PostRMWOperation</c>, whose
+        /// version Garnet logs to the AOF, must report v+1 too: logged as v, recovery and replica replay would skip the update as one the v
+        /// checkpoint contains.
+        /// </summary>
         [Test]
         [Category("TsavoriteKV")]
         [Category("Smoke")]
         public void PendingRmwRetryRefreshesCallbackVersion()
         {
+            // With the store evicted, the RMW must read TargetKey's record from disk, so it goes pending; wait until that read completes.
             store.Log.FlushAndEvict(wait: true);
             var functions = new PendingRmwVersionFunctions();
             using var versionSession = store.NewSession<TestSpanByteKey, int, int, Empty, PendingRmwVersionFunctions>(functions);
@@ -266,6 +274,7 @@ namespace Tsavorite.test
             ClassicAssert.IsTrue(context.RMW(keySlice, ref input).IsPending);
             ClassicAssert.IsTrue(versionSession.ReadyToCompletePendingAsync().AsTask().Wait(TimeSpan.FromSeconds(10)));
 
+            // Record the version each callback receives, and whether the copy is a new-version record.
             var oldState = store.stateMachineDriver.SystemState;
             var expectedVersion = oldState.Version + 1;
             long updaterVersion = 0, callbackVersion = 0;
@@ -278,6 +287,7 @@ namespace Tsavorite.test
             };
             functions.postRmw = info => callbackVersion = info.Version;
 
+            // This thread holds the epoch and the key's bucket lock, so the continuation's first attempt fails to lock and retries.
             store.epoch.Resume();
             HashEntryInfo hei = new(store.storeFunctions.GetKeyHashCode64(keySlice));
             var locked = false;
@@ -287,7 +297,8 @@ namespace Tsavorite.test
                 ClassicAssert.IsTrue(store.LockTable.TryLockExclusive(ref hei));
                 locked = true;
 
-                // The old epoch hold defers this action until the continuation refreshes after failing its first lock attempt.
+                // Another thread queues one epoch action that moves the store to v+1 and releases the lock. This thread's epoch hold
+                // defers the action until the continuation refreshes after failing its first lock attempt.
                 Task.Factory.StartNew(() =>
                 {
                     store.epoch.Resume();
@@ -308,6 +319,8 @@ namespace Tsavorite.test
                 }, default, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
 
                 ClassicAssert.IsFalse(shifted, "The version must change inside ContinuePendingRMW, not before it starts.");
+
+                // Complete the RMW. Its retry runs the action, the session moves to v+1, and the next attempt copies the record as v+1.
                 // Bypass BasicContext's entry refresh so only the retry inside the continuation can release the lock.
                 ClassicAssert.IsTrue(versionSession.UnsafeCompletePending(context.sessionFunctions, getOutputs: false, wait: true, spinWaitForCommit: false));
                 ClassicAssert.IsTrue(shifted);
@@ -317,6 +330,7 @@ namespace Tsavorite.test
             }
             finally
             {
+                // Release the lock if the action never ran, and restore the store's and session's previous state.
                 if (locked)
                     store.LockTable.UnlockExclusive(ref hei);
                 store.stateMachineDriver.SetSystemState(oldState);
@@ -324,6 +338,7 @@ namespace Tsavorite.test
                 store.epoch.Suspend();
             }
 
+            // The update applied, and both callbacks received v+1.
             var (status, output) = context.Read(keySlice);
             ClassicAssert.IsTrue(status.Found);
             ClassicAssert.AreEqual(input, output);

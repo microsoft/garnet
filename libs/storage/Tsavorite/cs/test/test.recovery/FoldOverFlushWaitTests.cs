@@ -15,12 +15,20 @@ namespace Tsavorite.test.recovery
     using StructAllocator = SpanByteAllocator<StoreFunctions<AdId.Comparer, SpanByteRecordTriggers>>;
     using StructStoreFunctions = StoreFunctions<AdId.Comparer, SpanByteRecordTriggers>;
 
+    /// <summary>
+    /// Tests the durability wait that <c>ShiftReadOnlyToTail</c> returns, which a FoldOver checkpoint awaits before writing its metadata. The
+    /// wait must complete only once the log is flushed through the tail the call sampled, even when the read-only address was already at that
+    /// tail, and each caller's wait must keep its own target. <see cref="SignalingGatedDevice"/> holds each write until the test releases it,
+    /// so the tests decide when each flush completes.
+    /// </summary>
     [TestFixture]
     public class FoldOverFlushWaitTests : TestBase
     {
         /// <summary>Bounds synchronization failures without relying on delays to order IO.</summary>
         private static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
+        /// <summary>Runs an action when the checkpoint state machine is about to enter WAIT_FLUSH.</summary>
+        /// <param name="observe">The action to run.</param>
         private sealed class ObserveWaitFlush(Action observe) : IStateMachineCallback
         {
             public void BeforeEnteringState(SystemState next)
@@ -30,6 +38,8 @@ namespace Tsavorite.test.recovery
             }
         }
 
+        /// <summary>A device that holds each write's completion until the test releases it, and signals each write it receives.</summary>
+        /// <param name="underlying">The device that performs the writes.</param>
         private sealed class SignalingGatedDevice(IDevice underlying) : GatedCompletionDevice(underlying)
         {
             /// <summary>Signals each captured write, including a partial-page write chained from its predecessor.</summary>
@@ -55,6 +65,8 @@ namespace Tsavorite.test.recovery
         [TearDown]
         public void TearDown() => TestUtils.OnTearDown();
 
+        /// <summary>Creates a store with small pages on <paramref name="device"/>, optionally reporting each completed flush to
+        /// <paramref name="flushCallback"/>.</summary>
         private static TsavoriteKV<StructStoreFunctions, StructAllocator> CreateStore(IDevice device, Action<CommitInfo> flushCallback = null)
             => new(new()
             {
@@ -71,6 +83,7 @@ namespace Tsavorite.test.recovery
                     return new(settings, functions);
                 });
 
+        /// <summary>Writes a record for <paramref name="key"/>, whose value is ten times the key.</summary>
         private static void Upsert(TsavoriteKV<StructStoreFunctions, StructAllocator> store, long key)
         {
             using var session = store.NewSession<AdId, AdInput, Output, Empty, AdSimpleFunctions>(new());
@@ -78,6 +91,8 @@ namespace Tsavorite.test.recovery
             _ = session.BasicContext.Upsert(new AdId { adId = key }, MemoryMarshal.AsBytes(value.AsSpan()));
         }
 
+        /// <summary>Calls <c>ShiftReadOnlyToTail</c> under epoch protection. Returns whether it moved the read-only address, the tail it
+        /// sampled, and its durability wait, which is null when the log was already flushed through that tail.</summary>
         private static (bool moved, long tail, Task task) ShiftToTail(TsavoriteKV<StructStoreFunctions, StructAllocator> store)
         {
             var acquired = store.epoch.ResumeIfNotProtected();
@@ -93,6 +108,8 @@ namespace Tsavorite.test.recovery
             }
         }
 
+        /// <summary>Waits for the next write to reach <paramref name="device"/>, releases the held write at <paramref name="index"/>, and
+        /// waits for the store's flush event that its completion signals.</summary>
         private static async Task ReleaseFlush(SignalingGatedDevice device, int index,
             TsavoriteKV<StructStoreFunctions, StructAllocator> store)
         {
@@ -102,9 +119,14 @@ namespace Tsavorite.test.recovery
             await completed.WaitAsync(Timeout);
         }
 
+        /// <summary>
+        /// When the read-only address is already at the tail but its flush is still held, <c>ShiftReadOnlyToTail</c> moves nothing, yet must
+        /// return a wait that completes only with that flush. Once the tail is durable, it returns no wait.
+        /// </summary>
         [Test]
         public async Task AlreadyReadOnlyTailStillWaitsForDurability()
         {
+            // Make the tail read-only without waiting; the device holds the resulting write.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             using var store = CreateStore(device);
             Upsert(store, 1);
@@ -112,6 +134,7 @@ namespace Tsavorite.test.recovery
             Assert.That(device.PendingCount, Is.EqualTo(1));
             Assert.That(store.Log.FlushedUntilAddress, Is.LessThan(store.Log.TailAddress));
 
+            // The read-only address is already at the tail, so the shift moves nothing, but it must still return a pending wait.
             var (moved, tail, task) = ShiftToTail(store);
             try
             {
@@ -123,14 +146,22 @@ namespace Tsavorite.test.recovery
             {
                 await ReleaseFlush(device, 0, store);
             }
+
+            // The released flush completes the wait; the tail is now durable, so another shift returns no wait.
             await task.WaitAsync(Timeout);
             Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(tail));
             Assert.That(ShiftToTail(store).task, Is.Null, "An already durable tail needs no waiter");
         }
 
+        /// <summary>
+        /// Each wait must complete only when the log is durable through its own target. A flush that ends below a later target must not
+        /// complete that target's wait, and a repeated call for an unchanged tail gets a wait of its own.
+        /// </summary>
         [Test]
         public async Task OverlappingAndRepeatedTargetsKeepTheirOwnWaiters()
         {
+            // The first shift's flush covers record 1, and the second's covers record 2. The repeated shift moves nothing; its target is
+            // the second's.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             using var store = CreateStore(device);
             Upsert(store, 1);
@@ -143,6 +174,7 @@ namespace Tsavorite.test.recovery
             Assert.That(repeated.moved, Is.False);
             Assert.That(second.tail, Is.GreaterThan(first.tail));
 
+            // Releasing the first flush completes only the first wait.
             await ReleaseFlush(device, 0, store);
             try
             {
@@ -155,12 +187,19 @@ namespace Tsavorite.test.recovery
             {
                 await ReleaseFlush(device, 1, store);
             }
+
+            // Releasing the second flush completes the other two.
             await Task.WhenAll(second.task, repeated.task).WaitAsync(Timeout);
         }
 
+        /// <summary>
+        /// Concurrent callers that find the read-only address already at the tail must each get a wait, and the flush must complete them all.
+        /// </summary>
         [Test]
         public async Task ConcurrentCallersKeepEveryOutstandingWaiter()
         {
+            // Make the tail read-only without waiting; the device holds the resulting write. Eight concurrent shifts then each register a
+            // wait for it.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             using var store = CreateStore(device);
             Upsert(store, 1);
@@ -182,13 +221,17 @@ namespace Tsavorite.test.recovery
             {
                 await ReleaseFlush(device, 0, store);
             }
+
+            // The one released flush completes every wait.
             foreach (var request in registered)
                 await request.task.WaitAsync(Timeout);
         }
 
+        /// <summary>Disposing the store must cancel every outstanding wait, since no flush can complete one afterward.</summary>
         [Test]
         public void DisposalCancelsEveryOutstandingWaiter()
         {
+            // The device holds the flush, so both waits are outstanding when the store is disposed.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             var store = CreateStore(device);
             Upsert(store, 1);
@@ -200,9 +243,14 @@ namespace Tsavorite.test.recovery
             Assert.That(repeated.task.IsCanceled, Is.True);
         }
 
+        /// <summary>
+        /// A wait registered from a flush callback, once the log is durable through an earlier target but before that target's waits are
+        /// completed, must keep its own, later target: completing the earlier waits must not complete it.
+        /// </summary>
         [Test]
         public async Task RegistrationDuringFlushNotificationKeepsItsOwnTarget()
         {
+            // When the flush through the first target completes, its callback shifts again, to the tail after record 2.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             TsavoriteKV<StructStoreFunctions, StructAllocator> store = null;
             var registered = new TaskCompletionSource<(bool moved, long tail, Task task)>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -236,6 +284,10 @@ namespace Tsavorite.test.recovery
             }
         }
 
+        /// <summary>
+        /// With a device that completes writes synchronously, the flush can finish within the shift itself. The returned wait must still
+        /// complete, and a later shift must find the tail durable and return no wait.
+        /// </summary>
         [Test]
         public async Task SynchronousFlushCompletesTheRegisteredTarget()
         {
@@ -250,9 +302,14 @@ namespace Tsavorite.test.recovery
             Assert.That(ShiftToTail(store).task, Is.Null);
         }
 
+        /// <summary>
+        /// A failed flush must be reported to the flush callback with its error, must not advance FlushedUntilAddress, and must not complete
+        /// the wait. Disposal then cancels the wait.
+        /// </summary>
         [Test]
         public void FlushErrorsRemainReportedAndDoNotSatisfyDurability()
         {
+            // The flush callback records the failure; the device completes the held write with error code 5.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
             CommitInfo failure = default;
             Task durability;
@@ -270,6 +327,10 @@ namespace Tsavorite.test.recovery
             Assert.That(durability.IsCanceled, Is.True);
         }
 
+        /// <summary>
+        /// A FoldOver checkpoint must wait until the log is durable through its tail before writing its metadata, even when the read-only
+        /// address is already at the tail, so that the checkpoint's shift moves nothing. The checkpoint must then recover the record.
+        /// </summary>
         [Test]
         public async Task FoldOverWaitsForAlreadyReadOnlyTailBeforePublishingMetadataAndRecovers()
         {
@@ -278,13 +339,18 @@ namespace Tsavorite.test.recovery
             using (var device = new SignalingGatedDevice(Devices.CreateLogDevice(path)) { Gate = true })
             using (var store = CreateStore(device))
             {
+                // Record 1 is read-only, but the device holds its flush.
                 Upsert(store, 1);
                 store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: false);
+
+                // Capture the checkpoint's durability wait as the state machine enters WAIT_FLUSH.
                 var reachedWaitFlush = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
                 store.stateMachineDriver.UnsafeRegisterCallback(new ObserveWaitFlush(() =>
                     reachedWaitFlush.TrySetResult(store._hybridLogCheckpoint.flushedTask)));
                 Assert.That(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.FoldOver), Is.True);
                 var checkpoint = store.CompleteCheckpointAsync().AsTask();
+
+                // At WAIT_FLUSH the wait is pending and no metadata exists. Releasing the flush lets the checkpoint write its metadata.
                 var durability = await reachedWaitFlush.Task.WaitAsync(Timeout);
                 try
                 {
@@ -301,6 +367,7 @@ namespace Tsavorite.test.recovery
                 Assert.That(store.CheckpointManager.ReadLogCheckpointMetadata(token), Is.Not.Empty);
             }
 
+            // Recovering from the checkpoint restores record 1.
             using var recoveredDevice = Devices.CreateLogDevice(path);
             using var recoveredStore = CreateStore(recoveredDevice);
             _ = await recoveredStore.RecoverAsync(default, token);
@@ -340,6 +407,7 @@ namespace Tsavorite.test.recovery
                 TryRecoverLatest = false
             });
 
+            // The commit's flush reaches the device, which holds it; meanwhile no waiter may be registered.
             _ = log.Enqueue(new byte[64]);
             log.Commit();
             Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "The commit's flush did not reach the device");

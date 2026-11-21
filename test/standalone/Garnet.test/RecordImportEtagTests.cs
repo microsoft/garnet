@@ -32,6 +32,9 @@ namespace Garnet.test
             TestUtils.OnTearDown();
         }
 
+        /// <summary>Reads <paramref name="source"/>'s record and upserts it as <paramref name="destination"/>'s record. The upsert's input
+        /// carries the record's ETag and expiration, or with <paramref name="useDefaultInput"/> is default, so that only the record supplies
+        /// them.</summary>
         unsafe void ImportRecord(string source, string destination, bool useDefaultInput = false)
         {
             StoreWrapper storeWrapper = server.Provider.StoreWrapper;
@@ -61,9 +64,15 @@ namespace Garnet.test
             }
         }
 
+        /// <summary>
+        /// Upserting a record read from the log with a default input must copy the record's value and expiration, also when it replaces an
+        /// earlier import: with a short value (32 bytes) and with one too long to fit in the destination's record (8192 bytes).
+        /// </summary>
+        /// <param name="valueLength">Length of the second import's value.</param>
         [Test]
         public void RepeatedDefaultInputImportPreservesValueAndExpiry([Values(32, 8192)] int valueLength)
         {
+            // The first import replaces a value without expiration with the source's, which has one.
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var database = redis.GetDatabase();
             database.StringSet("source", "initial", TimeSpan.FromMinutes(5));
@@ -72,6 +81,7 @@ namespace Garnet.test
             ImportRecord("source", "destination", useDefaultInput: true);
             Assert.That((long)database.Execute("PEXPIRETIME", "destination"), Is.EqualTo(expiration));
 
+            // The second import replaces that record with the source's new value, which has the same expiration.
             var replacement = new string('v', valueLength);
             database.StringSet("source", replacement);
             database.Execute("PEXPIREAT", "source", expiration);

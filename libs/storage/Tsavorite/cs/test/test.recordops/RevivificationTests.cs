@@ -1065,6 +1065,12 @@ namespace Tsavorite.test.Revivification
             ClassicAssert.Greater(store.Log.TailAddress, tailAddress);
         }
 
+        /// <summary>
+        /// An abandoned allocation that the free-record pool refuses must be left invalid, so that log walks skip it. Otherwise its reuse
+        /// header reads as a valid record with an empty key, which scans return and compaction and recovery treat as live.
+        /// </summary>
+        /// <remarks>The test calls <c>TryFreeListAbandonedAllocation</c> directly. <c>TryAllocateRecord</c> abandons only an allocation that is
+        /// not above the key's latest record, and a tail allocation reserved after that record was found is above it.</remarks>
         [Test]
         [Category(RevivificationCategory)]
         public void RefusedAbandonedAllocationIsNotLive()
@@ -1090,6 +1096,7 @@ namespace Tsavorite.test.Revivification
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             ClassicAssert.Less(logicalAddress, store.GetMinRevivifiableAddress());
 
+            // Abandon the allocation; the pool refuses it, as it lies below the minimum revivifiable address.
             store.epoch.Resume();
             try
             {
@@ -1100,6 +1107,8 @@ namespace Tsavorite.test.Revivification
             {
                 store.epoch.Suspend();
             }
+
+            // A record written after the allocation, which the scan must reach by stepping over it.
             Populate(2, 3);
 
             // A log scan must step over the abandoned allocation without returning it as a live record.
