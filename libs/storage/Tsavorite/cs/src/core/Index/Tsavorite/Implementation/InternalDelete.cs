@@ -251,6 +251,10 @@ namespace Tsavorite.core
 
             newLogRecord.InfoRef.SetTombstone();
 
+            // If the tombstone bypasses a record whose image may read as live, mark it so it stays in its chain.
+            if (allocOptions.elideSourceRecord)
+                MarkIfBypassesLiveImage(ref newLogRecord.InfoRef, srcLogRecord.Info, stackCtx.recSrc.LogicalAddress);
+
             // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix).
             var success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
@@ -274,6 +278,7 @@ namespace Tsavorite.core
                     // CanElide() already excluded checkpoint-frozen records, so no IsFrozen check is needed here.
                     OnDispose(ref srcLogRecord, DisposeReason.Deleted);
 
+                    MarkIfSourceBecameReadOnly(ref newLogRecord.InfoRef, stackCtx.recSrc.LogicalAddress);
                     srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 
                     if (stackCtx.recSrc.LogicalAddress >= GetMinRevivifiableAddress())

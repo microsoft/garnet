@@ -426,7 +426,7 @@ namespace Tsavorite.core
                             ref var inMemoryLogRecord = ref srcLogRecord.AsMemoryLogRecordRef();
                             HandleRecordElision<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref inMemoryLogRecord);
                             rmwInfo.TombstonePublished = true;
-                            // no new record created and hash entry is empty now
+                            // No new record was created. The hash entry is empty now, unless HandleRecordElision kept the tombstone in its chain.
                             return OperationStatusUtils.AdvancedOpCode(OperationStatus.SUCCESS, StatusCode.Expired);
                         }
                         // Non-elidable: create tombstone record. The source is disposed once that record supersedes it.
@@ -590,6 +590,11 @@ namespace Tsavorite.core
         DoCAS:
             // The record being cas'd below is going to be the tombstone record in the case of RCU requested tombstone, and NCU tombstoning.
             // For all other cases this is the new computed record after an RMW.
+            // If it bypasses a record whose image may read as live, mark it so it stays in its chain. This covers the InitialUpdater path
+            // too, whose bypassed source (a tombstone, or an expired record it tombstoned) stays valid and is never invalidated below.
+            if (allocOptions.elideSourceRecord)
+                MarkIfBypassesLiveImage(ref newLogRecord.InfoRef, srcLogRecord.Info, stackCtx.recSrc.LogicalAddress);
+
             // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix).
             var success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
@@ -690,6 +695,8 @@ namespace Tsavorite.core
                     // the new source record that does not point to the old source record, we have elided it, so try to transfer to freelist.
                     if (allocOptions.elideSourceRecord)
                     {
+                        MarkIfSourceBecameReadOnly(ref newLogRecord.InfoRef, stackCtx.recSrc.LogicalAddress);
+
                         // Success should always Seal the old record. This may be readcache, readonly, or the temporary recordInfo, which is OK and saves the cost of an "if".
                         srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 

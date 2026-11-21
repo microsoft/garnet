@@ -129,6 +129,8 @@ Some relevant `RecordInfo` bits:
     
     In these cases, if the record's `PreviousAddress` points below `hlog.BeginAddress`, we remove the record so we do not have to waste an IO to determine that it is a superseded record.
       - Such elided records are put into the FreeList if it is enabled for Revivification.
+      - An RCU or Delete that supersedes such a record "bypasses" it: the new record takes the source's `PreviousAddress`, and the source is then invalidated, in memory only. If the source may already have been flushed (it is below `ReadOnlyAddress`), its on-disk image still reads as live. The new record then gets **BypassedLiveImage** (below), and a record with that bit is never elided in place: a Delete leaves it in its chain as a tombstone.
+  - **BypassedLiveImage**: Set on a record that bypassed a record whose on-disk image may still read as live: the bypassed record was below `ReadOnlyAddress` when it was invalidated, so its flush may already have written it as valid, or it had this bit itself. Recovery rebuilds the hash index from the on-disk images of the records written since its index checkpoint, and compaction and lookup scans skip a record only if its key's chain holds a newer record. If a key's newest record were elided in place after such a bypass, all three would bring back the stale image, and with it the deleted key. A record with this bit therefore stays in its chain, and a record that bypasses it gets the bit too. The cost is one record kept in the chain of a key that was updated or deleted after its record left the mutable region; keys created and deleted while mutable are elided as before.
 
 ### Locking Flow
 

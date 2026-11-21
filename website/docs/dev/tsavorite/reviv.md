@@ -85,7 +85,7 @@ When a record is actually reused (from the FreeList, in-chain, or from a Retry),
 If the FreeList is not active, all Tombstoned records are left in the hash chain; and even if the FreeList is active, a deleted record may not be elidable. A subsequent Upsert or RMW of the same key will revivify the record if it has sufficient allocated value length.
 
 In-Chain revivification is always active if `RevivificationSettings.EnableRevivification` is true. It functions as follows:
-- `Delete()` is done in the normal way; the Tombstone is set. If the Tombstoned record is at the tail of the tag chain (i.e. is the record in the `HashBucketEntry`) and the FreeList is enabled, then it will be moved to the FreeList. Otherwise (or if this move fails), it remains in the tag chain.
+- `Delete()` is done in the normal way; the Tombstone is set. If the Tombstoned record is at the tail of the tag chain (i.e. is the record in the `HashBucketEntry`) and the FreeList is enabled, then it will be moved to the FreeList. Otherwise (or if this move fails), it remains in the tag chain. A record with the `BypassedLiveImage` bit always remains in the tag chain; see [RecordInfo](locking.md#recordinfo).
 - `Upsert()` and `RMW()` will try to revivify a Tombstoned record:
     - If the record is large enough, we Reinitialize its Value by:
         - Clearing the filler and preparing the record for reuse as described in [Disposing Revivified Records](#disposing-revivified-records).

@@ -99,6 +99,49 @@ namespace Tsavorite.core
                             || !srcRecordInfo.IsInNewVersion);                                                  // In fuzzy region and an old version
         }
 
+        /// <summary>
+        /// Called just before the CAS that inserts a new record bypassing its in-memory source: the new record takes the source's
+        /// PreviousAddress, so no tag chain reaches the source afterward. Sets <see cref="RecordInfo.BypassedLiveImage"/> on the new record
+        /// if the source may have an image (the bytes a flush wrote) that reads as live: the source is below ReadOnlyAddress, so its flush
+        /// may already have read it as a live record, or the source has the bit itself.
+        /// </summary>
+        /// <remarks>
+        /// The new record is not yet in its chain, so a plain write suffices. ReadOnlyAddress only advances, so a source below it here is
+        /// still below it when the caller invalidates it after the CAS. <see cref="MarkIfSourceBecameReadOnly"/> covers a source that
+        /// ReadOnlyAddress passes in between. An unmarked source at or above ReadOnlyAddress leaves the new record unmarked, so a key that
+        /// is updated and deleted while its records are mutable is elided as before; only a key superseded after its record left the
+        /// mutable region keeps a record in its chain after a delete.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MarkIfBypassesLiveImage(ref RecordInfo newRecordInfo, RecordInfo srcRecordInfo, long srcLogicalAddress)
+        {
+            if (srcRecordInfo.BypassedLiveImage || srcLogicalAddress < hlogBase.ReadOnlyAddress)
+                newRecordInfo.SetBypassedLiveImage();
+        }
+
+        /// <summary>
+        /// Called after the CAS of a new record that bypassed its source, immediately before the source is invalidated, with no epoch
+        /// refresh in between. Sets <see cref="RecordInfo.BypassedLiveImage"/> on the new record if ReadOnlyAddress has passed the source
+        /// since <see cref="MarkIfBypassesLiveImage"/> checked it.
+        /// </summary>
+        /// <remarks>
+        /// A page's flush starts in OnPagesMarkedReadOnly, a drain action that runs only after every thread has refreshed past the epoch at
+        /// which ReadOnlyAddress was shifted. If this thread sees the source at or above ReadOnlyAddress, either that shift has not happened,
+        /// or this thread's epoch predates it; either way the flush cannot read the source before this thread's next refresh, which comes
+        /// after the invalidation, so the source's image will be invalid. This is the same argument that lets an operation update a record
+        /// in place when it finds it at or above ReadOnlyAddress. Another thread can shift ReadOnlyAddress past the source after the CAS;
+        /// its flush still waits for this thread, so marking then is only conservative. The mark is needed if a callback between the CAS
+        /// and the invalidation (PostInitialDeleter, PostCopyUpdater, PostInitialWriter, or the source's delete trigger) refreshed the epoch,
+        /// which callbacks must not do, but which would let that flush read the source while it is still valid. The new record is already
+        /// in its chain, so the write is atomic; see <see cref="RecordInfo.SetBypassedLiveImageAtomic"/>.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void MarkIfSourceBecameReadOnly(ref RecordInfo newRecordInfo, long srcLogicalAddress)
+        {
+            if (!newRecordInfo.BypassedLiveImage && srcLogicalAddress < hlogBase.ReadOnlyAddress)
+                newRecordInfo.SetBypassedLiveImageAtomic();
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetMinRevivifiableAddress()
             => RevivificationManager.GetMinRevivifiableAddress(hlogBase.GetTailAddress(), hlogBase.ReadOnlyAddress);
@@ -301,6 +344,12 @@ namespace Tsavorite.core
         {
             // Record was already disposed at the delete site (OnDispose with DisposeReason.Deleted).
             // Heap fields and optionals are already cleared. This method only handles chain management.
+
+            // A record that bypassed a possibly live image must stay in its chain as the key's newest record, so that image is never the
+            // key's latest valid record; see RecordInfo.BypassedLiveImage. Every caller has tombstoned the record, so it remains an
+            // ordinary in-chain tombstone.
+            if (srcLogRecord.Info.BypassedLiveImage)
+                return;
 
             if (!RevivificationManager.IsEnabled)
             {
