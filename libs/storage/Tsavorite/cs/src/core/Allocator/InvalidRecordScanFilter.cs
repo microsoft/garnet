@@ -25,10 +25,10 @@ namespace Tsavorite.core
         /// record read from disk that still has heap fields, such as a tombstone elided by an in-place delete, which keeps its overflow
         /// key. ConditionalScanPush pushes an invalid sealed record only if its key has a record past the scan bound.</para>
         /// </summary>
-        Unsealed,
+        SkipUnsealed,
 
         /// <summary>Skip every invalid record, including elided ones; used by streaming checkpoint phase 2.</summary>
-        All,
+        SkipAll,
     }
 
     internal static class InvalidRecordScanFilterExtensions
@@ -36,6 +36,6 @@ namespace Tsavorite.core
         /// <summary>Whether <paramref name="filter"/> skips a record with <paramref name="recordInfo"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool Skips(this InvalidRecordScanFilter filter, RecordInfo recordInfo)
-            => recordInfo.Invalid && (filter == InvalidRecordScanFilter.All || (filter == InvalidRecordScanFilter.Unsealed && !recordInfo.IsSealed));
+            => recordInfo.Invalid && (filter == InvalidRecordScanFilter.SkipAll || (filter == InvalidRecordScanFilter.SkipUnsealed && !recordInfo.IsSealed));
     }
 }

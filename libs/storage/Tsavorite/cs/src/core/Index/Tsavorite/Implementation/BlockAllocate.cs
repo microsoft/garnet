@@ -128,7 +128,11 @@ namespace Tsavorite.core
         /// Offer an allocation that cannot be inserted to the free-record pool, or leave it for log walks to skip.
         /// </summary>
         /// <returns>Whether the pool took the allocation.</returns>
-        [MethodImpl(MethodImplOptions.NoInlining)]  // Cold path; keep TryAllocateRecord lean
+        /// <remarks>Called only on a cold path: <c>TryAllocateRecord</c> calls it only when its tail allocation is not above the key's
+        /// latest record, which was found before the allocation reserved its address. Every other insert returns before the call, so
+        /// <see cref="MethodImplOptions.NoInlining"/> costs inserts nothing; it keeps this rarely run code out of <c>TryAllocateRecord</c>,
+        /// which every insert runs.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
         internal bool TryFreeListAbandonedAllocation(long logicalAddress, long physicalAddress, in RecordSizeInfo sizeInfo, ref RevivificationStats revivStats)
         {
             // Without the pool nothing writes a header here; the allocation's zeroed words walk as null records.

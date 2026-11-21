@@ -1686,7 +1686,7 @@ namespace Tsavorite.core
         {
             using ObjectScanIterator<TStoreFunctions, ObjectAllocator<TStoreFunctions>> iter = new(store, this, cursor, endAddress, epoch, GetScanCursorBufferingMode(count),
                 includeClosedRecords: maxAddress < long.MaxValue, logger: logger, includeValues: scanFunctions.IncludeValues,
-                invalidRecordFilter: skipInvalidRecords ? InvalidRecordScanFilter.All : InvalidRecordScanFilter.Unsealed);
+                invalidRecordFilter: skipInvalidRecords ? InvalidRecordScanFilter.SkipAll : InvalidRecordScanFilter.SkipUnsealed);
             return ScanLookup<long, long, TScanFunctions, ObjectScanIterator<TStoreFunctions, ObjectAllocator<TStoreFunctions>>>(store, scanCursorState, ref cursor, count, scanFunctions, iter, validateCursor,
                 maxAddress, resetCursor: resetCursor, includeTombstones: includeTombstones);
         }
