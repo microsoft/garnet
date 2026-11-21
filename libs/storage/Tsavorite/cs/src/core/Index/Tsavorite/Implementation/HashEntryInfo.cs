@@ -82,12 +82,23 @@ namespace Tsavorite.core
         /// relabel the other tag's chain, so that tag's key becomes unreachable; or, if this tag was meanwhile created in another slot, it
         /// would duplicate the tag, and lookups that find the other slot would miss this operation's record. On false the caller releases
         /// the latch and repeats the lookup. The common change in that window, another record inserted for the same tag, returns true.
+        /// <para>The lookup leaves <see cref="entry"/> holding a non-zero, non-tentative word with this key's tag, so a slot word equal to it
+        /// passes with one compare; only a word that changed in the window is checked, off the hot path.</para>
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TrySetToCurrent()
         {
-            entry.word = bucket->bucket_entries[slot];
-            return entry.word != 0 && entry.Tag == tag && !entry.Tentative;
+            var word = bucket->bucket_entries[slot];
+            return word == entry.word || TrySetToChangedWord(word);
+        }
+
+        /// <summary>Cold path of <see cref="TrySetToCurrent"/>: the slot's word changed after the lookup. Sets <see cref="entry"/> to it and
+        /// returns whether it still holds this key's tag.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TrySetToChangedWord(long word)
+        {
+            entry.word = word;
+            return word != 0 && entry.Tag == tag && !entry.Tentative;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
