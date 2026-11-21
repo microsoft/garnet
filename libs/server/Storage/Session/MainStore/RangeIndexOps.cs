@@ -18,8 +18,9 @@ namespace Garnet.server
     /// <para>Each method follows the same pattern: prepare a <see cref="StringInput"/> with
     /// the appropriate <see cref="RespCommand"/>, then either:
     /// (a) Issue an RMW for lifecycle ops (CREATE, PROMOTE, RESTORE), or
-    /// (b) Acquire a shared lock via <see cref="RangeIndexManager.ReadRangeIndex"/>,
-    ///     read the stub, operate on the native BfTree, and release the lock on dispose.</para>
+    /// (b) Read the stub and acquire a shared lock via <see cref="RangeIndexManager.ReadRangeIndex"/>,
+    ///     operate on the native BfTree, and release the lock on dispose. No store call is made
+    ///     while the lock is held.</para>
     ///
     /// <para>WRONGTYPE handling: RI-specific commands on non-RI keys (and vice versa) are
     /// rejected by <c>ReadMethods.cs</c> / <c>RMWMethods.cs</c> type-safety checks, which
@@ -170,9 +171,9 @@ namespace Garnet.server
         /// RI.SET — insert or update a field in a range index.
         /// </summary>
         /// <remarks>
-        /// Hot path: acquires shared lock via <see cref="RangeIndexManager.ReadRangeIndex"/>,
-        /// reads the stub to get the native BfTree pointer, calls <see cref="BfTreeService.InsertByPtr"/>
-        /// while the lock is held, then injects a synthetic RMW for AOF logging.
+        /// Hot path: reads the stub to get the native BfTree pointer and acquires the shared lock via
+        /// <see cref="RangeIndexManager.ReadRangeIndex"/>, calls <see cref="BfTreeService.InsertByPtr"/>
+        /// while the lock is held, then enqueues the insert directly to the AOF, which is not a store call.
         ///
         /// <para>Corner cases:</para>
         /// <list type="bullet">
@@ -584,7 +585,7 @@ namespace Garnet.server
 
         /// <summary>
         /// RI.CONFIG — return the configuration stored in the RangeIndex stub.
-        /// Reads the stub under a shared lock (same pattern as other RI read commands)
+        /// Reads the stub and holds a shared lock (same pattern as other RI read commands)
         /// and extracts all configuration fields.
         /// </summary>
         /// <param name="key">The Garnet key of the RangeIndex.</param>

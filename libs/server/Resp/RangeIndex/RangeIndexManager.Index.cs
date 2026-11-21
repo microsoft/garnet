@@ -6,6 +6,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.BfTreeInterop;
 using Microsoft.Extensions.Logging;
@@ -263,6 +264,10 @@ namespace Garnet.server
             rangeIndexLocks.AcquireExclusiveLock(keyHash, out var lockToken);
             try
             {
+                // A reader that read this key's stub before this point, and takes the key's lock after it, sees the change and reads the
+                // stub again; see treeRemovals. Counted even when no entry is removed: a DEL of the key also makes such a stub stale.
+                _ = Interlocked.Increment(ref TreeRemovalsRef(keyHash));
+
                 if (stub.TreeHandle == nint.Zero && !deleteFiles)
                 {
                     // Pending entry cleanup on eviction: remove from liveIndexes (no native tree to dispose).

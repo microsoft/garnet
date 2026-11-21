@@ -177,8 +177,8 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Handle RI.SET replay from AOF. Acquires a shared lock, reads the stub to get
-        /// the live BfTree pointer, then performs the native insert.
+        /// Handle RI.SET replay from AOF. Reads the stub to get the live BfTree pointer and
+        /// acquires a shared lock, then performs the native insert.
         /// </summary>
         /// <param name="session">The storage session for reading the stub.</param>
         /// <param name="key">The Garnet key of the RangeIndex.</param>
@@ -209,8 +209,8 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Handle RI.DEL replay from AOF. Acquires a shared lock, reads the stub to get
-        /// the live BfTree pointer, then performs the native delete.
+        /// Handle RI.DEL replay from AOF. Reads the stub to get the live BfTree pointer and
+        /// acquires a shared lock, then performs the native delete.
         /// </summary>
         /// <param name="session">The storage session for reading the stub.</param>
         /// <param name="key">The Garnet key of the RangeIndex.</param>

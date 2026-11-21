@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.BfTreeInterop;
 using Microsoft.Extensions.Logging;
@@ -45,10 +46,10 @@ namespace Garnet.server
 
         /// <summary>
         /// Discover which of the given keys are RangeIndex keys by reading each via
-        /// <see cref="RespCommand.RIGET"/> through <see cref="ReadRangeIndex"/> (under a shared lock).
+        /// <see cref="RespCommand.RIGET"/> through <see cref="ReadRangeIndex"/>.
         /// Returns the set of keys that are RangeIndex type. Stub bytes are NOT captured here
-        /// to avoid TOCTOU — the authoritative stub is read later under exclusive lock by
-        /// <see cref="SnapshotForMigration"/>.
+        /// to avoid TOCTOU — the authoritative stub is read later by
+        /// <see cref="SnapshotForMigration"/> and confirmed under its exclusive lock.
         /// Mirrors <see cref="VectorManager.GetNamespacesForKeys"/> pattern.
         /// </summary>
         /// <remarks>
@@ -265,9 +266,10 @@ namespace Garnet.server
 
         /// <summary>
         /// Source side: snapshot a BfTree for migration under an exclusive lock.
-        /// Acquires the exclusive lock, re-reads the stub from the store to get a fresh
-        /// <c>TreeHandle</c>. If the tree is live, takes a CPR snapshot straight to a
-        /// temporary migration file (via <see cref="TreeEntry.SnapshotUnderClaim"/>). If
+        /// Reads the stub from the store to get a fresh <c>TreeHandle</c>, then acquires the exclusive lock and confirms through
+        /// <see cref="treeRemovals"/> that no DEL or eviction has removed the key's tree since; otherwise it reads the stub again. The read
+        /// is not made under the lock: no RangeIndex lock may be held across a store call (see <see cref="ReadRangeIndex"/>). If the tree is
+        /// live, takes a CPR snapshot straight to a temporary migration file (via <see cref="TreeEntry.SnapshotUnderClaim"/>). If
         /// evicted, copies the working
         /// <c>data.bftree</c> file (same source as checkpoint pending entries).
         /// </summary>
@@ -283,10 +285,10 @@ namespace Garnet.server
             var hashPrefix = HashKeyToPrefix(keyBytes);
             var migrationPath = DeriveTempMigrationPath();
 
-            rangeIndexLocks.AcquireExclusiveLock(keyHash, out var lockToken);
-            try
+            while (true)
             {
-                // Re-read the stub under exclusive lock to get a fresh TreeHandle
+                var treeRemovalsBeforeRead = Volatile.Read(ref TreeRemovalsRef(keyHash));
+
                 StringInput input = default;
                 input.header.cmd = RespCommand.RIGET;
                 var output = StringOutput.FromPinnedSpan(stubSpan);
@@ -298,43 +300,52 @@ namespace Garnet.server
                     return false;
                 }
 
-                ref readonly var stub = ref ReadIndex(stubSpan);
-
-                // Return the authoritative stub bytes read under exclusive lock
-                stubBytes = stubSpan.ToArray();
-
-                if (stub.StorageBackend == (byte)StorageBackendType.Memory)
+                rangeIndexLocks.AcquireExclusiveLock(keyHash, out var lockToken);
+                try
                 {
-                    logger?.LogWarning("SnapshotForMigration: memory-only trees cannot be migrated");
-                    return false;
-                }
+                    // A tree in this key's slot was removed after the read, perhaps this key's own: read the stub again.
+                    if (Volatile.Read(ref TreeRemovalsRef(keyHash)) != treeRemovalsBeforeRead)
+                        continue;
 
-                var keyId = KeyId(keyBytes);
-                if (stub.TreeHandle != nint.Zero && liveIndexes.TryGetValue(keyId, out var treeEntry) && treeEntry.Tree != null)
-                {
-                    // Tree is live — CPR snapshot straight to the migration destination under the
-                    // per-tree claim (serializes against concurrent checkpoint / flush snapshots on
-                    // the same tree). The claim is independent of the exclusive rangeIndex lock and
-                    // is held only for one non-blocking snapshot.
-                    treeEntry.SnapshotUnderClaim(migrationPath);
-                }
-                else
-                {
-                    // Tree was evicted — copy the working data.bftree file (same source as checkpoint pending entries)
-                    var dataPath = LogDataPath(hashPrefix);
+                    ref readonly var stub = ref ReadIndex(stubSpan);
 
-                    if (!File.Exists(dataPath))
+                    // Return the authoritative stub bytes, confirmed current under the exclusive lock
+                    stubBytes = stubSpan.ToArray();
+
+                    if (stub.StorageBackend == (byte)StorageBackendType.Memory)
                     {
-                        logger?.LogWarning("SnapshotForMigration: data.bftree not found: {Path}", dataPath);
+                        logger?.LogWarning("SnapshotForMigration: memory-only trees cannot be migrated");
                         return false;
                     }
 
-                    File.Copy(dataPath, migrationPath, overwrite: false);
+                    var keyId = KeyId(keyBytes);
+                    if (stub.TreeHandle != nint.Zero && liveIndexes.TryGetValue(keyId, out var treeEntry) && treeEntry.Tree != null)
+                    {
+                        // Tree is live — CPR snapshot straight to the migration destination under the
+                        // per-tree claim (serializes against concurrent checkpoint / flush snapshots on
+                        // the same tree). The claim is independent of the exclusive rangeIndex lock and
+                        // is held only for one non-blocking snapshot.
+                        treeEntry.SnapshotUnderClaim(migrationPath);
+                    }
+                    else
+                    {
+                        // Tree was evicted — copy the working data.bftree file (same source as checkpoint pending entries)
+                        var dataPath = LogDataPath(hashPrefix);
+
+                        if (!File.Exists(dataPath))
+                        {
+                            logger?.LogWarning("SnapshotForMigration: data.bftree not found: {Path}", dataPath);
+                            return false;
+                        }
+
+                        File.Copy(dataPath, migrationPath, overwrite: false);
+                    }
                 }
-            }
-            finally
-            {
-                rangeIndexLocks.ReleaseLock(lockToken);
+                finally
+                {
+                    rangeIndexLocks.ReleaseLock(lockToken);
+                }
+                break;
             }
 
             path = migrationPath;

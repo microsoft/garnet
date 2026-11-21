@@ -110,14 +110,15 @@ Pending entries are registered by:
 
 `liveIndexes` is consulted on the hot path ONLY by `WaitForTreeCheckpoint`, which is gated
 by the `checkpointInProgress` short-circuit (one volatile bool read in steady state).
-All other code uses `stub.TreeHandle` directly.
+All other code uses `stub.TreeHandle` directly. After taking the shared lock,
+`ReadRangeIndex` confirms that the stub it read is still current with a second read of the
+key's `treeRemovals` slot, not with a `liveIndexes` lookup (see Deadlock Safety).
 
 ### Lazy Promote (Flush → Tail)
 
-When `ReadRangeIndex` detects `IsFlushed`:
-1. Release shared lock
-2. Issue `RIPROMOTE` RMW — `CopyUpdater` copies stub to tail, clears `IsFlushed`
-3. `PostCopyUpdater` branches on `src.TreeHandle`:
+When `ReadRangeIndex` detects `IsFlushed` (it holds no RangeIndex lock at this point):
+1. Issue `RIPROMOTE` RMW — `CopyUpdater` copies stub to tail, clears `IsFlushed`
+2. `PostCopyUpdater` branches on `src.TreeHandle`:
    - **`!= 0` (live transfer)**: clear src.TreeHandle (existing behavior). dst inherits the
      handle via byte-copy.
    - **`== 0` (cold case)**: pre-stage `data.bftree` from `<srcAddr:x16>.flush.bftree`
@@ -125,22 +126,23 @@ When `ReadRangeIndex` detects `IsFlushed`:
      restore, recovery Scenario D (below-FUA-at-checkpoint stub recovered + pure-read
      access post-recovery), and any other path that promotes a flushed stub with
      `TreeHandle == 0`.
-4. Retry — stub is now in mutable region
+3. Retry — stub is now in mutable region
 
 ### Lazy Restore (Activation of Pending Entries)
 
 When `ReadRangeIndex` detects `TreeHandle == 0` (and the stub is not flushed):
-1. Release shared lock
-2. Acquire **exclusive** lock (prevents concurrent restores)
-3. Re-read stub — if another thread already set `TreeHandle`, return
+1. Acquire **exclusive** lock (prevents concurrent restores)
+2. If the key's `treeRemovals` slot changed since the stub was read (a DEL, expiration or
+   eviction removed a tree), release the lock and read the stub again; this keeps a tree
+   from being restored for a key deleted after the read
+3. If another thread already restored the tree (a live entry in `liveIndexes`), reuse it
 4. Recover bftree via `BfTreeService.RecoverFromCprSnapshot(data.bftree, scratch.cpr, backend)`
    — pre-staging always happened earlier (`PostCopyToTail`-cold, RIPROMOTE-cold, or
    `OnRecoverySnapshotRead`). Same API for disk-backed and memory-backed; bftree allocates
    its own buffer for memory-backed when no `buffer_ptr` is supplied.
 5. Register/activate in `liveIndexes` (upgrades a pending entry if present)
 6. **Release exclusive lock**, then issue `RIRESTORE` RMW to set new `TreeHandle`
-   — split lock from RMW so a deferred `OnFlush` (cold-case S-lock) cannot self-deadlock
-   against an X-lock held over a Tsavorite operation
+   — no RangeIndex lock is held across a store call (Deadlock Safety, invariant 1)
 7. Retry
 
 ### Checkpoint Consistency
@@ -162,30 +164,41 @@ When `ReadRangeIndex` detects `TreeHandle == 0` (and the stub is not flushed):
 
 ### Deadlock Safety
 
-The integration is built around three invariants:
+The integration is built around four invariants:
 
-1. **OnFlush MUST NOT acquire any per-key X-lock from a code path that may run as a deferred
-   epoch action.** `OnFlush` may fire from `Drain` on a thread holding any RI lock (e.g.,
-   a hot-path reader's S-lock). The per-key X-lock walks all shards via `CalculateIndex`,
-   which collides with any S-lock the same thread already holds → self-deadlock. The cold
-   case uses a per-key **shared** RI lock instead (S-vs-S compatible across threads;
-   blocks RestoreTree's X-lock without self-deadlock).
-2. **Per-tree atomic** (`TreeEntry.SnapshotInProgress`) serializes `OnFlush` against
+1. **No RangeIndex lock is held across a store call.** Delete, expiration and eviction
+   triggers (`OnDispose`, `OnEvict` → `DisposeTreeUnderLock`) and a cold RIPROMOTE
+   (`PreStageAndRegisterPending`) take a key's exclusive lock while they hold the key's bucket
+   latch or the store epoch. A store call made under a RangeIndex lock can wait for that
+   latch, wait for a page close whose `OnEvict` waits for the lock, or run that close itself
+   in an epoch drain; the blocked thread keeps the store epoch, so the whole store hangs.
+   So `ReadRangeIndex`, `RestoreTree` and `SnapshotForMigration` read the stub first and only
+   then take the lock. Every removal from `liveIndexes` increments the key's slot of
+   `treeRemovals` under the key's exclusive lock, and each of them samples the slot before
+   its read and checks it under the lock: unchanged means the tree the stub references is
+   still live and still the key's, and the lock keeps it so; changed means read the stub
+   again.
+2. **OnFlush MUST NOT acquire any per-key X-lock.** It runs as a deferred epoch action, on
+   whatever thread drains the epoch, including one inside another store operation. The cold
+   case uses a per-key **shared** RI lock instead (S-vs-S compatible across threads; blocks
+   RestoreTree's X-lock while `data.bftree` is copied). By invariant 1, no thread drains the
+   epoch while it holds a RangeIndex lock, so OnFlush never takes this lock re-entrantly.
+3. **Per-tree atomic** (`TreeEntry.SnapshotInProgress`) serializes `OnFlush` against
    `SnapshotAllTreesForCheckpoint` for the same tree. Bf-tree's internal CPR coordinator
    would otherwise no-op one of two concurrent calls.
-3. **Deferred disposal** via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)`: `bfTree.Dispose()` and
+4. **Deferred disposal** via `storeEpoch.BumpCurrentEpochWithoutRefresh(...)`: `bfTree.Dispose()` and
    file deletion run only after every reader that observed the tree's `TreeHandle` has
    moved past. This protects readers using `stub.TreeHandle` from concurrent DEL/eviction.
    The bump neither refreshes the calling thread's epoch nor runs other queued drain actions:
    `OnDispose` runs inside the delete, which goes on to write the record, and either could let
    a flush or page close run under those writes.
 
-Compatibility note: `EnableRangeIndexPreview=true` is incompatible with
-`CopyReadsToTail=true`. Under `CopyReadsToTail`, `ReadRangeIndex` holds a per-key shared
-RI lock during `Read_MainStore`, which can synchronously trigger
-`ConditionalCopyToTail → PostCopyToTail-cold → PreStageAndRegisterPending` — that path
-attempts the per-key X-lock and self-deadlocks against the shared lock the same thread is
-still holding. Server startup fails fast with a clear error if both are enabled.
+Compatibility note: `CopyReadsToTail=true` was considered incompatible with
+`EnableRangeIndexPreview=true` because `ReadRangeIndex` held a per-key shared RI lock during
+its read, and a copy to tail of a disk-resident stub
+(`ConditionalCopyToTail → PostCopyToTail-cold → PreStageAndRegisterPending`) takes the same
+key's X-lock on the same thread. `ReadRangeIndex` no longer holds a RangeIndex lock during
+the read (invariant 1), so that self-deadlock cannot occur.
 
 ### Recovery Flow
 

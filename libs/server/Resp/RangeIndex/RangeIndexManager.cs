@@ -37,12 +37,14 @@ namespace Garnet.server
     /// </list>
     ///
     /// <para>Concurrency: Data operations (RI.SET, RI.GET, RI.DEL) acquire a shared lock
-    /// via <see cref="ReadRangeIndex"/>; lifecycle operations (DEL key, eviction, checkpoint)
-    /// acquire an exclusive lock. See <c>RangeIndexManager.Locking.cs</c> for details.</para>
+    /// via <see cref="ReadRangeIndex"/>; lifecycle operations (DEL key, eviction, restore)
+    /// acquire an exclusive lock. No RangeIndex lock is held across a store call.
+    /// See <c>RangeIndexManager.Locking.cs</c> for details.</para>
     ///
     /// <para>liveIndexes access discipline: <see cref="liveIndexes"/> is consulted on the hot
     /// path ONLY for checkpoint coordination (<see cref="WaitForTreeCheckpoint"/>). All other
-    /// hot-path code uses the stub's <c>TreeHandle</c> directly.</para>
+    /// hot-path code uses the stub's <c>TreeHandle</c> directly, confirmed current through
+    /// <see cref="treeRemovals"/>.</para>
     /// </summary>
     public sealed partial class RangeIndexManager : IDisposable
     {
@@ -77,6 +79,27 @@ namespace Garnet.server
         /// (cryptographically negligible).
         /// </summary>
         private readonly ConcurrentDictionary<Guid, TreeEntry> liveIndexes = new();
+
+        /// <summary>Number of <see cref="treeRemovals"/> slots: a power of two, so that a key hash maps to its slot by masking.</summary>
+        private const int TreeRemovalSlots = 1024;
+
+        /// <summary>
+        /// Counts removals of entries from <see cref="liveIndexes"/>, by slot of the key's hash (<see cref="TreeRemovalsRef"/>). Every path
+        /// that removes an entry while the server runs increments the key's slot while it holds the key's exclusive RangeIndex lock; on a
+        /// delete, expiration or eviction that is <see cref="DisposeTreeUnderLock"/>, before it queues the removed tree's disposal.
+        /// </summary>
+        /// <remarks>
+        /// No RangeIndex lock is held across a store call (see <see cref="ReadRangeIndex"/>), so code that reads a key's stub with a store call
+        /// and then takes the key's lock has a window between the two in which the key can be deleted or its record evicted. It samples the slot
+        /// before the store call and checks it again under the lock. If it is unchanged, no entry of a key in the slot was removed in between,
+        /// so the tree the stub references is still live and still the key's, and the lock keeps it so: a removal needs the exclusive lock.
+        /// Otherwise it reads the stub again. Removals are rare, so a slot shared with other keys rarely costs a re-read.
+        /// </remarks>
+        private readonly long[] treeRemovals = new long[TreeRemovalSlots];
+
+        /// <summary>Returns a reference to the <see cref="treeRemovals"/> slot of a key hash.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private ref long TreeRemovalsRef(long keyHash) => ref treeRemovals[(int)keyHash & (TreeRemovalSlots - 1)];
 
         private readonly ILogger logger;
 
@@ -474,6 +497,7 @@ namespace Garnet.server
             var keyId = KeyId(keyBytes);
             if (liveIndexes.TryRemove(keyId, out var entry))
             {
+                _ = Interlocked.Increment(ref TreeRemovalsRef(GarnetKeyComparer.StaticGetHashCode64((FixedSpanByteKey)PinnedSpanByte.FromPinnedSpan(keyBytes))));
                 try { entry.Tree?.Dispose(); }
                 catch (Exception ex) { logger?.LogWarning(ex, "Failed to dispose BfTree on unregister"); }
                 return true;
@@ -665,8 +689,8 @@ namespace Garnet.server
         /// <c>File.Copy(data.bftree)</c> unsafe. So:
         /// <list type="bullet">
         /// <item>Acquire per-key SHARED RI lock — blocks RestoreTree's X-lock from registering
-        /// a new tree during our copy. Deadlock-free: S-vs-S compatible with hot path; no path
-        /// holds an RI X-lock across a Tsavorite op that fires deferred OnFlush.</item>
+        /// a new tree during our copy. Deadlock-free: S-vs-S compatible with hot path; no thread
+        /// holds a RangeIndex lock across a store call, which is what could run or wait for this flush.</item>
         /// <item>If <see cref="liveIndexes"/> has a live tree under another stub → use
         /// CPR snapshot (concurrent-safe with workers).</item>
         /// <item>Else → safe to <c>File.Copy(data.bftree → flushPath)</c>.</item>
@@ -724,29 +748,15 @@ namespace Garnet.server
         /// only candidate source for capturing this flush. We must serialize against any
         /// concurrent RestoreTree (X-lock) that could activate a tree mid-copy and start
         /// writing to data.bftree from a worker thread. Use SHARED RI lock — deadlock-free
-        /// because no firing-thread holds an X-lock across a Tsavorite op that fires deferred
-        /// OnFlush (RestoreTree releases X before its RMW; PreStage / DisposeTreeUnderLock
-        /// don't issue Tsavorite ops while holding X; OnFlush itself doesn't take X).
+        /// because no thread holds a RangeIndex lock across a store call (see <see cref="ReadRangeIndex"/>): this flush
+        /// never runs on a thread that already holds this key's lock, and no holder of the lock waits for the store epoch
+        /// or a bucket latch that this thread may hold.
         /// </summary>
         private void SnapshotForFlushCold(ReadOnlySpan<byte> key, string hashPrefix,
             string dataPath, string flushPath, Span<byte> valueSpan, long logicalAddress)
         {
             var keyHash = GarnetKeyComparer.StaticGetHashCode64((FixedSpanByteKey)PinnedSpanByte.FromPinnedSpan(key));
-            var lockIndex = rangeIndexLocks.CalculateIndexWithHint(keyHash);
-
-            bool releaseLock;
-            ReadOptimizedLock.LockToken sharedLockToken;
-            if (SharedLockHeldForKeyHash.Value.Held && SharedLockHeldForKeyHash.Value.Index == lockIndex)
-            {
-                // Do not acquire shared lock if already held for this index
-                releaseLock = false;
-                sharedLockToken = default;
-            }
-            else
-            {
-                releaseLock = true;
-                rangeIndexLocks.AcquireSharedLock(keyHash, out sharedLockToken);
-            }
+            rangeIndexLocks.AcquireSharedLock(keyHash, out var sharedLockToken);
 
             try
             {
@@ -772,10 +782,7 @@ namespace Garnet.server
             }
             finally
             {
-                if (releaseLock)
-                {
-                    rangeIndexLocks.ReleaseLock(sharedLockToken);
-                }
+                rangeIndexLocks.ReleaseLock(sharedLockToken);
             }
         }
 
