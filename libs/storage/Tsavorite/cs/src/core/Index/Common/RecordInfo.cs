@@ -272,8 +272,14 @@ namespace Tsavorite.core
         public void UnsealAndValidate() => word = (word & ~kSealedBitMask) | kValidBitMask;
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SealAndInvalidate() => word = (word & ~kValidBitMask) | kSealedBitMask;
+
+        /// <summary>Seal this record, which a newer record of its key has superseded, leaving it valid.</summary>
+        /// <remarks>Atomic, because another thread can change this word meanwhile: a drain claims a deferred disposal's mark with a
+        /// compare-and-swap, or gives it back with an atomic OR, while the operation that marked the record seals it. A plain
+        /// read-modify-write that read the word before such a change and wrote it after would bring a claimed mark back, so the delete
+        /// trigger would run twice, or erase a given-back mark, so it would never run.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void Seal() => word |= kSealedBitMask;
+        public void Seal() => _ = Interlocked.Or(ref word, kSealedBitMask);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetInvalidAtomic()

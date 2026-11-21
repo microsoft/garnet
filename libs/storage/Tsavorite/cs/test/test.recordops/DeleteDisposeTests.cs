@@ -280,6 +280,60 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(n, tracker.DeletedCount, $"Immutable delete multiple: expected exactly {n}");
         }
 
+        /// <summary>
+        /// Sealing a superseded record must not lose a concurrent change to its deferred-dispose mark. The operation that defers a deleted
+        /// source's disposal marks the source and then seals it, while a drain on another thread may claim the mark (a compare-and-swap that
+        /// clears it) or give it back (an atomic OR). A seal that is a plain read-modify-write, reading the word before either change and
+        /// writing it after, would bring a claimed mark back, so the delete trigger runs twice, or erase a given-back mark, so it never runs.
+        /// Here one thread seals the record continuously while this thread marks and claims it, as a drain does: every claim must succeed,
+        /// and no claimed mark may come back.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void SealKeepsAConcurrentDeferredDisposeMarkTest()
+        {
+            const int Iterations = 2_000_000;
+
+            // An array element, so both threads write the same RecordInfo word in place.
+            var infos = new RecordInfo[1];
+            infos[0].InitializeForNewRecord();
+            infos[0].UnsealAndValidate();
+
+            var stop = 0;
+            using var start = new Barrier(2);
+            var sealer = new Thread(() =>
+            {
+                start.SignalAndWait();
+                while (Volatile.Read(ref stop) == 0)
+                    infos[0].Seal();
+            });
+            sealer.Start();
+
+            int lost = 0, resurrected = 0;
+            start.SignalAndWait();
+            try
+            {
+                for (var i = 0; i < Iterations; i++)
+                {
+                    infos[0].DeferredDispose = true;
+                    if (!infos[0].TryTakeDeferredDispose())
+                        lost++;
+                    else if (infos[0].DeferredDispose)
+                    {
+                        resurrected++;
+                        _ = infos[0].TryTakeDeferredDispose();
+                    }
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref stop, 1);
+                sealer.Join();
+            }
+
+            Assert.That((lost, resurrected), Is.EqualTo((0, 0)), "A seal lost a concurrent change to the deferred-dispose mark (lost, resurrected)");
+        }
+
         [Test]
         [Category("TsavoriteKV")]
         public void ExpireAndResumeReinitDoesNotKeepStaleRecordTypeTest([Values(1, 2)] byte seedRecordType)

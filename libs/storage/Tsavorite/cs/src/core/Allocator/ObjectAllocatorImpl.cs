@@ -1974,6 +1974,13 @@ namespace Tsavorite.core
                                     // already-freed or already-cleared slot, losing the race is observable rather than fatal to the flush thread.
                                     var captureIsComplete = logRecord.TryGetOutOfLineComponents(out var keyOverflow, out var valueOverflow, out var valueObject);
 
+                                    // Read the record's snapshot marker, in PublishSupersededObject and PublishFlushedOverflow, only after these
+                                    // slot reads. A Snapshot capture sets the marker with an atomic OR, a full fence, before it points the value's
+                                    // slot at its placeholder, so a walk that sees the placeholder must also see the marker. Without this barrier,
+                                    // ARM64 may satisfy the marker read first and pair the placeholder with a clear marker, so the flush would write
+                                    // the captured record with a null or empty value. x64 does not reorder loads, so there the barrier costs nothing.
+                                    Volatile.ReadBarrier();
+
                                     // Test-only interleave point: the window between capturing the components and re-reading the live
                                     // RecordInfo is exactly where a concurrent elision can land, so a test runs its racing operation here.
                                     ObjectFlushInjection.At(ObjectFlushPhase.AfterCapture, logicalAddress);
@@ -2343,6 +2350,9 @@ namespace Tsavorite.core
                     if (currentValue.IsEmpty)
                         return false;
                     valueOverflow = currentValue;
+
+                    // The loop reads the marker next; read it only after this slot read, as the walk does.
+                    Volatile.ReadBarrier();
                     continue;
                 }
 
