@@ -457,13 +457,31 @@ namespace Tsavorite.core
 
             // Only increment the epoch: the internal BumpCurrentEpoch() would also drain.
             var priorEpoch = Interlocked.Increment(ref CurrentEpoch) - 1;
+            if (!TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: false))
+                JoinOrAddDrainAction(onDrain, priorEpoch);
+        }
 
+        /// <summary>
+        /// Finish <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> when it found no empty slot: join <paramref name="onDrain"/> to
+        /// the queued action with the newest epoch or, if that fails, place it in a slot that has emptied since.
+        /// </summary>
+        /// <param name="onDrain">Trigger action</param>
+        /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
+        /// <remarks>This is a separate method so that the common case, an empty slot, does not set up the spinner: its stack slot is
+        /// zeroed on entry to the method that declares it, because <see cref="SpinWait.SpinOnce(int)"/> takes its address.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void JoinOrAddDrainAction(Action onDrain, long priorEpoch)
+        {
             // This repeats only while other threads change the slots this call chose, between its reading and claiming them; each
             // change takes a few instructions. There is nothing to block on, so yield progressively for as long as that lasts, without
             // Sleep(1). This uses SpinWait directly because ConfiguredSpinWait is in Garnet.common, which Tsavorite does not reference.
             var spinner = new SpinWait();
-            while (!TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: false) && !TryJoinNewestDrainAction(onDrain, priorEpoch))
+            while (!TryJoinNewestDrainAction(onDrain, priorEpoch))
+            {
                 spinner.SpinOnce(sleep1Threshold: -1);
+                if (TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: false))
+                    return;
+            }
         }
 
         /// <summary>
@@ -474,6 +492,9 @@ namespace Tsavorite.core
         /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
         /// <param name="reuseSafeSlots">Whether to reuse the slot of an action that is safe to run, running that action on this thread</param>
         /// <returns>True if <paramref name="onDrain"/> was placed; false if no slot was empty or, when allowed, safe to reuse</returns>
+        /// <remarks>Always inlined, so that the slot scan costs its callers no call and each caller's constant
+        /// <paramref name="reuseSafeSlots"/> removes the branch it does not take.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         bool TryAddDrainAction(Action onDrain, long priorEpoch, bool reuseSafeSlots)
         {
             for (var i = 0; i < kDrainListSize; i++)
