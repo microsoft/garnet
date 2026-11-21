@@ -290,11 +290,14 @@ namespace Tsavorite.core
             // Ephemeral must lock the bucket before traceback, to prevent revivification from yanking the record out from underneath us.
             // Manual locking already automatically locks the bucket. hei already has the key's hashcode.
             FindOrCreateTag(ref stackCtx.hei, hlogBase.BeginAddress);
+            AfterTagLookupTestHook(stackCtx.hei.hash);
             if (!TryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
                 return false;
 
-            // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // Between the time we found the tag and the time we locked the bucket the slot may have changed: the record in hei.entry may have been
+            // elided, and the slot then taken for another tag. Re-read it, and repeat the lookup unless it still holds this key's tag.
+            if (!stackCtx.hei.TrySetToCurrent())
+                return UnlockXToRepeatTagLookup<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -307,11 +310,16 @@ namespace Tsavorite.core
             // Ephemeral must lock the bucket before traceback, to prevent revivification from yanking the record out from underneath us.
             // Manual locking already automatically locks the bucket. hei already has the key's hashcode.
             internalStatus = OperationStatus.NOTFOUND;
-            if (!FindTag(ref stackCtx.hei) || !TryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
+            if (!FindTag(ref stackCtx.hei))
+                return false;
+            AfterTagLookupTestHook(stackCtx.hei.hash);
+            if (!TryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
                 return false;
 
-            // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // Between the time we found the tag and the time we locked the bucket the slot may have changed: the record in hei.entry may have been
+            // elided, and the slot then taken for another tag. Re-read it, and repeat the lookup unless it still holds this key's tag.
+            if (!stackCtx.hei.TrySetToCurrent())
+                return UnlockXToRepeatTagLookup<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -324,14 +332,63 @@ namespace Tsavorite.core
             // Ephemeral must lock the bucket before traceback, to prevent revivification from yanking the record out from underneath us.
             // Manual locking already automatically locks the bucket. hei already has the key's hashcode.
             internalStatus = OperationStatus.NOTFOUND;
-            if (!FindTag(ref stackCtx.hei) || !TryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
+            if (!FindTag(ref stackCtx.hei))
+                return false;
+            AfterTagLookupTestHook(stackCtx.hei.hash);
+            if (!TryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
                 return false;
 
-            // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // Between the time we found the tag and the time we locked the bucket the slot may have changed: the record in hei.entry may have been
+            // elided, and the slot then taken for another tag. Re-read it, and repeat the lookup unless it still holds this key's tag; a read that
+            // copies its record to the tail or the read cache inserts into this slot.
+            if (!stackCtx.hei.TrySetToCurrent())
+                return UnlockSToRepeatTagLookup<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
+
+        /// <summary>
+        /// Cold path of the lock helpers above: the slot found before the exclusive latch no longer holds the key's tag. Releases an ephemeral
+        /// latch (a transactional session keeps its lock) and returns false with RETRY_NOW, so the operation repeats its lookup.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool UnlockXToRepeatTagLookup<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, out OperationStatus internalStatus)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            EphemeralXUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
+            internalStatus = OperationStatus.RETRY_NOW;
+            return false;
+        }
+
+        /// <summary>
+        /// Cold path of <c>FindTagAndTryEphemeralSLock</c>: the slot found before the shared latch no longer holds the key's tag. Releases
+        /// an ephemeral latch (a transactional session keeps its lock) and returns false with RETRY_NOW, so the operation repeats its lookup.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool UnlockSToRepeatTagLookup<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, out OperationStatus internalStatus)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            EphemeralSUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
+            internalStatus = OperationStatus.RETRY_NOW;
+            return false;
+        }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testAfterTagLookup</c> between a lock helper's tag lookup and its latch.</summary>
+        [Conditional("DEBUG")]
+        private void AfterTagLookupTestHook(long keyHash)
+        {
+#if DEBUG
+            testAfterTagLookup?.Invoke(keyHash);
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, the lock helpers above invoke it with the key's hash after finding or creating its tag and
+        /// before latching its bucket, so a test can change the slot in that window.</summary>
+        internal System.Action<long> testAfterTagLookup;
+#endif
 
 
         // Note: We do not currently consider this reuse for mid-chain records (records past the HashBucket), because TracebackForKeyMatch would need

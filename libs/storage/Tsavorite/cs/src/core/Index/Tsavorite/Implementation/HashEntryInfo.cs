@@ -72,6 +72,24 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetToCurrent() => entry.word = bucket->bucket_entries[slot];
 
+        /// <summary>
+        /// Called once the bucket is latched, for a slot found before the latch was taken: sets <see cref="entry"/> to the slot's current
+        /// word, as <see cref="SetToCurrent"/> does, and returns whether the slot still holds this key's tag.
+        /// </summary>
+        /// <remarks>
+        /// Between the lookup and the latch, an in-place delete can elide the key's chain, which empties the slot, and another key's
+        /// FindOrCreateTag, which takes no latch, can then take the slot for another tag, or tentatively. Inserting into the slot would then
+        /// relabel the other tag's chain, so that tag's key becomes unreachable; or, if this tag was meanwhile created in another slot, it
+        /// would duplicate the tag, and lookups that find the other slot would miss this operation's record. On false the caller releases
+        /// the latch and repeats the lookup. The common change in that window, another record inserted for the same tag, returns true.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TrySetToCurrent()
+        {
+            entry.word = bucket->bucket_entries[slot];
+            return entry.word != 0 && entry.Tag == tag && !entry.Tentative;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryCAS(long newLogicalAddress)
         {

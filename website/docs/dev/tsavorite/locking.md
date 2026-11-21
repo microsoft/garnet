@@ -111,6 +111,8 @@ Following is a simplified overfire of the 'tag' logic, using `FindOrCreateTag` a
 - otherwise, add an overflow bucket and repeat the first two steps in that bucket.
 (`FindTag` is simpler, since it does not have to add an entry; it returns false if the tag is not found).
 
+An operation finds or creates its tag before it latches the bucket, and neither `FindTag` nor `FindOrCreateTag` takes the latch. So once latched, the operation re-reads its entry and repeats the lookup unless the entry still holds its tag (`HashEntryInfo.TrySetToCurrent`). In between, an in-place delete may have elided the key's chain, emptying the entry, and another key's `FindOrCreateTag` may then have taken it for another tag. Inserting into it would relabel that tag's chain, making its keys unreachable; or, if this tag was meanwhile created in another entry, it would leave two entries with the same tag, and lookups find only the first.
+
 For the first bucket, the tag bits of its overflow entry are used for locking; see the `HashBucket` class for detailed comments. There are 16 tag bits; for locking, 15 bits are used for shared (Read) locking and one bit for exclusive locking. 
 
 Thus, a key is locked indirectly, by having its `HashBucket` locked. This may result in multiple keys being locked (all keys that hash to that bucket) rather than just the required key.
