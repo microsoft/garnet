@@ -265,12 +265,18 @@ intended to describe the newly published state:
 - the new `waitForTransitionIn` will be released when the epoch transition
   into this state is complete.
 
+It also creates the state's `TransitionWorker`, which captures the run's state
+machine, the new state, and the new `waitForTransitionIn` semaphore, and holds
+a state word (`Pending`, `Running`, `Done` or `Aborted`) and the exception its
+hooks throw. The worker uses only these captured references, never the
+driver's fields, because it can run after its run has ended.
+
 ### 8. Establish the epoch boundary
 
 The state-machine driver temporarily resumes epoch protection and calls:
 
 ```cs
-epoch.BumpCurrentEpoch(() => MakeTransitionWorker(nextState));
+epoch.BumpCurrentEpoch(() => MakeTransitionWorker(worker));
 ```
 
 `BumpCurrentEpoch` associates `MakeTransitionWorker` with the prior epoch.
@@ -278,7 +284,9 @@ The action becomes eligible only after threads that still announce that prior
 epoch have suspended or advanced through `ProtectAndDrain`.
 
 The action may run synchronously from `BumpCurrentEpoch`, or later on any
-thread that drains the epoch. It must not rely on thread-affine state.
+thread that drains the epoch. It must not rely on thread-affine state. If a
+thread holds the prior epoch for long, the action can run after its run was
+aborted and while a newer run is in progress.
 
 This is a safe-point barrier, not a count of completed API calls. A participant
 can advance its announced epoch at an explicit `ProtectAndDrain` point without
@@ -287,10 +295,14 @@ newly visible state or otherwise preserve the state machine's invariants.
 
 ### 9. Run after-transition task hooks
 
-Once the prior epoch is safe, `MakeTransitionWorker` calls:
+Once the prior epoch is safe, `MakeTransitionWorker` changes the worker's
+state from `Pending` to `Running`. If that fails, the run was aborted before
+the worker started (see [Completion, cancellation, and
+failure](#completion-cancellation-and-failure)), and the worker does nothing.
+Otherwise it calls:
 
 ```cs
-stateMachine.GlobalAfterEnteringState(nextState, this);
+worker.stateMachine.GlobalAfterEnteringState(worker.nextState, this);
 ```
 
 The current after-transition work includes:
@@ -302,22 +314,20 @@ The current after-transition work includes:
 
 An exception cannot be thrown directly from this callback because it may be
 running on an unrelated epoch participant. `MakeTransitionWorker` stores it in
-`waitForTransitionInException` and logs it.
+the worker's `exception` and logs it.
 
 ### 10. Release transition-in waiters
 
-In a `finally` block, `MakeTransitionWorker` releases
-`waitForTransitionIn`. This occurs whether the after-transition hook succeeds
-or fails, provided the worker runs before failure recovery clears the shared
-transition fields. See [Completion, cancellation, and
-failure](#completion-cancellation-and-failure) for the current cancellation
-race.
+In a `finally` block, `MakeTransitionWorker` sets the worker's state to `Done`
+and releases the worker's transition-in semaphore. This occurs whether the
+after-transition hook succeeds or fails.
 
 ### 11. Wait for the transition and phase tasks
 
-`ProcessWaitingListAsync` first waits on `waitForTransitionIn`. It then:
+`ProcessWaitingListAsync` first waits on the current worker's transition-in
+semaphore. It then:
 
-1. rethrows any exception captured from the after-transition hook;
+1. rethrows any exception the worker captured from the after-transition hook;
 2. awaits every task in `waitingList` in insertion order;
 3. logs and propagates any non-cancellation task failure;
 4. clears the waiting list.
@@ -381,8 +391,8 @@ the newly current state and its transition-in semaphore, rechecks that the
 state is unchanged, and waits for transition-in completion. It is subject to
 the same publication window described above.
 
-The driver itself also waits on `waitForTransitionIn` at the start of
-`ProcessWaitingListAsync`.
+The driver itself also waits on this semaphore, through the current
+transition worker, at the start of `ProcessWaitingListAsync`.
 
 ## The waiting list
 
@@ -526,32 +536,39 @@ When the state machine reaches `REST`, `RunStateMachine` leaves its loop. Its
 The loop can exit abnormally in four ways:
 
 - a before-transition hook throws directly from `GlobalStateMachineStep`;
-- an after-transition hook stores its exception in
-  `waitForTransitionInException`, which `ProcessWaitingListAsync` rethrows;
+- an after-transition hook stores its exception in the transition worker,
+  and `ProcessWaitingListAsync` rethrows it;
 - a waiting-list task faults while `ProcessWaitingListAsync` awaits it.
 - the driver token cancels the transition-in wait or a waiting-list task wait.
 
-`RunStateMachine` catches these failures and calls
-`FastForwardStateMachineToRest`. Fast-forwarding repeatedly calls
-`NextState` and publishes only the resulting `SystemState.Word` values until
-the phase is `REST`; it does not invoke the skipped before-transition or
+`RunStateMachine` catches these failures and first settles the current
+transition worker, which may still be queued in the epoch drain list: a
+thread holding the prior epoch can be what stalled the run, for example when
+a cancellation ended the wait for it.
+
+- A `Pending` worker is changed to `Aborted`, so it does nothing when it
+  eventually runs, and its transition-in semaphore is released, so that
+  `WaitForCompletion` callers waiting for the aborted state return. The abort
+  does not wait for it, which could hang the abort.
+- A `Running` worker is waited for, so its hooks never run alongside
+  `OnAbort`.
+- A `Done` worker needs nothing.
+
+It then calls `FastForwardStateMachineToRest`. Fast-forwarding repeatedly
+calls `NextState` and publishes only the resulting `SystemState.Word` values
+until the phase is `REST`; it does not invoke the skipped before-transition or
 after-transition hooks. It then resets old-version transaction tracking,
-releases transition-out waiters, clears transition state and exceptions, and
-clears the waiting list.
+releases transition-out waiters, clears transition state, and clears the
+waiting list. Finally, the state machine's `OnAbort` releases what its tasks
+acquired in the phases it entered.
 
 The original exception is logged, rethrown, and stored on the completion
 source so a caller awaiting checkpoint completion observes the failure.
 
-There is a current failure-ordering limitation when cancellation occurs while
-`MakeTransitionWorker` is still queued in the epoch drain list.
-`ProcessWaitingListAsync` can observe cancellation and fast-forward to `REST`,
-which clears the shared `stateMachine` and `waitForTransitionIn` fields without
-releasing transition-in. If the queued worker subsequently runs, it uses those
-shared fields rather than captured stable references. Consequently, an
-external transition-in waiter is not guaranteed to be released on this path,
-and the delayed worker can encounter cleared state. Normal transition
-completion and exceptions thrown directly by an executing after-transition
-hook do release transition-in through the worker's `finally` block.
+Because a queued worker uses only the references it captured, a worker that
+runs after its run was aborted cannot dereference the cleared driver fields,
+leave an exception that fails the next run, or release a newer run's
+transition-in semaphore before that run's epoch barrier is complete.
 
 ## Rules for state-machine task code
 

@@ -14,7 +14,8 @@ namespace Tsavorite.test.recovery
     /// </summary>
     /// <remarks>
     /// Release suspends the thread's epoch. If no other thread then holds the epoch, that call runs the actions that become ready, on the
-    /// holder's thread.
+    /// holder's thread. If one of them throws, the exception escapes Suspend, which drains by re-acquiring the epoch, so the thread is left
+    /// holding the epoch; the holder records both, then suspends again so the store can be disposed.
     /// </remarks>
     internal sealed class EpochHolder : IDisposable
     {
@@ -30,6 +31,12 @@ namespace Tsavorite.test.recovery
         /// <summary>Set to make the thread release the epoch.</summary>
         readonly ManualResetEventSlim release = new();
 
+        /// <summary>What an epoch action run by the thread's Suspend threw out of it, or null; valid once <see cref="Release"/> returns.</summary>
+        public Exception ReleaseException { get; private set; }
+
+        /// <summary>Whether the thread still held the epoch after its Suspend threw; valid once <see cref="Release"/> returns.</summary>
+        public bool KeptEpoch { get; private set; }
+
         public EpochHolder(LightEpoch epoch)
         {
             thread = new Thread(() =>
@@ -37,7 +44,17 @@ namespace Tsavorite.test.recovery
                 epoch.Resume();
                 acquired.Set();
                 release.Wait();
-                epoch.Suspend();
+                try
+                {
+                    epoch.Suspend();
+                }
+                catch (Exception e)
+                {
+                    ReleaseException = e;
+                    KeptEpoch = epoch.ThisInstanceProtected();
+                    if (KeptEpoch)
+                        epoch.Suspend();
+                }
             })
             { IsBackground = true };
             thread.Start();

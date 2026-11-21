@@ -33,9 +33,8 @@ namespace Tsavorite.core
         // This does not include completion of tasks in waitingList.
         SemaphoreSlim waitForTransitionIn;
 
-        // GlobalAfterEnteringState may run on an arbitrary epoch-drain thread, so its exception is captured
-        // here and rethrown by ProcessWaitingListAsync on the state-machine driver path.
-        Exception waitForTransitionInException;
+        // The transition worker for the currently published state; see TransitionWorker. Only the driver path reads or writes it.
+        TransitionWorker transitionWorker;
 
         // Semaphore associated with the currently published state. GlobalStateMachineStep releases it as
         // soon as the next state is published; it does not wait for the transition-in epoch barrier.
@@ -53,6 +52,49 @@ namespace Tsavorite.core
         readonly long[] NumActiveTransactions;
 
         public SystemState SystemState => SystemState.Copy(ref systemState);
+
+        /// <summary>
+        /// The transition worker of one published state: the epoch action that runs the state machine's GlobalAfterEnteringState hooks for that
+        /// state once every participant still announcing the prior epoch has advanced or suspended, and then releases the state's transition-in
+        /// semaphore.
+        /// </summary>
+        /// <remarks>
+        /// The action runs on whatever thread next refreshes or suspends its epoch past the prior one, which can be long after an aborted run
+        /// has ended and a newer run has started: the epoch holder that keeps it waiting may be what stalled the run. So the worker captures
+        /// its run's state machine and semaphore rather than reading the driver's fields, which the abort clears and a newer run replaces, and
+        /// keeps its own exception, which only its run's driver path rethrows. Its <see cref="state"/> word keeps a worker that has not started
+        /// from running after its run is aborted: the abort changes Pending to Aborted, and the worker runs its hooks only if it first changes
+        /// Pending to Running. The abort waits only for a worker that is already Running.
+        /// </remarks>
+        sealed class TransitionWorker(IStateMachine stateMachine, SystemState nextState, SemaphoreSlim transitionIn)
+        {
+            /// <summary>Not yet started: its run's abort can still keep it from running.</summary>
+            internal const int Pending = 0;
+
+            /// <summary>Running the hooks; its run's abort waits for it.</summary>
+            internal const int Running = 1;
+
+            /// <summary>The hooks have finished, and <see cref="transitionIn"/> is released.</summary>
+            internal const int Done = 2;
+
+            /// <summary>Its run was aborted before it started; it never runs, and the abort released <see cref="transitionIn"/>.</summary>
+            internal const int Aborted = 3;
+
+            /// <summary>Pending, then Running and Done, or Aborted; changed from Pending only by compare-and-swap.</summary>
+            internal int state;
+
+            /// <summary>The state machine of the run that published <see cref="nextState"/>.</summary>
+            internal readonly IStateMachine stateMachine = stateMachine;
+
+            /// <summary>The state whose after-entering hooks this worker runs.</summary>
+            internal readonly SystemState nextState = nextState;
+
+            /// <summary>The run's transition-in semaphore for <see cref="nextState"/>; released, without limit, when the worker finishes.</summary>
+            internal readonly SemaphoreSlim transitionIn = transitionIn;
+
+            /// <summary>What the hooks threw, if anything; set before <see cref="transitionIn"/> is released, and rethrown on the driver path.</summary>
+            internal Exception exception;
+        }
 
         public StateMachineDriver(LightEpoch epoch, ILogger logger = null)
         {
@@ -261,6 +303,7 @@ namespace Tsavorite.core
             // epoch-drain callback below. These assignments occur after systemState is published.
             waitForTransitionOut = new SemaphoreSlim(0);
             waitForTransitionIn = new SemaphoreSlim(0);
+            var worker = transitionWorker = new TransitionWorker(stateMachine, nextState, waitForTransitionIn);
 
             logger?.LogTrace("SMD: Moved to {0}, {1}", nextState.Phase, nextState.Version);
 
@@ -271,7 +314,7 @@ namespace Tsavorite.core
 
                 // Associate MakeTransitionWorker with the prior epoch. It becomes eligible only after
                 // participants still announcing that epoch have advanced through ProtectAndDrain or suspended.
-                epoch.BumpCurrentEpoch(() => MakeTransitionWorker(nextState));
+                epoch.BumpCurrentEpoch(() => MakeTransitionWorker(worker));
             }
             finally
             {
@@ -314,35 +357,39 @@ namespace Tsavorite.core
             }
         }
 
-        void MakeTransitionWorker(SystemState nextState)
+        void MakeTransitionWorker(TransitionWorker worker)
         {
+            // This is an epoch-drain action and may execute synchronously from BumpCurrentEpoch or later on any thread that advances
+            // or suspends epoch protection, including after its run was aborted: the abort then claimed it, and it does nothing.
+            if (Interlocked.CompareExchange(ref worker.state, TransitionWorker.Running, TransitionWorker.Pending) != TransitionWorker.Pending)
+                return;
             try
             {
-                // This is an epoch-drain action and may execute synchronously from BumpCurrentEpoch
-                // or later on any thread that advances or suspends epoch protection.
-                stateMachine.GlobalAfterEnteringState(nextState, this);
+                worker.stateMachine.GlobalAfterEnteringState(worker.nextState, this);
             }
             catch (Exception e)
             {
                 // Propagate on the driver path rather than throwing on an arbitrary epoch-drain thread.
-                waitForTransitionInException = e;
+                worker.exception = e;
 
                 logger?.LogError(e, "Exception in state machine transition worker");
             }
             finally
             {
                 // Signal that the epoch transition and all after-transition hooks have finished.
-                waitForTransitionIn.Release(int.MaxValue);
+                Volatile.Write(ref worker.state, TransitionWorker.Done);
+                _ = worker.transitionIn.Release(int.MaxValue);
             }
         }
 
         async Task ProcessWaitingListAsync(CancellationToken token = default)
         {
             // Do not process phase tasks until the prior epoch has drained and after-transition hooks finish.
-            await waitForTransitionIn.WaitAsync(token).ConfigureAwait(false);
-            if (waitForTransitionInException != null)
+            var worker = transitionWorker;
+            await worker.transitionIn.WaitAsync(token).ConfigureAwait(false);
+            if (worker.exception != null)
             {
-                throw waitForTransitionInException;
+                throw worker.exception;
             }
 
             // These tasks were started by state-machine hooks and may have progressed concurrently with
@@ -376,6 +423,7 @@ namespace Tsavorite.core
             }
             catch (Exception e)
             {
+                await AbortTransitionWorkerAsync().ConfigureAwait(false);
                 FastForwardStateMachineToRest();
                 ReleaseAbortedStateMachineResources(e);
                 logger?.LogError(e, "Exception in state machine");
@@ -421,6 +469,31 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>
+        /// Keeps the current state's transition worker from running if it has not started, or waits for it to finish if it has, before the
+        /// aborted run's state is cleared and its tasks' OnAbort runs.
+        /// </summary>
+        /// <remarks>
+        /// A worker that has not started may never start while the run is aborting: a participant that still holds the prior epoch keeps it
+        /// queued, and that can be what stalled the run, for example when a cancellation ends the wait for it. Waiting for such a worker
+        /// would hang the abort, so the abort claims it, and it does nothing when it eventually runs. Because it will not release its
+        /// transition-in semaphore, the abort releases it, as <see cref="FastForwardStateMachineToRest"/> releases the transition-out
+        /// semaphore, so that a <see cref="WaitForCompletion"/> caller waiting for the aborted state returns. A running worker is waited for,
+        /// so that its hooks never run alongside OnAbort.
+        /// </remarks>
+        async Task AbortTransitionWorkerAsync()
+        {
+            var worker = transitionWorker;
+            transitionWorker = null;
+            if (worker == null)
+                return;
+            var priorState = Interlocked.CompareExchange(ref worker.state, TransitionWorker.Aborted, TransitionWorker.Pending);
+            if (priorState == TransitionWorker.Pending)
+                _ = worker.transitionIn.Release(int.MaxValue);
+            else if (priorState == TransitionWorker.Running)
+                await worker.transitionIn.WaitAsync().ConfigureAwait(false);
+        }
+
         void FastForwardStateMachineToRest()
         {
             // Move system state to the next REST phase
@@ -439,9 +512,6 @@ namespace Tsavorite.core
             // Failure recovery does not execute skipped transition hooks. Discard their synchronization state.
             waitForTransitionOut = null;
             waitForTransitionIn = null;
-
-            // Clear any exception captured from an after-transition hook.
-            waitForTransitionInException = null;
 
             // The failed run no longer waits for phase-specific asynchronous work.
             waitingList.Clear();
