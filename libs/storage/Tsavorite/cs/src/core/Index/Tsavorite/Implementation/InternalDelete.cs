@@ -255,13 +255,14 @@ namespace Tsavorite.core
             var success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {
-                // Track key overflow internally — session functions only track value heap.
-                if (newLogRecord.DataHeader.KeyIsOverflow)
-                    hlogBase.logSizeTracker?.IncrementSize(newLogRecord.KeyOverflow.HeapMemorySize);
-
                 // Note that this is the new logicalAddress; we have not retrieved the old one if it was below HeadAddress, and thus
                 // we do not know whether 'logicalAddress' belongs to 'key' or is a collision.
                 sessionFunctions.PostInitialDeleter(ref newLogRecord, ref deleteInfo);
+
+                // The tombstone is committed: an exception from here on, such as from the delete trigger that releasing the source runs, must
+                // not invalidate it, which would leave the key in neither its old nor its new state.
+                stackCtx.ClearNewRecord();
+                ChargeNewRecordKey(ref newLogRecord);
 
                 // Success should always Seal the old record. This may be readcache or readonly, which is OK.
                 if (allocOptions.elideSourceRecord)
@@ -281,7 +282,6 @@ namespace Tsavorite.core
                     srcLogRecord.InfoRef.Seal();    // Not elided so Seal without invalidate
                 }
 
-                stackCtx.ClearNewRecord();
                 operationState.logicalAddress = newLogicalAddress;
                 return OperationStatusUtils.AdvancedOpCode(OperationStatus.NOTFOUND, srcExpired ? StatusCode.CreatedRecord | StatusCode.Expired : StatusCode.CreatedRecord);
             }

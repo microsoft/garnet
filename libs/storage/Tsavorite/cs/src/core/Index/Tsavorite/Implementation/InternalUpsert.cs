@@ -340,20 +340,17 @@ namespace Tsavorite.core
             success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {
-                // Track key overflow internally — session functions only track in-place value deltas.
-                if (newLogRecord.DataHeader.KeyIsOverflow)
-                    hlogBase.logSizeTracker?.IncrementSize(newLogRecord.KeyOverflow.HeapMemorySize);
-
                 // Type arg specification is needed because we don't pass TContext
                 TValueSelector.PostInitialWriter<TSourceLogRecord, TInput, TOutput, TContext, TSessionFunctionsWrapper>(
                         ref newLogRecord, in sizeInfo, ref input, srcStringValue, srcObjectValue, in inputLogRecord, ref output, ref upsertInfo, sessionFunctions);
 
+                // The new record is committed: an exception from here on, such as from the application code that charging its value or eliding or
+                // releasing the source runs, must not invalidate it, which would leave the key in neither its old nor its new state.
+                stackCtx.ClearNewRecord();
+                ChargeNewRecordKey(ref newLogRecord);
+
                 // Track new record's value heap — after PostInitialWriter so the value is fully populated.
-                {
-                    var valueHeap = newLogRecord.GetValueHeapMemorySize();
-                    if (valueHeap != 0)
-                        hlogBase.logSizeTracker?.IncrementSize(valueHeap);
-                }
+                ChargeNewRecordValue(ref newLogRecord);
 
                 // ElideSourceRecord means the new record took the source's PreviousAddress, so the CAS bypassed the source in the chain. An elided
                 // source may already be on the free list and reused, so it is not read again.
@@ -367,7 +364,6 @@ namespace Tsavorite.core
                         srcLogRecord.InfoRef.Seal();              // The record was not elided, so do not Invalidate
                 }
 
-                stackCtx.ClearNewRecord();
                 operationState.logicalAddress = newLogicalAddress;
 
                 // Release the superseded record's value. This follows ClearNewRecord, so that an exception from the value's HeapMemorySize, which

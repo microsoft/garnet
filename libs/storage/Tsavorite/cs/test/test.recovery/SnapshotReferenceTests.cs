@@ -1450,6 +1450,90 @@ namespace Tsavorite.test.recovery
             }
         }
 
+        /// <summary>
+        /// A PostCopyUpdater that throws after the CopyUpdate captured its source leaves the source as it was: unmarked, with its stamp, and with
+        /// its object not superseded, so the source is the key's live record again, which a read finds in memory and, once the ReadOnly flush
+        /// has written it, on disk. The checkpoint fails, because PostCopyUpdater may have changed the collections the source shares with the
+        /// new record before it threw, and the checkpoint's flushes would write those as the source's (v) value.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task PostCopyUpdaterThatThrowsUndoesTheCaptureAndFailsTheCheckpoint([Values] bool overflowKeys)
+        {
+            var key = new TestObjectKey { key = 1 };
+            var store = CreateStore(overflowKeys);
+            try
+            {
+                // A first record, so that the source's address is the tail its upsert reads.
+                _ = UpsertSource(store, new TestObjectKey { key = 2 });
+                var sourceAddress = UpsertSource(store, key);
+                var sourceObject = (SharedListHeapObject)store.hlogBase._wrapper.CreateLogRecord(sourceAddress).ValueObject;
+                var priorStamp = store.hlogBase._wrapper.CreateLogRecord(sourceAddress).GetObjectLogRecordRef();
+
+                var pause = new PauseAtPhase(Phase.WAIT_INDEX_CHECKPOINT);
+                store.stateMachineDriver.UnsafeRegisterCallback(pause);
+                ValueTask completion;
+                try
+                {
+                    Assert.That(store.TryInitiateFullCheckpoint(out _, CheckpointType.Snapshot), Is.True);
+                    Assert.That(pause.Reached.Wait(TimeSpan.FromSeconds(30)), Is.True, "The checkpoint did not reach IN_PROGRESS");
+
+                    var functions = new ThrowingPostCopyUpdaterFunctions();
+                    using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ThrowingPostCopyUpdaterFunctions>(functions))
+                    {
+                        TestObjectInput input = new() { value = RmwValue };
+                        TestObjectOutput output = new();
+                        _ = Assert.Throws<InvalidOperationException>(() => session.BasicContext.RMW(key, ref input, ref output));
+                    }
+                    Assert.That(functions.PostCopyUpdaterCalls, Is.EqualTo(1), "Precondition: the RMW was a CopyUpdate");
+                    Assert.That(sourceObject.DoSerializeCount, Is.EqualTo(1), "Precondition: the CopyUpdate wrote the source's value to the checkpoint");
+
+                    var source = store.hlogBase._wrapper.CreateLogRecord(sourceAddress);
+                    Assert.That(source.Info.HasSnapshotObjectLogReference, Is.False, "The aborted capture marked the source");
+                    Assert.That(source.GetObjectLogRecordRef(), Is.EqualTo(priorStamp), "The aborted capture stamped the source");
+                    Assert.That(source.ValueObject, Is.SameAs(sourceObject), "The source lost its value");
+
+                    // A superseded object serializes as a null value; the live source's must serialize as its value.
+                    using (var stream = new MemoryStream())
+                    {
+                        using (var writer = new BinaryWriter(stream, System.Text.Encoding.UTF8, leaveOpen: true))
+                            sourceObject.Serialize(writer);
+                        stream.Position = 0;
+                        using var reader = new BinaryReader(stream);
+                        Assert.That(reader.ReadBoolean(), Is.False, "The aborted capture left the source's object superseded");
+                    }
+
+                    // Observe the checkpoint before releasing it: once it has aborted, CompleteCheckpointAsync has no checkpoint to report on.
+                    completion = store.CompleteCheckpointAsync();
+                }
+                finally
+                {
+                    pause.Release.Set();
+                }
+                _ = Assert.CatchAsync<TsavoriteException>(async () => await completion.ConfigureAwait(false),
+                    "A checkpoint whose capture was aborted must not complete");
+
+                // The source is the key's live record again. A read in memory reports the address of the chain's head, here the new record that
+                // the exception invalidated, so check the object it returns; a read from disk reports the source's address.
+                var readFunctions = new SharedListFunctions();
+                using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(readFunctions))
+                {
+                    TestObjectInput input = new();
+                    TestObjectOutput output = new();
+                    Assert.That(session.BasicContext.Read(key, ref input, ref output).Found, Is.True, "The key was not found in memory after the aborted capture");
+                    Assert.That(readFunctions.LastRead, Is.SameAs(sourceObject), "A read in memory after the aborted capture must return the source's object");
+                    Assert.That(sourceObject.Items, Has.Count.EqualTo(InitialCount), "The source's object changed");
+                }
+                store.Log.FlushAndEvict(wait: true);
+                ReadSourceVersion(store, key, sourceAddress, "from disk after the aborted capture");
+            }
+            finally
+            {
+                store.Dispose();
+            }
+        }
+
         /// <summary>Run a (v+1) CopyUpdate of the source at <paramref name="sourceAddress"/>, and check what it left in the source record.</summary>
         /// <param name="store">The store</param>
         /// <param name="sourceAddress">The source record's address</param>
@@ -1591,6 +1675,21 @@ namespace Tsavorite.test.recovery
                 items.Add(ii);
             _ = session.BasicContext.Upsert(key, new SharedListHeapObject(items), Empty.Default);
             return sourceAddress;
+        }
+
+        /// <summary>Functions whose PostCopyUpdater throws before it changes anything, as a faulty application's might, after the CopyUpdate has
+        /// inserted its new record and begun any capture of its source.</summary>
+        sealed class ThrowingPostCopyUpdaterFunctions : SharedListFunctions
+        {
+            /// <summary>The number of PostCopyUpdater calls, each of which threw.</summary>
+            internal int PostCopyUpdaterCalls;
+
+            public override bool PostCopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo,
+                ref TestObjectInput input, ref TestObjectOutput output, ref RMWInfo rmwInfo)
+            {
+                PostCopyUpdaterCalls++;
+                throw new InvalidOperationException("Injected PostCopyUpdater failure");
+            }
         }
 
         /// <summary>A <see cref="SharedListHeapObject"/>-compatible object whose serialization can be made to fail.</summary>

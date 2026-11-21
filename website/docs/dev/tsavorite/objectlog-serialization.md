@@ -1451,52 +1451,64 @@ are the addresses section 13.1 defines.
   - `CreateSnapshotObjectLog(device)`: the checkpoint's `ObjectLog`, or null over a `NullDevice`
   - `BeginSnapshotObjectLog(log)` -> `new SnapshotObjectLogState(log, tag)`, with the next checkpoint tag, wrapping at
     `MaxCheckpointTag`, published as `ActiveSnapshotObjectLog`; null without a log
-- `InternalRMW.CreateNewRecordRMW(...)`: a CopyUpdate
+- `InternalRMW.CreateNewRecordRMW(...)`: a CopyUpdate, after the new record's compare-and-swap
   - object value of a main-log source in memory, whose new record is `(v+1)`, while the checkpoint still needs the
     source's `(v)` image (`CheckpointNeedsSourceImage`), the value is a `HeapObjectBase`, and `ActiveSnapshotObjectLog`
-    is set -> `TryCaptureCopyUpdateSource(captures, sourceObject, ref source, address, ref newRecord)`
+    is set -> `BeginCopyUpdateSourceCapture(captures, sourceObject, ref source, address, ref newRecord, out capture)`
     - durable source: below `FlushedUntilAddress` on a real main-log device -> no capture
-    - `ObjectAllocatorImpl.TryCaptureCopyUpdateSource(captures, ref source, address)`
+    - the new record gets a clone unless the CopyUpdater set its value; `Clone` is application code, so this precedes
+      the claim
+    - `ObjectAllocatorImpl.BeginCopyUpdateCapture(captures, ref source, address, out capture)`
       - `captures.TryBeginCapture()`; admission closed -> no capture
-      - `TryGetOutOfLineComponents`; `TryClaim(out priorWord)`, which waits out a flush that holds the claim
+      - `TryGetOutOfLineComponents`; `TryClaim(out priorWord)`, which waits out a flush that holds the claim; the
+        capture keeps the claim until it completes or aborts
       - `READONLY_STAMPED` -> no capture: the main-log image holds the `(v)` value
-      - `SNAPSHOT_STAMPED(tag)` of this checkpoint -> set the marker; the record keeps the Snapshot flush's stamp
+      - `SNAPSHOT_STAMPED(tag)` of this checkpoint -> captured; the record keeps the Snapshot flush's stamp
       - otherwise -> `BeginClaimedWrite`; `WriteCapture(captures, keyOverflow, default, valueIsObject: true,
-        valueObject)`; `EndClaimedWrite`; `SetObjectLogPositionAndHints(in result)`; set the marker
+        valueObject)`; `EndClaimedWrite`; captured, with the write's position kept for the completion
         - `WriteCapture` -> `captures.RentCaptureWriter()`, or a new `ObjectLogWriter` over the checkpoint's object
           log -> `WriteRecordObjects` -> `ReturnBuffers` -> `captures.ReturnCaptureWriter(writer)`; a writer whose
           write threw is disposed
-      - an exception -> `captures.RecordFailure(ex)`, which fails the checkpoint at `PERSISTENCE_CALLBACK`; the
-        capture still reports success, so the CopyUpdate proceeds as for a captured source
-      - `finally`: `ReleaseClaim` with `CAPTURED(tag)`, or `SERIALIZED` when nothing was captured;
-        `captures.EndCapture()`
-    - captured -> `HeapObjectBase.CompleteCapture(ref newRecord)`: the new record gets a clone unless the CopyUpdater
-      set its value, and the object is superseded
-  - object value not captured, inside a checkpoint or not -> `CacheSerializedObjectData(ref newRecord, ...)`: the new
-    record gets a clone unless the CopyUpdater set its value, and the object is superseded, first caching its `(v)`
-    bytes when its source is in memory, the new record is `(v+1)`, the checkpoint still needs the image, and no capture
-    was attempted: a FoldOver or streaming checkpoint, or a Snapshot that publishes no capture state (section 13.3);
-    bytes cached -> `NoteSerializedObjectCache(address)` widens the range a later `ClearSerializedObjectData` sweeps
+      - an exception -> `captures.RecordFailure(ex)`, which fails the checkpoint at `PERSISTENCE_CALLBACK`; not
+        captured, and the claim stays held, so the CopyUpdate proceeds as for a source that needs no capture
+      - `finally`: `captures.EndCapture()`
+  - object value with no claim held, inside a checkpoint or not -> `CacheSerializedObjectData(ref newRecord, ...)`:
+    the new record gets a clone unless the CopyUpdater set its value, and the object is superseded, first caching its
+    `(v)` bytes when its source is in memory, the new record is `(v+1)`, the checkpoint still needs the image, and no
+    capture was attempted: a FoldOver or streaming checkpoint, or a Snapshot that publishes no capture state (section
+    13.3); bytes cached -> `NoteSerializedObjectCache(address)` widens the range a later `ClearSerializedObjectData`
+    sweeps
   - overflow value of a main-log source in memory, whose new record is `(v+1)`, while the checkpoint still needs the
-    source's `(v)` image and `ActiveSnapshotObjectLog` is set -> `TryCaptureCopyUpdateOverflowSource(captures,
-    ref source, address, ref newRecord, out sourceKeepsArray)`
+    source's `(v)` image and `ActiveSnapshotObjectLog` is set -> `BeginCopyUpdateOverflowSourceCapture(captures,
+    ref source, address, ref newRecord, out capture, out sourceKeepsArray)`
     - durable source -> no capture
     - the new record has its own array, because the value's length changed -> no capture; the source keeps its array
-    - `ObjectAllocatorImpl.TryCaptureCopyUpdateOverflowSource(captures, ref source, address)`
+    - `ObjectAllocatorImpl.BeginCopyUpdateOverflowCapture(captures, ref source, address, out capture)`
       - `captures.TryBeginCapture()`; admission closed -> no capture
       - `valueOverflow.ClaimForPublication(out priorWord, out priorOwner)`
-      - a ReadOnly flush published this record -> no capture
-      - this checkpoint's Snapshot flush published this record -> set the marker
-      - otherwise -> `WriteCapture(captures, keyOverflow, valueOverflow, valueIsObject: false, null)`;
-        `SetObjectLogPositionAndHints(in result)`; set the marker
-      - an exception -> `captures.RecordFailure(ex)`; no capture
-      - `finally`: release the claim unless the capture keeps it through `PostCopyUpdater`; `captures.EndCapture()`
-  - `PostCopyUpdater`; `finally`: overflow value captured -> `CompleteOverflowCapture(captures, ref source)`: the slot
-    gets the checkpoint's `OverflowSentinel`, the source's share of the array's heap is credited, and the claim is
-    released with phase `REST` and no owner
-  - `PostCopyUpdater` succeeded -> `ReleaseSupersededSource(..., deleted: false, capturingSnapshot)` releases the
-    source's value, unless a checkpoint still reads it: an object whose `(v)` bytes `CacheSerializedObjectData` cached,
-    or an overflow array that still holds the `(v)` value. A captured overflow value was released above.
+      - a ReadOnly flush published this record -> no capture, and the claim is released
+      - this checkpoint's Snapshot flush published this record -> captured
+      - otherwise -> `WriteCapture(captures, keyOverflow, valueOverflow, valueIsObject: false, null)`; captured, with the
+        write's position kept for the completion
+      - an exception -> `captures.RecordFailure(ex)`; no capture, and the claim is released
+      - `finally`: `captures.EndCapture()`; a captured source keeps the claim through `PostCopyUpdater`
+  - `PostCopyUpdater`
+    - it throws, with a claim held -> `AbortCopyUpdateCapture(ref capture, ex)`: a captured source fails the
+      checkpoint (`captures.RecordFailure(ex)`), before the claim is released; then the claim is released with the phase
+      it found, and, for an overflow value, the owner; the source keeps its stamp, its marker and its value slot, and a
+      write to the checkpoint's object log is left unreferenced. The exception propagates, and the operation's `finally`
+      invalidates the new record
+    - it returns, whatever the outcome -> `stackCtx.ClearNewRecord()`: the new record is committed, and an exception
+      from the releases below no longer invalidates it; then the new record's overflow key is charged
+    - a claim held -> `CompleteCopyUpdateCapture(ref source, ref capture)`
+      - a write -> `SetObjectLogPositionAndHints(in result)`; captured -> set the marker
+      - object -> `ReleaseClaim` with `CAPTURED(tag)`, or `SERIALIZED` when nothing was captured
+      - overflow value -> the slot gets the checkpoint's `OverflowSentinel`, the source's share of the array's heap is
+        credited, and the claim is released with phase `REST` and no owner
+  - `PostCopyUpdater` succeeded -> the new record's value heap is charged; `ReleaseSupersededSource(..., deleted: false,
+    capturingSnapshot)` releases the source's value, unless a checkpoint still reads it: an object whose `(v)` bytes
+    `CacheSerializedObjectData` cached, or an overflow array that still holds the `(v)` value. A captured overflow
+    value was released above.
     - `ReleaseCopyUpdatedSourceInPlace(ref source, capturingSnapshot)`
       - object -> the slot gets the capturing checkpoint's `ObjectSentinel`, or `SupersededObjectValue.Released`; the
         object's heap is credited, and the object is disposed
@@ -1505,7 +1517,8 @@ are the addresses section 13.1 defines.
   - `PostCopyUpdater` returned `ExpireAndStop` -> the new record becomes a tombstone, and `ReleaseSupersededSource(...,
     deleted: true, capturingSnapshot)` disposes an in-memory source with `ReleaseInPlace(Deleted)`, which runs the delete
     trigger and points the value's slot at a placeholder, or marks the disposal to run later while a flush or the
-    checkpoint may still read the source; `WrongType` -> the source's value is kept
+    checkpoint may still read the source; `WrongType` -> the new record keeps the value `CopyUpdater` gave it, whose heap
+    is charged as on success, and the source's value is kept
 - `SnapshotCheckpointSMTask.GlobalBeforeEnteringState(PERSISTENCE_CALLBACK)`, after sampling `M`
   - `ObjectLog_OnSnapshotReferencesEnd()`: `L = M`; `captures.CloseAndDrain()` stops admission, waits for the captures
     in flight, and disposes the writers they kept; a recorded failure -> throw; `L = min(LowestMainLogAddress, M)`
@@ -2114,24 +2127,29 @@ PREPARE
     create the checkpoint's object log, assign the checkpoint's tag k, and open capture admission
 
 CopyUpdate of R by a (v+1) operation, while the checkpoint is in progress
+    give the new record a clone of O                          // shares O's collections
     if capture admission is open and R is not durable:        // R >= FUA, or a NullDevice main log
-        claim O                                               // waits out a flush that holds the claim
-        switch O's phase:
+        claim O, and hold the claim until PostCopyUpdater returns or throws   // waits out a flush that holds the claim
+        if O's phase is neither READONLY_STAMPED nor SNAPSHOT_STAMPED(k):     // no flush of k has published R
+            pos = write R's overflow key, if any, and O to k's object log     // O still holds (v)
+    else:
+        O = SERIALIZED
+    PostCopyUpdater changes the new record's object, and so O's collections
+    if PostCopyUpdater throws:                                // the new record is invalidated; R is the key's latest again
+        unless O's phase was READONLY_STAMPED: fail the checkpoint             // O may have changed already
+        release the claim, restoring O's phase                // R is unchanged; pos is unreferenced (section 13.3)
+    else, whatever PostCopyUpdater returned:
+        switch O's phase when it was claimed:
             READONLY_STAMPED:                                 // the main-log image holds (v)
                 O = SERIALIZED
             SNAPSHOT_STAMPED(k):                              // R's stamp is already (v) in k's object log
                 set R's marker
                 O = CAPTURED(k)
-            otherwise:                                        // no flush of k has published R
-                pos = write R's overflow key, if any, and O to k's object log     // O still holds (v)
+            otherwise:
                 stamp R with pos, then set R's marker
                 O = CAPTURED(k)
-    else:
-        O = SERIALIZED
-    give the new record a clone of O                          // shares O's collections
-    PostCopyUpdater changes the new record's object, and so O's collections
-    if PostCopyUpdater succeeds:
-        point R's value slot at k's placeholder if O is CAPTURED(k), else at the released placeholder, and release O   // section 13.3
+        if PostCopyUpdater succeeded:
+            point R's value slot at k's placeholder if O is CAPTURED(k), else at the released placeholder, and release O   // section 13.3
     // if it expires the key, R is released as deleted (section 13.3)
     // A shared overflow value is captured the same way, and R then gives up the array (section 13.10).
 
@@ -2175,8 +2193,8 @@ sampled later.
 **Nothing may change the shared value before `PostCopyUpdater`.** The capture runs after `CopyUpdater` and the new
 record's insertion, and before `PostCopyUpdater`, and it writes what `O` holds at that point. So a `CopyUpdater` must
 not change anything it shares with the source: one that sets the new record's value to a clone of `O` must not change
-the clone, whose collections are `O`'s. Garnet's object `CopyUpdater` leaves the value unset, so the clone is made after
-the capture, and makes every change in `PostCopyUpdater`. That also leaves the source untouched when the insertion fails
+the clone, whose collections are `O`'s. Garnet's object `CopyUpdater` leaves the value unset, so Tsavorite makes the
+clone, just before the capture, and Garnet makes every change in `PostCopyUpdater`. That also leaves the source untouched when the insertion fails
 and the operation retries.
 
 **A durable `R` is not captured, and the CopyUpdate releases `O` right after `PostCopyUpdater`.** The ReadOnly flush
@@ -2193,8 +2211,9 @@ then, a ReadOnly flush issued during the checkpoint may still be writing a recor
 **When `PostCopyUpdater` succeeds, the CopyUpdate releases `O` right after it, captured or not, without changing `R`'s
 bytes.** It points `R`'s value slot in the page's `ObjectIdMap` at a placeholder (`SupersededObjectValue`), credits
 `O`'s heap to the size tracker, and disposes `O`. A captured `R` gets its checkpoint's own placeholder; any other `R`
-gets the shared released placeholder. Nothing reads `O`'s content again: `O` is marked superseded before
-`PostCopyUpdater`, so a flush that already holds `O` writes a null value for it, or keeps the capture's stamp
+gets the shared released placeholder. Nothing reads `O`'s content again: a capture holds `O`'s claim through
+`PostCopyUpdater` and supersedes `O` when it completes, and without a capture `O` is superseded before
+`PostCopyUpdater`; so a flush that reaches `O` afterwards writes a null value for it, or keeps the capture's stamp
 (section 13.4). Changing only the slot keeps `R` a well-formed object record while the flushes may still write it:
 - `R`'s value field, position and hints are unchanged in the page in memory, so a flush writing that page at the same
   time writes the same bytes.
@@ -2216,7 +2235,19 @@ released as deleted. That disposal changes none of `R`'s bytes either, but it ru
 value, so it is deferred while a ReadOnly flush may write `R`, and, for a captured `R` or one the checkpoint still
 needs, until `FlushedUntilAddress` passes `R`, or until the checkpoint ends on a `NullDevice` main log; meanwhile `R`
 keeps `O`, which is already superseded. When `PostCopyUpdater` fails with
-`RMWAction.WrongType`, `R`'s value is not released.
+`RMWAction.WrongType`, `R`'s value is not released. The new record keeps the value `CopyUpdater` gave it, and is charged
+for it as on success, since eviction credits it.
+
+**When `PostCopyUpdater` throws,** the operation invalidates the new record, and `R` is the key's latest record again.
+A capture changes nothing in `R` before `PostCopyUpdater` returns, so its abort only releases the claim, restoring the
+phase it found, and leaves a write to the checkpoint's object log unreferenced. But `PostCopyUpdater` may have changed
+the collections `O` shares with the clone before it threw, and no restore undoes that; the checkpoint's flushes would
+write the changed value as `R`'s `(v)` image. So a checkpoint that captured `R` fails. The failure is recorded before
+the claim is released, so the checkpoint sees it: a source that no flush of the checkpoint has published is in the
+Snapshot flush's range, and that flush waits for the claim; and recovery reads a published source's main-log image only
+if its ReadOnly flush, which also waits for the claim, completes before `M` is sampled. The checkpoint checks for
+failures after both. A source that a ReadOnly flush published before the CopyUpdate needs no failure: its images hold
+the `(v)` value already.
 
 **Captures apply to `HeapObjectBase` values while the checkpoint's object log is published**
 (`ActiveSnapshotObjectLog`); a checkpoint whose object-log device is a `NullDevice` publishes none. Otherwise the
@@ -2424,9 +2455,11 @@ array. Records sharing `A` are successive records of one key, so:
 **The capture detaches `R` from `A` rather than retiring `A`.** A captured object is marked superseded, so no flush
 claims it again, and `R'` publishes its clone. `A` cannot be retired: it is `R'`'s live value. `PostCopyUpdater`
 receives the source and may read its value, so `R` keeps `A` until `PostCopyUpdater` returns, and the capture keeps
-`A`'s claim until then, so that no flush publishes `A` for `R` while `R'` changes it. The capture then points `R`'s slot
-at the checkpoint's **sentinel**, an array with no data that each Snapshot checkpoint creates, credits `R`'s share of
-`A`'s heap to the size tracker, and releases `A` at `REST`: `A` now belongs to `R'` alone, which no flush has published.
+`A`'s claim until then, so that no flush publishes `A` for `R` while `R'` changes it. Once `PostCopyUpdater` returns,
+whatever it returned, the capture stamps and marks `R`, then points `R`'s slot at the checkpoint's **sentinel**, an
+array with no data that each Snapshot checkpoint creates, credits `R`'s share of `A`'s heap to the size tracker, and
+releases `A` at `REST`: `A` now belongs to `R'` alone, which no flush has published. If `PostCopyUpdater` throws, the
+capture releases `A` with the phase and owner it found, and `R` keeps `A`, as section 13.3 describes for an object.
 Replacing the slot changes only the `ObjectIdMap`, not `R`'s page bytes, so a device write of `R`'s page can be in
 flight. `R` needs no deferred release: the sentinel holds no memory of its own.
 

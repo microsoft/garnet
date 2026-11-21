@@ -66,24 +66,40 @@ namespace Tsavorite.core
         /// <summary>Stop publishing <paramref name="captures"/>, if they are still published.</summary>
         internal virtual void EndSnapshotObjectLog(SnapshotObjectLogState captures) { }
 
-        /// <summary>Capture the (v) value of <paramref name="sourceRecord"/>, the source of a (v+1) CopyUpdate, for the Snapshot checkpoint
-        /// <paramref name="captures"/>: make the record's stamp a position of that value in the checkpoint's object log, and mark the record. Only
-        /// implemented by ObjectAllocator.</summary>
-        /// <returns>True if the record now references the checkpoint's capture, or the capture failed and so did the checkpoint. False if the
-        /// source needs no capture: the checkpoint no longer admits captures, or a ReadOnly flush has already written the (v) value to the main
-        /// log.</returns>
-        internal virtual bool TryCaptureCopyUpdateSource(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress) => false;
+        /// <summary>Begin capturing the (v) object value of <paramref name="sourceRecord"/>, the source of a (v+1) CopyUpdate, for the Snapshot
+        /// checkpoint <paramref name="captures"/>. Only implemented by ObjectAllocator.</summary>
+        /// <param name="captures">The checkpoint's capture state</param>
+        /// <param name="sourceRecord">The source record</param>
+        /// <param name="logicalAddress">The source record's address</param>
+        /// <param name="capture">Set to the capture; see <see cref="CopyUpdateCapture"/>. If it holds a claim, the caller must end it with
+        /// <see cref="CompleteCopyUpdateCapture"/> once PostCopyUpdater returns, or with <see cref="AbortCopyUpdateCapture"/> if it throws.
+        /// It holds none if the checkpoint no longer admits captures.</param>
+        internal virtual void BeginCopyUpdateCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress, out CopyUpdateCapture capture)
+            => capture = default;
 
-        /// <summary>Capture the (v) overflow value of <paramref name="sourceRecord"/>, the source of a (v+1) CopyUpdate whose new record shares the
-        /// value's array, for the Snapshot checkpoint <paramref name="captures"/>. Only implemented by ObjectAllocator.</summary>
-        /// <returns>True if the record now references the checkpoint's capture. The capture then still holds the array's claim, and the caller
-        /// must call <see cref="CompleteOverflowCapture"/> once PostCopyUpdater has run, even if it throws. False if the source needs no capture,
-        /// or the capture failed and so did the checkpoint.</returns>
-        internal virtual bool TryCaptureCopyUpdateOverflowSource(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress) => false;
+        /// <summary>Begin capturing the (v) overflow value of <paramref name="sourceRecord"/>, the source of a (v+1) CopyUpdate whose new record
+        /// shares the value's array, for the Snapshot checkpoint <paramref name="captures"/>. Only implemented by ObjectAllocator.</summary>
+        /// <param name="captures">The checkpoint's capture state</param>
+        /// <param name="sourceRecord">The source record</param>
+        /// <param name="logicalAddress">The source record's address</param>
+        /// <param name="capture">Set to the capture, as for <see cref="BeginCopyUpdateCapture"/>. It holds a claim only if the checkpoint holds
+        /// the source's value; otherwise the caller releases the source as one no checkpoint captured.</param>
+        internal virtual void BeginCopyUpdateOverflowCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress, out CopyUpdateCapture capture)
+            => capture = default;
 
-        /// <summary>Finish a capture by <see cref="TryCaptureCopyUpdateOverflowSource"/>: detach the source from the array its new record now owns,
-        /// and release the array's claim. Only implemented by ObjectAllocator.</summary>
-        internal virtual void CompleteOverflowCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord) { }
+        /// <summary>End a capture that holds a claim, once PostCopyUpdater has returned: the new record supersedes the source. Stamp a captured
+        /// source with its capture and mark it, detach an overflow source from the array the new record now owns, and release the claim.
+        /// Only implemented by ObjectAllocator.</summary>
+        /// <param name="sourceRecord">The source record</param>
+        /// <param name="capture">The capture, which no longer holds a claim on return</param>
+        internal virtual void CompleteCopyUpdateCapture(ref LogRecord sourceRecord, ref CopyUpdateCapture capture) { }
+
+        /// <summary>End a capture that holds a claim, after PostCopyUpdater threw: the source is the key's latest record again. Fail the
+        /// checkpoint if it captured the source, and restore the phase the claim found, changing nothing in the source. Only implemented by
+        /// ObjectAllocator.</summary>
+        /// <param name="capture">The capture, which no longer holds a claim on return</param>
+        /// <param name="exception">What PostCopyUpdater threw, which the checkpoint reports as its failure</param>
+        internal virtual void AbortCopyUpdateCapture(ref CopyUpdateCapture capture, Exception exception) { }
 
         /// <summary>Inspect a main-log reference before the recovery append tail is established.</summary>
         internal virtual void InspectRecoveryObjectLogReference(in LogRecord record) { }
@@ -3723,9 +3739,12 @@ namespace Tsavorite.core
 
             if (ctx.record.available_bytes >= RecordInfo.Size)
             {
+                // A chain reaches an invalid record only when an exception after the record's insertion invalidated it (HandleNewRecordOnException),
+                // which leaves it unsealed; the read then follows its PreviousAddress. An elided or freed record is sealed as well as invalid, and no
+                // chain reaches it.
                 var recordInfo = *(RecordInfo*)ctx.record.GetValidPointer();
-                Debug.Assert(!recordInfo.Invalid,
-                    $"Invalid records should not be in the hash chain for pending IO; address {ctx.logicalAddress}, recordInfo {recordInfo}");
+                Debug.Assert(!recordInfo.Invalid || !recordInfo.IsSealed,
+                    $"Elided records should not be in the hash chain for pending IO; address {ctx.logicalAddress}, recordInfo {recordInfo}");
             }
 
             if (ctx.completionEvent is null)

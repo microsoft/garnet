@@ -187,7 +187,7 @@ namespace Tsavorite.core
         /// below the <c>FlushedUntilAddress</c> sampled at <see cref="Phase.PERSISTENCE_CALLBACK"/> and the snapshot file only
         /// above it, so a page the ReadOnly flush writes again before that sample is recovered from the ReadOnly image, and that
         /// flush still needs the <c>(v)</c> content. A Snapshot checkpoint provides it by capturing the value; see
-        /// <see cref="TryCaptureCopyUpdateSource"/>.
+        /// <see cref="BeginCopyUpdateSourceCapture"/>.
         /// </para>
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -195,8 +195,8 @@ namespace Tsavorite.core
             => srcLogicalAddress <= _hybridLogCheckpoint.info.fuzzyRegionStartAddress || !srcRecordInfo.IsInNewVersion;
 
         /// <summary>
-        /// For a Snapshot checkpoint that captures CopyUpdate sources, capture this main-log source's <c>(v)</c> value into the checkpoint's
-        /// object log unless its main-log image is durable, and mark the source superseded.
+        /// For a Snapshot checkpoint that captures CopyUpdate sources, give the new record its clone of this main-log source's object, and begin
+        /// capturing the source's <c>(v)</c> value into the checkpoint's object log unless its main-log image is durable.
         /// </summary>
         /// <remarks>
         /// <para>A durable main-log image holds the <c>(v)</c> value: the ReadOnly flush wrote it before this CopyUpdate could change the
@@ -206,53 +206,84 @@ namespace Tsavorite.core
         /// starts at <c>snapshotFileLogicalStartAddress</c>, which is no lower than the <c>FlushedUntilAddress</c> of any CopyUpdate before it
         /// was sampled; and above it, the ReadOnly flush that made the source durable waited for the Checkpoint Flush to complete its page.
         /// A source whose ReadOnly flush has written it but is not yet durable is not captured either: that flush has already written its value.</para>
-        /// <para>A captured source is released at once, as every CopyUpdate source is: its value slot gets the checkpoint's placeholder
+        /// <para>The capture holds the object's claim until PostCopyUpdater has returned or thrown; see <see cref="CopyUpdateCapture"/>. A
+        /// captured source is then released, as every CopyUpdate source is: its value slot gets the checkpoint's placeholder
         /// (<see cref="SnapshotObjectLogState.ObjectSentinel"/>), and its bytes do not change. The Checkpoint Flush and the ReadOnly flush may
         /// both still walk the record; each finds the capture through the object's phase, or through the placeholder, and keeps the record's
         /// reference to it.</para>
+        /// <para>The clone is made before the claim: <see cref="HeapObjectBase.Clone"/> is application code, and an exception from it then
+        /// leaves no claim to release.</para>
         /// </remarks>
-        /// <returns>True if the source was captured. False if it needs no capture, because its image is durable or the checkpoint has stopped
-        /// capturing; the caller then releases it as when no checkpoint needs its image.</returns>
-        private bool TryCaptureCopyUpdateSource(SnapshotObjectLogState captures, HeapObjectBase sourceObject, ref LogRecord sourceRecord, long sourceAddress,
-            ref LogRecord newLogRecord)
+        /// <param name="capture">Set to the capture. If it holds no claim, because the source is durable or the checkpoint has stopped
+        /// capturing, the caller supersedes the object as when no checkpoint needs its image.</param>
+        private void BeginCopyUpdateSourceCapture(SnapshotObjectLogState captures, HeapObjectBase sourceObject, ref LogRecord sourceRecord, long sourceAddress,
+            ref LogRecord newLogRecord, out CopyUpdateCapture capture)
         {
+            capture = default;
             if (!hlogBase.IsNullDevice && sourceAddress < hlogBase.FlushedUntilAddress)
-                return false;
-            if (!hlogBase.TryCaptureCopyUpdateSource(captures, ref sourceRecord, sourceAddress))
-                return false;
-            sourceObject.CompleteCapture(ref newLogRecord);
-            return true;
+                return;
+            Debug.Assert(newLogRecord.DataHeader.ValueIsObject, "A captured object's CopyUpdate must give its new record an object value");
+            if (!newLogRecord.ValueObjectIsSet)
+                _ = newLogRecord.TrySetValueObject(sourceObject.Clone());
+            hlogBase.BeginCopyUpdateCapture(captures, ref sourceRecord, sourceAddress, out capture);
         }
 
         /// <summary>
-        /// For a Snapshot checkpoint, capture this main-log source's <c>(v)</c> overflow value into the checkpoint's object log if the CopyUpdate's
-        /// new record shares the value's array, unless the source's main-log image is durable.
+        /// For a Snapshot checkpoint, begin capturing this main-log source's <c>(v)</c> overflow value into the checkpoint's object log if the
+        /// CopyUpdate's new record shares the value's array, unless the source's main-log image is durable.
         /// </summary>
         /// <remarks>
         /// <para><see cref="LogRecord.TryCopyFrom{TSourceLogRecord}"/> gives the new record the source's array when the value keeps its length,
         /// and PostCopyUpdater then changes that array, which is the source's <c>(v)</c> value until a flush writes it. A value whose length
         /// changed was copied into the new record's own array, so the source's value stays intact and needs no capture. A durable source needs
-        /// none either, as for an object; see <see cref="TryCaptureCopyUpdateSource"/>.</para>
+        /// none either, as for an object; see <see cref="BeginCopyUpdateSourceCapture"/>.</para>
         /// </remarks>
+        /// <param name="capture">Set to the capture. It holds a claim only if the checkpoint holds the source's value; the caller then ends it
+        /// once PostCopyUpdater has returned, which detaches the source from the array, or aborts it if PostCopyUpdater throws. Otherwise the
+        /// caller releases the source as when no checkpoint needs its image, unless <paramref name="sourceKeepsArray"/>.</param>
         /// <param name="sourceKeepsArray">Set when the source is not captured because the new record has an array of its own: the source's array
         /// then still holds the <c>(v)</c> value that the checkpoint's flushes write, so the source keeps it.</param>
-        /// <returns>True if the source was captured. The capture then holds the array's claim, and the caller must call the allocator's
-        /// <c>CompleteOverflowCapture</c> once PostCopyUpdater has run, even if it throws. False if the source needs no capture.</returns>
-        private bool TryCaptureCopyUpdateOverflowSource(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long sourceAddress, ref LogRecord newLogRecord,
-            out bool sourceKeepsArray)
+        private void BeginCopyUpdateOverflowSourceCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long sourceAddress, ref LogRecord newLogRecord,
+            out CopyUpdateCapture capture, out bool sourceKeepsArray)
         {
+            capture = default;
             sourceKeepsArray = false;
             if (!hlogBase.IsNullDevice && sourceAddress < hlogBase.FlushedUntilAddress)
-                return false;
+                return;
             if (!newLogRecord.DataHeader.ValueIsOverflow
                     || !sourceRecord.TryGetOutOfLineComponents(out _, out var sourceValue, out _)
                     || !newLogRecord.TryGetOutOfLineComponents(out _, out var newValue, out _)
                     || !ReferenceEquals(sourceValue.Array, newValue.Array))
             {
                 sourceKeepsArray = true;
-                return false;
+                return;
             }
-            return hlogBase.TryCaptureCopyUpdateOverflowSource(captures, ref sourceRecord, sourceAddress);
+            hlogBase.BeginCopyUpdateOverflowCapture(captures, ref sourceRecord, sourceAddress, out capture);
+        }
+
+        /// <summary>
+        /// Charge the size tracker with the overflow key of a new record that is committed: in the chain, and no longer invalidated if the
+        /// operation throws. Session functions track only in-place changes to values.
+        /// </summary>
+        /// <remarks>A new record is charged only once committed, because one that an exception invalidates is never credited: eviction and the
+        /// releases skip invalid records.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ChargeNewRecordKey(ref LogRecord newLogRecord)
+        {
+            if (newLogRecord.DataHeader.KeyIsOverflow)
+                hlogBase.logSizeTracker?.IncrementSize(newLogRecord.KeyOverflow.HeapMemorySize);
+        }
+
+        /// <summary>
+        /// Charge the size tracker with the value heap of a new record that is committed, once its Post* callback has populated the value; see
+        /// <see cref="ChargeNewRecordKey"/>.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ChargeNewRecordValue(ref LogRecord newLogRecord)
+        {
+            var valueHeap = newLogRecord.GetValueHeapMemorySize();
+            if (valueHeap != 0)
+                hlogBase.logSizeTracker?.IncrementSize(valueHeap);
         }
 
         /// <summary>

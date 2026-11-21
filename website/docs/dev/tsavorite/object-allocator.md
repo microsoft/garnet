@@ -143,7 +143,7 @@ of the record's bytes after its `RecordInfo`.
 |---|---|
 | A CopyUpdate's main-log source; the object is disposed | `ReleaseCopyUpdatedSourceInPlace` |
 | An Upsert's superseded record: the main-log source it found, or, if it found none, the chain's head when that is the key's record and in memory; also a read-cache source it dropped from the chain. The object is not disposed | `ReleaseUpsertSupersededValue`, through `ReleaseUpsertSourceInPlace` |
-| A Snapshot capture's overflow source; the slot gets the checkpoint's sentinel | `CompleteOverflowCapture` |
+| A Snapshot capture's overflow source, once PostCopyUpdater has returned; the slot gets the checkpoint's sentinel | `CompleteCopyUpdateCapture` |
 | A source deleted by a Delete or an expiration | `ReleaseSupersededSource`, or later the drain or eviction (`RunDeferredDispose`), through `ReleaseInPlace(Deleted)` |
 | A source elided below the revivifiable range | `DetachBypassedSource`, through `ReleaseInPlace(Elided)` |
 | An expired source that an RMW elides in place, with no new record, below `ReadOnlyAddress` | `InternalRMW` (`RMWAction.ExpireAndStop`), through `ReleaseInPlace(Deleted)` |

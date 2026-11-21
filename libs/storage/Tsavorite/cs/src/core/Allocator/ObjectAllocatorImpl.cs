@@ -1058,153 +1058,200 @@ namespace Tsavorite.core
         /// the record. Capture nothing. If the record is at or above the main-log recovery end, recovery reads its snapshot image instead,
         /// which the Snapshot flush wrote before the ReadOnly flush could.</item>
         /// <item>This checkpoint's Snapshot flush wrote the record: its stamp is the <c>(v)</c> value in this checkpoint's object log, and its
-        /// device write may still be reading the record. Only set the marker, so the ReadOnly flush keeps that stamp. The marker is one
-        /// <see cref="RecordInfo"/> word, so a device sees it set or clear.</item>
+        /// device write may still be reading the record. The completion only sets the marker, so the ReadOnly flush keeps that stamp. The
+        /// marker is one <see cref="RecordInfo"/> word, so a device sees it set or clear.</item>
         /// <item>Otherwise no flush of this checkpoint has published the record, so none is reading its fields: write the value to this
-        /// checkpoint's object log, stamp the record, then set the marker.</item>
+        /// checkpoint's object log now, while it still holds <c>(v)</c>. The completion stamps the record, then sets the marker.</item>
         /// </list>
         /// <para>So no capture rewrites a record's position or hints under a device write, and the flushes can write the live page.</para>
+        /// <para>The claim is kept in every case, until <see cref="CompleteCopyUpdateCapture"/> or <see cref="AbortCopyUpdateCapture"/>: the
+        /// new record's clone shares the object's collections, which PostCopyUpdater changes, so no flush may serialize the object meanwhile,
+        /// and an abort must be able to restore the phase the claim found. A flush that reaches the object meanwhile waits for the claim.</para>
         /// </remarks>
-        internal override bool TryCaptureCopyUpdateSource(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress)
+        internal override void BeginCopyUpdateCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress, out CopyUpdateCapture capture)
         {
+            capture = default;
             if (!captures.TryBeginCapture())
-                return false;
-            HeapObjectBase sourceObject = null;
-            var claimed = false;
-            var finalWord = HeapObjectBase.SupersededWord;
-            var captured = true;
+                return;
+            capture.Captures = captures;
             try
             {
                 // The source is a (v) record held by this CopyUpdate, so its components cannot change until PostCopyUpdater runs.
                 if (!sourceRecord.TryGetOutOfLineComponents(out var keyOverflow, out _, out var valueObject))
                     throw new TsavoriteException($"Could not capture the out-of-line components of the CopyUpdate source at {logicalAddress}");
 
-                sourceObject = valueObject as HeapObjectBase
+                var sourceObject = valueObject as HeapObjectBase
                     ?? throw new TsavoriteException($"The CopyUpdate source at {logicalAddress} does not support Snapshot capture");
-                claimed = sourceObject.TryClaim(out var priorWord);
-                if (!claimed)
+                if (!sourceObject.TryClaim(out var priorWord))
                 {
                     // A capture follows a successful CAS, so the source cannot have been superseded before it.
                     Debug.Fail($"The CopyUpdate source at {logicalAddress} was already superseded");
-                    return HeapObjectBase.IsCapturedBy(priorWord, captures.Tag);
+                    capture.Captured = HeapObjectBase.IsCapturedBy(priorWord, captures.Tag);
+                    return;
                 }
+                capture.SourceObject = sourceObject;
+                capture.PriorWord = priorWord;
+                capture.Claimed = true;
 
                 if (HeapObjectBase.IsReadOnlyStamped(priorWord))
-                    captured = false;
-                else if (HeapObjectBase.IsSnapshotStampedBy(priorWord, captures.Tag))
+                    return;
+                if (!HeapObjectBase.IsSnapshotStampedBy(priorWord, captures.Tag))
                 {
-                    sourceRecord.InfoRef.HasSnapshotObjectLogReference = true;
-                    finalWord = HeapObjectBase.CapturedWord(captures.Tag);
-                }
-                else
-                {
-                    ObjectLogWriteResult result;
                     HeapObjectBase.BeginClaimedWrite(sourceObject);
                     try
                     {
-                        result = WriteCapture(captures, in keyOverflow, default, valueIsObject: true, valueObject);
+                        capture.Write = WriteCapture(captures, in keyOverflow, default, valueIsObject: true, valueObject);
                     }
                     finally
                     {
                         HeapObjectBase.EndClaimedWrite();
                     }
-
-                    // Stamp before marking: a flush that sees the marker keeps the stamp.
-                    sourceRecord.SetObjectLogPositionAndHints(in result);
-                    sourceRecord.InfoRef.HasSnapshotObjectLogReference = true;
-                    finalWord = HeapObjectBase.CapturedWord(captures.Tag);
+                    capture.Written = true;
                 }
+                capture.Captured = true;
             }
             catch (Exception ex)
             {
-                // The checkpoint cannot recover this record's (v) value, so it fails; the operation that superseded the record proceeds.
+                // The checkpoint cannot recover this record's (v) value, so it fails; the operation that superseded the record proceeds. A claim
+                // already taken stays held, so that the completion supersedes the object and an abort restores it; the record is not stamped
+                // or marked.
                 captures.RecordFailure(ex);
+                capture.Captured = false;
+                capture.Written = false;
             }
             finally
             {
-                if (claimed)
-                    sourceObject.ReleaseClaim(finalWord);
                 captures.EndCapture();
             }
-            return captured;
         }
 
         /// <inheritdoc/>
         /// <remarks>
         /// <para>The new record shares the source's array A, and its PostCopyUpdater changes A next. The capture claims A, which waits out a flush
-        /// that is writing it, and then acts on what was published for the source, as <see cref="TryCaptureCopyUpdateSource"/> does for an
+        /// that is writing it, and then acts on what was published for the source, as <see cref="BeginCopyUpdateCapture"/> does for an
         /// object:</para>
         /// <list type="bullet">
-        /// <item>The ReadOnly flush wrote the source: capture nothing. A stays shared, as it is outside a checkpoint.</item>
-        /// <item>This checkpoint's Snapshot flush wrote the source: only set the marker.</item>
-        /// <item>Otherwise: write the key and A to this checkpoint's object log, stamp the source, then set the marker.</item>
+        /// <item>The ReadOnly flush wrote the source: capture nothing, and release the claim at once. A stays shared, as it is outside a
+        /// checkpoint.</item>
+        /// <item>This checkpoint's Snapshot flush wrote the source: the completion only sets the marker.</item>
+        /// <item>Otherwise: write the key and A to this checkpoint's object log now. The completion stamps the source, then sets the
+        /// marker.</item>
         /// </list>
         /// <para>A's phase describes only the record at its owner address: another record that shares A may have published it, and then the
-        /// source is unpublished. In the last two cases the capture keeps the claim through PostCopyUpdater, which may read the source's value;
-        /// <see cref="CompleteOverflowCapture"/> then detaches the source. A flush that read the source's slot before that waits for the claim
-        /// and finds the sentinel when it checks the slot again.</para>
+        /// source is unpublished. In the last two cases the capture keeps the claim through PostCopyUpdater, which may read the source's value
+        /// and changes A, so that no flush publishes A for the source meanwhile; <see cref="CompleteCopyUpdateCapture"/> then detaches the
+        /// source. A flush that read the source's slot before that waits for the claim and finds the sentinel when it checks the slot
+        /// again.</para>
         /// </remarks>
-        internal override bool TryCaptureCopyUpdateOverflowSource(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress)
+        internal override void BeginCopyUpdateOverflowCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord, long logicalAddress, out CopyUpdateCapture capture)
         {
+            capture = default;
             if (!captures.TryBeginCapture())
-                return false;
-            OverflowByteArray valueOverflow = default;
-            var claimed = false;
-            var holdClaim = false;
-            int priorWord = 0;
-            long priorOwner = 0;
+                return;
+            capture.Captures = captures;
             try
             {
                 // The source is a (v) record held by this CopyUpdate, so its components cannot change until PostCopyUpdater runs.
-                if (!sourceRecord.TryGetOutOfLineComponents(out var keyOverflow, out valueOverflow, out _) || valueOverflow.IsEmpty)
+                if (!sourceRecord.TryGetOutOfLineComponents(out var keyOverflow, out var valueOverflow, out _) || valueOverflow.IsEmpty)
                     throw new TsavoriteException($"Could not capture the out-of-line components of the CopyUpdate source at {logicalAddress}");
 
-                valueOverflow.ClaimForPublication(out priorWord, out priorOwner);
-                claimed = true;
+                valueOverflow.ClaimForPublication(out var priorWord, out var priorOwner);
+                capture.SourceOverflow = valueOverflow;
+                capture.PriorWord = priorWord;
+                capture.PriorOwner = priorOwner;
+                capture.Claimed = true;
+
                 var publishedSource = priorOwner == logicalAddress;
                 if (publishedSource && HeapObjectBase.IsReadOnlyStamped(priorWord))
-                    return false;
-
-                if (publishedSource && HeapObjectBase.IsSnapshotStampedBy(priorWord, captures.Tag))
-                    sourceRecord.InfoRef.HasSnapshotObjectLogReference = true;
-                else
                 {
-                    var result = WriteCapture(captures, in keyOverflow, in valueOverflow, valueIsObject: false, valueObject: null);
-
-                    // Stamp before marking: a flush that sees the marker keeps the stamp.
-                    sourceRecord.SetObjectLogPositionAndHints(in result);
-                    sourceRecord.InfoRef.HasSnapshotObjectLogReference = true;
+                    valueOverflow.ReleasePublicationClaim(priorWord, priorOwner);
+                    capture.Claimed = false;
+                    return;
                 }
-                holdClaim = true;
-                return true;
+                if (!publishedSource || !HeapObjectBase.IsSnapshotStampedBy(priorWord, captures.Tag))
+                {
+                    capture.Write = WriteCapture(captures, in keyOverflow, in valueOverflow, valueIsObject: false, valueObject: null);
+                    capture.Written = true;
+                }
+                capture.Captured = true;
             }
             catch (Exception ex)
             {
-                // The checkpoint cannot recover this record's (v) value, so it fails; the operation that superseded the record proceeds.
+                // The checkpoint cannot recover this record's (v) value, so it fails; the operation that superseded the record proceeds, and
+                // releases the source as one that no checkpoint captured.
                 captures.RecordFailure(ex);
-                return false;
+                if (capture.Claimed)
+                    capture.SourceOverflow.ReleasePublicationClaim(capture.PriorWord, capture.PriorOwner);
+                capture.Claimed = false;
+                capture.Captured = false;
+                capture.Written = false;
             }
             finally
             {
-                if (claimed && !holdClaim)
-                    valueOverflow.ReleasePublicationClaim(priorWord, priorOwner);
                 captures.EndCapture();
             }
         }
 
         /// <inheritdoc/>
-        /// <remarks>Points the source's value slot at the checkpoint's sentinel and credits the source's share of the array's heap, the whole array,
-        /// which the new record also counts; a sentinel counts as no heap. The array is released at REST: it now belongs to the new record alone,
-        /// which no flush has published. The source's bytes are unchanged, so this is safe while a device write of its page is in flight.</remarks>
-        internal override void CompleteOverflowCapture(SnapshotObjectLogState captures, ref LogRecord sourceRecord)
+        /// <remarks>
+        /// <para>Every change to the source is made here, under the claim, after PostCopyUpdater has returned: the stamp, then the marker, so
+        /// that a flush that sees the marker keeps the stamp. A flush waiting for the claim sees both once it takes the claim.</para>
+        /// <list type="bullet">
+        /// <item>An object is left superseded: <c>CAPTURED(tag)</c> if this checkpoint holds its <c>(v)</c> value, through the stamp or the
+        /// Snapshot flush's stamp; otherwise <c>SERIALIZED</c>, as for a CopyUpdate outside a checkpoint. The CopyUpdate releases the object
+        /// afterwards.</item>
+        /// <item>An overflow source's slot gets the checkpoint's sentinel, and the size tracker is credited the source's share of the array's
+        /// heap, the whole array, which the new record also counts; a sentinel counts as no heap. The array is released at REST: it now
+        /// belongs to the new record alone, which no flush has published.</item>
+        /// </list>
+        /// <para>None of the source's bytes but its stamp and its <see cref="RecordInfo"/> change, and the stamp only when no flush has
+        /// published the source, so this is safe while a device write of the source's page is in flight.</para>
+        /// </remarks>
+        internal override void CompleteCopyUpdateCapture(ref LogRecord sourceRecord, ref CopyUpdateCapture capture)
         {
-            // The capture holds the claim, so the slot still holds the array the new record shares.
-            var valueOverflow = sourceRecord.ValueOverflow;
-            sourceRecord.ReplaceValueOverflowSlot(captures.OverflowSentinel);
-            var credit = valueOverflow.HeapMemorySize;
-            if (credit != 0)
-                logSizeTracker?.IncrementSize(-credit);
-            valueOverflow.ReleasePublicationClaim((int)SerializationPhase.REST, owner: 0);
+            Debug.Assert(capture.Claimed, "CompleteCopyUpdateCapture requires a capture that holds a claim");
+            if (capture.Written)
+                sourceRecord.SetObjectLogPositionAndHints(in capture.Write);
+            if (capture.Captured)
+                sourceRecord.InfoRef.HasSnapshotObjectLogReference = true;
+
+            if (capture.SourceObject is not null)
+                capture.SourceObject.ReleaseClaim(capture.Captured ? HeapObjectBase.CapturedWord(capture.Captures.Tag) : HeapObjectBase.SupersededWord);
+            else
+            {
+                var valueOverflow = capture.SourceOverflow;
+                sourceRecord.ReplaceValueOverflowSlot(capture.Captures.OverflowSentinel);
+                var credit = valueOverflow.HeapMemorySize;
+                if (credit != 0)
+                    logSizeTracker?.IncrementSize(-credit);
+                valueOverflow.ReleasePublicationClaim((int)SerializationPhase.REST, owner: 0);
+            }
+            capture.Claimed = false;
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>
+        /// <para>The capture changed nothing in the source, so restoring the phase the claim found returns the source to its state before the
+        /// CopyUpdate, and a write to the checkpoint's object log is left unreferenced. But PostCopyUpdater may already have changed the value
+        /// the source shares with the new record, which no restore can undo, and the checkpoint's flushes would write that changed value as
+        /// the source's <c>(v)</c> image. So a checkpoint that captured the source fails. One that did not, because a ReadOnly flush published
+        /// the source, has the source's image already, written before the CopyUpdate.</para>
+        /// <para>The failure is recorded before the claim is released, so that the checkpoint sees it before it can recover the changed value.
+        /// A captured source not yet published by a flush is in the Snapshot flush's range, and that flush waits for the claim, so the
+        /// checkpoint's check for failures, which follows the Snapshot flush, sees this one. A source the Snapshot flush already published is
+        /// recovered from the snapshot unless its ReadOnly flush, which waits for the claim, completes before the checkpoint samples the
+        /// main-log recovery end, which is also before that check.</para>
+        /// </remarks>
+        internal override void AbortCopyUpdateCapture(ref CopyUpdateCapture capture, Exception exception)
+        {
+            Debug.Assert(capture.Claimed, "AbortCopyUpdateCapture requires a capture that holds a claim");
+            if (capture.Captured)
+                capture.Captures.RecordFailure(exception);
+            if (capture.SourceObject is not null)
+                capture.SourceObject.ReleaseClaim(capture.PriorWord);
+            else
+                capture.SourceOverflow.ReleasePublicationClaim(capture.PriorWord, capture.PriorOwner);
+            capture.Claimed = false;
         }
 
         /// <summary>
@@ -1232,7 +1279,7 @@ namespace Tsavorite.core
         /// </remarks>
         internal void ReleaseCopyUpdatedSourceInPlace(ref LogRecord source, SnapshotObjectLogState capturingSnapshot)
         {
-            Debug.Assert(capturingSnapshot is null || !source.DataHeader.ValueIsOverflow, "A capture of an overflow value releases its source in CompleteOverflowCapture");
+            Debug.Assert(capturingSnapshot is null || !source.DataHeader.ValueIsOverflow, "A capture of an overflow value releases its source in CompleteCopyUpdateCapture");
             ReleaseSupersededValueInPlace(ref source, capturingSnapshot?.ObjectSentinel ?? SupersededObjectValue.Released)?.Dispose();
         }
 
@@ -1873,7 +1920,7 @@ namespace Tsavorite.core
             // before interpreting their payload. A Snapshot checkpoint's capture of a CopyUpdate source rewrites the record's position and
             // hints only while no flush of that checkpoint has published the record; afterwards it sets at most the record's marker bit,
             // which is one RecordInfo word. Each publisher holds the value object's claim from its object-log write through its stamps, so
-            // a flush and a capture never interleave their stamps. See TryCaptureCopyUpdateSource and PublishFlushedObject.
+            // a flush and a capture never interleave their stamps. See BeginCopyUpdateCapture, CompleteCopyUpdateCapture and PublishFlushedObject.
             //
             // A front-partial ReadOnly flush starts after bytes that this flush sequence has already made durable, and its device write
             // rounds down to a sector boundary, so it writes those bytes again. It takes them from the PartialSectorImage the previous
@@ -2202,7 +2249,7 @@ namespace Tsavorite.core
         /// <para>The flush claims the object, which waits out a capture or a serializer that holds it, then writes the object, stamps the
         /// record, and leaves the object's phase saying which flush published it: <see cref="SerializationPhase.SNAPSHOT_STAMPED"/> with
         /// this checkpoint's tag, or <see cref="SerializationPhase.READONLY_STAMPED"/>. A capture reads that phase to decide what it may still
-        /// change in the record; see <see cref="TryCaptureCopyUpdateSource"/>.</para>
+        /// change in the record; see <see cref="BeginCopyUpdateCapture"/>.</para>
         /// <para>A superseded object is never claimed: the CopyUpdate's new record shares its collections and may have changed them. If the
         /// active checkpoint captured it, the record's stamp and marker are that capture, which the flush keeps; a ReadOnly flush also
         /// records the lowest main-log image that keeps one, which bounds what recovery repoints. Otherwise the flush writes what a

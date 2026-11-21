@@ -47,6 +47,12 @@ namespace Tsavorite.test.recovery
         /// </summary>
         internal sealed class FillFunctions : SessionFunctionsBase<FillInput, FillOutput, Empty>
         {
+            /// <summary>If set, PostCopyUpdater throws before it changes the value, as a faulty application's might.</summary>
+            internal bool ThrowInPostCopyUpdater;
+
+            /// <summary>If set, PostCopyUpdater returns <see cref="RMWAction.WrongType"/> before it changes the value.</summary>
+            internal bool WrongTypeInPostCopyUpdater;
+
             public override bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref FillInput input, ref FillOutput output, ref ReadInfo readInfo)
             {
                 output.value = srcLogRecord.ValueSpan.ToArray();
@@ -75,6 +81,13 @@ namespace Tsavorite.test.recovery
             public override bool PostCopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo,
                 ref FillInput input, ref FillOutput output, ref RMWInfo rmwInfo)
             {
+                if (ThrowInPostCopyUpdater)
+                    throw new InvalidOperationException("Injected PostCopyUpdater failure");
+                if (WrongTypeInPostCopyUpdater)
+                {
+                    rmwInfo.Action = RMWAction.WrongType;
+                    return false;
+                }
                 dstLogRecord.ValueSpan.Fill(input.fill);
                 return true;
             }
@@ -211,6 +224,134 @@ namespace Tsavorite.test.recovery
             {
                 _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
                 ReadOverflowVersion(store, 1, sourceAddress, InitialFill, "a CopyUpdate that changed the value's length");
+            }
+            finally
+            {
+                store.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// A PostCopyUpdater that throws after the CopyUpdate captured a shared overflow value leaves the source as it was: unmarked, with its
+        /// stamp, and still holding the array, which is the key's live value again; a read finds it in memory and, once the ReadOnly flush has
+        /// written it, on disk. The checkpoint fails, because PostCopyUpdater may have changed the array before it threw.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task PostCopyUpdaterThatThrowsUndoesTheOverflowCaptureAndFailsTheCheckpoint([Values] bool overflowKeys)
+        {
+            var store = CreateOverflowStore(overflowKeys);
+            try
+            {
+                // A first record, so that the source's address is the tail its upsert reads.
+                _ = UpsertOverflow(store, 2, InitialFill);
+                var sourceAddress = UpsertOverflow(store, 1, InitialFill);
+                var sourceArray = GetValueOverflow(store, sourceAddress).Array;
+                var priorStamp = store.hlogBase._wrapper.CreateLogRecord(sourceAddress).GetObjectLogRecordRef();
+
+                var pause = new PauseAtPhase(Phase.WAIT_INDEX_CHECKPOINT);
+                store.stateMachineDriver.UnsafeRegisterCallback(pause);
+                ValueTask completion;
+                try
+                {
+                    Assert.That(store.TryInitiateFullCheckpoint(out _, CheckpointType.Snapshot), Is.True);
+                    Assert.That(pause.Reached.Wait(TimeSpan.FromSeconds(30)), Is.True, "The checkpoint did not reach IN_PROGRESS");
+
+                    var newAddress = store.Log.TailAddress;
+                    using (var session = store.NewSession<TestObjectKey, FillInput, FillOutput, Empty, FillFunctions>(new FillFunctions { ThrowInPostCopyUpdater = true }))
+                    {
+                        FillInput input = new() { fill = CapturedFill };
+                        FillOutput output = new();
+                        _ = Assert.Throws<InvalidOperationException>(() => session.BasicContext.RMW(new TestObjectKey { key = 1 }, ref input, ref output));
+                    }
+                    Assert.That(store.Log.TailAddress, Is.GreaterThan(newAddress), "Precondition: the RMW was a CopyUpdate");
+                    Assert.That(store.hlogBase.ActiveSnapshotObjectLog, Is.Not.Null, "Precondition: the Snapshot checkpoint is capturing");
+
+                    Assert.That(SourceIsMarked(store, sourceAddress), Is.False, "The aborted capture marked the source");
+                    Assert.That(store.hlogBase._wrapper.CreateLogRecord(sourceAddress).GetObjectLogRecordRef(), Is.EqualTo(priorStamp),
+                        "The aborted capture stamped the source");
+                    Assert.That(GetValueOverflow(store, sourceAddress).Array, Is.SameAs(sourceArray), "The aborted capture detached the source from its array");
+
+                    // Observe the checkpoint before releasing it: once it has aborted, CompleteCheckpointAsync has no checkpoint to report on.
+                    completion = store.CompleteCheckpointAsync();
+                }
+                finally
+                {
+                    pause.Release.Set();
+                }
+                _ = Assert.CatchAsync<TsavoriteException>(async () => await completion.ConfigureAwait(false),
+                    "A checkpoint whose capture was aborted must not complete");
+
+                // The source is the key's live record again. A read in memory reports the address of the chain's head, here the new record that
+                // the exception invalidated, so check the value it returns; a read from disk reports the source's address.
+                using (var session = store.NewSession<TestObjectKey, FillInput, FillOutput, Empty, FillFunctions>(new FillFunctions()))
+                {
+                    FillInput input = new();
+                    FillOutput output = new();
+                    var status = session.BasicContext.Read(new TestObjectKey { key = 1 }, ref input, ref output);
+                    Assert.That(status.Found, Is.True, "The key was not found in memory after the aborted capture");
+                    Assert.That(output.value, Has.Length.EqualTo(OverflowValueLength).And.All.EqualTo(InitialFill),
+                        "A read in memory after the aborted capture must return the source's value");
+                }
+                store.Log.FlushAndEvict(wait: true);
+                ReadOverflowVersion(store, 1, sourceAddress, InitialFill, "from disk after the aborted capture");
+            }
+            finally
+            {
+                store.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// A PostCopyUpdater that returns <see cref="RMWAction.WrongType"/> after the CopyUpdate captured a shared overflow value still leaves the
+        /// new record in the chain, holding the array. The capture's completion credits the source's share of the array, as on success, so the
+        /// new record is charged for the array, as on success: the size tracker counts the array once, and evicting every record credits
+        /// exactly what the records were charged.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task PostCopyUpdaterWrongTypeAfterAnOverflowCaptureCountsTheArrayOnce()
+        {
+            const long TargetSize = 1L << 16;
+            var store = CreateOverflowStore();
+            try
+            {
+                var tracker = new LogSizeTracker<ClassStoreFunctions, ClassAllocator>(store.Log, TargetSize, TargetSize / 8, TargetSize / 16, logger: null);
+                store.Log.SetLogSizeTracker(tracker);
+
+                // A first record, so that the source's address is the tail its upsert reads.
+                _ = UpsertOverflow(store, 2, InitialFill);
+                var sourceAddress = UpsertOverflow(store, 1, InitialFill);
+                var sharedArray = GetValueOverflow(store, sourceAddress).Array;
+                var heapBefore = tracker.LogHeapSizeBytes;
+
+                var pause = new PauseAtPhase(Phase.WAIT_INDEX_CHECKPOINT);
+                store.stateMachineDriver.UnsafeRegisterCallback(pause);
+                try
+                {
+                    Assert.That(store.TryInitiateFullCheckpoint(out _, CheckpointType.Snapshot), Is.True);
+                    Assert.That(pause.Reached.Wait(TimeSpan.FromSeconds(30)), Is.True, "The checkpoint did not reach IN_PROGRESS");
+
+                    var newAddress = store.Log.TailAddress;
+                    using (var session = store.NewSession<TestObjectKey, FillInput, FillOutput, Empty, FillFunctions>(new FillFunctions { WrongTypeInPostCopyUpdater = true }))
+                    {
+                        FillInput input = new() { fill = CapturedFill };
+                        FillOutput output = new();
+                        _ = session.BasicContext.RMW(new TestObjectKey { key = 1 }, ref input, ref output);
+                    }
+                    Assert.That(SourceIsMarked(store, sourceAddress), Is.True, "Precondition: the CopyUpdate captured the source");
+                    Assert.That(GetValueOverflow(store, newAddress).Array, Is.SameAs(sharedArray), "Precondition: the new record keeps the shared array");
+                    Assert.That(tracker.LogHeapSizeBytes, Is.EqualTo(heapBefore),
+                        "The array the new record keeps must be counted once: charged to the new record as the capture credits the source");
+                }
+                finally
+                {
+                    pause.Release.Set();
+                }
+                await store.CompleteCheckpointAsync().ConfigureAwait(false);
+
+                store.Log.FlushAndEvict(wait: true);
+                Assert.That(tracker.LogHeapSizeBytes, Is.Zero, "Eviction must credit exactly what the records were charged");
             }
             finally
             {

@@ -772,6 +772,9 @@ namespace Tsavorite.test
             private int _disposeRecordDeletedCount;
             private int _diskDisposeCount;
 
+            /// <summary>A dispose reason for which <see cref="RecordDispose"/> throws, as a faulty record trigger might; null for none.</summary>
+            internal DisposeReason? ThrowOn;
+
             public int DisposeRecordDeletedCount => _disposeRecordDeletedCount;
             public int DiskDisposeCount => _diskDisposeCount;
 
@@ -779,6 +782,8 @@ namespace Tsavorite.test
             {
                 if (reason == DisposeReason.Deleted)
                     Interlocked.Increment(ref _disposeRecordDeletedCount);
+                if (reason == ThrowOn)
+                    throw new InvalidOperationException($"Injected failure of the {reason} trigger");
             }
 
             public void Reset()
@@ -1928,6 +1933,131 @@ namespace Tsavorite.test
 
             ClassicAssert.AreEqual(0, tracker.DisposeRecordDeletedCount, "Nothing was deleted");
             Assert.That(store.hlogBase._wrapper.CreateLogRecord(sourceAddress).Info.Valid, Is.False, "The bypassed source should be elided");
+        }
+
+        /// <summary>
+        /// A PostCopyUpdater that returns <see cref="RMWAction.WrongType"/> leaves the new record in the chain with the value CopyUpdater gave it,
+        /// so the new record is charged for that value, as on success: the elision of the source credits the source's value, and evicting every
+        /// record then credits exactly what the records were charged.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void ObjPostCopyUpdaterWrongTypeChargesTheNewRecordTest()
+        {
+            const long TargetSize = 1L << 20;
+            var sizeTracker = new LogSizeTracker<ObjTrackingStoreFunctions, ObjTrackingAllocator>(store.Log, TargetSize, TargetSize / 8, TargetSize / 16, logger: null);
+            store.Log.SetLogSizeTracker(sizeTracker);
+
+            var sourceAddress = store.Log.TailAddress;
+            UpsertObj(1, 100);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            var heapBefore = sizeTracker.LogHeapSizeBytes;
+            Assert.That(heapBefore, Is.GreaterThan(0), "Precondition: the source's value is charged");
+
+            var fn = new ObjExpirableFunctions { wrongTypeInPostCopyUpdater = true };
+            using (var s = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, ObjExpirableFunctions>(fn))
+            {
+                var input = new TestObjectInput { value = 5 };
+                _ = s.BasicContext.RMW(new TestObjectKey { key = 1 }, ref input, 0);
+            }
+            Assert.That(store.hlogBase._wrapper.CreateLogRecord(sourceAddress).Info.Valid, Is.False, "Precondition: the bypassed source was elided");
+            Assert.That(sizeTracker.LogHeapSizeBytes, Is.EqualTo(heapBefore), "The new record's value must be charged as the source's was credited");
+
+            store.Log.FlushAndEvict(wait: true);
+            Assert.That(sizeTracker.LogHeapSizeBytes, Is.Zero, "Eviction must credit exactly what the records were charged");
+        }
+
+        #endregion
+
+        #region An exception after the new record is committed
+
+        /// <summary>
+        /// An exception from the application code that releases a CopyUpdate's source, here the delete trigger of a source that PostCopyUpdater
+        /// expired, comes after the new record is committed, so the operation throws but the new record stays: the key reads as deleted, not as
+        /// the source. An earlier record of the key keeps the source in a chain, so the CopyUpdate does not elide the source.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void ObjExceptionReleasingACopyUpdateSourceKeepsTheNewRecordTest()
+        {
+            UpsertObj(1, 50);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            UpsertObj(1, 100);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+
+            tracker.ThrowOn = DisposeReason.Deleted;
+            var fn = new ObjExpirableFunctions { expireInPostCopyUpdater = true };
+            using (var s = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, ObjExpirableFunctions>(fn))
+            {
+                var input = new TestObjectInput { value = 5 };
+                _ = Assert.Throws<InvalidOperationException>(() => s.BasicContext.RMW(new TestObjectKey { key = 1 }, ref input, 0),
+                    "Precondition: the delete trigger threw while the CopyUpdate released its source");
+            }
+            tracker.ThrowOn = null;
+
+            Assert.That(ReadObj(1).NotFound, Is.True, "The tombstone the CopyUpdate committed must stay the key's latest record");
+        }
+
+        /// <summary>
+        /// An exception from the delete trigger that releases a Delete's source comes after the tombstone is committed, so the Delete throws but
+        /// the tombstone stays: the key reads as deleted, not as the source. An earlier record of the key keeps the source in a chain, so the
+        /// Delete does not elide the source.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void ObjExceptionFromTheDeleteTriggerKeepsTheTombstoneTest()
+        {
+            UpsertObj(1, 50);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            UpsertObj(1, 100);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+
+            tracker.ThrowOn = DisposeReason.Deleted;
+            using (var s = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, TestObjectFunctionsDelete>(new TestObjectFunctionsDelete()))
+                _ = Assert.Throws<InvalidOperationException>(() => s.BasicContext.Delete(new TestObjectKey { key = 1 }),
+                    "Precondition: the delete trigger threw while the Delete released its source");
+            tracker.ThrowOn = null;
+
+            Assert.That(ReadObj(1).NotFound, Is.True, "The tombstone the Delete committed must stay the key's latest record");
+        }
+
+        /// <summary>
+        /// An exception from the trigger that releases a source an Upsert elides comes after the new record is committed, so the Upsert throws
+        /// but the new record stays: the key reads as the Upsert's value, not as missing. Upsert elides a mutable source alone in its chain when
+        /// it cannot write the source in place; a source in the revivifiable range is reset for reuse, which runs the trigger.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void ObjExceptionElidingAnUpsertSourceKeepsTheNewRecordTest()
+        {
+            var sourceAddress = store.Log.TailAddress;
+            UpsertObj(1, 100);
+            Assert.That(sourceAddress, Is.GreaterThanOrEqualTo(store.GetMinRevivifiableAddress()), "Precondition: the elision resets the source for reuse");
+
+            tracker.ThrowOn = DisposeReason.RevivificationFreeList;
+            var fn = new ObjHookFunctions { failInPlaceWriter = true };
+            using (var s = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, ObjHookFunctions>(fn))
+                _ = Assert.Throws<InvalidOperationException>(() => s.BasicContext.Upsert(new TestObjectKey { key = 1 }, new TestObjectValue { value = 200 }, 0),
+                    "Precondition: the trigger threw while the Upsert elided its source");
+            tracker.ThrowOn = null;
+
+            var status = ReadObj(1, out var value);
+            Assert.That(status.Found, Is.True, "The record the Upsert committed must stay the key's latest record");
+            Assert.That(value, Is.EqualTo(200));
+        }
+
+        /// <summary>Read <paramref name="key"/>, which is in memory.</summary>
+        private Status ReadObj(int key) => ReadObj(key, out _);
+
+        /// <summary>Read <paramref name="key"/>, which is in memory, and return its value if found.</summary>
+        private Status ReadObj(int key, out int value)
+        {
+            using var s = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, TestObjectFunctionsDelete>(new TestObjectFunctionsDelete());
+            TestObjectOutput output = default;
+            var status = s.BasicContext.Read(new TestObjectKey { key = key }, ref output, 0);
+            Assert.That(status.IsPending, Is.False, $"Precondition: key {key} is in memory");
+            value = status.Found ? output.value.value : 0;
+            return status;
         }
 
         #endregion

@@ -249,24 +249,6 @@ namespace Tsavorite.core
             return true;
         }
 
-        /// <summary>
-        /// Finish a Snapshot checkpoint's capture of this object as a CopyUpdate source: give the new record its clone, and make sure this object
-        /// is superseded. The capture has already set its final phase unless it failed before claiming the object.
-        /// </summary>
-        /// <remarks>
-        /// The capture wrote this object's (v) value to the checkpoint's object log, so a later flush of the superseded record writes the null
-        /// image rather than the live object, whose collections the clone shares and the (v+1) record goes on to mutate. The source keeps its
-        /// value object, so a flush that walks the record still finds its components.
-        /// </remarks>
-        /// <param name="dstLogRecord">The CopyUpdate's new record.</param>
-        internal void CompleteCapture(ref LogRecord dstLogRecord)
-        {
-            Debug.Assert(dstLogRecord.DataHeader.ValueIsObject, $"{GetCurrentMethodName()} must be called for non-object {nameof(dstLogRecord)}.");
-            if (!dstLogRecord.ValueObjectIsSet)
-                _ = dstLogRecord.TrySetValueObject(Clone());
-            MarkSuperseded();
-        }
-
         /// <summary>Move to the final serialization phase without caching bytes, once any claim in progress ends.</summary>
         void MarkSuperseded()
         {

@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
@@ -591,10 +592,6 @@ namespace Tsavorite.core
             {
                 rmwInfo.TombstonePublished = addTombstone;
 
-                // Track key overflow internally — session functions only track in-place value deltas.
-                if (newLogRecord.DataHeader.KeyIsOverflow)
-                    hlogBase.logSizeTracker?.IncrementSize(newLogRecord.KeyOverflow.HeapMemorySize);
-
                 // Whether the release of a deleted source marked its disposal to run later, which keeps the source from being elided.
                 var sourceDisposalDeferred = false;
 
@@ -604,13 +601,17 @@ namespace Tsavorite.core
                     // If IU, status will be NOTFOUND. ReinitializeExpiredRecord has many paths but is straightforward so no need to assert here.
                     Debug.Assert(forExpiration || OperationStatus.NOTFOUND == OperationStatusUtils.BasicOpCode(status), $"Expected NOTFOUND but was {status}");
                     if (!addTombstone)
-                    {
                         sessionFunctions.PostInitialUpdater(ref newLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
 
+                    // The new record is committed: an exception from here on, such as from the application code that charging its value or
+                    // releasing the source runs, must not invalidate it, which would leave the key in neither its old nor its new state.
+                    stackCtx.ClearNewRecord();
+                    ChargeNewRecordKey(ref newLogRecord);
+
+                    if (!addTombstone)
+                    {
                         // Track new record's value heap — after Post* so the value is fully populated.
-                        var valueHeap = newLogRecord.GetValueHeapMemorySize();
-                        if (valueHeap != 0)
-                            hlogBase.logSizeTracker?.IncrementSize(valueHeap);
+                        ChargeNewRecordValue(ref newLogRecord);
                     }
                     else
                     {
@@ -637,10 +638,9 @@ namespace Tsavorite.core
                         var isMemoryLogRecord = srcLogRecord.IsMemoryLogRecord;
                         var releaseSourceValue = false;
 
-                        // The Snapshot checkpoint that captured the source's value, if any. A capture of an overflow value holds the value
-                        // array's claim through PostCopyUpdater, and then releases the source's share of the array itself.
-                        SnapshotObjectLogState capturingSnapshot = null;
-                        var overflowCaptured = false;
+                        // A Snapshot checkpoint's capture of the source's value. One that holds the value's claim keeps it through
+                        // PostCopyUpdater, and changes nothing in the source until PostCopyUpdater returns; see CopyUpdateCapture.
+                        CopyUpdateCapture capture = default;
                         if (srcLogRecord.DataHeader.ValueIsObject)
                         {
                             // A read-cache source is a copy of a durable main-log record, so no checkpoint needs its image.
@@ -651,16 +651,18 @@ namespace Tsavorite.core
                             if (needsSourceImage && newLogRecord.Info.IsInNewVersion && srcLogRecord.ValueObject is HeapObjectBase sourceObject
                                 && hlogBase.ActiveSnapshotObjectLog is { } snapshotCaptures)
                             {
-                                if (TryCaptureCopyUpdateSource(snapshotCaptures, sourceObject, ref srcLogRecord.AsMemoryLogRecordRef(),
-                                        stackCtx.recSrc.LogicalAddress, ref newLogRecord))
-                                    capturingSnapshot = snapshotCaptures;
+                                BeginCopyUpdateSourceCapture(snapshotCaptures, sourceObject, ref srcLogRecord.AsMemoryLogRecordRef(),
+                                    stackCtx.recSrc.LogicalAddress, ref newLogRecord, out capture);
                                 needsSourceImage = false;
                             }
-                            if (capturingSnapshot is null && srcLogRecord.ValueObject.CacheSerializedObjectData(ref newLogRecord, isMemoryLogRecord, needsSourceImage))
+
+                            // A capture that holds the object's claim supersedes the object when it completes. Otherwise the object is superseded
+                            // now, after its (v) bytes are cached if a checkpoint other than a Snapshot still needs them.
+                            if (!capture.Claimed && srcLogRecord.ValueObject.CacheSerializedObjectData(ref newLogRecord, isMemoryLogRecord, needsSourceImage))
                                 hlogBase.NoteSerializedObjectCache(stackCtx.recSrc.LogicalAddress);
 
                             // After a Snapshot checkpoint's capture attempt the source no longer needs its image: the capture holds it, or the
-                            // checkpoint recovers the value from elsewhere; see TryCaptureCopyUpdateSource.
+                            // checkpoint recovers the value from elsewhere; see BeginCopyUpdateSourceCapture.
                             releaseSourceValue = isMemoryLogRecord && (!newLogRecord.Info.IsInNewVersion || !needsSourceImage);
                         }
                         else if (srcLogRecord.DataHeader.ValueIsOverflow && isMemoryLogRecord)
@@ -669,18 +671,14 @@ namespace Tsavorite.core
                                 && CheckpointNeedsSourceImage(stackCtx.recSrc.LogicalAddress, srcLogRecord.Info);
 
                             // A Snapshot checkpoint captures the (v) value when the new record shares the source's array, which PostCopyUpdater
-                            // goes on to change. As for an object, a source it does not capture otherwise needs no image, except one whose array
-                            // is its own: that array still holds the (v) value the checkpoint's flushes write.
+                            // goes on to change, and its completion detaches the source from the array. As for an object, a source it does not
+                            // capture otherwise needs no image, except one whose array is its own: that array still holds the (v) value the
+                            // checkpoint's flushes write.
                             if (needsSourceImage && hlogBase.ActiveSnapshotObjectLog is { } snapshotCaptures)
                             {
-                                if (TryCaptureCopyUpdateOverflowSource(snapshotCaptures, ref srcLogRecord.AsMemoryLogRecordRef(), stackCtx.recSrc.LogicalAddress,
-                                        ref newLogRecord, out var sourceKeepsArray))
-                                {
-                                    capturingSnapshot = snapshotCaptures;
-                                    overflowCaptured = true;
-                                }
-                                else
-                                    releaseSourceValue = !sourceKeepsArray;
+                                BeginCopyUpdateOverflowSourceCapture(snapshotCaptures, ref srcLogRecord.AsMemoryLogRecordRef(), stackCtx.recSrc.LogicalAddress,
+                                    ref newLogRecord, out capture, out var sourceKeepsArray);
+                                releaseSourceValue = !capture.Claimed && !sourceKeepsArray;
                             }
                             else
                                 releaseSourceValue = !needsSourceImage;
@@ -691,19 +689,31 @@ namespace Tsavorite.core
                         {
                             pcuSuccess = sessionFunctions.PostCopyUpdater(in srcLogRecord, ref newLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
                         }
-                        finally
+                        catch (Exception ex)
                         {
-                            if (overflowCaptured)
-                                hlogBase.CompleteOverflowCapture(capturingSnapshot, ref srcLogRecord.AsMemoryLogRecordRef());
+                            // The operation invalidates the new record on the way out, which makes the source the key's latest record again unless the
+                            // new record bypassed it. Undo the capture, which has changed nothing in the source, and fail the checkpoint, whose flushes
+                            // would otherwise write what PostCopyUpdater left in the value the two records share as the source's (v) image.
+                            if (capture.Claimed)
+                                hlogBase.AbortCopyUpdateCapture(ref capture, ex);
+                            throw;
                         }
+
+                        // Whatever PostCopyUpdater returned, the new record supersedes the source and is committed: an exception from here on,
+                        // such as from the application code that charging its value or releasing the source runs, must not invalidate it, which
+                        // would leave the key in neither its old nor its new state.
+                        stackCtx.ClearNewRecord();
+                        ChargeNewRecordKey(ref newLogRecord);
+
+                        // Stamp and mark a captured source, detach an overflow source from the array, and release the capture's claim.
+                        if (capture.Claimed)
+                            hlogBase.CompleteCopyUpdateCapture(ref srcLogRecord.AsMemoryLogRecordRef(), ref capture);
+                        var capturingSnapshot = capture.Captured ? capture.Captures : null;
+
                         if (pcuSuccess)
                         {
                             // Track new record's value heap — after PCU so the value is fully populated.
-                            {
-                                var newValueHeap = newLogRecord.GetValueHeapMemorySize();
-                                if (newValueHeap != 0)
-                                    hlogBase.logSizeTracker?.IncrementSize(newValueHeap);
-                            }
+                            ChargeNewRecordValue(ref newLogRecord);
 
                             if (releaseSourceValue)
                                 _ = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord.AsMemoryLogRecordRef(), deleted: false, capturingSnapshot);
@@ -721,14 +731,19 @@ namespace Tsavorite.core
                         }
                         else if (rmwInfo.Action == RMWAction.WrongType)
                         {
-                            // The new record is in the chain, so the source is superseded as on success, but its value is not released.
+                            // The new record is in the chain, so the source is superseded as on success, but its value is not released. The new
+                            // record keeps the value CopyUpdater gave it, which is counted as on success: eviction credits it.
+                            ChargeNewRecordValue(ref newLogRecord);
                             status = OperationStatusUtils.AdvancedOpCode(OperationStatus.NOTFOUND, StatusCode.CopyUpdatedRecord | StatusCode.Expired);
                         }
                     }
                     else
                     {
-                        // NeedCopyUpdate or CopyUpdater expired the source, and the new record is a tombstone. A CopyUpdater may have given the
-                        // tombstone a value, which was never counted, so drop it without a release, and release the expired source as deleted.
+                        // NeedCopyUpdate or CopyUpdater expired the source, and the new record is a tombstone, committed now. A CopyUpdater may have
+                        // given the tombstone a value, which was never counted, so drop it without a release, and release the expired source as
+                        // deleted.
+                        stackCtx.ClearNewRecord();
+                        ChargeNewRecordKey(ref newLogRecord);
                         newLogRecord.ClearValueIfHeap();
                         if (stackCtx.recSrc.HasMainLogSrc)
                             sourceDisposalDeferred = ReleaseSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord.AsMemoryLogRecordRef(), deleted: true);
@@ -746,7 +761,6 @@ namespace Tsavorite.core
                         srcLogRecord.InfoRef.Seal();              // The record was not elided, so do not Invalidate
                 }
 
-                stackCtx.ClearNewRecord();
                 operationState.logicalAddress = newLogicalAddress;
                 return status;
             }
