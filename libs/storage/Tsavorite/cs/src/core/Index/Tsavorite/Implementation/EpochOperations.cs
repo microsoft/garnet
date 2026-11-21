@@ -25,17 +25,42 @@ namespace Tsavorite.core
             Debug.Assert(sessionCtx.version > version, $"sessionCtx.version ({sessionCtx.version}) should be > version ({version})");
         }
 
+        /// <summary>
+        /// Waits until the page holding <paramref name="address"/>, which is below HeadAddress, has been closed, refreshing the epoch while it waits.
+        /// </summary>
+        /// <returns>Whether it waited, and so refreshed the epoch. A caller that then uses the session's checkpoint phase or version must re-read
+        /// them with InternalRefresh: while this thread refreshed, checkpoint transitions that wait for it may have passed.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        void SpinWaitUntilClosed(long address)
+        bool SpinWaitUntilClosed(long address)
         {
             // Unlike HeadAddress, ClosedUntilAddress is a high-water mark; a record that is == to ClosedUntilAddress has *not* been closed yet.
-            while (address >= hlogBase.ClosedUntilAddress)
+            if (address < hlogBase.ClosedUntilAddress)
+                return false;
+            do
             {
                 Debug.Assert(address < hlogBase.HeadAddress, "expected address < hlog.HeadAddress");
+                SpinWaitUntilClosedTestHook();  // Test only; compiled out of Release builds.
                 epoch.ProtectAndDrain();
                 Thread.Yield();
             }
+            while (address >= hlogBase.ClosedUntilAddress);
+            return true;
         }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testOnSpinWaitUntilClosed</c>.</summary>
+        [Conditional("DEBUG")]
+        private void SpinWaitUntilClosedTestHook()
+        {
+#if DEBUG
+            testOnSpinWaitUntilClosed?.Invoke();
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, <see cref="SpinWaitUntilClosed"/> invokes it under the epoch on each wait, before it refreshes
+        /// the epoch, so a test can suspend the epoch itself and run work that waits for this thread, such as a checkpoint.</summary>
+        internal System.Action testOnSpinWaitUntilClosed;
+#endif
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         void SpinWaitUntilRecordIsClosed(long logicalAddress, AllocatorBase<TStoreFunctions, TAllocator> log)

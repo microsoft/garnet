@@ -40,7 +40,10 @@ namespace Tsavorite.core
             if (operationState.IsReadAtAddress && !operationState.IsNoKey && !storeFunctions.KeysEqual(pendingState.DiskLogRecord, pendingState.requestKey))
                 goto NotFound;
 
-            SpinWaitUntilClosed(request.logicalAddress);
+            // Waiting for the page to close refreshes the epoch, so re-read the checkpoint phase and version this read uses for its CPR check
+            // and for any copy to the tail.
+            if (SpinWaitUntilClosed(request.logicalAddress))
+                InternalRefresh<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions);
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(storeFunctions.GetKeyHashCode64(pendingState.DiskLogRecord));
 
             while (true)
@@ -252,8 +255,12 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             var keyFound = request.logicalAddress >= hlogBase.BeginAddress && request.logicalAddress >= pendingState.minAddress;
-            if (keyFound)
-                SpinWaitUntilClosed(request.logicalAddress);
+
+            // Waiting for the page to close refreshes the epoch, so checkpoint transitions that wait for this thread may have passed. Re-read
+            // the phase and version before the loop below uses them: a stale (v) would write a (v) record beyond the tail a checkpoint of v
+            // has sampled, and log it as (v), so neither recovery from that checkpoint nor replay of the AOF after it would contain the write.
+            if (keyFound && SpinWaitUntilClosed(request.logicalAddress))
+                InternalRefresh<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions);
 
             RMWInfo rmwInfo = new()
             {

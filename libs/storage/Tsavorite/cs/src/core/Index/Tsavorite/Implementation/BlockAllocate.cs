@@ -19,10 +19,11 @@ namespace Tsavorite.core
                 int recordSize,
                 out long logicalAddress,
                 ref OperationState<TInput, TOutput, TContext> operationState,
-                out OperationStatus internalStatus)
+                out OperationStatus internalStatus,
+                out bool refreshedEpoch)
         {
             operationState.flushEvent = allocator.flushEvent;
-            if (allocator.TryAllocateRetryNow(recordSize, out logicalAddress))
+            if (allocator.TryAllocateRetryNow(recordSize, out logicalAddress, out refreshedEpoch))
             {
                 operationState.flushEvent = default;
                 internalStatus = OperationStatus.SUCCESS;
@@ -89,13 +90,14 @@ namespace Tsavorite.core
             // Spin to make sure newLogicalAddress is > recSrc.LatestLogicalAddress (the .PreviousAddress and CAS comparison value).
             while (true)
             {
-                if (!TryBlockAllocate(hlogBase, sizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status))
+                if (!TryBlockAllocate(hlogBase, sizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status, out var refreshedEpoch))
                     break;
 
                 newPhysicalAddress = hlogBase.GetPhysicalAddress(newLogicalAddress);
 
-                // If allocation had to flush and did it inline, then the epoch was refreshed and we need to check for address safety.
-                if (VerifyInMemoryAddresses(ref stackCtx))
+                // Without an epoch refresh the in-memory source cannot have been evicted, but another thread may have moved HeadAddress past it,
+                // so we still check for address safety.
+                if (!refreshedEpoch && VerifyInMemoryAddresses(ref stackCtx))
                 {
                     if (newLogicalAddress > stackCtx.recSrc.LatestLogicalAddress)
                         return true;
@@ -107,7 +109,12 @@ namespace Tsavorite.core
                     continue;
                 }
 
-                // The in-memory source dropped below HeadAddress during BlockAllocate. Save the record for retry if we can and return RETRY_LATER.
+                // The allocation refreshed the epoch, or the in-memory source dropped below HeadAddress during BlockAllocate. Save the
+                // record for retry if we can and return RETRY_LATER; the retry reuses the record. A refresh lets a checkpoint transition, or an
+                // index resize, that waits for this thread pass while this attempt still acts in the phase and version, and on the hash table, it
+                // read at its start: for example, a (v) record could land beyond the tail a checkpoint of v has sampled and be logged as (v), so
+                // neither recovery from that checkpoint nor replay of the AOF after it would contain the write. RETRY_LATER's InternalRefresh
+                // re-reads the phase and version, and the retry repeats the lookup.
                 if (options.recycle)
                 {
                     var logRecord = new LogRecord(newPhysicalAddress);
@@ -161,7 +168,9 @@ namespace Tsavorite.core
             // Spin to make sure the start of the tag chain is not readcache, or that newLogicalAddress is > the first address in the tag chain.
             while (true)
             {
-                if (!TryBlockAllocate(readcacheBase, recordSizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status))
+                // A read-cache record belongs to no checkpoint, and one lost to an index resize costs only a later disk read, so a refresh
+                // here needs no retry.
+                if (!TryBlockAllocate(readcacheBase, recordSizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status, out _))
                     break;
                 newPhysicalAddress = readcacheBase.GetPhysicalAddress(newLogicalAddress);
 

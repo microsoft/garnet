@@ -78,6 +78,7 @@ namespace Tsavorite.core
                     try
                     {
                         epoch.Suspend();
+                        AllocateFailedWaitTestHook();   // Test only; compiled out of Release builds.
                         operationState.flushEvent.Wait();
                     }
                     finally
@@ -90,6 +91,11 @@ namespace Tsavorite.core
                     // allocation that disposal has made unsatisfiable would spin this loop. Checked after the
                     // finally so the epoch is resumed exactly once before the throw unwinds.
                     hlogBase.ThrowIfDisposed();
+
+                    // While the epoch was suspended, checkpoint transitions and index resizes did not wait for this thread, so the phase and
+                    // version the session last read may be stale. Re-read them, as RETRY_LATER does, before the operation is repeated: a retry
+                    // with the stale (v) can update a record in place during the checkpoint, or append a (v) record beyond the tail it sampled.
+                    InternalRefresh<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions);
                     return true;
                 default:
                     // RECORD_ON_DISK falls here: do NOT reset operationState.logicalAddress, the caller (HandleOperationStatus)
@@ -97,6 +103,21 @@ namespace Tsavorite.core
                     return false;
             }
         }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testOnAllocateFailedWait</c>.</summary>
+        [Conditional("DEBUG")]
+        private void AllocateFailedWaitTestHook()
+        {
+#if DEBUG
+            testOnAllocateFailedWait?.Invoke();
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, the ALLOCATE_FAILED retry invokes it after suspending the epoch and before waiting for a
+        /// flush, so a test can run work that waits for this thread, such as a checkpoint, while the operation is between attempts.</summary>
+        internal System.Action testOnAllocateFailedWait;
+#endif
 
         /// <summary>
         /// Performs appropriate handling based on the internal failure status of the trial.

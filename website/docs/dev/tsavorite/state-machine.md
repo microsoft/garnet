@@ -432,6 +432,25 @@ they can enter.
 Unsafe contexts manage their epoch lifetime explicitly, but participate in the
 same epoch transitions.
 
+An operation uses the phase and version that `InternalRefresh` read for its
+whole attempt, which is safe only while its thread does not refresh its epoch:
+no transition that waits for the thread can pass until it does. Where an
+attempt must wait, and so refreshes or suspends its epoch, it does not carry
+the old phase and version past the wait:
+
+- an allocation that waits at a page turn, or that turns the page and then
+  shifts `ReadOnlyAddress`, refreshes the epoch. `TryAllocateRecord` then keeps
+  the allocation for the retry and returns `RETRY_LATER`, whose
+  `InternalRefresh` re-reads the phase and version;
+- an operation whose allocation fails with `ALLOCATE_FAILED` waits for a flush
+  with its epoch suspended, and calls `InternalRefresh` before it is retried;
+- a pending read or RMW that waits for its record's page to close calls
+  `InternalRefresh` after the wait.
+
+Otherwise a write could keep version v after a checkpoint of v sampled its
+tail, land beyond that tail, and be logged as (v), so that neither recovery
+from that checkpoint nor the AOF replay after it would contain the write.
+
 For more detail about acquisition, suspension, refresh, and drain actions, see
 [Epoch Protection](epochprotection.md).
 

@@ -1506,8 +1506,13 @@ namespace Tsavorite.core
             return true;
         }
 
+        /// <param name="localTailPageOffset">The tail as this thread's TryAllocate advanced it.</param>
+        /// <param name="numSlots">Number of slots to allocate.</param>
+        /// <param name="partialSlots">See <see cref="TryAllocate"/>.</param>
+        /// <param name="shiftedReadOnlyAfterAllocating">Set to true if this call allocated and then shifted ReadOnlyAddress, which refreshes this
+        ///     thread's epoch; left unchanged otherwise. The paths that return 0 or -1 may also shift addresses, before allocating.</param>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        long HandlePageOverflow(ref PageOffset localTailPageOffset, int numSlots, int partialSlots)
+        long HandlePageOverflow(ref PageOffset localTailPageOffset, int numSlots, int partialSlots, ref bool shiftedReadOnlyAfterAllocating)
         {
             var pageIndex = localTailPageOffset.Page + 1;
 
@@ -1599,8 +1604,8 @@ namespace Tsavorite.core
             if (logSizeTracker is not null)
             {
                 var newReadOnlyAddress = CalculateReadOnlyAddress(GetTailAddress(), HeadAddress);
-                if (newReadOnlyAddress > ReadOnlyAddress)
-                    _ = ShiftReadOnlyAddress(newReadOnlyAddress);
+                if (newReadOnlyAddress > ReadOnlyAddress && ShiftReadOnlyAddress(newReadOnlyAddress))
+                    shiftedReadOnlyAfterAllocating = true;
             }
 
             // At this point the slot is allocated and we are not allowed to refresh epochs any longer.
@@ -1613,9 +1618,11 @@ namespace Tsavorite.core
         /// <param name="partialSlots">If nonzero, the number of partial slots to allocate if we are at the end of a page and we would split <paramref name="numSlots"/>
         ///     into two parts, on this page and on the following page, each of size at least <paramref name="partialSlots"/>. If this condition is met we satisfy the
         ///     allocation and the caller will also receive the length of the allocation so it can allocate the second part after populating the first.</param>
+        /// <param name="shiftedReadOnlyAfterAllocating">Set to true if this call allocated and then shifted ReadOnlyAddress, which refreshes this thread's epoch;
+        ///     left unchanged otherwise.</param>
         /// <returns>The allocated logical address, or 0 in case of inability to allocate</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private long TryAllocate(int numSlots, int partialSlots)
+        private long TryAllocate(int numSlots, int partialSlots, ref bool shiftedReadOnlyAfterAllocating)
         {
             if (numSlots > PageSize)
                 ThrowTsavoriteException("Entry does not fit on page");
@@ -1644,7 +1651,7 @@ namespace Tsavorite.core
                 // Note that TailPageOffset is now unstable -- there may be a GetTailAddress call spinning for
                 // it to stabilize. Therefore, HandlePageOverflow needs to stabilize TailPageOffset immediately,
                 // before performing any epoch bumps or system calls.
-                return HandlePageOverflow(ref localTailPageOffset, numSlots, partialSlots);
+                return HandlePageOverflow(ref localTailPageOffset, numSlots, partialSlots, ref shiftedReadOnlyAfterAllocating);
             }
 
             return GetLogicalAddressOfStartOfPage(localTailPageOffset.Page) | ((long)(localTailPageOffset.Offset - numSlots));
@@ -1659,9 +1666,42 @@ namespace Tsavorite.core
         {
             var spins = 0;
             var localFlushEvent = flushEvent;
-            while ((logicalAddress = TryAllocate(numSlots, partialSlots: 0)) < 0)
+            var shiftedReadOnlyAfterAllocating = false;
+            while ((logicalAddress = TryAllocate(numSlots, partialSlots: 0, ref shiftedReadOnlyAfterAllocating)) < 0)
             {
                 // -1: RETRY_NOW
+                WaitToRetryNow(ref spins, ref localFlushEvent);
+            }
+
+            // 0: RETRY_LATER
+            return logicalAddress != 0;
+        }
+
+        /// <summary>Try allocate, spin for RETRY_NOW (logicalAddress is less than 0) case, and report whether the call refreshed this thread's
+        /// epoch</summary>
+        /// <param name="numSlots">Number of slots to allocate</param>
+        /// <param name="logicalAddress">Returned address, or RETRY_LATER (if 0) indicator</param>
+        /// <param name="refreshedEpoch">Whether the call refreshed this thread's epoch: it waited to retry, or it turned the page and then shifted
+        ///     ReadOnlyAddress. Meaningful only when the call returns true: a failed allocation ends the operation with ALLOCATE_FAILED, and the
+        ///     retry of that refreshes the session.</param>
+        /// <returns>True if we were able to allocate, else false</returns>
+        /// <remarks>
+        /// A store operation reads the checkpoint phase and version at its start and relies on holding its epoch until it finishes, so that no
+        /// checkpoint transition, or index resize, that waits for this thread can pass meanwhile. These two paths break that: on RETRY_NOW,
+        /// HandlePageOverflow may shift addresses and <see cref="WaitToRetryNow"/> refreshes the epoch and may suspend it; and with a log size
+        /// tracker, the allocation that turns a page may then shift ReadOnlyAddress. Each such shift bumps the epoch, which refreshes it. The fast
+        /// path, an allocation within the current page, does neither and costs nothing more than <see cref="TryAllocateRetryNow(int, out long)"/>.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool TryAllocateRetryNow(int numSlots, out long logicalAddress, out bool refreshedEpoch)
+        {
+            var spins = 0;
+            var localFlushEvent = flushEvent;
+            refreshedEpoch = false;
+            while ((logicalAddress = TryAllocate(numSlots, partialSlots: 0, ref refreshedEpoch)) < 0)
+            {
+                // -1: RETRY_NOW
+                refreshedEpoch = true;
                 WaitToRetryNow(ref spins, ref localFlushEvent);
             }
 
@@ -1682,7 +1722,8 @@ namespace Tsavorite.core
         {
             var spins = 0;
             var localFlushEvent = flushEvent;
-            while ((logicalAddress = TryAllocate(numSlots, partialSlots)) < 0)
+            var shiftedReadOnlyAfterAllocating = false;
+            while ((logicalAddress = TryAllocate(numSlots, partialSlots, ref shiftedReadOnlyAfterAllocating)) < 0)
             {
                 // -1: RETRY_NOW
                 WaitToRetryNow(ref spins, ref localFlushEvent);
@@ -1703,6 +1744,8 @@ namespace Tsavorite.core
 
         void WaitToRetryNow(ref int spins, ref CompletionEvent localFlushEvent)
         {
+            AllocateRetryWaitTestHook();    // Test only; compiled out of Release builds.
+
             // Bounded backoff: yield kFlushSpinCount times, then suspend the epoch and wait on flushEvent.
             // This eliminates CPU burn from all 64 inserter threads spinning while a flush is in flight
             // (typically ~900us for libaio). We use a short timeout to handle the case where flushEvent was
@@ -1731,6 +1774,21 @@ namespace Tsavorite.core
             localFlushEvent = flushEvent;
             spins = 0;
         }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testOnAllocateRetryWait</c>.</summary>
+        [Conditional("DEBUG")]
+        private void AllocateRetryWaitTestHook()
+        {
+#if DEBUG
+            testOnAllocateRetryWait?.Invoke();
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, <see cref="WaitToRetryNow"/> invokes it on entry, under the epoch, before it refreshes or
+        /// suspends the epoch; a test can then suspend the epoch itself and run work that waits for this thread, such as a checkpoint.</summary>
+        internal Action testOnAllocateRetryWait;
+#endif
 
         /// <summary>
         /// Calculate the new ReadOnlyAddress from the inputs. This may be called when <see cref="AllocatedPageCount"/> has changed due to memory
