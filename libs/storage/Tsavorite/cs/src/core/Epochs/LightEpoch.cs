@@ -555,58 +555,100 @@ namespace Tsavorite.core
             if (newest < 0 || Interlocked.CompareExchange(ref drainList[newest].epoch, long.MaxValue - 1, newestEpoch) != newestEpoch)
                 return false;
 
-            // Claiming the slot gives this thread sole access to it and to any JoinedDrainActions it holds: Drain and the other
+            // Claiming the slot gives this thread sole access to it and to the joined actions it may hold: Drain and the other
             // claimers must claim it first. The slot stays counted in drainCount, because it still holds one action.
             // Nothing here may throw while the claim is held: a slot left claimed never drains, so drainCount never reaches zero
             // and the last thread to suspend would loop in SuspendDrain. A null action, which only a caller error can queue, is
             // therefore joined rather than dereferenced; it throws when the slot drains, as it would have without the join.
             var triggerAction = drainList[newest].action;
-            if (triggerAction?.Target is JoinedDrainActions joined)
-                joined.Add(onDrain);
-            else
-                drainList[newest].action = new JoinedDrainActions(triggerAction, onDrain).Run;
+            if (!JoinedDrainActions.TryAppend(triggerAction, onDrain))
+                drainList[newest].action = JoinedDrainActions.Create(triggerAction, onDrain);
             Volatile.Write(ref drainList[newest].epoch, Math.Max(newestEpoch, priorEpoch));
             return true;
         }
 
         /// <summary>
         /// Actions that <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> joined into one drain-list slot because the list was full.
+        /// The slot holds the delegate that <see cref="Create"/> returns, which runs them.
         /// </summary>
-        /// <remarks>Only a thread that has claimed the slot holding this changes it, so it needs no synchronization. A list, rather
-        /// than each joined action wrapping the previous one, keeps <see cref="Run"/> from recursing once per action: while a long-held
-        /// epoch keeps the drain list full, any number of actions can join.</remarks>
+        /// <remarks>
+        /// <para>The slot still holds an <see cref="Action"/>, so <see cref="Drain"/>, and <see cref="BumpCurrentEpoch(Action)"/> when it
+        /// reuses a safe slot, run a joined slot as they run any other, without testing what it holds. A join therefore allocates that
+        /// delegate and this object, its target. This object keeps the first two actions in fields, so the first join to a slot
+        /// allocates nothing else; an array is added when a third action joins, and doubled when it fills.</para>
+        /// <para>Only a thread that has claimed the slot holding this changes it, so it needs no synchronization. Collecting the actions
+        /// here, rather than having each join wrap the previous delegate, keeps <see cref="Run"/> from recursing once per action: while
+        /// a long-held epoch keeps the drain list full, any number of actions can join.</para>
+        /// </remarks>
         sealed class JoinedDrainActions
         {
-            /// <summary>The actions, in the order they joined.</summary>
-            readonly List<Action> actions;
+            /// <summary>The action the slot held before the first join.</summary>
+            readonly Action first;
+
+            /// <summary>The action that joined first.</summary>
+            readonly Action second;
+
+            /// <summary>The actions that joined after <see cref="second"/>, in the order they joined; null until the first of them.</summary>
+            Action[] later;
+
+            /// <summary>The number of actions in <see cref="later"/>.</summary>
+            int laterCount;
+
+            JoinedDrainActions(Action first, Action second)
+            {
+                this.first = first;
+                this.second = second;
+            }
 
             /// <summary>Join <paramref name="second"/> to <paramref name="first"/>, to run after it.</summary>
-            internal JoinedDrainActions(Action first, Action second) => actions = [first, second];
+            /// <returns>The delegate for the slot to hold in place of <paramref name="first"/></returns>
+            internal static Action Create(Action first, Action second) => new JoinedDrainActions(first, second).Run;
 
-            /// <summary>Add <paramref name="action"/>, to run after the actions already here.</summary>
-            internal void Add(Action action) => actions.Add(action);
+            /// <summary>If <paramref name="slotAction"/> runs joined actions, add <paramref name="action"/> to run after them.</summary>
+            /// <returns>True if <paramref name="action"/> was added; false if <paramref name="slotAction"/> is not a delegate that
+            /// <see cref="Create"/> returned</returns>
+            internal static bool TryAppend(Action slotAction, Action action)
+            {
+                // Only Create makes a delegate whose target is this private class, so the test cannot match a caller's delegate.
+                if (slotAction?.Target is not JoinedDrainActions joined)
+                    return false;
 
-            /// <summary>Run every action, even after one throws, so that none is lost; then rethrow what they threw.</summary>
-            internal void Run()
+                if (joined.later is null)
+                    joined.later = new Action[4];
+                else if (joined.laterCount == joined.later.Length)
+                    Array.Resize(ref joined.later, joined.later.Length * 2);
+                joined.later[joined.laterCount++] = action;
+                return true;
+            }
+
+            /// <summary>Run every action, in the order they joined, even after one throws, so that none is lost; then rethrow what
+            /// they threw.</summary>
+            void Run()
             {
                 List<Exception> exceptions = null;
-                foreach (var action in actions)
-                {
-                    try
-                    {
-                        action();
-                    }
-                    catch (Exception ex)
-                    {
-                        (exceptions ??= []).Add(ex);
-                    }
-                }
+                RunOne(first, ref exceptions);
+                RunOne(second, ref exceptions);
+                for (var i = 0; i < laterCount; i++)
+                    RunOne(later[i], ref exceptions);
 
                 if (exceptions is null)
                     return;
                 if (exceptions.Count == 1)
                     ExceptionDispatchInfo.Throw(exceptions[0]);
                 throw new AggregateException(exceptions);
+            }
+
+            /// <summary>Run <paramref name="action"/>, adding what it throws to <paramref name="exceptions"/>.</summary>
+            static void RunOne(Action action, ref List<Exception> exceptions)
+            {
+                try
+                {
+                    action();
+                }
+                catch (Exception ex)
+                {
+                    (exceptions ??= []).Add(ex);
+                }
             }
         }
 

@@ -299,12 +299,15 @@ namespace Tsavorite.test.epoch
         /// <summary>
         /// When the drain list is full of actions that only this thread's epoch holds back, only a refresh would free a slot.
         /// <see cref="LightEpoch.BumpCurrentEpochWithoutRefresh"/> must not wait for one: it joins its action to a queued one, and
-        /// every action still runs exactly once.
+        /// every action still runs exactly once. Each call joins the newest slot, so the actions that joined it must run after the
+        /// action it held, in the order they joined; ten joins are more than the slot's first array of joined actions holds.
         /// </summary>
         [Test]
         public void BumpWithoutRefreshJoinsAQueuedActionWhenTheDrainListIsFull()
         {
-            var counts = new int[LightEpoch.TestHookDrainListCapacity + 2];
+            var counts = new int[LightEpoch.TestHookDrainListCapacity + 10];
+            var runOrder = new int[counts.Length];
+            var runs = 0;
             var ranWhileProtected = -1;
 
             var registrar = new Thread(() =>
@@ -314,7 +317,13 @@ namespace Tsavorite.test.epoch
                     for (var i = 0; i < counts.Length; i++)
                     {
                         var index = i;
-                        epoch.BumpCurrentEpochWithoutRefresh(() => Interlocked.Increment(ref counts[index]));
+                        epoch.BumpCurrentEpochWithoutRefresh(() =>
+                        {
+                            _ = Interlocked.Increment(ref counts[index]);
+                            var run = Interlocked.Increment(ref runs) - 1;
+                            if (run < runOrder.Length)
+                                runOrder[run] = index;
+                        });
                     }
                     ranWhileProtected = counts.Sum();
                 }
@@ -325,6 +334,9 @@ namespace Tsavorite.test.epoch
             Assert.That(registrar.Join(TimeSpan.FromSeconds(30)), Is.True, "registering into a drain list that only this thread's refresh could clear did not finish");
             Assert.That(ranWhileProtected, Is.Zero, "actions ran while the registering thread's epoch still held them back");
             Assert.That(counts, Is.All.EqualTo(1), $"every action must run exactly once; got [{string.Join(",", counts)}]");
+
+            // The registrar was the last thread to suspend, so it drained the slots in order, the newest one holding the joined actions.
+            Assert.That(runOrder, Is.EqualTo(Enumerable.Range(0, counts.Length)), "joined actions must run after the action they joined, in the order they joined");
         }
 
         /// <summary>
