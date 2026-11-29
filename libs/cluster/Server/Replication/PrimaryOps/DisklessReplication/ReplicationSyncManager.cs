@@ -76,6 +76,7 @@ namespace Garnet.cluster
         public async Task<bool> WaitForFlushAsync()
         {
             var success = true;
+            var hasActiveSession = false;
             for (var i = 0; i < NumSessions; i++)
             {
                 var session = Sessions[i];
@@ -87,6 +88,8 @@ namespace Garnet.cluster
                     continue;
                 }
 
+                hasActiveSession = true;
+
                 // Wait for network flush
                 session = Sessions[i];
                 await session.WaitForFlushAsync().ConfigureAwait(false);
@@ -96,7 +99,7 @@ namespace Garnet.cluster
                     success = false;
                 }
             }
-            return success;
+            return hasActiveSession && success;
         }
 
         /// <summary>
@@ -366,13 +369,10 @@ namespace Garnet.cluster
                             // Check if we made some progress
                             var progressing = iteratorManager.IsProgressing(out var progress);
                             logger?.LogTrace(
-                                "{method} progressing={progressing} records={records} bufferedBytes={bufferedBytes} bufferFullEvents={bufferFullEvents} acknowledgedFlushes={acknowledgedFlushes} remainingTimeoutSeconds={remainingTimeoutSeconds}",
+                                "{method} progressing={progressing} progress={progress} remainingTimeoutSeconds={remainingTimeoutSeconds}",
                                 nameof(WaitOrDieAsync),
                                 progressing,
-                                progress.IteratedRecords,
-                                progress.BufferedBytes,
-                                progress.BufferFullEvents,
-                                progress.AcknowledgedFlushes,
+                                progress,
                                 timeout.TotalSeconds);
                             timeout = !progressing ? timeout.Subtract(delay) : replicaSyncTimeout;
 
