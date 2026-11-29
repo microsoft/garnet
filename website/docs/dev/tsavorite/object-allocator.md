@@ -280,7 +280,9 @@ of a deleted source waits while something still needs either:
 - **a streaming snapshot's scan** may still push the record.
 
 Such a release is marked `DeferredDispose` on the record and run by the drain or by eviction; see
-[The same shape, without a checkpoint](state-machine.md#the-same-shape-without-a-checkpoint). An elision is declined
+[The same shape, without a checkpoint](state-machine.md#the-same-shape-without-a-checkpoint). The drain that follows a
+flush's completion runs on the allocator's drain worker, not on the completion thread, because it takes the epoch; see
+[Object-log serialization](objectlog-serialization.md), section 5.5. An elision is declined
 for such a record, because it invalidates the record. A CopyUpdate's release never waits: its new record holds the key's
 value, and no trigger runs.
 

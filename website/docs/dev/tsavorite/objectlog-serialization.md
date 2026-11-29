@@ -574,6 +574,11 @@ those writes overlap the main-log writes, and the page's completion
 waits for them through `OnFlushed` rather than on a thread. Writing a record can still wait for the object log's page
 ring to drain (section 5.2).
 
+The page callback runs on whichever thread completes the join's last part: a main-log device's completion thread, or the
+object log's, inside `ObjectLog.OnAllocatorFlush`. So it is notification-only, as every flush completion is: it publishes
+`FlushedUntilAddress` and wakes waiters, and hands the deferred disposals that the advance makes eligible to the
+allocator's drain worker rather than draining them itself (section 5.5).
+
 ```mermaid
 flowchart LR
     A[ObjectAllocatorImpl.WriteAsync] --> B[stamp page floor, if any]
@@ -750,6 +755,29 @@ record loses its object bytes. The first two main-log pages and an unstamped flo
   has failed, or the log is disposed, and otherwise from the flush completion that reaches the address or fails below
   it. Disposing an object log fails its waiters, and the allocator disposes its object logs before its base, so those
   callbacks run against a live allocator.
+- **Flush completions are notification-only.** A completion callback publishes addresses, wakes waiters and queues work;
+  it never takes the store epoch and never waits. `ObjectLog.OnAllocatorFlush` invokes every satisfied waiter on its own
+  completion thread, in registration order, and a waiter that completes a page's join runs that page's callback there.
+  Taking the store epoch runs any eligible epoch action on the taking thread, including the start of the next ReadOnly
+  flush, and that flush can wait: for an earlier write of the sector it starts in (`WaitForWritesBelow`), for object-log
+  space, or for an object's claim. What it waits for can be a completion this thread must still deliver: a later page's
+  notification in the same `OnAllocatorFlush` batch, or a queued partial-page object-log write that this thread issues
+  only once its callback returns. So the page callback hands the range it advanced `FlushedUntilAddress` over to the
+  allocator's drain worker (`ScheduleDeferredDisposeDrain`), as `TsavoriteLog`'s flush callback hands commits to its
+  commit worker. The hand-off is a check of the range's pages' mark counts, which takes no epoch, and, only when a page
+  holds a mark, a lock-guarded widening of the worker's pending range.
+- **The drain worker** (`DeferredDisposeDrainWorker`), one per object allocator with a real main-log device, runs one
+  loop on the ThreadPool. The loop takes the pending range, clamps it to `FlushedUntilAddress`, and drains it with
+  `DrainDeferredDisposes`, which takes the store epoch only if a page in the range holds a mark. A drain that blocks, in
+  a ReadOnly flush its epoch entry started, blocks only the worker: completions keep publishing durability, and ranges
+  scheduled meanwhile coalesce. A drain that throws, from a delete trigger, is logged and the loop goes on; the record
+  whose disposal threw had its mark claimed, and the rest of the range keeps its marks, which eviction runs. Disposal
+  stops the worker before it clears the pages' object maps, waiting for a drain that is running, and drops pending
+  ranges; `Reset` does the same before it rewinds the log's addresses, and `RecoveryReset` before it repositions them.
+  A NullDevice main log has no worker: its flushes complete inline on the thread that issues them, which drains there.
+  Debug builds assert the contract (`FlushCompletionScope`) wherever work takes the store epoch or waits. A completion
+  path can catch the assertion's exception, as the object log's waiter notification and the Linux native device do, so
+  each violation is also counted, and the Tsavorite and Garnet test teardowns fail a test that recorded one.
 
 ### 5.6 Live-page writes and partial sectors
 
@@ -770,7 +798,8 @@ record it supersedes (`ReleaseUpsertSourceInPlace`), which also does not dispose
 first still serializes it whole. A deleted record in a flush's
 frozen range (`IsFrozenForFlush`) keeps its value until `FlushedUntilAddress` passes it, so that the flush writes the
 value and the delete trigger runs after the OnFlush trigger: its disposal is marked `DeferredDispose` and run by the
-drain on flush completion, the drain at the end of a hold, or eviction.
+drain that follows its flush's completion, on the allocator's drain worker (section 5.5), by the drain at the end of a
+hold, or by eviction.
 
 The write covers whole sectors, `[RoundDown(start, sectorSize), RoundUp(end, sectorSize))`. A flush that writes the page
 header, because its range includes the page's first record or it is an up-conversion, starts at the page's offset 0.
@@ -1263,6 +1292,9 @@ are the addresses section 13.1 defines.
       - `SubmitFlushPart` for the composed first sector, if any, and for the rest of the whole-sector span
       - `ObjectLog.OnFlushed(tail, PageFlushJoin.PartCallback, join)`
       - `join.Complete(...)` releases the issuer's sentinel; the last part to complete invokes the page callback
+        - ReadOnly: `AsyncFlushPageCallback` publishes the page's flushed address and `FlushedUntilAddress`, sets the
+          flush event, then `ScheduleDeferredDisposeDrain(range)`: the drain worker drains the range if a page in it
+          holds a mark
     - `finally`: `epoch.Resume()` if suspended; dispose the writer
 
 ### 9.2 Single-record pending read
@@ -1990,7 +2022,8 @@ A ReadOnly flush that writes a page's first record first stamps the page header'
 section 12.8 makes a lower bound for this page and every later one. It then requests the object log's flush without
 waiting (`FlushTail(wait: false)`) and issues the page's own device writes. The page completes once its device writes
 and that object-log flush have all completed, through one join that invokes the page callback exactly once with the
-first error; the object log reports durability through `ObjectLog.OnFlushed`, so no thread blocks on it. The main log's
+first error; the object log reports durability through `ObjectLog.OnFlushed`, so no thread blocks on it, and the page
+callback, which may run on the object log's completion thread, waits for nothing either (section 5.5). The main log's
 `FlushedUntilAddress` therefore never covers a record whose main-object-log bytes are not durable; a capture becomes
 durable when `PERSISTENCE_CALLBACK` flushes the checkpoint's object log, and a recovery leaves out of its index any
 marked image outside its own `[L, M)` (section 13.7).

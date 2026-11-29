@@ -643,7 +643,7 @@ The two freezes are released by different signals, and that difference matters:
 
 | Freeze | Released by | Deferred disposal of a deleted source |
 |---|---|---|
-| Flush | `FlushedUntilAddress` passing the record; on a NullDevice main log, `LastIssuedFlushedUntilAddress` | **Marked** (`RecordInfo.DeferredDispose`), and run by the drain on flush completion, or at eviction |
+| Flush | `FlushedUntilAddress` passing the record; on a NullDevice main log, `LastIssuedFlushedUntilAddress` | **Marked** (`RecordInfo.DeferredDispose`), and run by the drain that follows the flush's completion, on the allocator's drain worker, or at eviction |
 | Checkpoint | the session's phase leaving `WAIT_FLUSH` (`IsInV1` turns false), after `PERSISTENCE_CALLBACK`'s before-hook has sampled the recovery end | **Marked**. On a real main-log device the drain runs it when `FlushedUntilAddress` passes the record; on a NullDevice main log, when the checkpoint ends |
 
 On a real main-log device, `FlushedUntilAddress` passing a record also ends the
@@ -659,9 +659,19 @@ and its end drains the marks it held. Outside a checkpoint the drain runs a
 NullDevice's marks once `FlushedUntilAddress` passes them, as on a real device:
 by then the OnFlush trigger and the read-only observer are done with the record.
 Each in-memory page holds a count of its marks, so the drain walks only pages
-that hold one, a flush completion whose range holds none returns without taking
-the epoch, and eviction walks such a page even when no size tracker or `OnEvict`
+that hold one, a flush completion whose range holds none hands nothing to the
+drain, and eviction walks such a page even when no size tracker or `OnEvict`
 trigger needs the walk.
+
+A flush completion does not run the drain itself: it hands the range to the
+allocator's drain worker, which runs it off the completion thread. The drain
+takes the epoch, which can start a ReadOnly flush that waits for other
+completions, and a completion thread must not wait for completions it, or work
+queued behind it, must deliver (see
+[Object-log serialization](objectlog-serialization.md), section 5.5). A drain
+can therefore run a little after `FlushedUntilAddress` passes its records; a
+mark made in that window, below `FlushedUntilAddress`, is disposed by the
+operation that made it, and eviction still runs any mark no drain has reached.
 
 A drain reads the holds after it claims each mark, and gives back a mark that a
 hold covers. A drain that missed a checkpoint's hold holds the epoch, so the
@@ -717,6 +727,8 @@ asserts the delete trigger runs once, after the flush on a real device and at
 eviction on a NullDevice;
 `RecordLifecycleTests.FrozenSupersededSourceIsDisposedWhenTheFlushCompletes`
 parks a flush mid-write and asserts disposal is declined and then drained;
+`DeferredDisposeDrainTests` checks that a flush completion hands the drain to the
+drain worker, including in the two cycles that deadlock when it does not;
 `RecordLifecycleTests.CopyUpdateDuringTheReadOnlyFlushWalkReleasesTheSourceWithoutChangingItsBytes`
 asserts that a CopyUpdate releases such a source's value at once while its
 bytes stay as the flush found them; and
