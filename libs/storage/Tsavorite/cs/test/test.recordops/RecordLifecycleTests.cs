@@ -407,12 +407,10 @@ namespace Tsavorite.test
                 _ = releaseFlush.Release();
                 Assert.That(shift.Wait(TimeSpan.FromSeconds(30)), Is.True, "the read-only shift did not complete");
 
-                // The drain is dispatched through BumpCurrentEpoch when a flush completion advances FlushedUntilAddress past the
-                // record's sector, so the log has to keep moving: upserting one key repeatedly would update it in place and never
-                // allocate. Use fresh keys, and touch the store until the drain has run rather than assuming it fired inline.
-                var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(30);
-                for (var key = 2; tracker.DisposeCount(DisposeReason.Deleted) == 0 && DateTime.UtcNow < deadline; ++key)
-                    Upsert(key, key * 100);
+                // The flush's completion hands the drain to the allocator's drain worker, which can run after the shift's wait has seen
+                // FlushedUntilAddress pass the record, so poll for it rather than assuming it ran inline.
+                Assert.That(SpinWait.SpinUntil(() => tracker.DisposeCount(DisposeReason.Deleted) > 0, TimeSpan.FromSeconds(30)), Is.True,
+                    "the drain worker did not run the deferred disposal once the flush completed");
 
                 ClassicAssert.AreEqual(1, tracker.DisposeCount(DisposeReason.Deleted),
                     "the deferred disposal must run exactly once after the flush that froze the record completed");
@@ -483,7 +481,7 @@ namespace Tsavorite.test
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             Assert.That(store.Log.FlushedUntilAddress, Is.GreaterThan(sourceAddress));
 
-            // The drain runs on the flush completion, after the wait is released, so poll for it.
+            // The flush's completion hands the drain to the allocator's drain worker, which can run after the wait returns, so poll for it.
             Assert.That(SpinWait.SpinUntil(() => tracker.DisposeCount(DisposeReason.Deleted) > 0, TimeSpan.FromSeconds(30)), Is.True,
                 "The drain did not run the deletion once FlushedUntilAddress passed the record");
             Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(1), "The deletion must run exactly once");
@@ -600,7 +598,7 @@ namespace Tsavorite.test
             }
             Assert.That(shift.Wait(TimeSpan.FromSeconds(30)), Is.True, "The read-only shift did not complete");
 
-            // The drain runs on the flush completion, which the shift's wait can return before, so poll for it.
+            // On a NullDevice main log the drain runs on the thread that runs the flush, which the shift's wait can return before, so poll for it.
             Assert.That(SpinWait.SpinUntil(() => tracker.DisposeCount(DisposeReason.Deleted) > 0, TimeSpan.FromSeconds(30)), Is.True,
                 "The drain did not run the deferred deletion once the flush completed");
             store.Log.ShiftHeadAddress(store.Log.TailAddress, wait: true);
@@ -804,7 +802,8 @@ namespace Tsavorite.test
                 _ = deleteSession.BasicContext.Delete(new TestObjectKey { key = 2 }, 0);
                 if (!durableBeforeDelete)
                 {
-                    // Make the record durable, then drain over it as that flush's completion does.
+                    // Make the record durable, then drain over it on this thread, as the drain worker does once that flush completes, so the
+                    // drain has run before the scan goes on.
                     store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
                     store.hlog.DrainDeferredDisposes(deletedAddress, deletedAddress + 1);
                 }
@@ -820,8 +819,12 @@ namespace Tsavorite.test
             Assert.That(scan.DeletionsAtPush[2], Is.Zero, "The deletion ran before the scan pushed the record");
             Assert.That(pushed, Is.EqualTo(200), "The scan pushed a released value for the deleted record");
 
-            // The record is durable, so the end of the scan's hold ran the deletion, and a deletion of a durable record now runs at once.
-            Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(1), "The end of the scan's hold did not run the deletion");
+            // The record is durable, so the end of the scan's hold ran the deletion, and a deletion of a durable record now runs at once. The
+            // flush's completion also handed the record's range to the drain worker, which gives a held mark back but may instead claim it as
+            // the hold ends, so poll.
+            Assert.That(SpinWait.SpinUntil(() => tracker.DisposeCount(DisposeReason.Deleted) > 0, TimeSpan.FromSeconds(30)), Is.True,
+                "The end of the scan's hold did not run the deletion");
+            Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(1), "The deletion must run exactly once");
             _ = deleteSession.BasicContext.Delete(new TestObjectKey { key = 1 }, 0);
             Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(2), "A deletion after the scan was still held");
 
@@ -879,8 +882,10 @@ namespace Tsavorite.test
             var deleted = store.hlogBase._wrapper.CreateLogRecord(deletedAddress);
             Assert.That(deleted.Info.Valid && deleted.Info.IsSealed, Is.True, $"The deleted record was elided while the scan could push it: {deleted.Info}");
 
-            // The record is durable, so the end of the scan's hold ran the deletion.
-            Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(1), "The end of the scan's hold did not run the deletion");
+            // The record is durable, so the end of the scan's hold ran the deletion. The flush's completion may have handed the record's range
+            // to the drain worker only after the Delete marked it, and that drain may claim the mark as the hold ends, so poll.
+            Assert.That(SpinWait.SpinUntil(() => tracker.DisposeCount(DisposeReason.Deleted) > 0, TimeSpan.FromSeconds(30)), Is.True,
+                "The end of the scan's hold did not run the deletion");
             store.Log.ShiftHeadAddress(store.Log.TailAddress, wait: true);
             Assert.That(tracker.DisposeCount(DisposeReason.Deleted), Is.EqualTo(1), "The deletion must run exactly once");
         }

@@ -161,5 +161,8 @@ namespace Tsavorite.core
 
         /// <summary>Nothing to drain; see <see cref="DeferDispose"/>.</summary>
         public readonly void DrainDeferredDisposes(long fromAddress, long untilAddress) { }
+
+        /// <summary>Nothing to drain; see <see cref="DeferDispose"/>.</summary>
+        public readonly void ScheduleDeferredDisposeDrain(long fromAddress, long untilAddress) { }
     }
 }

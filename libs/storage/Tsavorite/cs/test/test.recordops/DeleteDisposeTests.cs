@@ -1518,7 +1518,7 @@ namespace Tsavorite.test
             Assert.That(store.hlogBase._wrapper.CreateLogRecord(recordAddress).Info.IsSealed, Is.False,
                 "Precondition: an expired source below SafeReadOnlyAddress is not sealed");
 
-            // The drain runs on the flush completion, after the wait is released, so poll for it.
+            // The flush's completion hands the drain to the allocator's drain worker, which runs it after the completion, so poll for it.
             gatedLog.Release(0);
             gatedLog.WaitForCompletion(0, TimeSpan.FromSeconds(30));
             Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
@@ -1571,7 +1571,7 @@ namespace Tsavorite.test
             Assert.That(source.Info.IsSealed, Is.True, "The bypassed source should be sealed");
             Assert.That(source.Info.DeferredDispose, Is.True, "The source's disposal should be marked");
 
-            // The drain runs on the flush completion, after the wait is released, so poll for it.
+            // The flush's completion hands the drain to the allocator's drain worker, which runs it after the completion, so poll for it.
             gatedLog.Release(0);
             gatedLog.WaitForCompletion(0, TimeSpan.FromSeconds(30));
             Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
@@ -1611,8 +1611,10 @@ namespace Tsavorite.test
                 store.hlogBase.EndStreamingScanHold();
             }
 
-            // The source is durable, so the drain at the end of the hold runs the deletion.
-            ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The end of the hold must run the deletion");
+            // The source is durable, so the drain at the end of the hold runs the deletion. The flush's completion may have handed its range to
+            // the drain worker only after the Delete marked the source, and that drain may then claim the mark as the hold ends, so poll.
+            Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
+                "The end of the hold must run the deletion");
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             store.Log.ShiftHeadAddress(store.Log.TailAddress, wait: true);
             ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The deletion must run exactly once");
@@ -1660,8 +1662,10 @@ namespace Tsavorite.test
                 store.hlogBase.EndStreamingScanHold();
             }
 
-            // The source is durable, so the drain at the end of the hold runs the deletion.
-            ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The end of the hold must run the deletion");
+            // The source is durable, so the drain at the end of the hold runs the deletion. The flush's completion may have handed its range to
+            // the drain worker only after the RMW marked the source, and that drain may then claim the mark as the hold ends, so poll.
+            Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
+                "The end of the hold must run the deletion");
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             store.Log.ShiftHeadAddress(store.Log.TailAddress, wait: true);
             ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The deletion must run exactly once");
@@ -1754,13 +1758,21 @@ namespace Tsavorite.test
 
                 store.hlog.DrainDeferredDisposes(firstAddress, store.Log.FlushedUntilAddress);
                 ClassicAssert.AreEqual(0, tracker.DisposeRecordDeletedCount, "The drain ran a deletion the hold covers");
-                Assert.That(store.hlogBase._wrapper.CreateLogRecord(heldAddress).Info.DeferredDispose, Is.True, "The drain must give the held mark back");
+
+                // The flush's completion may have handed its range to the drain worker only after the Delete marked the record, and that
+                // drain may hold the mark for an instant before it gives it back, so poll.
+                Assert.That(SpinWait.SpinUntil(() => store.hlogBase._wrapper.CreateLogRecord(heldAddress).Info.DeferredDispose, TimeSpan.FromSeconds(30)),
+                    Is.True, "The drain must give the held mark back");
             }
             finally
             {
                 store.hlogBase.EndStreamingScanHold();
             }
-            ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The end of the hold must run the deletion");
+
+            // As above, the drain worker may claim the mark as the hold ends, so poll.
+            Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
+                "The end of the hold must run the deletion");
+            ClassicAssert.AreEqual(1, tracker.DisposeRecordDeletedCount, "The deletion must run exactly once");
         }
 
         #endregion
@@ -1822,7 +1834,7 @@ namespace Tsavorite.test
                 holder.Join();
             }
 
-            // The drain runs on the flush completion, after the wait is released, so poll for it.
+            // The flush's completion hands the drain to the allocator's drain worker, which runs it after the completion, so poll for it.
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             Assert.That(SpinWait.SpinUntil(() => tracker.DisposeRecordDeletedCount > 0, TimeSpan.FromSeconds(30)), Is.True,
                 "The drain must run the deletion once the flush completes");

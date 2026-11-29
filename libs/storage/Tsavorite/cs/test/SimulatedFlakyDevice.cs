@@ -874,6 +874,12 @@ namespace Tsavorite.test
             public DeviceIOCompletionCallback Callback;
             public object Context;
             public int CompletionStamp;
+
+            /// <summary>Whether a test has released the operation; it is issued at most once.</summary>
+            public bool Released;
+
+            /// <summary>Whether the operation's callback has returned, or thrown.</summary>
+            public volatile bool CallbackReturned;
         }
 
         private readonly IDevice underlying;
@@ -980,13 +986,12 @@ namespace Tsavorite.test
 
         /// <summary>
         /// Issues the captured operation and lets its callback run. A non-zero <paramref name="errorCode"/> completes it
-        /// with that error instead, without touching the underlying device.
+        /// with that error instead, without touching the underlying device. An operation already released is not issued again.
         /// </summary>
         public void Release(int index, uint errorCode = 0)
         {
-            PendingIo io;
-            lock (gateLock)
-                io = pending[index];
+            if (!TryTakeForRelease(index, out var io))
+                return;
 
             if (errorCode != 0)
             {
@@ -1000,6 +1005,77 @@ namespace Tsavorite.test
             else
                 underlying.ReadAsync(io.SegmentId, io.DeviceAddress, io.MemoryAddress, io.Length,
                     (code, numBytes, _, ioException) => Complete(io, code, numBytes, ioException), io.Context);
+        }
+
+        /// <summary>
+        /// Issues the captured operation, waits for the underlying device to finish it, and then runs its callback on the
+        /// calling thread, which thereby becomes the operation's completion thread. Returns once the callback has returned.
+        /// An operation already released is not issued again.
+        /// </summary>
+        public void ReleaseOnCallingThread(int index)
+        {
+            if (!TryTakeForRelease(index, out var io))
+                return;
+
+            uint resultCode = 0, resultBytes = 0;
+            Exception resultException = null;
+            using var done = new ManualResetEventSlim(false);
+            void Done(uint code, uint numBytes, object _, Exception ioException)
+            {
+                (resultCode, resultBytes, resultException) = (code, numBytes, ioException);
+                done.Set();
+            }
+
+            if (io.IsWrite)
+                underlying.WriteAsync(io.MemoryAddress, io.SegmentId, io.DeviceAddress, io.Length, Done, null);
+            else
+                underlying.ReadAsync(io.SegmentId, io.DeviceAddress, io.MemoryAddress, io.Length, Done, null);
+            done.Wait();
+            Complete(io, resultCode, resultBytes, resultException);
+        }
+
+        /// <summary>Stops capturing, and issues every captured operation not yet released, letting its callback run.</summary>
+        /// <remarks>A callback can issue more operations, which a concurrent caller may have had captured just before the gate opened, so a
+        /// test that must leave nothing held calls this until <see cref="PendingCount"/> stops changing.</remarks>
+        public void ReleaseAll()
+        {
+            Gate = false;
+            for (var index = 0; index < PendingCount; index++)
+                Release(index);
+        }
+
+        /// <summary>Blocks until the callback of every released operation has returned, or <paramref name="timeout"/> passes.</summary>
+        /// <returns>False if the time ran out first.</returns>
+        /// <remarks>Unlike <see cref="WaitForCompletion"/>, which returns once a callback has started, this waits for the callbacks to
+        /// return, so that everything they do, such as issuing more operations or handing work to another thread, has been done.</remarks>
+        public bool WaitForReleasedCompletions(TimeSpan timeout)
+        {
+            var deadline = DateTime.UtcNow + timeout;
+            var spinWait = new SpinWait();
+            while (true)
+            {
+                lock (gateLock)
+                {
+                    if (pending.TrueForAll(io => !io.Released || io.CallbackReturned))
+                        return true;
+                }
+                if (DateTime.UtcNow >= deadline)
+                    return false;
+                spinWait.SpinOnce();
+            }
+        }
+
+        /// <summary>Takes the captured operation at <paramref name="index"/> for release, unless it was released already.</summary>
+        private bool TryTakeForRelease(int index, out PendingIo io)
+        {
+            lock (gateLock)
+            {
+                io = pending[index];
+                if (io.Released)
+                    return false;
+                io.Released = true;
+                return true;
+            }
         }
 
         /// <inheritdoc/>
@@ -1058,7 +1134,14 @@ namespace Tsavorite.test
         private void Complete(PendingIo io, uint errorCode, uint numBytes, Exception ioException)
         {
             Volatile.Write(ref io.CompletionStamp, NextSequence());
-            io.Callback(errorCode, numBytes, io.Context, ioException);
+            try
+            {
+                io.Callback(errorCode, numBytes, io.Context, ioException);
+            }
+            finally
+            {
+                io.CallbackReturned = true;
+            }
         }
 
         /// <inheritdoc/>

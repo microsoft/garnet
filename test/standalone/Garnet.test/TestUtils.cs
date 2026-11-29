@@ -1693,6 +1693,21 @@ using System.Threading.Tasks;
                 failMsg += $"Garnet.client.LightEpoch instances still active: {count2}";
             }
 
+            // Debug builds count violations of Tsavorite's flush-completion contract, because a completion path may catch the assertion.
+            // Taking them clears them, so they do not fail a later test.
+            var violations = Tsavorite.core.FlushCompletionScope.TakeViolations(out var firstViolation);
+            if (violations != 0)
+            {
+                logger?.LogError("Tsavorite flush completion contract violations: {violations}; the first: {firstViolation}", violations, firstViolation);
+
+                if (!string.IsNullOrEmpty(failMsg))
+                {
+                    failMsg += Environment.NewLine;
+                }
+
+                failMsg += $"Tsavorite flush completion contract violations: {violations}; the first: {firstViolation}";
+            }
+
             if (failTestOnLeak && !string.IsNullOrEmpty(failMsg))
             {
                 Assert.Fail(failMsg);

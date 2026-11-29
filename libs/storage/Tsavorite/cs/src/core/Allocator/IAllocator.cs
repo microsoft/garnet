@@ -176,9 +176,17 @@ namespace Tsavorite.core
         void DeferDispose(ref LogRecord source, long logicalAddress);
 
         /// <summary>
-        /// Dispose the records marked for deferred disposal in <paramref name="fromAddress"/> .. <paramref name="untilAddress"/>, the range a flush
-        /// completion advanced FlushedUntilAddress over. Called on every flush completion, without the epoch.
+        /// Dispose the records marked for deferred disposal in <paramref name="fromAddress"/> .. <paramref name="untilAddress"/>: a range flush
+        /// completions advanced FlushedUntilAddress over, or the range a hold covered. Called without the epoch, and never on a flush completion
+        /// thread, because it may take the epoch; see <see cref="ScheduleDeferredDisposeDrain"/>.
         /// </summary>
         void DrainDeferredDisposes(long fromAddress, long untilAddress);
+
+        /// <summary>
+        /// Hand <paramref name="fromAddress"/> .. <paramref name="untilAddress"/>, the range a flush completion advanced FlushedUntilAddress
+        /// over, to the drain of deferred disposals, which runs off the completion thread. Called on every flush completion, without the epoch;
+        /// it neither takes the epoch nor waits, and returns at once when the range holds no mark.
+        /// </summary>
+        void ScheduleDeferredDisposeDrain(long fromAddress, long untilAddress);
     }
 }

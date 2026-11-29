@@ -1947,28 +1947,37 @@ namespace Tsavorite.core
 
         private void AsyncFlushPageCallbackForRecovery(uint errorCode, uint numBytes, object context, Exception ioException)
         {
-            if (errorCode != 0)
+            // A flush completion only publishes, wakes and queues; see FlushCompletionScope.
+            FlushCompletionScope.Enter();
+            try
             {
-                if (ioException is null)
-                    logger?.LogError($"{nameof(AsyncFlushPageCallbackForRecovery)} error: {{errorCode}}", errorCode);
-                else
-                    logger?.LogError($"{nameof(AsyncFlushPageCallbackForRecovery)} error: {{exception}}", Utility.GetCallbackExceptionDetail(ioException));
-            }
-
-            // Set the page status to "flush done"
-            var result = (PageAsyncFlushResult<RecoveryStatus>)context;
-
-            if (result.Release() == 0)
-            {
-                var pageIndex = hlogBase.GetPageIndexForPage(result.page);
                 if (errorCode != 0)
-                    result.context.SignalFlushedError(pageIndex);
-                else
-                    result.context.SignalFlushed(pageIndex);
+                {
+                    if (ioException is null)
+                        logger?.LogError($"{nameof(AsyncFlushPageCallbackForRecovery)} error: {{errorCode}}", errorCode);
+                    else
+                        logger?.LogError($"{nameof(AsyncFlushPageCallbackForRecovery)} error: {{exception}}", Utility.GetCallbackExceptionDetail(ioException));
+                }
 
-                // Last: once retired, a failed recovery may dispose the RecoveryStatus.
-                if (result.TryClaimRecoveryIORetirement())
-                    result.context.EndIO();
+                // Set the page status to "flush done"
+                var result = (PageAsyncFlushResult<RecoveryStatus>)context;
+
+                if (result.Release() == 0)
+                {
+                    var pageIndex = hlogBase.GetPageIndexForPage(result.page);
+                    if (errorCode != 0)
+                        result.context.SignalFlushedError(pageIndex);
+                    else
+                        result.context.SignalFlushed(pageIndex);
+
+                    // Last: once retired, a failed recovery may dispose the RecoveryStatus.
+                    if (result.TryClaimRecoveryIORetirement())
+                        result.context.EndIO();
+                }
+            }
+            finally
+            {
+                FlushCompletionScope.Exit();
             }
         }
     }

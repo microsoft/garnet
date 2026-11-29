@@ -335,14 +335,27 @@ namespace Tsavorite.test
         internal static void OnTearDown(bool waitForDelete = false, ILogger logger = null)
         {
             DeleteDirectory(MethodTestDir, wait: waitForDelete);
+            var failure = "";
             var count = LightEpoch.ActiveInstanceCount();
             if (count != 0)
             {
                 // Reset all instances to avoid impacting other tests
                 LightEpoch.ResetAllInstances();
                 logger?.LogError("LightEpoch instances still active: {count}", count);
-                Assert.Fail($"LightEpoch instances still active: {count}");
+                failure = $"LightEpoch instances still active: {count}";
             }
+
+            // Debug builds count violations of the flush-completion contract, because a completion path may catch the assertion. Taking them
+            // clears them, so they do not fail a later test.
+            var violations = FlushCompletionScope.TakeViolations(out var firstViolation);
+            if (violations != 0)
+            {
+                logger?.LogError("Flush completion contract violations: {violations}; the first: {firstViolation}", violations, firstViolation);
+                failure += (failure.Length > 0 ? "; " : "") + $"Flush completion contract violations: {violations}; the first: {firstViolation}";
+            }
+
+            if (failure.Length > 0)
+                Assert.Fail(failure);
         }
     }
 

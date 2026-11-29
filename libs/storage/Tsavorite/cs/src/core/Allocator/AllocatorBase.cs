@@ -490,7 +490,7 @@ namespace Tsavorite.core
         internal void BeginStreamingScanHold(long fromAddress) => _ = Interlocked.Exchange(ref streamingScanHoldAddress, fromAddress);
 
         /// <summary>End the hold <see cref="BeginStreamingScanHold"/> began, once the scan has ended, and run the deferred disposals that the
-        /// drains on flush completion left to it.</summary>
+        /// drains after flush completions left to it.</summary>
         internal void EndStreamingScanHold()
         {
             var holdAddress = Interlocked.Exchange(ref streamingScanHoldAddress, long.MaxValue);
@@ -549,6 +549,17 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>Keep deferred-disposal drains from running across a reset or reposition of the log's addresses: drop the drains that flush
+        /// completions scheduled and that have not started, and wait for one that is running. Only the object allocator drains off the
+        /// completion path, on its drain worker.</summary>
+        /// <remarks>The caller must not hold the epoch, or the override suspends it while it waits.</remarks>
+        internal virtual void QuiesceDeferredDisposeDrains() { }
+
+        /// <summary>Test hook: wait until every deferred-disposal drain that a flush completion scheduled before this call has run.</summary>
+        /// <param name="timeout">How long to wait</param>
+        /// <returns>False if <paramref name="timeout"/> passed first. True at once for an allocator that drains on no worker.</returns>
+        internal virtual bool WaitForDeferredDisposeDrains(TimeSpan timeout) => true;
+
         /// <summary>The "event" to be waited on for flush completion by the initiator of an operation</summary>
         internal CompletionEvent flushEvent;
 
@@ -600,6 +611,13 @@ namespace Tsavorite.core
         ///            have drained — publish SafeReadOnlyAddress and FlushedUntilAddress.
         ///            Mirrors OnPagesMarkedReadOnly's invariant that "by the time
         ///            SafeReadOnlyAddress advances, no thread is mutating below it".
+        ///
+        ///   Drains:  drop the deferred-disposal drains that flush completions scheduled, and
+        ///            wait for one that is running (<see cref="QuiesceDeferredDisposeDrains"/>),
+        ///            so that none runs across the rewind. A completion that advanced
+        ///            FlushedUntilAddress before Phase 1 can still hand its range over after
+        ///            this; the drain clamps a range to FlushedUntilAddress, which the rewind
+        ///            lowers below it.
         ///
         ///   Phase 2: publish new HeadAddress synchronously (now safe — writers have observed
         ///            the new ReadOnlyAddress, so no writer holds a cached old ReadOnlyAddress
@@ -682,6 +700,15 @@ namespace Tsavorite.core
                 finally { epoch.Suspend(); }
                 phase1Done.Wait();
             }
+
+            // -------- Deferred-disposal drains: none may run across the rewind below --------
+            // Drop the drains scheduled so far, and wait for one that is running: Initialize rewinds the addresses a drain reads, with no epoch
+            // barrier. The epoch is not held here, which the wait requires. FlushedUntilAddress is now the tail, so a flush that completes from
+            // here on advances nothing and schedules nothing. A completion that advanced it before phase 1 can still hand its range over after
+            // this returns. Before Initialize, that drain walks only pages at or above HeadAddress, under the epoch, and phase 2 frees pages only
+            // once it leaves; after Initialize, its range ends at the rewound FlushedUntilAddress. Only a drain that starts during Initialize
+            // itself is unguarded, as every operation but a scan is.
+            QuiesceDeferredDisposeDrains();
 
             // -------- Phase 2: HeadAddress -> wait for reader drain -> OnPagesClosed + FreeAllPages --------
             var headShifted = MonotonicUpdate(ref HeadAddress, newBeginAddress, out _);
@@ -1065,6 +1092,8 @@ namespace Tsavorite.core
 
             // No image of this sector, as for the first flush after recovery: read it back once its earlier write has completed. Neither the wait nor
             // the read may hold the epoch. The page stays resident without it, because eviction cannot pass FlushedUntilAddress, which is below it.
+            // Both wait for other completions, so a flush completion must never get here.
+            FlushCompletionScope.AssertNotInCompletion("A partial-sector flush's read-back");
             var resumeEpoch = epoch.TrySuspend();
             try
             {
@@ -1112,11 +1141,12 @@ namespace Tsavorite.core
         /// Blocks until every flush write below <paramref name="address"/> has completed, so that a write of the sector holding it cannot be
         /// overtaken by an earlier write of the same sector that is still in flight.
         /// </summary>
-        /// <remarks>The caller must not hold the epoch. Returns early if the allocator is disposed, or if a failed flush below
-        /// <paramref name="address"/> means FlushedUntilAddress can never reach it.</remarks>
+        /// <remarks>The caller must not hold the epoch, and must not be a flush completion: the wait is for other completions. Returns early if
+        /// the allocator is disposed, or if a failed flush below <paramref name="address"/> means FlushedUntilAddress can never reach it.</remarks>
         private protected void WaitForWritesBelow(long address)
         {
             Debug.Assert(!epoch.ThisInstanceProtected(), "WaitForWritesBelow must not hold the epoch");
+            FlushCompletionScope.AssertNotInCompletion(nameof(WaitForWritesBelow));
             var spins = 0;
             var localFlushEvent = flushEvent;
             while (FlushedUntilAddress < address)
@@ -2796,6 +2826,9 @@ namespace Tsavorite.core
         /// Every async flush callback tries to update the flushed until address to the latest value possible, draining any
         /// deferred disposals the shift makes eligible before returning.
         /// </summary>
+        /// <remarks>Only for a flush that writes nothing -- a NullDevice main log, a noFlush shift, or a range below BeginAddress -- which
+        /// completes here, on the thread that issues it: that thread runs an epoch action and holds the epoch, so it may drain inline. A device
+        /// write's completion hands its drain to the allocator's drain worker instead; see <see cref="AsyncFlushPageCallback"/>.</remarks>
         protected void ShiftFlushedUntilAddress()
         {
             ShiftFlushedUntilAddress(out var drainFromAddress, out var drainUntilAddress);
@@ -2852,8 +2885,9 @@ namespace Tsavorite.core
                     // coalesced, so a callback cannot tell whether it holds the last one. A later flush that rewrites the sector holding
                     // FlushedUntilAddress takes the bytes below it from a copy, not the live page, so the range ends exactly here.
                     // The successful MonotonicUpdate is what makes concurrent flush completions take disjoint ranges. A mark made below
-                    // FlushedUntilAddress after the drain has read its page is disposed by the operation that made it. The caller performs
-                    // the drain, so that it does not sit in front of the next chained flush.
+                    // FlushedUntilAddress after the drain has read its page is disposed by the operation that made it. The caller hands the
+                    // range to the drain: a device write's completion schedules it on the drain worker, which takes the epoch so this thread
+                    // need not, and it is never in front of the next chained flush.
                     drainFromAddress = oldFlushedUntilAddress;
                     drainUntilAddress = currentFlushedUntilAddress;
                 }
@@ -3782,6 +3816,8 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private protected void AsyncFlushPageCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
+            // A flush completion only publishes, wakes and queues; see FlushCompletionScope.
+            FlushCompletionScope.Enter();
             try
             {
                 if (errorCode != 0)
@@ -3829,11 +3865,16 @@ namespace Tsavorite.core
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class
                 }
 
-                // Deferred disposals last: the records are released once their flush is durable, and doing it here rather than inside
-                // the shift keeps this work off the path that issues the next chained flush.
-                _wrapper.DrainDeferredDisposes(drainFromAddress, drainUntilAddress);
+                // Deferred disposals last, and only handed off. The records are released once their flush is durable, but the drain takes the
+                // store epoch, which runs any eligible epoch action here, including the start of a ReadOnly flush that can wait for completions
+                // this thread, or work queued behind it, must deliver. So the drain runs on the allocator's drain worker, not this thread.
+                _wrapper.ScheduleDeferredDisposeDrain(drainFromAddress, drainUntilAddress);
             }
             catch when (disposed) { }
+            finally
+            {
+                FlushCompletionScope.Exit();
+            }
         }
 
         internal void UnsafeSkipError(CommitInfo info)
@@ -3851,7 +3892,7 @@ namespace Tsavorite.core
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class
                 }
 
-                _wrapper.DrainDeferredDisposes(drainFromAddress, drainUntilAddress);
+                _wrapper.ScheduleDeferredDisposeDrain(drainFromAddress, drainUntilAddress);
             }
             catch when (disposed) { }
         }
@@ -3865,6 +3906,9 @@ namespace Tsavorite.core
         protected void AsyncFlushPageForSnapshotCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
             var result = (PageAsyncFlushResult<Empty>)context;
+
+            // A flush completion only publishes, wakes and queues; see FlushCompletionScope.
+            FlushCompletionScope.Enter();
             try
             {
                 errorCode = result.RecordError(errorCode);
@@ -3907,8 +3951,15 @@ namespace Tsavorite.core
                 // this callback ran synchronously during the submit, then threw back out so the issuing thread also
                 // attempts the release. When the last unit is released, pages parked while snapshot writes were in
                 // flight are freed.
-                if (result.TryClaimSnapshotUnitRelease())
-                    EndNativeSnapshotFlush();
+                try
+                {
+                    if (result.TryClaimSnapshotUnitRelease())
+                        EndNativeSnapshotFlush();
+                }
+                finally
+                {
+                    FlushCompletionScope.Exit();
+                }
             }
         }
 

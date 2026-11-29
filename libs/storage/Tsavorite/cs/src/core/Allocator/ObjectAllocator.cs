@@ -154,5 +154,8 @@ namespace Tsavorite.core
 
         /// <inheritdoc/>
         public readonly void DrainDeferredDisposes(long fromAddress, long untilAddress) => _this.DrainDeferredDisposes(fromAddress, untilAddress);
+
+        /// <inheritdoc/>
+        public readonly void ScheduleDeferredDisposeDrain(long fromAddress, long untilAddress) => _this.ScheduleDeferredDisposeDrain(fromAddress, untilAddress);
     }
 }

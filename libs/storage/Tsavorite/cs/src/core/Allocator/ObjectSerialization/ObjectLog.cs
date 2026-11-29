@@ -285,6 +285,8 @@ namespace Tsavorite.core
                 // TryAllocateRetryNow only reaches ThrowIfFlushFailedForAllocation on its RETRY_NOW path, never on RETRY_LATER.
                 allocator.ThrowIfFlushFailedForAllocation();
 
+                // The wait is for another flush completion, so a flush completion must never get here.
+                FlushCompletionScope.AssertNotInCompletion("An object-log allocation's wait for a flush");
                 epoch.Suspend();
                 try
                 {
@@ -635,6 +637,12 @@ namespace Tsavorite.core
         /// then blocks on the allocator's flush event rather than yielding in a loop, since a page write can take milliseconds.</remarks>
         internal void WaitForFlush(long untilAddress)
         {
+#if DEBUG
+            // The wait is for flush completions, so a flush completion must never wait here.
+            if (FlushedUntilAddress < untilAddress)
+                FlushCompletionScope.AssertNotInCompletion("An object-log flush wait");
+#endif
+
             if (epoch.ThisInstanceProtected())
             {
                 while (!disposed && FlushedUntilAddress < untilAddress)
@@ -698,7 +706,23 @@ namespace Tsavorite.core
 
         /// <summary>The allocator's flush callback: reports each advance of <see cref="FlushedUntilAddress"/>, and the earliest flush failure once
         /// every flush below it has completed.</summary>
+        /// <remarks>Runs on the object-log flush's completion thread, or on the thread that issues a flush that completes inline, and invokes
+        /// the satisfied waiters there. A waiter is part of a main-log page's join, which runs that page's flush callback inline, so a waiter
+        /// must be notification-only too; see <see cref="FlushCompletionScope"/>.</remarks>
         private void OnAllocatorFlush(CommitInfo info)
+        {
+            FlushCompletionScope.Enter();
+            try
+            {
+                OnAllocatorFlushCore(info);
+            }
+            finally
+            {
+                FlushCompletionScope.Exit();
+            }
+        }
+
+        private void OnAllocatorFlushCore(CommitInfo info)
         {
             List<FlushWaiter> completed = null, failed = null;
             lock (flushWaitersLock)

@@ -106,7 +106,7 @@ namespace Tsavorite.core
         /// zeroes the ObjectLogPosition field this flush just stamped. So an operation does not elide or revivify a frozen record.
         /// The disposal of a deleted record changes only the value's <see cref="ObjectIdMap"/> slot, but still waits for the
         /// window to close, so that the flush writes the value and the delete trigger runs after the OnFlush trigger: it is marked
-        /// with <see cref="RecordInfo.DeferredDispose"/> and run by the drain on flush completion, or by eviction. A CopyUpdate's
+        /// with <see cref="RecordInfo.DeferredDispose"/> and run by the drain that follows the flush's completion, or by eviction. A CopyUpdate's
         /// release of its source does not wait: it too replaces only the value's slot, and its new record holds the key's value.
         /// <para>
         /// The upper bound is <see cref="AllocatorBase{TStoreFunctions, TAllocator}.ReadOnlyAddress"/>. A read-only shift publishes
@@ -178,6 +178,10 @@ namespace Tsavorite.core
         /// <summary>Segment size</summary>
         private readonly long ObjectLogSegmentSize;
 
+        /// <summary>Runs the deferred-disposal drains that flush completions hand over (<see cref="ScheduleDeferredDisposeDrain"/>), off the
+        /// completion threads. Null on a NullDevice main log, whose flushes complete inline on the thread that issues them, which drains there.</summary>
+        private readonly DeferredDisposeDrainWorker deferredDisposeDrainWorker;
+
         /// <inheritdoc/>
         public override string ToString() => BaseToString($" (LI {LastIssuedFlushedUntilAddress}, OG {OngoingFlushedUntilAddress}, No {NoFlushUntilAddress})");
 
@@ -230,6 +234,12 @@ namespace Tsavorite.core
             // Superseding a record releases its heap, or elides it, in the live page, and recovery's object load rewrites resident records, so a
             // flush must not write a durable record from there.
             KeepPartialSectorImages();
+
+            // Last, so a constructor that throws leaves no loop running. A NullDevice main log -- the read cache, the in-memory stores of
+            // iterators and compaction, and Garnet's default in-memory store -- never schedules a drain: its flushes complete inline, through
+            // PrepareFlushAsyncResult, on the thread that issues them.
+            if (!IsNullDevice)
+                deferredDisposeDrainWorker = new(DrainScheduledDeferredDisposes, logger);
         }
 
         /// <summary>Initialize allocator</summary>
@@ -588,7 +598,7 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Mark the deleted source record at <paramref name="logicalAddress"/> for deferred disposal, because a flush or a checkpoint still reads
-        /// it; the drain on flush completion, the drain at the end of a hold, or eviction disposes it.
+        /// it; the drain that follows its flush's completion, the drain at the end of a hold, or eviction disposes it.
         /// </summary>
         /// <param name="source">The superseded record, which the caller's operation has just deleted</param>
         /// <param name="logicalAddress">The record's address</param>
@@ -604,18 +614,75 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// Hand <paramref name="fromAddress"/> .. <paramref name="untilAddress"/>, the range a flush completion advanced FlushedUntilAddress
+        /// over, to <see cref="deferredDisposeDrainWorker"/>, unless no page in the range holds a mark.
+        /// </summary>
+        /// <remarks>
+        /// <para>Called on the completion thread, without the epoch, after the completion has published FlushedUntilAddress. It neither takes
+        /// the epoch nor waits: the drain takes the store epoch, which runs any eligible epoch action on the taking thread, including the start
+        /// of the next ReadOnly flush, which can wait for other completions. A completion thread must not wait for those; see
+        /// <see cref="DeferredDisposeDrainWorker"/> and <see cref="FlushCompletionScope"/>.</para>
+        /// <para>The check of the pages' counts takes no epoch (see <see cref="DrainDeferredDisposes"/>), so the common case, a range with no
+        /// marks, stays an inline check. A NullDevice main log has no worker and never gets here: its flushes complete inline on the thread
+        /// that issues them, which drains through <see cref="AllocatorBase{TStoreFunctions, TAllocator}.ShiftFlushedUntilAddress()"/>.</para>
+        /// </remarks>
+        internal void ScheduleDeferredDisposeDrain(long fromAddress, long untilAddress)
+        {
+            if (untilAddress <= fromAddress || !RangeHasDeferredDisposes(fromAddress, untilAddress))
+                return;
+            if (deferredDisposeDrainWorker is not null)
+                deferredDisposeDrainWorker.Schedule(fromAddress, untilAddress);
+            else
+                DrainDeferredDisposes(fromAddress, untilAddress);
+        }
+
+        /// <summary>The drain of a range that <see cref="deferredDisposeDrainWorker"/> took; called on its thread, without the epoch.</summary>
+        /// <remarks>The range's end is clamped to FlushedUntilAddress, which a reset of the log's addresses can move below it.</remarks>
+        private void DrainScheduledDeferredDisposes(long fromAddress, long untilAddress)
+        {
+            var flushedUntilAddress = FlushedUntilAddress;
+            DrainDeferredDisposes(fromAddress, untilAddress < flushedUntilAddress ? untilAddress : flushedUntilAddress);
+        }
+
+        /// <inheritdoc/>
+        internal override void QuiesceDeferredDisposeDrains()
+        {
+            if (deferredDisposeDrainWorker is null)
+                return;
+
+            // A running drain may need the caller to refresh its epoch; see DeferredDisposeDrainWorker.Quiesce.
+            var suspended = epoch.TrySuspend();
+            try
+            {
+                deferredDisposeDrainWorker.Quiesce();
+            }
+            finally
+            {
+                if (suspended)
+                    epoch.Resume();
+            }
+        }
+
+        /// <inheritdoc/>
+        internal override bool WaitForDeferredDisposeDrains(TimeSpan timeout)
+            => deferredDisposeDrainWorker?.WaitForDrains(timeout) ?? true;
+
+        /// <summary>
         /// Dispose the records marked <see cref="RecordInfo.DeferredDispose"/> in <paramref name="fromAddress"/> .. <paramref name="untilAddress"/>,
-        /// whose flushes have completed: the range a flush completion advanced FlushedUntilAddress over, or the range a hold covered.
+        /// whose flushes have completed: a range that flush completions advanced FlushedUntilAddress over, which
+        /// <see cref="deferredDisposeDrainWorker"/> drains (on a NullDevice main log, the thread that ran the flush), or the range a hold covered.
         /// </summary>
         /// <remarks>
         /// <para>Returns at once, without the epoch, when no page in the range holds a mark; that is almost always. The counts live in an array
         /// that is never reallocated, so reading them needs no epoch: a page evicted meanwhile has had its marks claimed by eviction, and a slot
         /// that a later page now holds costs only a walk that finds nothing. A mark counted after this read is disposed by the operation that
         /// made it; see <see cref="DeferDispose"/>.</para>
-        /// <para>Otherwise the walk takes epoch protection, not an epoch bump, if the caller does not hold it: flush completion runs on an IO
-        /// thread that holds none, and BumpCurrentEpoch requires one. The walk needs no barrier, because the flushes that froze these records
-        /// have completed and the records are superseded. What it needs is for the pages it walks to stay resident, which holding the epoch
-        /// guarantees for everything at or above the HeadAddress it reads inside the protected region.</para>
+        /// <para>Otherwise the walk takes epoch protection, not an epoch bump, if the caller does not hold it: the drain worker and the end of a
+        /// hold run without it, and BumpCurrentEpoch requires it. Taking it may run eligible epoch actions on this thread, as on any thread,
+        /// including the start of a ReadOnly flush that waits, which is why a flush completion never calls this. The walk needs no barrier,
+        /// because the flushes that froze these records have completed and the records are superseded. What it needs is for the pages it walks
+        /// to stay resident, which holding the epoch guarantees for everything at or above the HeadAddress it reads inside the protected
+        /// region.</para>
         /// <para>The walk leaves a mark that a hold covers; the drain at the end of the hold runs it. See
         /// <see cref="AllocatorBase{TStoreFunctions, TAllocator}.DeferredDisposeHoldAddress"/>.</para>
         /// </remarks>
@@ -624,6 +691,7 @@ namespace Tsavorite.core
             if (untilAddress <= fromAddress || !RangeHasDeferredDisposes(fromAddress, untilAddress))
                 return;
 
+            FlushCompletionScope.AssertNotInCompletion("The deferred-disposal drain's epoch entry");
             var resumed = epoch.ResumeIfNotProtected();
             try
             {
@@ -905,6 +973,12 @@ namespace Tsavorite.core
             // OnPagesClosedWorker. This is the same helper base.Dispose() uses, so it sets disposed first (releasing a
             // resizer parked in an eviction spin-wait) and is a no-op when base.Dispose() calls it again below.
             StopSizeTrackerForDispose();
+
+            // Stop the drain worker for the same reason: a drain walks objectPages. Disposed is set and flushEvent is permanently signaled by
+            // now, so a drain blocked in a ReadOnly flush's shared-sector wait or allocation retry returns; the object logs are still open, so a
+            // drain waiting for object-log space is woken by the writes already in flight. Pending drains are dropped, as are the marks the
+            // clearing below finds: disposal runs no delete triggers.
+            deferredDisposeDrainWorker?.Stop();
 
             var localValues = Interlocked.Exchange(ref objectPages, null);
             if (localValues != null)
@@ -1730,6 +1804,8 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         protected internal override void RecoveryReset(long tailAddress, long headAddress, long beginAddress, long readonlyAddress)
         {
+            // RecoveryReset repositions the log's addresses, so no drain may run across it.
+            QuiesceDeferredDisposeDrains();
             base.RecoveryReset(tailAddress, headAddress, beginAddress, readonlyAddress);
             LastIssuedFlushedUntilAddress = readonlyAddress;
             OngoingFlushedUntilAddress = 0;

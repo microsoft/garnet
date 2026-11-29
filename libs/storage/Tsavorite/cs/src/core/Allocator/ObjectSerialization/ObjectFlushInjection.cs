@@ -31,12 +31,17 @@ namespace Tsavorite.core
         /// about to take it by CAS; another publisher can claim and release the same word with a different owner in between. The
         /// hook runs on the claiming thread, which for a capture holds the store epoch and the key's bucket lock. The address passed
         /// is 0.</summary>
-        PublicationClaimSampled
+        PublicationClaimSampled,
+
+        /// <summary>Test only. The object allocator's deferred-disposal drain worker has taken a range that flush completions scheduled, and
+        /// is about to drain it. The hook runs on the worker's thread, which holds no epoch, and may block there to hold the worker. The
+        /// address passed is the range's start.</summary>
+        DeferredDisposeDrain
     }
 
     /// <summary>
-    /// Test only: interleave points in the flush paths and in an overflow array's publication claim, letting a test run an operation at
-    /// a precise moment rather than hoping a background race reproduces.
+    /// Test only: interleave points in the flush paths, in an overflow array's publication claim, and in the deferred-disposal drain worker,
+    /// letting a test run an operation at a precise moment rather than hoping a background race reproduces.
     /// </summary>
     /// <remarks>
     /// Non-generic so a test can reach it without naming the store-functions type, and every entry point is
@@ -45,7 +50,8 @@ namespace Tsavorite.core
     /// <para>The flush points run ON THE FLUSH THREAD while it holds no epoch, so a handler may block, but it must not perform a store
     /// operation that would re-enter this allocator's flush path. <see cref="ObjectFlushPhase.PublicationClaimSampled"/> also runs on the
     /// thread of a CopyUpdate whose capture claims an overflow array; that thread holds the store epoch and the key's bucket lock while
-    /// the handler runs. Handlers are expected to signal the test thread and optionally wait.</para>
+    /// the handler runs. <see cref="ObjectFlushPhase.DeferredDisposeDrain"/> runs on the drain worker's thread, which holds no epoch.
+    /// Handlers are expected to signal the test thread and optionally wait.</para>
     /// </remarks>
     internal static class ObjectFlushInjection
     {

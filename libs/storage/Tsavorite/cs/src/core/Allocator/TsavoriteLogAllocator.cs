@@ -151,8 +151,11 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         public readonly void DeferDispose(ref LogRecord source, long logicalAddress) => throw new NotImplementedException("Not implemented for TsavoriteLogAllocator");
 
-        /// <summary>Nothing to drain: <see cref="TsavoriteLog"/> has no key-value operations to mark records. Called on every flush completion,
-        /// so it does not throw.</summary>
+        /// <summary>Nothing to drain: <see cref="TsavoriteLog"/> has no key-value operations to mark records. Called whenever a flush that
+        /// writes nothing advances FlushedUntilAddress, so it does not throw.</summary>
         public readonly void DrainDeferredDisposes(long fromAddress, long untilAddress) { }
+
+        /// <summary>Nothing to drain; see <see cref="DrainDeferredDisposes"/>. Called on every flush completion, so it does not throw.</summary>
+        public readonly void ScheduleDeferredDisposeDrain(long fromAddress, long untilAddress) { }
     }
 }

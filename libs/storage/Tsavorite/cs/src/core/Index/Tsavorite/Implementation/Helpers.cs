@@ -373,7 +373,8 @@ namespace Tsavorite.core
         /// a record that an operation supersedes after the sample. While it runs, the disposal of a record at or above where it started waits,
         /// durable or not, until the scan ends.</item>
         /// </list>
-        /// <para>The drain on flush completion runs a marked disposal once FlushedUntilAddress passes the record. It leaves one that a hold
+        /// <para>The drain that follows a flush completion, which the allocator's drain worker runs, runs a marked disposal once FlushedUntilAddress
+        /// passes the record. It leaves one that a hold
         /// covers: the streaming scan's, or a checkpoint's on a NullDevice main log. The drain at the end of the hold runs those, and eviction
         /// runs any mark it reaches first. Marking a frozen record is safe although the flush writes the live page, <see cref="RecordInfo"/>
         /// included: the flush never changes <see cref="RecordInfo"/> in memory, it is one aligned word, so a device sees it with or without the

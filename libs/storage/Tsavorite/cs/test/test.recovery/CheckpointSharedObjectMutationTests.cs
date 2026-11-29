@@ -816,9 +816,9 @@ namespace Tsavorite.test.recovery
             pause.Release.Set();
             await store.CompleteCheckpointAsync().ConfigureAwait(false);
 
-            // The ReadOnly flush of the source's page lets the drain dispose it while the page is still resident. The drain runs after the
-            // flush completion releases this wait, so poll for it. The disposal releases the value in place, leaving a placeholder that reads
-            // as no value.
+            // The ReadOnly flush of the source's page lets the drain dispose it while the page is still resident. The flush's completion hands
+            // the drain to the allocator's drain worker, which runs it after the completion releases this wait, so poll for it. The disposal
+            // releases the value in place, leaving a placeholder that reads as no value.
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             Assert.That(SpinWait.SpinUntil(() => store.hlogBase._wrapper.CreateLogRecord(sourceAddress).ValueObject is null, TimeSpan.FromSeconds(30)),
                 Is.True, "the drain did not dispose the deleted source once its flush completed");
