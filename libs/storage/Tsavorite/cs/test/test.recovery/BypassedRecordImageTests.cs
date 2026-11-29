@@ -15,18 +15,22 @@ namespace Tsavorite.test
     using ImageStoreFunctions = StoreFunctions<BypassedRecordImageTests.CollidingKeyComparer, DefaultRecordTriggers>;
 
     /// <summary>
-    /// Tests that a deleted key stays deleted when one of its records was superseded after it was flushed.
+    /// Tests that a deleted key stays deleted when one of its records was superseded or deleted after it was flushed.
     /// </summary>
     /// <remarks>
     /// Terms used in these tests:
     /// <list type="bullet">
     /// <item>A <b>bypass</b>: an RMW, delete, or upsert that supersedes an in-memory record alone in its tag chain gives the new record the
     /// superseded record's PreviousAddress, so no chain reaches the superseded record, which is then invalidated, in memory only.</item>
-    /// <item>An <b>image</b>: the bytes a flush wrote for a record. A record bypassed after its flush keeps an image that reads as live.</item>
-    /// <item><b>Eliding in place</b>: a delete of a key's only record removes it from its chain and clears the hash entry.</item>
+    /// <item>An <b>image</b>: the bytes a flush wrote for a record. A record invalidated or tombstoned in memory after its flush keeps an
+    /// image that reads as live.</item>
+    /// <item><b>Eliding in place</b>: a delete of a key's only record, or an RMW that deletes it with nothing to replace it, tombstones
+    /// the record in memory, removes it from its chain, and clears the hash entry.</item>
     /// </list>
-    /// Without <c>RecordInfo.BypassedLiveImage</c>, a later delete elides the key's newest record in place, and the stale image becomes the
-    /// key's only record that reads as live: recovery, compaction, and lookup scans bring the key back with its old value, 10.
+    /// Tsavorite bypasses or elides only a record at or above ReadOnlyAddress, which no flush has written yet. A flushed record stays in
+    /// its chain behind the record that supersedes it, so recovery, compaction, and lookup scans, which skip a record only if its key has
+    /// a newer one, find that newer record. Were the flushed record bypassed or elided instead, its stale image would become the key's only
+    /// record that reads as live once the key's newer records were elided, and all three would bring the key back with its old value, 10.
     /// <para>Each sequence writes filler records after the key's first record, so that record is on an earlier page than any later flush
     /// starts on. A partial flush rewrites the whole sector holding FlushedUntilAddress from memory, which would otherwise overwrite the
     /// stale image with the invalidated record and hide the problem. The filler keys hash elsewhere, so the key stays alone in its
@@ -38,16 +42,42 @@ namespace Tsavorite.test
         /// <summary>The operations that follow the key's first record, once that record is flushed but still in memory.</summary>
         public enum Sequence
         {
-            /// <summary>An RMW copies the record, bypassing it; a delete then deletes the copy in place.</summary>
+            /// <summary>An RMW copies the record, and a delete then deletes the copy in place. Had the RMW bypassed the flushed record,
+            /// the delete would elide the copy.</summary>
             RmwThenDelete,
 
-            /// <summary>A delete bypasses the record with a tombstone; an upsert bypasses the tombstone; a delete then deletes the upserted
-            /// record in place.</summary>
+            /// <summary>A delete supersedes the record with a tombstone, an upsert supersedes the tombstone, and a delete then deletes the
+            /// upserted record in place. Had the first delete bypassed the flushed record, the upsert would bypass the tombstone, and the
+            /// last delete would elide the upserted record.</summary>
             DeleteUpsertDelete,
 
             /// <summary>Control: an upsert searches only the mutable region, so it links its record in front of the flushed record rather
             /// than bypassing it; a delete then cannot elide the upserted record, whose chain continues.</summary>
             UpsertThenDelete,
+
+            /// <summary>An RMW deletes the record with <see cref="RMWAction.ExpireAndStop"/>, as Garnet's DELIFGREATER, DELIFEQ, and DELEX
+            /// do when their condition holds, so nothing replaces it. Eliding the flushed record in place would clear the key's hash
+            /// entry.</summary>
+            ExpireAndStop,
+
+            /// <summary>An RMW expires the record with <see cref="RMWAction.ExpireAndResume"/>, and its initial update then declines to
+            /// create a new one, as Garnet's SET XX does for an expired key, so nothing replaces it. Eliding the flushed record in place
+            /// would clear the key's hash entry.</summary>
+            ExpireAndResume,
+        }
+
+        /// <summary>The operation that supersedes the key's mutable record in <see cref="ReadOnlyShiftDuringBypassKeepsKeyDeleted"/>, with
+        /// the callbacks that run before and after it inserts its new record.</summary>
+        public enum BypassingOperation
+        {
+            /// <summary>An upsert writes a new record: InitialWriter, then PostInitialWriter.</summary>
+            Upsert,
+
+            /// <summary>An RMW copies the record: CopyUpdater, then PostCopyUpdater.</summary>
+            Rmw,
+
+            /// <summary>A delete writes a tombstone: InitialDeleter, then PostInitialDeleter.</summary>
+            Delete,
         }
 
         /// <summary>The key that is deleted.</summary>
@@ -58,6 +88,13 @@ namespace Tsavorite.test
 
         /// <summary>The first filler key; filler keys hash normally, away from <see cref="Key"/>'s chain.</summary>
         const long FirstFillerKey = 1000;
+
+        /// <summary>An RMW input for which <see cref="ImageFunctions"/> asks for <see cref="RMWAction.ExpireAndStop"/>.</summary>
+        const long ExpireAndStopInput = long.MinValue;
+
+        /// <summary>An RMW input for which <see cref="ImageFunctions"/> asks for <see cref="RMWAction.ExpireAndResume"/> and then declines
+        /// the initial update.</summary>
+        const long ExpireAndResumeInput = long.MinValue + 1;
 
         /// <summary>Hashes <see cref="Key"/> and <see cref="CollidingKey"/> to one bucket and tag, and every other key by its bytes.</summary>
         internal readonly struct CollidingKeyComparer : IKeyComparer
@@ -71,22 +108,28 @@ namespace Tsavorite.test
                 => BitConverter.ToInt64(key.KeyBytes) is Key or CollidingKey ? 1 : SpanByteComparer.StaticGetHashCode64(key.KeyBytes);
         }
 
-        /// <summary>Long values; RMW adds its input to the value. Upserts can be made to copy, and can run actions around the insert.</summary>
+        /// <summary>
+        /// Long values; RMW adds its input to the value, except for the inputs that expire the record. Updates can be made to write new
+        /// records, and actions can run around the insert of a new record.
+        /// </summary>
         sealed class ImageFunctions : SimpleLongSimpleFunctions
         {
-            /// <summary>Whether an upsert never writes in place, so that superseding a mutable record bypasses it.</summary>
-            internal bool copyUpserts;
+            /// <summary>Whether upserts, RMWs, and deletes never update a record in place, so that superseding a mutable record writes a
+            /// new record, which bypasses it if it is alone in its chain.</summary>
+            internal bool noInPlaceUpdates;
 
-            /// <summary>Runs in InitialWriter: after the new record is allocated, before it is inserted.</summary>
+            /// <summary>Runs after the new record is allocated, before it is inserted: in InitialWriter, CopyUpdater, and
+            /// InitialDeleter.</summary>
             internal Action beforeInsert;
 
-            /// <summary>Runs in PostInitialWriter: after the new record is inserted, before the record it bypassed is invalidated.</summary>
+            /// <summary>Runs after the new record is inserted, before the record it bypassed is invalidated: in PostInitialWriter,
+            /// PostCopyUpdater, and PostInitialDeleter.</summary>
             internal Action afterInsert;
 
             public ImageFunctions() : base((input, value) => value + input) { }
 
             public override bool InPlaceWriter(ref LogRecord logRecord, ref long input, ReadOnlySpan<byte> srcValue, ref long output, ref UpsertInfo upsertInfo)
-                => !copyUpserts && base.InPlaceWriter(ref logRecord, ref input, srcValue, ref output, ref upsertInfo);
+                => !noInPlaceUpdates && base.InPlaceWriter(ref logRecord, ref input, srcValue, ref output, ref upsertInfo);
 
             public override bool InitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input, ReadOnlySpan<byte> srcValue, ref long output,
                 ref UpsertInfo upsertInfo)
@@ -97,6 +140,46 @@ namespace Tsavorite.test
 
             public override void PostInitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input, ReadOnlySpan<byte> srcValue, ref long output,
                 ref UpsertInfo upsertInfo)
+                => afterInsert?.Invoke();
+
+            public override bool InPlaceUpdater(ref LogRecord logRecord, ref long input, ref long output, ref RMWInfo rmwInfo)
+                => !noInPlaceUpdates && base.InPlaceUpdater(ref logRecord, ref input, ref output, ref rmwInfo);
+
+            public override bool NeedCopyUpdate<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref long input, ref long output, ref RMWInfo rmwInfo)
+            {
+                if (input is not (ExpireAndStopInput or ExpireAndResumeInput))
+                    return base.NeedCopyUpdate(in srcLogRecord, ref input, ref output, ref rmwInfo);
+                rmwInfo.Action = input == ExpireAndStopInput ? RMWAction.ExpireAndStop : RMWAction.ExpireAndResume;
+                return false;
+            }
+
+            public override bool NeedInitialUpdate<TKey>(TKey key, ref long input, ref long output, ref RMWInfo rmwInfo)
+                => input != ExpireAndResumeInput && base.NeedInitialUpdate(key, ref input, ref output, ref rmwInfo);
+
+            public override bool CopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input,
+                ref long output, ref RMWInfo rmwInfo)
+            {
+                beforeInsert?.Invoke();
+                return base.CopyUpdater(in srcLogRecord, ref dstLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
+            }
+
+            public override bool PostCopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input,
+                ref long output, ref RMWInfo rmwInfo)
+            {
+                afterInsert?.Invoke();
+                return base.PostCopyUpdater(in srcLogRecord, ref dstLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
+            }
+
+            public override bool InPlaceDeleter(ref LogRecord dstLogRecord, ref DeleteInfo deleteInfo)
+                => !noInPlaceUpdates && base.InPlaceDeleter(ref dstLogRecord, ref deleteInfo);
+
+            public override bool InitialDeleter(ref LogRecord dstLogRecord, ref DeleteInfo deleteInfo)
+            {
+                beforeInsert?.Invoke();
+                return base.InitialDeleter(ref dstLogRecord, ref deleteInfo);
+            }
+
+            public override void PostInitialDeleter(ref LogRecord dstLogRecord, ref DeleteInfo deleteInfo)
                 => afterInsert?.Invoke();
         }
 
@@ -144,27 +227,37 @@ namespace Tsavorite.test
 
         static TestSpanByteKey KeyOf(long key) => TestSpanByteKey.FromArray(BitConverter.GetBytes(key));
 
+        /// <summary>Writes filler records until the tail leaves the page that holds <paramref name="address"/>.</summary>
+        static void WriteFillersPastPageOf<TAllocator>(TsavoriteKV<ImageStoreFunctions, TAllocator> store,
+                BasicContext<TestSpanByteKey, long, long, Empty, ImageFunctions, ImageStoreFunctions, TAllocator> basic, long address)
+            where TAllocator : IAllocator<ImageStoreFunctions>
+        {
+            for (var filler = FirstFillerKey; store.hlogBase.GetPage(store.Log.TailAddress) == store.hlogBase.GetPage(address); filler++)
+                _ = basic.Upsert(KeyOf(filler), BitConverter.GetBytes(filler));
+        }
+
         /// <summary>
         /// Writes <see cref="Key"/> = 10, then filler records onto the next page, flushes both pages while keeping them in memory, and runs
-        /// <paramref name="sequence"/>. Returns the address of the key's first record, whose image is stale once the sequence bypasses it.
+        /// <paramref name="sequence"/>. Returns the address of the key's first record, whose image is stale once the sequence supersedes it.
         /// </summary>
         static long RunSequence<TAllocator>(TsavoriteKV<ImageStoreFunctions, TAllocator> store,
                 BasicContext<TestSpanByteKey, long, long, Empty, ImageFunctions, ImageStoreFunctions, TAllocator> basic, Sequence sequence)
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
-            var keyAddress = store.Log.TailAddress;
             _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(10L));
-            for (var filler = FirstFillerKey; store.hlogBase.GetPage(store.Log.TailAddress) == store.hlogBase.GetPage(keyAddress); filler++)
-                _ = basic.Upsert(KeyOf(filler), BitConverter.GetBytes(filler));
+            var keyAddress = KeyChainHead(store).address;
+            WriteFillersPastPageOf(store, basic, keyAddress);
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
 
             switch (sequence)
             {
                 case Sequence.RmwThenDelete:
-                    long input = 5;
-                    _ = basic.RMW(KeyOf(Key), ref input);
-                    _ = basic.Delete(KeyOf(Key));
-                    break;
+                    {
+                        long input = 5;
+                        _ = basic.RMW(KeyOf(Key), ref input);
+                        _ = basic.Delete(KeyOf(Key));
+                        break;
+                    }
                 case Sequence.DeleteUpsertDelete:
                     _ = basic.Delete(KeyOf(Key));
                     _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(20L));
@@ -174,6 +267,13 @@ namespace Tsavorite.test
                     _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(20L));
                     _ = basic.Delete(KeyOf(Key));
                     break;
+                case Sequence.ExpireAndStop:
+                case Sequence.ExpireAndResume:
+                    {
+                        var input = sequence == Sequence.ExpireAndStop ? ExpireAndStopInput : ExpireAndResumeInput;
+                        _ = basic.RMW(KeyOf(Key), ref input);
+                        break;
+                    }
             }
             return keyAddress;
         }
@@ -206,6 +306,31 @@ namespace Tsavorite.test
             return (entry.Address, store.hlogBase._wrapper.CreateLogRecord(entry.Address).Info);
         }
 
+        /// <summary>The in-memory records of <see cref="Key"/>'s chain, newest first; empty if the key's hash entry is clear.</summary>
+        static List<(long address, RecordInfo info)> KeyChain<TAllocator>(TsavoriteKV<ImageStoreFunctions, TAllocator> store)
+            where TAllocator : IAllocator<ImageStoreFunctions>
+        {
+            List<(long address, RecordInfo info)> chain = [];
+            if (store.FindHashBucketEntryForKey(KeyOf(Key), out var entry))
+            {
+                for (var address = entry.Address; address >= store.Log.HeadAddress; address = chain[^1].info.PreviousAddress)
+                    chain.Add((address, store.hlogBase._wrapper.CreateLogRecord(address).Info));
+            }
+            return chain;
+        }
+
+        /// <summary>Describes a chain from <see cref="KeyChain"/> for an assertion message.</summary>
+        static string Describe(List<(long address, RecordInfo info)> chain)
+            => chain.Count == 0 ? "the hash entry is clear" : string.Join(" -> ", chain.ConvertAll(record => $"{record.address} [{record.info}]"));
+
+        /// <summary>
+        /// Asserts that <paramref name="chain"/>, from <see cref="KeyChain"/>, starts with a tombstone and reaches the record at
+        /// <paramref name="keyAddress"/>, so that record was neither bypassed nor elided.
+        /// </summary>
+        static void AssertKeptBehindTombstone(List<(long address, RecordInfo info)> chain, long keyAddress, string when)
+            => Assert.That(chain.Count > 0 && chain[0].info.Tombstone && chain.Exists(record => record.address == keyAddress), Is.True,
+                $"{when}, the key's chain must start with a tombstone and reach the record at {keyAddress}; it is {Describe(chain)}");
+
         /// <summary>
         /// A deleted key must not come back after recovery from a checkpoint that replays its stale image. With no index checkpoint,
         /// recovery rebuilds the hash index from the log, pointing the key's tag at each of its records whose image is valid, in address
@@ -233,20 +358,18 @@ namespace Tsavorite.test
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
             Guid token;
+            long keyAddress;
+            List<(long address, RecordInfo info)> chain;
             using (var log = CreateDevice("main.log"))
             using (var objectLog = CreateDevice("main.obj.log"))
             using (var store = CreateStore(factory, log, objectLog))
             {
                 using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
-                _ = RunSequence(store, session.BasicContext, sequence);
+                keyAddress = RunSequence(store, session.BasicContext, sequence);
                 Assert.That(Read(session.BasicContext, Key).found, Is.False);
 
-                // The delete leaves a tombstone in the key's chain. It is marked when the sequence bypassed the flushed record; in the
-                // control, the chain continues to that record, so the tombstone needs no mark.
-                var (_, head) = KeyChainHead(store);
-                Assert.That(head.Tombstone, Is.True);
-                Assert.That(head.BypassedLiveImage, Is.EqualTo(sequence != Sequence.UpsertThenDelete));
-
+                // The chain is checked after recovery, so that a failure first shows whether the key came back.
+                chain = KeyChain(store);
                 (_, token) = fullCheckpoint
                     ? await store.TakeFullCheckpointAsync(checkpointType)
                     : await store.TakeHybridLogCheckpointAsync(checkpointType);
@@ -263,12 +386,15 @@ namespace Tsavorite.test
                 Assert.That(found, Is.False, $"The deleted key was recovered with value {value}.");
                 Assert.That(Read(session.BasicContext, FirstFillerKey), Is.EqualTo((true, FirstFillerKey)));
             }
+
+            // The sequence's last operation left a tombstone at the head of the key's chain, with the flushed record still behind it.
+            AssertKeptBehindTombstone(chain, keyAddress, "Before the checkpoint");
         }
 
         /// <summary>
         /// Compaction must not copy a deleted key's stale image to the tail. It copies a record only if the key's chain holds no newer
-        /// record of it; once the page is evicted, compaction reads the image as live. Without the marked tombstone, the delete cleared
-        /// the key's hash entry, and with a colliding key holding that entry again, the search found no newer record and copied the image.
+        /// record of it; once the page is evicted, compaction reads the image as live. Had the flushed record been bypassed or elided, the
+        /// key's hash entry would be clear, or held by a colliding key, so the search would find no newer record and copy the image.
         /// </summary>
         /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
         /// <param name="compactionType">Scan or lookup compaction.</param>
@@ -276,7 +402,8 @@ namespace Tsavorite.test
         /// <param name="collidingKey">Insert <see cref="CollidingKey"/> before compacting.</param>
         [Test]
         public void CompactionKeepsKeyDeleted([Values] bool objectAllocator, [Values] CompactionType compactionType,
-            [Values(Sequence.RmwThenDelete, Sequence.DeleteUpsertDelete)] Sequence sequence, [Values] bool collidingKey)
+            [Values(Sequence.RmwThenDelete, Sequence.DeleteUpsertDelete, Sequence.ExpireAndStop, Sequence.ExpireAndResume)] Sequence sequence,
+            [Values] bool collidingKey)
         {
             if (objectAllocator)
                 CheckCompaction<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), compactionType, sequence, collidingKey);
@@ -313,21 +440,24 @@ namespace Tsavorite.test
 
         /// <summary>
         /// A lookup scan, as SCAN and KEYS use, must not report a deleted key from its stale image. It reports a record only if the key's
-        /// chain holds no newer record of it, so it fails the same way compaction does.
+        /// chain holds no newer record of it, so it would fail the same way compaction would.
         /// </summary>
         /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
+        /// <param name="sequence">The operations that delete the key.</param>
         /// <param name="collidingKey">Insert <see cref="CollidingKey"/> before scanning.</param>
         [Test]
-        public void LookupScanSkipsDeletedKey([Values] bool objectAllocator, [Values] bool collidingKey)
+        public void LookupScanSkipsDeletedKey([Values] bool objectAllocator,
+            [Values(Sequence.RmwThenDelete, Sequence.DeleteUpsertDelete, Sequence.ExpireAndStop, Sequence.ExpireAndResume)] Sequence sequence,
+            [Values] bool collidingKey)
         {
             if (objectAllocator)
-                CheckScan<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), collidingKey);
+                CheckScan<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), sequence, collidingKey);
             else
-                CheckScan<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), collidingKey);
+                CheckScan<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), sequence, collidingKey);
         }
 
         /// <summary>Runs <see cref="LookupScanSkipsDeletedKey"/> for one allocator.</summary>
-        void CheckScan<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, bool collidingKey)
+        void CheckScan<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, Sequence sequence, bool collidingKey)
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
             using var log = CreateDevice("main.log");
@@ -336,7 +466,7 @@ namespace Tsavorite.test
             using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
 
             // Evict the log, so the scan reads the key's first record from its stale image.
-            _ = RunSequence(store, session.BasicContext, Sequence.RmwThenDelete);
+            _ = RunSequence(store, session.BasicContext, sequence);
             store.Log.FlushAndEvict(wait: true);
             if (collidingKey)
                 _ = session.BasicContext.Upsert(KeyOf(CollidingKey), BitConverter.GetBytes(20L));
@@ -370,15 +500,17 @@ namespace Tsavorite.test
             using var log = CreateDevice("main.log");
             using var objectLog = CreateDevice("main.obj.log");
             using var store = CreateStore(factory, log, objectLog);
-            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new() { copyUpserts = true });
+            var functions = new ImageFunctions { noInPlaceUpdates = true };
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(functions);
             var basic = session.BasicContext;
 
-            // The second upsert copies the key's mutable record, bypassing it, so its record is not marked.
+            // The second upsert copies the key's mutable record and bypasses it, so nothing follows the copy in the key's chain.
             _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(10L));
             _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(11L));
-            Assert.That(KeyChainHead(store).info.BypassedLiveImage, Is.False);
+            Assert.That(KeyChainHead(store).info.PreviousAddress, Is.LessThan(store.Log.BeginAddress), "A mutable record must still be bypassed.");
 
-            // The delete elides that record in place, clearing the key's hash entry.
+            // The delete elides the copy in place, clearing the key's hash entry.
+            functions.noInPlaceUpdates = false;
             _ = basic.Delete(KeyOf(Key));
             Assert.That(store.FindHashBucketEntryForKey(KeyOf(Key), out _), Is.False, "A key deleted while mutable must still be elided.");
             Assert.That(Read(basic, Key).found, Is.False);
@@ -386,13 +518,13 @@ namespace Tsavorite.test
 
         /// <summary>
         /// A key used as a lock: set, aged into the flushed read-only region, deleted, then set and deleted repeatedly while its records are
-        /// mutable. The first delete bypasses a flushed record, so its tombstone is marked; each later set bypasses the key's tombstone and
-        /// inherits the mark, and each later delete leaves the set's record in the chain. So the chain holds one record of the key, its
-        /// newest, and the key recovers as deleted.
+        /// mutable. The first delete leaves the flushed record in the chain, behind its tombstone. Every later record of the key then links
+        /// to an earlier valid record, so none can be bypassed or elided, and each set adds a record to the chain until BeginAddress passes
+        /// the key's older records; that is the cost of keeping a flushed record. The key reads and recovers as deleted throughout.
         /// </summary>
         /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
         [Test]
-        public async Task LockCycleKeepsOneRecordInChain([Values] bool objectAllocator)
+        public async Task LockCycleKeepsReadOnlyRecordInChain([Values] bool objectAllocator)
         {
             if (objectAllocator)
                 await CheckLockCycle<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions));
@@ -400,7 +532,7 @@ namespace Tsavorite.test
                 await CheckLockCycle<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions));
         }
 
-        /// <summary>Runs <see cref="LockCycleKeepsOneRecordInChain"/> for one allocator.</summary>
+        /// <summary>Runs <see cref="LockCycleKeepsReadOnlyRecordInChain"/> for one allocator.</summary>
         async Task CheckLockCycle<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory)
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
@@ -412,22 +544,22 @@ namespace Tsavorite.test
                 using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
                 var basic = session.BasicContext;
 
-                // Set the key, age it into the flushed read-only region, delete it, then set and delete it once more.
-                _ = RunSequence(store, basic, Sequence.DeleteUpsertDelete);
+                // Set the key, age it into the flushed read-only region, delete it, then set and delete it once more. The chain then holds
+                // the set's record, deleted in place, the first delete's tombstone, and the flushed record.
+                var keyAddress = RunSequence(store, basic, Sequence.DeleteUpsertDelete);
                 for (var cycle = 0; cycle < 3; ++cycle)
                 {
-                    // Each check finds the newest tombstone, marked, at the head of the chain with nothing behind it.
-                    var (headAddress, head) = KeyChainHead(store);
+                    var chain = KeyChain(store);
                     Assert.Multiple(() =>
                     {
-                        Assert.That(head.Tombstone && head.BypassedLiveImage, Is.True, $"cycle {cycle}: {head}");
-                        Assert.That(head.PreviousAddress, Is.LessThan(store.Log.BeginAddress), $"cycle {cycle}: the chain must hold one record of the key");
+                        AssertKeptBehindTombstone(chain, keyAddress, $"In cycle {cycle}");
+                        Assert.That(chain, Has.Count.EqualTo(3 + cycle), $"cycle {cycle}: each set adds one record to the chain: {Describe(chain)}");
                     });
 
-                    // Set the key, bypassing that tombstone, and delete it again in place.
+                    // Set the key, which writes a record linked to the tombstone, and delete it again in place.
                     _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(30L + cycle));
                     _ = basic.Delete(KeyOf(Key));
-                    Assert.That(KeyChainHead(store).address, Is.GreaterThan(headAddress));
+                    Assert.That(Read(basic, Key).found, Is.False, $"cycle {cycle}");
                 }
                 (_, token) = await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver);
             }
@@ -444,31 +576,33 @@ namespace Tsavorite.test
         }
 
         /// <summary>
-        /// The mark is written with the record, so it survives recovery: the recovered tombstone stays marked, a record that bypasses it
-        /// inherits the mark, and a later delete is not elided either. The key stays deleted through a second recovery.
+        /// Recovery rebuilds the key's chain from the log, so the flushed record stays behind the recovered tombstone. A record that
+        /// recreates the key after recovery links to that tombstone, a delete of it in place leaves it in the chain, and the key stays
+        /// deleted through a second recovery.
         /// </summary>
         /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
         /// <param name="checkpointType">How the checkpoint writes the log.</param>
         [Test]
-        public async Task MarkedTombstoneSurvivesRecovery([Values] bool objectAllocator, [Values(CheckpointType.FoldOver, CheckpointType.Snapshot)] CheckpointType checkpointType)
+        public async Task RetainedChainSurvivesRecovery([Values] bool objectAllocator, [Values(CheckpointType.FoldOver, CheckpointType.Snapshot)] CheckpointType checkpointType)
         {
             if (objectAllocator)
-                await CheckMarkedTombstoneRecovery<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), checkpointType);
+                await CheckRetainedChainRecovery<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), checkpointType);
             else
-                await CheckMarkedTombstoneRecovery<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), checkpointType);
+                await CheckRetainedChainRecovery<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), checkpointType);
         }
 
-        /// <summary>Runs <see cref="MarkedTombstoneSurvivesRecovery"/> for one allocator.</summary>
-        async Task CheckMarkedTombstoneRecovery<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, CheckpointType checkpointType)
+        /// <summary>Runs <see cref="RetainedChainSurvivesRecovery"/> for one allocator.</summary>
+        async Task CheckRetainedChainRecovery<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, CheckpointType checkpointType)
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
             Guid token;
+            long keyAddress;
             using (var log = CreateDevice("main.log"))
             using (var objectLog = CreateDevice("main.obj.log"))
             using (var store = CreateStore(factory, log, objectLog))
             {
                 using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
-                _ = RunSequence(store, session.BasicContext, Sequence.RmwThenDelete);
+                keyAddress = RunSequence(store, session.BasicContext, Sequence.RmwThenDelete);
                 (_, token) = await store.TakeHybridLogCheckpointAsync(checkpointType);
             }
 
@@ -480,17 +614,19 @@ namespace Tsavorite.test
                 using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
                 var basic = session.BasicContext;
 
-                // Recovery pointed the key's hash entry at the marked tombstone.
-                var (tombstoneAddress, tombstone) = KeyChainHead(store);
-                Assert.That(tombstone.Tombstone && tombstone.BypassedLiveImage, Is.True, $"recovered head: {tombstone}");
+                // Recovery pointed the key's hash entry at the tombstone, whose chain still reaches the flushed record.
+                var recovered = KeyChain(store);
+                AssertKeptBehindTombstone(recovered, keyAddress, "After recovery");
 
-                // An RMW recreates the key, bypassing the tombstone, and a delete deletes the new record in place. It stays in the chain.
+                // An RMW recreates the key with a record linked to the tombstone, and a delete deletes that record in place. It stays in
+                // the chain.
                 long input = 7;
                 _ = basic.RMW(KeyOf(Key), ref input);
                 _ = basic.Delete(KeyOf(Key));
-                var (headAddress, head) = KeyChainHead(store);
-                Assert.That(headAddress, Is.GreaterThan(tombstoneAddress));
-                Assert.That(head.Tombstone && head.BypassedLiveImage, Is.True, $"new head: {head}");
+                var chain = KeyChain(store);
+                AssertKeptBehindTombstone(chain, keyAddress, "After the delete");
+                Assert.That(chain.Count > 1 && chain[1].address == recovered[0].address, Is.True,
+                    $"The new record must link to the recovered tombstone at {recovered[0].address}; the chain is {Describe(chain)}");
                 (_, token) = await store.TakeHybridLogCheckpointAsync(checkpointType);
             }
 
@@ -506,55 +642,129 @@ namespace Tsavorite.test
         }
 
         /// <summary>
-        /// ReadOnlyAddress can pass a mutable record while an operation bypasses it, and the new record must then be marked. Before the
-        /// insert, as when the allocation refreshes the epoch, the bypassed record's flush may already have read it while valid. After the
-        /// insert, the flush waits for this thread, so the mark is conservative; it is decided at the bypassed record's invalidation
-        /// because a callback that refreshed the epoch before then would let that flush run.
+        /// ReadOnlyAddress can pass a mutable record while an operation that is to bypass it runs. If it passes before the new record is
+        /// inserted, the record's flush may already have written it while valid, so the operation must link its new record to it instead of
+        /// bypassing it. Here the operation's own thread shifts ReadOnlyAddress and waits for that flush, as an epoch refresh would let it
+        /// run. Had the operation bypassed the record, a delete of the key's newest record in place would elide it, and the stale image would
+        /// become the key's only record that reads as live. If ReadOnlyAddress passes after the insert, here by another thread, its flush
+        /// waits for the operation's thread, which refreshes its epoch only after invalidating the bypassed record; so the bypass stands, and
+        /// the key is elided as before.
         /// </summary>
+        /// <remarks>
+        /// TryAllocateRecord retries an operation whose allocation refreshed the epoch, so only a callback can bring the operation to its
+        /// insert with a refreshed epoch, and callbacks must not refresh it. The test's callbacks shift ReadOnlyAddress to emulate one that
+        /// did.
+        /// </remarks>
         /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
+        /// <param name="operation">The operation that supersedes the key's mutable record.</param>
         /// <param name="afterInsert">Shift ReadOnlyAddress after the new record is inserted rather than before.</param>
         [Test]
-        public void MarksBypassWhenReadOnlyPassesTheSource([Values] bool objectAllocator, [Values] bool afterInsert)
+        public async Task ReadOnlyShiftDuringBypassKeepsKeyDeleted([Values] bool objectAllocator, [Values] BypassingOperation operation, [Values] bool afterInsert)
         {
             if (objectAllocator)
-                CheckReadOnlyDuringBypass<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), afterInsert);
+                await CheckReadOnlyShiftDuringBypass<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), operation, afterInsert);
             else
-                CheckReadOnlyDuringBypass<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), afterInsert);
+                await CheckReadOnlyShiftDuringBypass<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), operation, afterInsert);
         }
 
-        /// <summary>Runs <see cref="MarksBypassWhenReadOnlyPassesTheSource"/> for one allocator.</summary>
-        void CheckReadOnlyDuringBypass<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, bool afterInsert)
+        /// <summary>Runs <see cref="ReadOnlyShiftDuringBypassKeepsKeyDeleted"/> for one allocator.</summary>
+        async Task CheckReadOnlyShiftDuringBypass<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, BypassingOperation operation,
+                bool afterInsert)
             where TAllocator : IAllocator<ImageStoreFunctions>
         {
-            using var log = CreateDevice("main.log");
-            using var objectLog = CreateDevice("main.obj.log");
-            using var store = CreateStore(factory, log, objectLog);
-            var functions = new ImageFunctions { copyUpserts = true };
-            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(functions);
-            var basic = session.BasicContext;
-            _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(10L));
-            var sourceAddress = KeyChainHead(store).address;
-
-            // During the next upsert, another thread shifts ReadOnlyAddress past the key's mutable record. This thread's epoch holds back
-            // the flush that the shift starts; the shifting thread does not wait for it.
-            void ShiftReadOnly()
+            Guid token;
+            long sourceAddress, headPreviousAddress, beginAddress;
+            List<(long address, RecordInfo info)> chain;
+            using (var log = CreateDevice("main.log"))
+            using (var objectLog = CreateDevice("main.obj.log"))
+            using (var store = CreateStore(factory, log, objectLog))
             {
-                var shifter = new Thread(() => store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: false));
-                shifter.Start();
-                shifter.Join();
-            }
-            if (afterInsert)
-                functions.afterInsert = ShiftReadOnly;
-            else
-                functions.beforeInsert = ShiftReadOnly;
+                var functions = new ImageFunctions();
+                using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(functions);
+                var basic = session.BasicContext;
 
-            // The upsert copies the record, bypassing it; the record it inserts must be marked.
-            _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(11L));
-            functions.beforeInsert = functions.afterInsert = null;
-            Assert.That(sourceAddress, Is.LessThan(store.Log.ReadOnlyAddress));
-            var (headAddress, head) = KeyChainHead(store);
-            Assert.That(headAddress, Is.GreaterThan(sourceAddress));
-            Assert.That(head.BypassedLiveImage, Is.True);
+                // Write the key, then fillers onto the next page. A shift of ReadOnlyAddress to the start of that page flushes the key's page
+                // whole, so no later flush rewrites the key's image, and leaves the new record, written at the tail, mutable.
+                _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(10L));
+                sourceAddress = KeyChainHead(store).address;
+                WriteFillersPastPageOf(store, basic, sourceAddress);
+                var readOnlyTarget = store.hlogBase.GetLogicalAddressOfStartOfPage(store.hlogBase.GetPage(sourceAddress) + 1);
+
+                // Before the insert, the operation's own thread shifts and waits for the flush, which refreshes its epoch. After the insert,
+                // another thread shifts without waiting, and the flush it starts waits for the operation's thread.
+                if (afterInsert)
+                {
+                    functions.afterInsert = () =>
+                    {
+                        var shifter = new Thread(() => store.Log.ShiftReadOnlyAddress(readOnlyTarget, wait: false));
+                        shifter.Start();
+                        shifter.Join();
+                    };
+                }
+                else
+                    functions.beforeInsert = () => store.Log.ShiftReadOnlyAddress(readOnlyTarget, wait: true);
+
+                // Supersede the key's mutable record with a new record, planned to bypass it.
+                functions.noInPlaceUpdates = true;
+                switch (operation)
+                {
+                    case BypassingOperation.Upsert:
+                        _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(11L));
+                        break;
+                    case BypassingOperation.Rmw:
+                        {
+                            long input = 1;
+                            _ = basic.RMW(KeyOf(Key), ref input);
+                            break;
+                        }
+                    case BypassingOperation.Delete:
+                        _ = basic.Delete(KeyOf(Key));
+                        break;
+                }
+                functions.noInPlaceUpdates = false;
+                functions.beforeInsert = functions.afterInsert = null;
+
+                // Complete the flush, which has written the key's record either way. The chain is checked after recovery, so that a
+                // failure first shows whether the key came back.
+                store.Log.ShiftReadOnlyAddress(readOnlyTarget, wait: true);
+                var (headAddress, head) = KeyChainHead(store);
+                Assert.That(headAddress, Is.GreaterThanOrEqualTo(readOnlyTarget), "The new record must be mutable.");
+                headPreviousAddress = head.PreviousAddress;
+                beginAddress = store.Log.BeginAddress;
+
+                // Delete the key's newest record in place, setting the key again first if the operation deleted it.
+                if (operation == BypassingOperation.Delete)
+                    _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(12L));
+                _ = basic.Delete(KeyOf(Key));
+                Assert.That(Read(basic, Key).found, Is.False);
+                chain = KeyChain(store);
+
+                (_, token) = await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver);
+            }
+
+            using (var log = CreateDevice("main.log"))
+            using (var objectLog = CreateDevice("main.obj.log"))
+            using (var store = CreateStore(factory, log, objectLog))
+            {
+                _ = await store.RecoverAsync(default, token);
+                using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
+                var (found, value) = Read(session.BasicContext, Key);
+                Assert.That(found, Is.False, $"The deleted key was recovered with value {value}.");
+                Assert.That(Read(session.BasicContext, FirstFillerKey), Is.EqualTo((true, FirstFillerKey)));
+            }
+
+            // A record that the shift passed before the insert stays in the chain, behind every later record of the key. A bypass of one
+            // that the shift passed only after the insert stands, and the delete elides the key.
+            if (afterInsert)
+            {
+                Assert.That(headPreviousAddress, Is.LessThan(beginAddress), "A bypass of a record that the shift passed after the insert must stand.");
+                Assert.That(chain, Is.Empty, $"With the bypass standing, the delete must elide the key; its chain is {Describe(chain)}");
+            }
+            else
+            {
+                Assert.That(headPreviousAddress, Is.EqualTo(sourceAddress), "A record that the shift passed before the insert must stay in the chain.");
+                AssertKeptBehindTombstone(chain, sourceAddress, "After the delete");
+            }
         }
     }
 }

@@ -75,6 +75,12 @@ namespace Tsavorite.core
 
         // Can only elide the record if it is the tail of the tag chain (i.e. is the record in the hash bucket entry) and its
         // PreviousAddress does not point to a valid record. Otherwise an earlier record for this key could be reachable again.
+        // It must also be at or above ReadOnlyAddress. Eliding a record invalidates it in memory only: a flushed record would keep an
+        // image that reads as live with no newer record of its key in front of it, so recovery, compaction, and lookup scans would bring
+        // it back. A record that this operation finds at or above ReadOnlyAddress has not been flushed, and cannot be until the operation
+        // refreshes its epoch: a read-only shift publishes ReadOnlyAddress before the epoch bump whose action starts the flush. So the
+        // invalidation reaches the record's image, as an in-place update does, provided nothing refreshes the epoch before it; callbacks
+        // must not. A bypass allocates between this check and its CAS, so it checks again just before the CAS (KeepSourceIfReadOnly).
         // Also, it cannot be elided if it is frozen due to checkpointing.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
@@ -83,6 +89,7 @@ namespace Tsavorite.core
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
             return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.PreviousAddress < hlogBase.BeginAddress
+                        && stackCtx.recSrc.LogicalAddress >= hlogBase.ReadOnlyAddress
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
@@ -100,46 +107,41 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Called just before the CAS that inserts a new record bypassing its in-memory source: the new record takes the source's
-        /// PreviousAddress, so no tag chain reaches the source afterward. Sets <see cref="RecordInfo.BypassedLiveImage"/> on the new record
-        /// if the source may have an image (the bytes a flush wrote) that reads as live: the source is below ReadOnlyAddress, so its flush
-        /// may already have read it as a live record, or the source has the bit itself.
+        /// Called just before the CAS of a new record that was to bypass its source (<see cref="AllocateOptions.elideSourceRecord"/>), so it
+        /// carries the source's PreviousAddress. If ReadOnlyAddress has passed the source since <see cref="CanElide"/> accepted it, cancels the
+        /// bypass and links the new record to the source instead: the source stays in its chain, and the caller's code after the CAS takes its
+        /// non-bypass path.
         /// </summary>
         /// <remarks>
-        /// The new record is not yet in its chain, so a plain write suffices. ReadOnlyAddress only advances, so a source below it here is
-        /// still below it when the caller invalidates it after the CAS. <see cref="MarkIfSourceBecameReadOnly"/> covers a source that
-        /// ReadOnlyAddress passes in between. An unmarked source at or above ReadOnlyAddress leaves the new record unmarked, so a key that
-        /// is updated and deleted while its records are mutable is elided as before; only a key superseded after its record left the
-        /// mutable region keeps a record in its chain after a delete.
+        /// A source still at or above ReadOnlyAddress here cannot be flushed before the caller invalidates it after the CAS, by the argument
+        /// at <see cref="CanElide"/>. One below it may already have been flushed while valid, if this operation's epoch was refreshed since
+        /// CanElide. Nothing should refresh it in between: TryAllocateRecord retries an operation whose allocation refreshed the epoch, and
+        /// callbacks must not refresh it. This check keeps the bypass safe if either ever does. Keeping a source that could still have been
+        /// elided is only conservative: another thread may have shifted ReadOnlyAddress without this operation refreshing, and the flush
+        /// that shift starts then waits for this thread.
         /// </remarks>
+        /// <returns>False if the new record cannot follow the source because it is not above it, which a record reused from the free list or
+        /// from an earlier attempt can be: a planned bypass lets TryAllocateRecord reuse an address below the source. The caller then discards
+        /// the new record as it does after a failed CAS, and the retry does not plan the bypass.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void MarkIfBypassesLiveImage(ref RecordInfo newRecordInfo, RecordInfo srcRecordInfo, long srcLogicalAddress)
-        {
-            if (srcRecordInfo.BypassedLiveImage || srcLogicalAddress < hlogBase.ReadOnlyAddress)
-                newRecordInfo.SetBypassedLiveImage();
-        }
+        private bool KeepSourceIfReadOnly(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+            => !allocOptions.elideSourceRecord || stackCtx.recSrc.LogicalAddress >= hlogBase.ReadOnlyAddress
+                || LinkToReadOnlySource(ref allocOptions, ref newRecordInfo, newLogicalAddress, ref stackCtx);
 
         /// <summary>
-        /// Called after the CAS of a new record that bypassed its source, immediately before the source is invalidated, with no epoch
-        /// refresh in between. Sets <see cref="RecordInfo.BypassedLiveImage"/> on the new record if ReadOnlyAddress has passed the source
-        /// since <see cref="MarkIfBypassesLiveImage"/> checked it.
+        /// Cold path of <see cref="KeepSourceIfReadOnly"/>: ReadOnlyAddress has passed the source. Cancels the bypass and restores the new
+        /// record's PreviousAddress to the source, as WriteNewRecordInfo set it, unless the new record is not above the source.
         /// </summary>
-        /// <remarks>
-        /// A page's flush starts in OnPagesMarkedReadOnly, a drain action that runs only after every thread has refreshed past the epoch at
-        /// which ReadOnlyAddress was shifted. If this thread sees the source at or above ReadOnlyAddress, either that shift has not happened,
-        /// or this thread's epoch predates it; either way the flush cannot read the source before this thread's next refresh, which comes
-        /// after the invalidation, so the source's image will be invalid. This is the same argument that lets an operation update a record
-        /// in place when it finds it at or above ReadOnlyAddress. Another thread can shift ReadOnlyAddress past the source after the CAS;
-        /// its flush still waits for this thread, so marking then is only conservative. The mark is needed if a callback between the CAS
-        /// and the invalidation (PostInitialDeleter, PostCopyUpdater, PostInitialWriter, or the source's delete trigger) refreshed the epoch,
-        /// which callbacks must not do, but which would let that flush read the source while it is still valid. The new record is already
-        /// in its chain, so the write is atomic; see <see cref="RecordInfo.SetBypassedLiveImageAtomic"/>.
-        /// </remarks>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void MarkIfSourceBecameReadOnly(ref RecordInfo newRecordInfo, long srcLogicalAddress)
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool LinkToReadOnlySource(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
         {
-            if (!newRecordInfo.BypassedLiveImage && srcLogicalAddress < hlogBase.ReadOnlyAddress)
-                newRecordInfo.SetBypassedLiveImageAtomic();
+            allocOptions.elideSourceRecord = false;
+            if (newLogicalAddress <= stackCtx.recSrc.LatestLogicalAddress)
+                return false;
+            newRecordInfo.PreviousAddress = stackCtx.recSrc.LatestLogicalAddress;
+            return true;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -401,12 +403,6 @@ namespace Tsavorite.core
         {
             // Record was already disposed at the delete site (OnDispose with DisposeReason.Deleted).
             // Heap fields and optionals are already cleared. This method only handles chain management.
-
-            // A record that bypassed a possibly live image must stay in its chain as the key's newest record, so that image is never the
-            // key's latest valid record; see RecordInfo.BypassedLiveImage. Every caller has tombstoned the record, so it remains an
-            // ordinary in-chain tombstone.
-            if (srcLogRecord.Info.BypassedLiveImage)
-                return;
 
             if (!RevivificationManager.IsEnabled)
             {

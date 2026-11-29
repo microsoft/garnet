@@ -223,7 +223,7 @@ namespace Tsavorite.core
             };
 
             // If the source record is elidable we will detach it from the tag chain below, after the CAS, by carrying its
-            // PreviousAddress on the new tombstone. CanElide() excludes checkpoint-frozen records.
+            // PreviousAddress on the new tombstone. CanElide() excludes checkpoint-frozen records and records below ReadOnlyAddress.
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
 
@@ -251,12 +251,10 @@ namespace Tsavorite.core
 
             newLogRecord.InfoRef.SetTombstone();
 
-            // If the tombstone bypasses a record whose image may read as live, mark it so it stays in its chain.
-            if (allocOptions.elideSourceRecord)
-                MarkIfBypassesLiveImage(ref newLogRecord.InfoRef, srcLogRecord.Info, stackCtx.recSrc.LogicalAddress);
-
-            // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix).
-            var success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
+            // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix), unless ReadOnlyAddress
+            // has passed a source it was to bypass and it cannot be linked to that source instead; see KeepSourceIfReadOnly.
+            var success = KeepSourceIfReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
+                && CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {
                 // Track key overflow internally — session functions only track value heap.
@@ -276,9 +274,10 @@ namespace Tsavorite.core
                     // Vector Set deletion) still run; that releases and un-accounts the value. The elide/freelist disposal
                     // below then releases the key, which eviction would otherwise have accounted for.
                     // CanElide() already excluded checkpoint-frozen records, so no IsFrozen check is needed here.
+                    // The trigger must not refresh the epoch: the source was at or above ReadOnlyAddress just before the CAS, and
+                    // only this thread's epoch keeps its flush from starting before the invalidation below; see CanElide.
                     OnDispose(ref srcLogRecord, DisposeReason.Deleted);
 
-                    MarkIfSourceBecameReadOnly(ref newLogRecord.InfoRef, stackCtx.recSrc.LogicalAddress);
                     srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 
                     if (stackCtx.recSrc.LogicalAddress >= GetMinRevivifiableAddress())
@@ -298,7 +297,7 @@ namespace Tsavorite.core
                 return OperationStatusUtils.AdvancedOpCode(OperationStatus.NOTFOUND, srcExpired ? StatusCode.CreatedRecord | StatusCode.Expired : StatusCode.CreatedRecord);
             }
 
-            // CAS failed
+            // CAS failed, or the record could not be linked to a source that became read-only
             stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
             OnDispose(ref newLogRecord, DisposeReason.InitialDeleterCASFailed);
 

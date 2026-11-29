@@ -14,9 +14,7 @@ namespace Tsavorite.core
 
     // RecordInfo layout (64 bits total, high to low):
     //   Unused/Reserved bits:
-    //      [Unused0]..[Unused7]
-    //   Marker bits:
-    //      [BypassedLiveImage][Unused9][Unused10]
+    //      [Unused1]..[Unused11]
     //   RecordInfo bits:
     //      [Sealed][Modified][InNewVersion][Valid][Tombstone]
     //   LogAddress bits (where A = address):
@@ -31,7 +29,6 @@ namespace Tsavorite.core
 
         // Other marker bits. Unused* means bits not yet assigned. Numbered Unused0 (highest bit position) down to Unused10
         // (just above the high-end RecordInfo bits) so the ToString output prints them in the natural high-to-low bit order.
-        // BypassedLiveImage holds the position that Unused8 would have.
         const int kIsReadCacheBitOffset = kAddressBits - 1;
         const int kTombstoneBitOffset = kIsReadCacheBitOffset + 1;
         const int kValidBitOffset = kTombstoneBitOffset + 1;
@@ -40,8 +37,8 @@ namespace Tsavorite.core
         const int kSealedBitOffset = kModifiedBitOffset + 1;
         const int kUnused10BitOffset = kSealedBitOffset + 1;
         const int kUnused9BitOffset = kUnused10BitOffset + 1;
-        const int kBypassedLiveImageBitOffset = kUnused9BitOffset + 1;
-        const int kUnused7BitOffset = kBypassedLiveImageBitOffset + 1;
+        const int kUnused8BitOffset = kUnused9BitOffset + 1;
+        const int kUnused7BitOffset = kUnused8BitOffset + 1;
         const int kUnused6BitOffset = kUnused7BitOffset + 1;
         const int kUnused5BitOffset = kUnused6BitOffset + 1;
         const int kUnused4BitOffset = kUnused5BitOffset + 1;
@@ -58,7 +55,7 @@ namespace Tsavorite.core
         const long kSealedBitMask = 1L << kSealedBitOffset;
         const long kUnused10BitMask = 1L << kUnused10BitOffset;
         const long kUnused9BitMask = 1L << kUnused9BitOffset;
-        const long kBypassedLiveImageBitMask = 1L << kBypassedLiveImageBitOffset;
+        const long kUnused8BitMask = 1L << kUnused8BitOffset;
         const long kUnused7BitMask = 1L << kUnused7BitOffset;
         const long kUnused6BitMask = 1L << kUnused6BitOffset;
         const long kUnused5BitMask = 1L << kUnused5BitOffset;
@@ -334,35 +331,11 @@ namespace Tsavorite.core
             set => word = value ? word | kUnused7BitMask : word & ~kUnused7BitMask;
         }
 
-        /// <summary>
-        /// Whether this record superseded a record whose image may still read as live. "Image" means the bytes a flush wrote for a record
-        /// to the device. This record superseded the other by taking its <see cref="PreviousAddress"/>, a bypass: afterward no tag chain
-        /// reaches the bypassed record. A bypass invalidates the bypassed record only in memory, so if that record was flushed first, its
-        /// image stays valid and reads as a live record of the key.
-        /// <para>So that recovery, compaction, and lookup scans never bring that image back, the key must keep a record newer than it in its
-        /// chain: recovery applies the newer record after the image, and compaction and lookup scans find it and skip the image. A record
-        /// with this bit is therefore never elided in place: a delete leaves it in its chain as a tombstone. A record that bypasses a record
-        /// with this bit gets the bit too, so the bit stays on the key's newest record.</para>
-        /// </summary>
-        internal readonly bool BypassedLiveImage
+        internal bool Unused8
         {
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => (word & kBypassedLiveImageBitMask) != 0;
+            readonly get => (word & kUnused8BitMask) != 0;
+            set => word = value ? word | kUnused8BitMask : word & ~kUnused8BitMask;
         }
-
-        /// <summary>
-        /// Set <see cref="BypassedLiveImage"/> on a new record that is not yet in its tag chain. Until its insertion the record is sealed and
-        /// invalid and no chain reaches it, so no other thread changes its word.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetBypassedLiveImage() => word |= kBypassedLiveImageBitMask;
-
-        /// <summary>
-        /// Set <see cref="BypassedLiveImage"/> on a record that is already in its tag chain. The caller's bucket lock excludes other record
-        /// operations, but <see cref="TryResetModifiedAtomic"/> takes no lock and can change the word concurrently, so this must be atomic.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetBypassedLiveImageAtomic() => Interlocked.Or(ref word, kBypassedLiveImageBitMask);
 
         internal bool Unused9
         {
@@ -381,13 +354,12 @@ namespace Tsavorite.core
             static string bstr(bool value) => value ? "T" : "F";
             static string bstr01(bool value) => value ? "1" : "0";
             // Unused0..Unused10 printed in declared order (Unused0 leftmost = highest bit position), grouped in 4s separated by '|'.
-            // BypassedLiveImage holds Unused8's position.
             var unusedStr = $"{bstr01(Unused0)}{bstr01(Unused1)}{bstr01(Unused2)}{bstr01(Unused3)}"
                           + $"|{bstr01(Unused4)}{bstr01(Unused5)}{bstr01(Unused6)}{bstr01(Unused7)}"
-                          + $"|{bstr01(Unused9)}{bstr01(Unused10)}";
+                          + $"|{bstr01(Unused8)}{bstr01(Unused9)}{bstr01(Unused10)}";
             return $"prev {AddressString(PreviousAddress)}, valid {bstr(Valid)}, tomb {bstr(Tombstone)}, seal {bstr(IsSealed)}, rc {bstr(IsReadCache)},"
-                 + $" mod {bstr(Modified)}, inv {bstr(IsInNewVersion)}, bypassed {bstr(BypassedLiveImage)},"
-                 + $" Unused0-7,9-10 {unusedStr}";
+                 + $" mod {bstr(Modified)}, inv {bstr(IsInNewVersion)},"
+                 + $" Unused0-10 {unusedStr}";
         }
     }
 }

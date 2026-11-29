@@ -418,7 +418,10 @@ namespace Tsavorite.core
                     {
                         if (allocOptions.elideSourceRecord)
                         {
-                            // Delete the source in place: tombstone it and dispose its resources. An elidable record is never frozen.
+                            // Delete the source in place: tombstone it and dispose its resources. An elidable record is never frozen. No new
+                            // record follows it, so its image must not be flushed before this: CanElide accepted it at or above ReadOnlyAddress,
+                            // and with no allocation since, and callbacks not refreshing the epoch, its flush has not started. So unlike a bypass
+                            // it needs no second check, which could not help anyway: a record flushed before its in-place tombstone stays live.
                             OnDisposeExpiredSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord.AsMemoryLogRecordRef());
                             srcLogRecord.InfoRef.SetModified();
 
@@ -448,7 +451,8 @@ namespace Tsavorite.core
                     if (!forExpiration)
                         return OperationStatus.NOTFOUND;
 
-                    // The expired source was disposed and nothing replaces it, so delete it as for ExpireAndStop
+                    // The expired source was disposed and nothing replaces it, so delete it as for ExpireAndStop; as there, CanElide's
+                    // check is all it needs
                     if (allocOptions.elideSourceRecord)
                     {
                         srcLogRecord.InfoRef.SetTombstone();
@@ -590,13 +594,11 @@ namespace Tsavorite.core
         DoCAS:
             // The record being cas'd below is going to be the tombstone record in the case of RCU requested tombstone, and NCU tombstoning.
             // For all other cases this is the new computed record after an RMW.
-            // If it bypasses a record whose image may read as live, mark it so it stays in its chain. This covers the InitialUpdater path
-            // too, whose bypassed source (a tombstone, or an expired record it tombstoned) stays valid and is never invalidated below.
-            if (allocOptions.elideSourceRecord)
-                MarkIfBypassesLiveImage(ref newLogRecord.InfoRef, srcLogRecord.Info, stackCtx.recSrc.LogicalAddress);
-
-            // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix).
-            var success = CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
+            // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix), unless ReadOnlyAddress
+            // has passed a source it was to bypass and it cannot be linked to that source instead; see KeepSourceIfReadOnly. This covers the
+            // InitialUpdater path too, whose bypassed source (a tombstone, or an expired record it tombstoned) is not invalidated below.
+            var success = KeepSourceIfReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
+                && CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {
                 rmwInfo.TombstonePublished = addTombstone;
@@ -695,8 +697,6 @@ namespace Tsavorite.core
                     // the new source record that does not point to the old source record, we have elided it, so try to transfer to freelist.
                     if (allocOptions.elideSourceRecord)
                     {
-                        MarkIfSourceBecameReadOnly(ref newLogRecord.InfoRef, stackCtx.recSrc.LogicalAddress);
-
                         // Success should always Seal the old record. This may be readcache, readonly, or the temporary recordInfo, which is OK and saves the cost of an "if".
                         srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 
@@ -721,7 +721,7 @@ namespace Tsavorite.core
                 return status;
             }
 
-            // CAS failed
+            // CAS failed, or the record could not be linked to a source that became read-only
             stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
             OnDispose(ref newLogRecord, doingCU ? DisposeReason.CopyUpdaterCASFailed : DisposeReason.InitialUpdaterCASFailed);
 
