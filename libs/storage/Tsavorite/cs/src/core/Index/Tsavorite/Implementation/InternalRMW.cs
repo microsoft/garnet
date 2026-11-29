@@ -416,12 +416,11 @@ namespace Tsavorite.core
                     }
                     else if (rmwInfo.Action == RMWAction.ExpireAndStop)
                     {
+                        // NeedCopyUpdate ran after CanElide, so check ReadOnlyAddress again before deleting the source in place.
+                        CancelElisionIfSourceIsReadOnly(ref allocOptions, ref stackCtx);
                         if (allocOptions.elideSourceRecord)
                         {
-                            // Delete the source in place: tombstone it and dispose its resources. An elidable record is never frozen. No new
-                            // record follows it, so its image must not be flushed before this: CanElide accepted it at or above ReadOnlyAddress,
-                            // and with no allocation since, and callbacks not refreshing the epoch, its flush has not started. So unlike a bypass
-                            // it needs no second check, which could not help anyway: a record flushed before its in-place tombstone stays live.
+                            // Delete the source in place: tombstone it and dispose its resources. An elidable record is never frozen.
                             OnDisposeExpiredSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord.AsMemoryLogRecordRef());
                             srcLogRecord.InfoRef.SetModified();
 
@@ -451,8 +450,9 @@ namespace Tsavorite.core
                     if (!forExpiration)
                         return OperationStatus.NOTFOUND;
 
-                    // The expired source was disposed and nothing replaces it, so delete it as for ExpireAndStop; as there, CanElide's
-                    // check is all it needs
+                    // The expired source was disposed and nothing replaces it, so delete it as for ExpireAndStop, after checking ReadOnlyAddress
+                    // again: NeedCopyUpdate, the source's delete trigger, and NeedInitialUpdate ran after CanElide
+                    CancelElisionIfSourceIsReadOnly(ref allocOptions, ref stackCtx);
                     if (allocOptions.elideSourceRecord)
                     {
                         srcLogRecord.InfoRef.SetTombstone();
@@ -595,9 +595,9 @@ namespace Tsavorite.core
             // The record being cas'd below is going to be the tombstone record in the case of RCU requested tombstone, and NCU tombstoning.
             // For all other cases this is the new computed record after an RMW.
             // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix), unless ReadOnlyAddress
-            // has passed a source it was to bypass and it cannot be linked to that source instead; see KeepSourceIfReadOnly. This covers the
-            // InitialUpdater path too, whose bypassed source (a tombstone, or an expired record it tombstoned) is not invalidated below.
-            var success = KeepSourceIfReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
+            // has passed a source it was to bypass and it cannot be linked to that source instead; see CancelElisionIfSourceIsReadOnly. This
+            // covers the InitialUpdater path too, whose bypassed source (a tombstone, or an expired record it tombstoned) is not invalidated below.
+            var success = CancelElisionIfSourceIsReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
                 && CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {

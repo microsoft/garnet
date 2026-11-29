@@ -337,8 +337,8 @@ namespace Tsavorite.core
 
             // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix).
             // If the current record can be elided then we can freelist it; detach it by swapping its .PreviousAddress into newRecordInfo.
-            // If ReadOnlyAddress has passed it meanwhile, it stays in its chain instead; see KeepSourceIfReadOnly.
-            success = KeepSourceIfReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
+            // If ReadOnlyAddress has passed it meanwhile, it stays in its chain instead; see CancelElisionIfSourceIsReadOnly.
+            success = CancelElisionIfSourceIsReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
                 && CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {

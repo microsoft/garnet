@@ -252,8 +252,8 @@ namespace Tsavorite.core
             newLogRecord.InfoRef.SetTombstone();
 
             // Insert the new record by CAS'ing it into the hash entry (this also detaches/drops any read-cache prefix), unless ReadOnlyAddress
-            // has passed a source it was to bypass and it cannot be linked to that source instead; see KeepSourceIfReadOnly.
-            var success = KeepSourceIfReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
+            // has passed a source it was to bypass and it cannot be linked to that source instead; see CancelElisionIfSourceIsReadOnly.
+            var success = CancelElisionIfSourceIsReadOnly(ref allocOptions, ref newLogRecord.InfoRef, newLogicalAddress, ref stackCtx)
                 && CASRecordIntoChain(newLogicalAddress, ref newLogRecord, ref stackCtx);
             if (success)
             {

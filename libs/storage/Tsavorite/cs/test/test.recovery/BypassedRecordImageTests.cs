@@ -27,10 +27,11 @@ namespace Tsavorite.test
     /// <item><b>Eliding in place</b>: a delete of a key's only record, or an RMW that deletes it with nothing to replace it, tombstones
     /// the record in memory, removes it from its chain, and clears the hash entry.</item>
     /// </list>
-    /// Tsavorite bypasses or elides only a record at or above ReadOnlyAddress, which no flush has written yet. A flushed record stays in
-    /// its chain behind the record that supersedes it, so recovery, compaction, and lookup scans, which skip a record only if its key has
-    /// a newer one, find that newer record. Were the flushed record bypassed or elided instead, its stale image would become the key's only
-    /// record that reads as live once the key's newer records were elided, and all three would bring the key back with its old value, 10.
+    /// Tsavorite bypasses or elides only a record at or above ReadOnlyAddress, which no flush has written yet, and checks again just before it
+    /// does, in case a callback refreshed the operation's epoch. A flushed record stays in its chain behind the record that supersedes it, so
+    /// recovery, compaction, and lookup scans, which skip a record only if its key has a newer one, find that newer record. Were the flushed
+    /// record bypassed or elided instead, its stale image would become the key's only record that reads as live once the key's newer records
+    /// were elided, and all three would bring the key back with its old value, 10.
     /// <para>Each sequence writes filler records after the key's first record, so that record is on an earlier page than any later flush
     /// starts on. A partial flush rewrites the whole sector holding FlushedUntilAddress from memory, which would otherwise overwrite the
     /// stale image with the invalidated record and hide the problem. The filler keys hash elsewhere, so the key stays alone in its
@@ -126,6 +127,10 @@ namespace Tsavorite.test
             /// PostCopyUpdater, and PostInitialDeleter.</summary>
             internal Action afterInsert;
 
+            /// <summary>Runs in NeedCopyUpdate when it asks to expire the record: after CanElide has accepted the record for elision, and
+            /// before the RMW deletes it in place.</summary>
+            internal Action beforeExpire;
+
             public ImageFunctions() : base((input, value) => value + input) { }
 
             public override bool InPlaceWriter(ref LogRecord logRecord, ref long input, ReadOnlySpan<byte> srcValue, ref long output, ref UpsertInfo upsertInfo)
@@ -149,6 +154,7 @@ namespace Tsavorite.test
             {
                 if (input is not (ExpireAndStopInput or ExpireAndResumeInput))
                     return base.NeedCopyUpdate(in srcLogRecord, ref input, ref output, ref rmwInfo);
+                beforeExpire?.Invoke();
                 rmwInfo.Action = input == ExpireAndStopInput ? RMWAction.ExpireAndStop : RMWAction.ExpireAndResume;
                 return false;
             }
@@ -765,6 +771,85 @@ namespace Tsavorite.test
                 Assert.That(headPreviousAddress, Is.EqualTo(sourceAddress), "A record that the shift passed before the insert must stay in the chain.");
                 AssertKeptBehindTombstone(chain, sourceAddress, "After the delete");
             }
+        }
+
+        /// <summary>
+        /// ReadOnlyAddress can also pass a mutable record while an RMW that is to delete it in place runs, with nothing to replace it:
+        /// after CanElide accepts the record and before the RMW tombstones it in memory. The record's flush may then have written it while it
+        /// was live, so the RMW must write a tombstone record in front of it instead. Here NeedCopyUpdate, on the operation's own thread,
+        /// shifts ReadOnlyAddress past the record and waits for that flush, as an epoch refresh would let it run, and then asks to expire the
+        /// record. Had the RMW deleted the record in place, its stale image would be the key's only record that reads as live, and recovery
+        /// would bring the key back.
+        /// </summary>
+        /// <remarks>
+        /// Callbacks must not refresh the epoch, so only a callback that breaks that rule reaches this check; the test's NeedCopyUpdate
+        /// emulates one.
+        /// </remarks>
+        /// <param name="objectAllocator">Use the object allocator rather than the span-byte allocator.</param>
+        /// <param name="sequence">The RMW deletion: <see cref="Sequence.ExpireAndStop"/>, or <see cref="Sequence.ExpireAndResume"/> with an
+        /// initial update that declines.</param>
+        [Test]
+        public async Task ReadOnlyShiftBeforeElisionInPlaceKeepsKeyDeleted([Values] bool objectAllocator,
+            [Values(Sequence.ExpireAndStop, Sequence.ExpireAndResume)] Sequence sequence)
+        {
+            if (objectAllocator)
+                await CheckReadOnlyShiftBeforeElisionInPlace<ObjectAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), sequence);
+            else
+                await CheckReadOnlyShiftBeforeElisionInPlace<SpanByteAllocator<ImageStoreFunctions>>((settings, functions) => new(settings, functions), sequence);
+        }
+
+        /// <summary>Runs <see cref="ReadOnlyShiftBeforeElisionInPlaceKeepsKeyDeleted"/> for one allocator.</summary>
+        async Task CheckReadOnlyShiftBeforeElisionInPlace<TAllocator>(Func<AllocatorSettings, ImageStoreFunctions, TAllocator> factory, Sequence sequence)
+            where TAllocator : IAllocator<ImageStoreFunctions>
+        {
+            Guid token;
+            long sourceAddress;
+            List<(long address, RecordInfo info)> chain;
+            using (var log = CreateDevice("main.log"))
+            using (var objectLog = CreateDevice("main.obj.log"))
+            using (var store = CreateStore(factory, log, objectLog))
+            {
+                var functions = new ImageFunctions();
+                using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(functions);
+                var basic = session.BasicContext;
+
+                // Write the key, then fillers onto the next page. A shift of ReadOnlyAddress to the start of that page flushes the key's page
+                // whole, so no later flush rewrites the key's image, and leaves a tombstone record written at the tail mutable.
+                _ = basic.Upsert(KeyOf(Key), BitConverter.GetBytes(10L));
+                sourceAddress = KeyChainHead(store).address;
+                WriteFillersPastPageOf(store, basic, sourceAddress);
+                var readOnlyTarget = store.hlogBase.GetLogicalAddressOfStartOfPage(store.hlogBase.GetPage(sourceAddress) + 1);
+
+                // The RMW must not update the mutable record in place, so it reaches NeedCopyUpdate, which shifts ReadOnlyAddress and waits
+                // for the flush on the operation's own thread before it asks to expire the record.
+                functions.noInPlaceUpdates = true;
+                functions.beforeExpire = () => store.Log.ShiftReadOnlyAddress(readOnlyTarget, wait: true);
+                var input = sequence == Sequence.ExpireAndStop ? ExpireAndStopInput : ExpireAndResumeInput;
+                _ = basic.RMW(KeyOf(Key), ref input);
+                functions.noInPlaceUpdates = false;
+                functions.beforeExpire = null;
+
+                // The chain is checked after recovery, so that a failure first shows whether the key came back.
+                Assert.That(sourceAddress, Is.LessThan(store.Log.ReadOnlyAddress), "The shift must have passed the key's record.");
+                Assert.That(Read(basic, Key).found, Is.False);
+                chain = KeyChain(store);
+
+                (_, token) = await store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver);
+            }
+
+            using (var log = CreateDevice("main.log"))
+            using (var objectLog = CreateDevice("main.obj.log"))
+            using (var store = CreateStore(factory, log, objectLog))
+            {
+                _ = await store.RecoverAsync(default, token);
+                using var session = store.NewSession<TestSpanByteKey, long, long, Empty, ImageFunctions>(new());
+                var (found, value) = Read(session.BasicContext, Key);
+                Assert.That(found, Is.False, $"The deleted key was recovered with value {value}.");
+                Assert.That(Read(session.BasicContext, FirstFillerKey), Is.EqualTo((true, FirstFillerKey)));
+            }
+
+            // The RMW wrote a tombstone record in front of the key's record rather than deleting it in place.
+            AssertKeptBehindTombstone(chain, sourceAddress, "After the RMW");
         }
     }
 }

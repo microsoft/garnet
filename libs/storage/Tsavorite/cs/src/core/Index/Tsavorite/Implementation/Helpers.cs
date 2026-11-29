@@ -75,12 +75,13 @@ namespace Tsavorite.core
 
         // Can only elide the record if it is the tail of the tag chain (i.e. is the record in the hash bucket entry) and its
         // PreviousAddress does not point to a valid record. Otherwise an earlier record for this key could be reachable again.
-        // It must also be at or above ReadOnlyAddress. Eliding a record invalidates it in memory only: a flushed record would keep an
-        // image that reads as live with no newer record of its key in front of it, so recovery, compaction, and lookup scans would bring
-        // it back. A record that this operation finds at or above ReadOnlyAddress has not been flushed, and cannot be until the operation
-        // refreshes its epoch: a read-only shift publishes ReadOnlyAddress before the epoch bump whose action starts the flush. So the
-        // invalidation reaches the record's image, as an in-place update does, provided nothing refreshes the epoch before it; callbacks
-        // must not. A bypass allocates between this check and its CAS, so it checks again just before the CAS (KeepSourceIfReadOnly).
+        // It must also be at or above ReadOnlyAddress. Eliding a record invalidates or tombstones it in memory only: a flushed record would
+        // keep an image that reads as live with no newer record of its key in front of it, so recovery, compaction, and lookup scans would
+        // bring it back. A record that this operation finds at or above ReadOnlyAddress has not been flushed, and cannot be until the
+        // operation refreshes its epoch: a read-only shift publishes ReadOnlyAddress before the epoch bump whose action starts the flush.
+        // So the invalidation reaches the record's image, as an in-place update does, provided nothing refreshes the epoch before it;
+        // callbacks must not. An operation that allocates or runs callbacks between this check and the elision checks again just before
+        // it elides (CancelElisionIfSourceIsReadOnly).
         // Also, it cannot be elided if it is frozen due to checkpointing.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
@@ -124,17 +125,18 @@ namespace Tsavorite.core
         /// from an earlier attempt can be: a planned bypass lets TryAllocateRecord reuse an address below the source. The caller then discards
         /// the new record as it does after a failed CAS, and the retry does not plan the bypass.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool KeepSourceIfReadOnly(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
+        private bool CancelElisionIfSourceIsReadOnly(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
             => !allocOptions.elideSourceRecord || stackCtx.recSrc.LogicalAddress >= hlogBase.ReadOnlyAddress
-                || LinkToReadOnlySource(ref allocOptions, ref newRecordInfo, newLogicalAddress, ref stackCtx);
+                || RestoreCanceledElisionLink(ref allocOptions, ref newRecordInfo, newLogicalAddress, ref stackCtx);
 
         /// <summary>
-        /// Cold path of <see cref="KeepSourceIfReadOnly"/>: ReadOnlyAddress has passed the source. Cancels the bypass and restores the new
-        /// record's PreviousAddress to the source, as WriteNewRecordInfo set it, unless the new record is not above the source.
+        /// Cold path of <see cref="CancelElisionIfSourceIsReadOnly(ref AllocateOptions, ref RecordInfo, long, ref OperationStackContext{TStoreFunctions, TAllocator})"/>:
+        /// ReadOnlyAddress has passed the source. Cancels the bypass and restores the new record's PreviousAddress to the source, as
+        /// WriteNewRecordInfo set it, unless the new record is not above the source.
         /// </summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private static bool LinkToReadOnlySource(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
+        private static bool RestoreCanceledElisionLink(ref AllocateOptions allocOptions, ref RecordInfo newRecordInfo, long newLogicalAddress,
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
         {
             allocOptions.elideSourceRecord = false;
@@ -142,6 +144,25 @@ namespace Tsavorite.core
                 return false;
             newRecordInfo.PreviousAddress = stackCtx.recSrc.LatestLogicalAddress;
             return true;
+        }
+
+        /// <summary>
+        /// Called just before an RMW deletes its source in place with no new record to replace it: after <see cref="RMWAction.ExpireAndStop"/>,
+        /// or after <see cref="RMWAction.ExpireAndResume"/> when NeedInitialUpdate declines. If ReadOnlyAddress has passed the source since
+        /// <see cref="CanElide"/> accepted it, cancels the elision. The caller then writes a tombstone record in front of the source, as it does
+        /// for a source that was read-only from the start.
+        /// </summary>
+        /// <remarks>
+        /// NeedCopyUpdate runs between CanElide and this check, and for ExpireAndResume so do the source's delete trigger and
+        /// NeedInitialUpdate. None of them may refresh the epoch; this check keeps the deletion safe if one does. The source's flush may then
+        /// have written it while it was live, and a tombstone set in place in memory would never reach that image. A tombstone record in front
+        /// of the source does: recovery, compaction, and lookup scans find it as the key's newer record.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CancelElisionIfSourceIsReadOnly(ref AllocateOptions allocOptions, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+        {
+            if (allocOptions.elideSourceRecord && stackCtx.recSrc.LogicalAddress < hlogBase.ReadOnlyAddress)
+                allocOptions.elideSourceRecord = false;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
