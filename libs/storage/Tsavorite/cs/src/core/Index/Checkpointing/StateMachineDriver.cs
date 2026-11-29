@@ -59,12 +59,19 @@ namespace Tsavorite.core
         /// semaphore.
         /// </summary>
         /// <remarks>
-        /// The action runs on whatever thread next refreshes or suspends its epoch past the prior one, which can be long after an aborted run
-        /// has ended and a newer run has started: the epoch holder that keeps it waiting may be what stalled the run. So the worker captures
-        /// its run's state machine and semaphore rather than reading the driver's fields, which the abort clears and a newer run replaces, and
-        /// keeps its own exception, which only its run's driver path rethrows. Its <see cref="state"/> word keeps a worker that has not started
-        /// from running after its run is aborted: the abort changes Pending to Aborted, and the worker runs its hooks only if it first changes
-        /// Pending to Running. The abort waits only for a worker that is already Running.
+        /// An epoch action cannot be removed once queued, and it runs on whatever thread next refreshes or suspends its epoch past the prior
+        /// one. That can be long after its run was aborted and a newer run started: the epoch holder that keeps it queued may be what stalled
+        /// the run. So the worker is an object created when its state is published, rather than a method that reads the driver's fields when
+        /// it runs, and it provides two things those fields cannot:
+        /// <list type="bullet">
+        /// <item>It binds the action to its own run. It captures its run's state machine and semaphore, and keeps its own exception, which only
+        /// its run's driver path rethrows. A late action therefore never reads fields that the abort has cleared, and never acts on a newer
+        /// run's state machine, exception, or semaphore.</item>
+        /// <item>Its <see cref="state"/> word decides between the action and the abort, which cannot dequeue it. The abort changes Pending to
+        /// Aborted, and the action runs its hooks only if it first changes Pending to Running, so exactly one of them proceeds. The abort waits
+        /// only for an action that is already Running: waiting for a queued one would hang the abort if the epoch holder that keeps it queued
+        /// is what stalled the run.</item>
+        /// </list>
         /// </remarks>
         sealed class TransitionWorker(IStateMachine stateMachine, SystemState nextState, SemaphoreSlim transitionIn)
         {

@@ -1910,7 +1910,11 @@ namespace Tsavorite.core
         /// <summary>The streaming scan currently retaining its unread source range, if any.</summary>
         private BeginAddressRetention beginAddressRetention;
 
-        /// <summary>Retains the unread streaming range without blocking reentrant compaction callbacks.</summary>
+        /// <summary>
+        /// Keeps BeginAddress at or below <paramref name="untilAddress"/>, the start of a streaming checkpoint's unread range, until the
+        /// returned retention is disposed; see <see cref="BeginAddressRetention"/>. Shifts past it are deferred, not blocked, so compaction
+        /// called from the scan's own callbacks does not wait for the scan.
+        /// </summary>
         internal IDisposable RetainBeginAddress(long untilAddress)
         {
             lock (beginAddressRetentionLock)
@@ -1921,6 +1925,19 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>
+        /// Keeps BeginAddress at or below <see cref="limit"/> while a streaming checkpoint's second phase scans the log, and defers every shift
+        /// past it until the scan ends, when <see cref="Dispose"/> applies them.
+        /// </summary>
+        /// <remarks>
+        /// Phase 2 scans from where phase 1 stopped up to a tail it sampled. Compaction running meanwhile copies live records to the tail,
+        /// above that sampled tail, and then shifts BeginAddress past the originals. The scan skips every address below BeginAddress, so it
+        /// would skip an original it had not reached yet, while the copy lies beyond the scan's end: the key would be in neither range, and the
+        /// checkpoint would lack it. Holding BeginAddress back keeps the originals scannable until phase 2 is done.
+        /// <para>A shift past the limit is deferred rather than blocked: compaction can run inside phase 2's own scan callbacks, which would
+        /// then wait for the scan they run in, and a compaction call must not wait for a stream to finish. Each deferred request is applied,
+        /// with its truncation boundary and flush choice, when the retention is disposed: when phase 2 completes, fails, or is cancelled.</para>
+        /// </remarks>
         sealed class BeginAddressRetention(AllocatorBase<TStoreFunctions, TAllocator> allocator, long limit) : IDisposable
         {
             /// <summary>Highest address that can be discarded before the streaming scan completes.</summary>
@@ -2326,9 +2343,25 @@ namespace Tsavorite.core
             }
         }
 
-        /// <summary>Pairs each durability target with its completion; also serializes registration, notification, and cancellation.</summary>
-        /// <remarks>Only <see cref="ShiftReadOnlyToTail(out long, out Task)"/> registers waiters, and its callers wait rarely: a FoldOver
-        /// checkpoint registers one per checkpoint. So the list is normally empty.</remarks>
+        /// <summary>
+        /// The callers of <see cref="ShiftReadOnlyToTail(out long, out Task)"/> that wait for the tail each sampled to become durable, each with
+        /// its own target address and completion. The list's lock also serializes registration, notification, and cancellation.
+        /// </summary>
+        /// <remarks>
+        /// A FoldOver checkpoint records the tail it sampled as its final address, so it must not complete until FlushedUntilAddress reaches
+        /// that tail. A list of independent waiters is needed for three reasons:
+        /// <list type="bullet">
+        /// <item>A waiter is needed whenever the sampled tail is not yet flushed, even if the call did not move ReadOnlyAddress: an earlier
+        /// shift may already have moved it to the same tail, with that flush still running.</item>
+        /// <item>The method is public, so waiters can overlap, with different targets. One shared target and completion would let a later
+        /// registration replace an earlier waiter's completion, which would then never complete, or complete a waiter whose own target is not
+        /// yet durable.</item>
+        /// <item>A target and its completion are added and removed together under the lock, so <see cref="CompleteFlushWaiters"/> never
+        /// pairs one waiter's completion with another's target.</item>
+        /// </list>
+        /// Only ShiftReadOnlyToTail(out long, out Task) registers waiters, and its callers wait rarely: a FoldOver checkpoint registers one per
+        /// checkpoint, and <see cref="TsavoriteLog"/> commits use the overload that registers none. So the list is normally empty.
+        /// </remarks>
         private readonly List<(long untilAddress, TaskCompletionSource<bool> completion)> flushWaiters = [];
 
         /// <summary>The number of durability waiters not yet completed or cancelled. For tests.</summary>
