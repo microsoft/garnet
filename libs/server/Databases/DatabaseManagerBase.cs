@@ -623,7 +623,19 @@ namespace Garnet.server
                 sm = Checkpoint.HybridLogOnly(db.Store, checkpointType, out checkpointResult.token);
             }
 
-            checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false);
+            // With a stateful dynamic group registered, the groups are quiesced across the version shift and their
+            // state is saved with the checkpoint. That path continues on a task of its own, which holds nothing: the
+            // caller may be a network thread inside an EXEC that holds locks the checkpoint would wait for.
+            var dynamicRegistry = StoreWrapper.customCommandManager.Dynamic;
+            if (dynamicRegistry.AnyStatefulGroup && db.Id == 0)
+            {
+                var driver = db.StateMachineDriver;
+                checkpointResult.success = await Task.Run(() => DynamicGroupStateCheckpoint.RunCheckpointAsync(dynamicRegistry, driver, sm, logger ?? Logger)).ConfigureAwait(false);
+            }
+            else
+            {
+                checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false);
+            }
 
             if (!checkpointResult.success)
             {

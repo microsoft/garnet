@@ -49,8 +49,21 @@ namespace Garnet.server
         /// <param name="recoveredSafeAofAddress"></param>
         public void SetRecoveredSafeAofAddress(ref AofAddress recoveredSafeAofAddress) => RecoveredSafeAofAddress = recoveredSafeAofAddress;
 
+        /// <summary>
+        /// Optional transform applied to the cookie of every checkpoint. Used to carry the state of dynamic affinity
+        /// groups: it appends a trailer after the payload, which existing readers ignore. Null by default.
+        /// </summary>
+        public Func<byte[], byte[]> CookieTrailer { get; set; }
+
         /// <inheritdoc />
-        public override unsafe byte[] GetCookie()
+        public override byte[] GetCookie()
+        {
+            var cookie = GetBaseCookie();
+            var trailer = CookieTrailer;
+            return trailer == null ? cookie : trailer(cookie);
+        }
+
+        unsafe byte[] GetBaseCookie()
         {
             if (CurrentHistoryId == null) return null;
 

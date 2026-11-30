@@ -287,6 +287,13 @@ namespace Garnet.server
                 clusterProvider = clusterFactory.CreateClusterProvider(this, rangeIndexManager);
             ctsCommit = new();
 
+            // The checkpoint cookie carries the state of dynamic affinity groups, when any group has state
+            if (StoreCheckpointManager != null && ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
+            {
+                var dynamicRegistry = customCommandManager.Dynamic;
+                StoreCheckpointManager.CookieTrailer = cookie => DynamicGroupStateCheckpoint.AppendTrailer(dynamicRegistry, cookie);
+            }
+
             if (!serverOptions.EnableCluster)
             {
                 runId = Generator.CreateHexId();
@@ -462,6 +469,11 @@ namespace Garnet.server
             // is started once checkpoint recovery is done: in ReplayAOF, which is ordinary store traffic and must be budget-managed,
             // and otherwise in StoreWrapper.Start().
             await databaseManager.RecoverCheckpointAsync(replicaRecover, recoverFromToken, metadata).ConfigureAwait(false);
+
+            // Load step for dynamic group state, before any AOF replay. Only with a stateful group registered.
+            var dynamicRegistry = customCommandManager.Dynamic;
+            if (dynamicRegistry.AnyStatefulGroup)
+                DynamicGroupStateCheckpoint.LoadRecovered(dynamicRegistry, store.RecoveredCommitCookie, logger);
         }
 
         /// <summary>

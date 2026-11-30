@@ -1155,6 +1155,11 @@ namespace Garnet.server
             preambleOuterSession = outerSession;
             preambleKeyAndArgvCount = count;
             scriptAsking = outerSession.SessionAsking;
+
+            // A script run by an EXEC executes on a thread that holds the EXEC's locks: a dynamic procedure called
+            // from it is refused. Only read when a dynamic procedure is called.
+            var scriptTxnManager = respServerSession.txnManager;
+            scriptTxnManager.ScriptInsideExec = outerSession.txnManager.state == TxnState.Running;
             try
             {
                 LuaRunnerTrampolines.SetCallbackContext(this);
@@ -1201,6 +1206,7 @@ namespace Garnet.server
             finally
             {
                 scriptAsking = 0;
+                scriptTxnManager.ScriptInsideExec = false;
                 LuaRunnerTrampolines.ClearCallbackContext(this);
             }
         }
@@ -1371,11 +1377,16 @@ namespace Garnet.server
                     respServerSession.storageSession.objectTransactionalContext.LocksAcquired(txnVersion);
                 if (!respServerSession.storageSession.unifiedTransactionalContext.IsNull)
                     respServerSession.storageSession.unifiedTransactionalContext.LocksAcquired(txnVersion);
+
+                // Publish the script's lock set and version so that a dynamic procedure the script calls can join
+                // them (the locks it adds are appended to these entries and released with them below).
+                respServerSession.txnManager.PublishExternalTransaction(txnKeyEntries, txnVersion, firstKey: null);
                 RunCommon(ref response);
             }
             finally
             {
                 txnKeyEntries.UnlockAllKeys();
+                respServerSession.txnManager.UnpublishExternalTransaction();
                 respServerSession.SetTransactionMode(false);
                 respServerSession.storageSession.stringTransactionalContext.EndTransaction();
                 if (!respServerSession.storageSession.objectTransactionalContext.IsNull)

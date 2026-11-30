@@ -155,6 +155,12 @@ namespace Garnet.server
         /// <summary>True once any affinity group has registered state.</summary>
         internal bool AnyStatefulGroup { get; private set; }
 
+        /// <summary>
+        /// The state being saved for the checkpoint in progress, which the checkpoint cookie waits for; null outside
+        /// a checkpoint that saves group state.
+        /// </summary>
+        internal volatile System.Threading.Tasks.TaskCompletionSource<byte[]> PendingGroupState;
+
         internal bool IsShutdown => shutdown;
 
         internal bool Started => started;

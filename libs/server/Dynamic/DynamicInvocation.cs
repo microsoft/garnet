@@ -204,15 +204,15 @@ namespace Garnet.server
             }
 
             var txn = session.txnManager;
+            if (txn.ScriptInsideExec)
+            {
+                // The thread holds the EXEC's buckets, version and planned run locks.
+                SetError($"ERR dynamic procedure '{descriptor.Name}' cannot be called from a script that runs inside MULTI/EXEC");
+                return;
+            }
+
             if (txn.state == TxnState.Running)
             {
-                if (txn.ScriptInsideExec)
-                {
-                    // The thread holds the EXEC's buckets, version and planned run locks.
-                    SetError($"ERR dynamic procedure '{descriptor.Name}' cannot be called from a script that runs inside MULTI/EXEC");
-                    return;
-                }
-
                 RunJoined(descriptor, ref args);
                 return;
             }
