@@ -86,6 +86,35 @@ namespace Garnet.test.DynamicProcedures
         }
 
         [Test]
+        public void InfoModulesReportsProceduresAndGroups()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            _ = db.StringSet("router", "counter");
+            _ = db.Execute("RINCR", "router");
+            _ = db.Execute("RINCR", "router");
+            _ = db.Execute("LB.ADD", "board", "alice", "5");
+
+            var info = db.Execute("INFO", "MODULES").ToString();
+            var lines = info.Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+
+            var rincr = lines.Single(l => l.StartsWith("dynproc_RINCR:"));
+            StringAssert.Contains("calls=2,", rincr);
+            StringAssert.Contains("mode=keyed", rincr);
+            StringAssert.Contains("propagation=effects", rincr);
+
+            var lbAdd = lines.Single(l => l.StartsWith("dynproc_LB.ADD:"));
+            StringAssert.Contains("calls=1,", lbAdd);
+            StringAssert.Contains("mode=affine,group=lb", lbAdd);
+            StringAssert.Contains("propagation=verbatim", lbAdd);
+
+            var group = lines.Single(l => l.StartsWith("dyngroup_lb:"));
+            StringAssert.Contains("stateful=1", group);
+            StringAssert.Contains("stateful=0", lines.Single(l => l.StartsWith("dyngroup_aff:")));
+        }
+
+        [Test]
         public void KeyedProcedureLocksAsItGoes()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());

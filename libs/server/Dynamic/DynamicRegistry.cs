@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -414,28 +415,26 @@ namespace Garnet.server
             }
         }
 
-        /// <summary>Append INFO-style counters for diagnostics.</summary>
-        internal void WriteInfo(StringBuilder sb)
+        /// <summary>
+        /// Counters of every dynamic procedure and affinity group, as (name, value) pairs for INFO MODULES.
+        /// </summary>
+        internal IEnumerable<(string Name, string Value)> GetInfo()
         {
             foreach (var d in table.byId)
             {
-                sb.Append("dynproc_").Append(d.Name).Append(":calls=").Append(Interlocked.Read(ref d.Calls))
-                  .Append(",reruns=").Append(Interlocked.Read(ref d.ReRuns))
-                  .Append(",tryagain=").Append(Interlocked.Read(ref d.TryAgains))
-                  .Append(",busy=").Append(Interlocked.Read(ref d.BusyErrors))
-                  .Append(",failures=").Append(Interlocked.Read(ref d.Failures))
-                  .Append(",slot_failures=").Append(Interlocked.Read(ref d.SlotFailures))
-                  .Append(",replica_refusals=").Append(Interlocked.Read(ref d.ReplicaRefusals))
-                  .Append(",posts_dropped=").Append(Interlocked.Read(ref d.PostsDropped))
-                  .Append("\r\n");
+                yield return ($"dynproc_{d.Name}",
+                    $"calls={Interlocked.Read(ref d.Calls)},reruns={Interlocked.Read(ref d.ReRuns)},tryagain={Interlocked.Read(ref d.TryAgains)}," +
+                    $"busy={Interlocked.Read(ref d.BusyErrors)},failures={Interlocked.Read(ref d.Failures)},slot_failures={Interlocked.Read(ref d.SlotFailures)}," +
+                    $"replica_refusals={Interlocked.Read(ref d.ReplicaRefusals)},posts_dropped={Interlocked.Read(ref d.PostsDropped)}," +
+                    $"mode={(d.Mode == DynamicMode.Affine ? "affine" : "keyed")},group={d.Group?.Name ?? "-"}," +
+                    $"propagation={(d.ExplicitPropagation ? "explicit" : d.Propagation == DynamicPropagation.Verbatim ? "verbatim" : "effects")}");
             }
+
             foreach (var g in groups)
             {
-                sb.Append("dyngroup_").Append(g.Name).Append(":hops=").Append(Interlocked.Read(ref g.Hops))
-                  .Append(",posts=").Append(Interlocked.Read(ref g.Posts))
-                  .Append(",save_ms=").Append(TimeSpan.FromTicks(Interlocked.Read(ref g.SaveTicks)).TotalMilliseconds.ToString("F0"))
-                  .Append(",stateful=").Append(g.Stateful ? 1 : 0)
-                  .Append("\r\n");
+                yield return ($"dyngroup_{g.Name}",
+                    $"hops={Interlocked.Read(ref g.Hops)},posts={Interlocked.Read(ref g.Posts)}," +
+                    $"save_ms={TimeSpan.FromTicks(Interlocked.Read(ref g.SaveTicks)).TotalMilliseconds:F0},stateful={(g.Stateful ? 1 : 0)}");
             }
         }
     }

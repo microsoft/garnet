@@ -122,6 +122,13 @@ namespace Garnet.test.NativeModules
 
             ClassicAssert.AreEqual("hello", (string)db.Execute("GT.HELLO"));
             ClassicAssert.AreEqual("hello garnet (6)", (string)db.Execute("gt.hello", "garnet"));
+
+            // INFO MODULES: the module in Valkey's format, and its commands as dynamic procedures of its group
+            var info = db.Execute("INFO", "MODULES").ToString().Split("\r\n", StringSplitOptions.RemoveEmptyEntries);
+            StringAssert.StartsWith("module:name=gtmodule,ver=3,api=1,", info.Single(l => l.StartsWith("module:")));
+            var hello = info.Single(l => l.StartsWith("dynproc_GT.HELLO:"));
+            StringAssert.Contains("calls=2,", hello);
+            StringAssert.Contains("mode=affine,group=module:gtmodule,propagation=explicit", hello);
             var arity = Assert.Throws<RedisServerException>(() => db.Execute("GT.HELLO", "a", "b"));
             StringAssert.Contains("wrong number of arguments for 'gt.hello' command", arity.Message);
 

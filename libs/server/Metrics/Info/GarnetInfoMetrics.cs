@@ -394,6 +394,33 @@ namespace Garnet.server
             clientsInfo = [new("connected_clients", metricsDisabled ? "0" : (globalMetrics.total_connections_received - globalMetrics.total_connections_disposed).ToString())];
         }
 
+        /// <summary>
+        /// The loaded native modules, in Valkey's format, followed by the counters of dynamic procedures and their
+        /// affinity groups. Null (an empty section) when there are none.
+        /// </summary>
+        private static MetricsItem[] GetModulesInfo(StoreWrapper storeWrapper)
+        {
+            List<MetricsItem> items = null;
+
+            var host = storeWrapper.nativeModuleHost;
+            if (host != null)
+            {
+                foreach (var module in host.Modules)
+                {
+                    items ??= [];
+                    items.Add(new("module", $"name={module.Name},ver={module.Version},api={module.ApiVersion},filters=0,usedby=[],using=[],options=[]"));
+                }
+            }
+
+            foreach (var (name, value) in storeWrapper.customCommandManager.Dynamic.GetInfo())
+            {
+                items ??= [];
+                items.Add(new(name, value));
+            }
+
+            return items?.ToArray();
+        }
+
         private void PopulateKeyspaceInfo(StoreWrapper storeWrapper)
         {
             var databases = storeWrapper.GetDatabasesSnapshot();
@@ -551,7 +578,7 @@ namespace Garnet.server
                     GetSectionRespInfo(header, keyspaceInfo, sbResponse);
                     return;
                 case InfoMetricsType.MODULES:
-                    GetSectionRespInfo(header, null, sbResponse);
+                    GetSectionRespInfo(header, GetModulesInfo(storeWrapper), sbResponse);
                     return;
                 case InfoMetricsType.BPSTATS:
                     PopulateClusterBufferPoolStats(storeWrapper);
@@ -626,7 +653,7 @@ namespace Garnet.server
                     PopulateKeyspaceInfo(storeWrapper);
                     return keyspaceInfo;
                 case InfoMetricsType.MODULES:
-                    return null;
+                    return GetModulesInfo(storeWrapper);
                 case InfoMetricsType.COMMANDSTATS:
                     PopulateCommandStatsInfo(storeWrapper);
                     return commandStatsInfo;
