@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 
 namespace Tsavorite.core
 {
@@ -43,8 +45,26 @@ namespace Tsavorite.core
         /// <inheritdoc />
         public void OnAbort(StateMachineDriver stateMachineDriver, Exception exception)
         {
+            // Each task releases what it acquired, and nothing repeats this cleanup, so every task's OnAbort runs even if an earlier one
+            // throws. What they threw is then rethrown, for the driver to log; it never replaces the exception that aborted the state machine.
+            List<Exception> failures = null;
             foreach (var task in tasks)
-                task.OnAbort(stateMachineDriver, exception);
+            {
+                try
+                {
+                    task.OnAbort(stateMachineDriver, exception);
+                }
+                catch (Exception e)
+                {
+                    (failures ??= []).Add(e);
+                }
+            }
+
+            if (failures is null)
+                return;
+            if (failures.Count == 1)
+                ExceptionDispatchInfo.Throw(failures[0]);
+            throw new AggregateException(failures);
         }
     }
 }

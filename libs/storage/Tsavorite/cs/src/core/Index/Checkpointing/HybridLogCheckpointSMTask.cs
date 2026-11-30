@@ -119,30 +119,36 @@ namespace Tsavorite.core
         /// <inheritdoc />
         public virtual void OnAbort(StateMachineDriver stateMachineDriver, Exception exception)
         {
-            // Mirrors the Phase.REST handling above, which an aborted state machine never reaches.
+            // Mirrors the Phase.REST handling above, which an aborted state machine never reaches. Nothing else releases what this checkpoint
+            // set up, since no wait for the checkpoint repeats this cleanup, so the steps after the application's callback run even if the
+            // callback throws; its exception then propagates, for the driver to log.
+            try
+            {
+                // Lets the application release the barrier it set at VersionShift. Deliberately a distinct trigger from
+                // CheckpointCompleted: work that is only safe once a checkpoint has made its data recoverable - such as
+                // reclaiming deletions - must stay pending for the next successful checkpoint.
+                store.storeFunctions.OnCheckpoint(CheckpointTrigger.CheckpointFailed, guid);
+            }
+            finally
+            {
+                // The snapshot flush issued at WAIT_FLUSH writes through the devices and flush buffers that Dispose
+                // releases below, and the driver only awaits it when it reaches the end of that phase. Aborting in
+                // between leaves the flush in flight, so it has to be awaited here: releasing what it is writing to
+                // fails it, and its completion would then be counted against the next checkpoint's flush state.
+                TsavoriteBase.WaitForCheckpointFlush(store._hybridLogCheckpoint.flushedTask);
 
-            // Lets the application release the barrier it set at VersionShift. Deliberately a distinct trigger from
-            // CheckpointCompleted: work that is only safe once a checkpoint has made its data recoverable - such as
-            // reclaiming deletions - must stay pending for the next successful checkpoint.
-            store.storeFunctions.OnCheckpoint(CheckpointTrigger.CheckpointFailed, guid);
+                // Releases any snapshot devices and flush buffers already created, and clears the checkpoint so the next
+                // one can run.
+                store._hybridLogCheckpoint.Dispose();
 
-            // The snapshot flush issued at WAIT_FLUSH writes through the devices and flush buffers that Dispose
-            // releases below, and the driver only awaits it when it reaches the end of that phase. Aborting in
-            // between leaves the flush in flight, so it has to be awaited here: releasing what it is writing to
-            // fails it, and its completion would then be counted against the next checkpoint's flush state.
-            TsavoriteBase.WaitForCheckpointFlush(store._hybridLogCheckpoint.flushedTask);
-
-            // Releases any snapshot devices and flush buffers already created, and clears the checkpoint so the next
-            // one can run. Matches the cleanup CompleteCheckpointAsync performs when it observes a failed checkpoint.
-            store._hybridLogCheckpoint.Dispose();
-
-            // Waiters such as ClientSession.WaitForCommitAsync park on store.CheckpointTask, which REST would have
-            // completed; leaving it pending hangs them forever. Publish the next checkpoint's source before faulting
-            // the old one, so a continuation that immediately re-reads store.checkpointTcs picks up the source for
-            // the next checkpoint rather than the one it just watched fail.
-            var previousTcs = store.checkpointTcs;
-            store.checkpointTcs = new TaskCompletionSource<LinkedCheckpointInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
-            _ = previousTcs.TrySetException(exception ?? new TsavoriteException("Checkpoint state machine aborted"));
+                // Waiters such as ClientSession.WaitForCommitAsync park on store.CheckpointTask, which REST would have
+                // completed; leaving it pending hangs them forever. Publish the next checkpoint's source before faulting
+                // the old one, so a continuation that immediately re-reads store.checkpointTcs picks up the source for
+                // the next checkpoint rather than the one it just watched fail.
+                var previousTcs = store.checkpointTcs;
+                store.checkpointTcs = new TaskCompletionSource<LinkedCheckpointInfo>(TaskCreationOptions.RunContinuationsAsynchronously);
+                _ = previousTcs.TrySetException(exception ?? new TsavoriteException("Checkpoint state machine aborted"));
+            }
         }
     }
 }

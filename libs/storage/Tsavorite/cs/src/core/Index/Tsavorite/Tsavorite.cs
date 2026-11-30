@@ -588,23 +588,17 @@ namespace Tsavorite.core
                 throw new TsavoriteException("Cannot use CompleteCheckpointAsync when using non-async sessions");
 
             token.ThrowIfCancellationRequested();
-            try
-            {
-                await stateMachineDriver.CompleteAsync(token).ConfigureAwait(false);
-            }
-            catch
-            {
-                _indexCheckpoint.Reset();
-                _hybridLogCheckpoint.Dispose();
-                throw;
-            }
-            return;
+
+            // No cleanup if this throws: an aborted state machine releases the checkpoint structures in OnAbort, before this wait can see the
+            // failure. Resetting them here could wipe those of a newer checkpoint that has started since, or, when only this wait was canceled,
+            // those of the checkpoint it waits for, which is still running.
+            await stateMachineDriver.CompleteAsync(token).ConfigureAwait(false);
         }
 
         /// <summary>
         /// Waits for the checkpoint run whose completion source is <paramref name="run"/>, as <see cref="CompleteCheckpointAsync(CancellationToken)"/>
-        /// waits for the checkpoint in progress, with the same checks and the same cleanup on failure. Because it waits on the run's own completion
-        /// source, which the driver stops referring to when the run ends, it reports that checkpoint's outcome even if the checkpoint has already ended.
+        /// waits for the checkpoint in progress, with the same checks. Because it waits on the run's own completion source, which the driver stops
+        /// referring to when the run ends, it reports that checkpoint's outcome even if the checkpoint has already ended.
         /// </summary>
         /// <param name="run">The run's completion source, as <see cref="StateMachineDriver.Register(IStateMachine, out TaskCompletionSource{bool}, CancellationToken)"/>
         /// returned it.</param>
@@ -617,16 +611,9 @@ namespace Tsavorite.core
                 throw new TsavoriteException("Cannot use CompleteCheckpointAsync when using non-async sessions");
 
             token.ThrowIfCancellationRequested();
-            try
-            {
-                _ = await StateMachineDriver.CompleteAsync(run, token).ConfigureAwait(false);
-            }
-            catch
-            {
-                _indexCheckpoint.Reset();
-                _hybridLogCheckpoint.Dispose();
-                throw;
-            }
+
+            // No cleanup if this throws, for the reasons given in CompleteCheckpointAsync(CancellationToken).
+            _ = await StateMachineDriver.CompleteAsync(run, token).ConfigureAwait(false);
         }
 
         /// <summary>Test only, compiled out of Release builds: invokes <c>testOnCheckpointRunWait</c> with <paramref name="run"/>.</summary>

@@ -118,7 +118,7 @@ On success it:
 The `TryInitiate*Checkpoint` APIs expose this non-blocking behavior.
 `Take*CheckpointAsync` registers through an internal `Register` overload that
 also returns the run's completion source, and then waits on that source, with
-the same checks, cancellation, and cleanup as `CompleteCheckpointAsync`. It
+the same checks and cancellation as `CompleteCheckpointAsync`. It
 therefore reports the outcome of the checkpoint it started, even when the run
 ends before the wait begins, as a run that fails in `PREPARE`, or a FoldOver
 checkpoint after a failed log write, can.
@@ -161,9 +161,14 @@ invalid records and disk-pending lookups is described in
 
 `CompleteCheckpointAsync` delegates to `StateMachineDriver.CompleteAsync`,
 which awaits `stateMachineCompleted`. It cannot be called while the caller
-holds epoch protection. `CompleteCheckpointAsync` resets the index and
-hybrid-log checkpoint structures if that wait throws or is canceled, then
-rethrows.
+holds epoch protection. If that wait throws or is canceled,
+`CompleteCheckpointAsync` rethrows without cleaning up anything itself. An
+aborted run's `OnAbort` has already released its checkpoint structures before
+any wait can see the failure (see
+[Completion, cancellation, and failure](#completion-cancellation-and-failure)).
+A wait that reset those structures could wipe the ones a newer checkpoint has
+set up since, or, if only the wait was canceled, the ones of the checkpoint it
+was waiting for, which is still running.
 
 `RunStateMachine` clears `stateMachineCompleted` before it completes the
 source, so `CompleteAsync` waits only for a run in progress. When none is in
@@ -178,15 +183,16 @@ and the same driver loop, but directly awaits `RunStateMachine` rather than
 launching it through `Task.Run`. Index growth uses this path. Direct
 checkpoint consumers can use it as well; Garnet's `DatabaseManagerBase`, for
 example, constructs a checkpoint state machine and passes it to `RunAsync`.
-That direct path does not pass through `CompleteCheckpointAsync` and therefore
-does not receive its catch/reset behavior.
+That direct path does not pass through `CompleteCheckpointAsync`. It gets the
+same cleanup on failure, because `OnAbort` performs that cleanup whichever way
+the run was started or waited for.
 
 The cancellation token passed to `CompleteAsync` is also registered to cancel
 the shared completion source. Canceling a completion wait can therefore make
 other completion waiters observe cancellation. If this token differs from the
-token used to launch the driver, canceling the wait does not itself guarantee
-that the driver has stopped before `CompleteCheckpointAsync` resets the
-checkpoint structures.
+token used to launch the driver, canceling the wait does not stop the
+checkpoint. It keeps running and can still succeed, but waiters on the
+canceled source no longer learn its outcome.
 
 ## The driver loop
 
@@ -586,6 +592,20 @@ after-transition hooks. It then resets old-version transaction tracking,
 releases transition-out waiters, clears transition state, and clears the
 waiting list. Finally, the state machine's `OnAbort` releases what its tasks
 acquired in the phases it entered.
+
+`OnAbort` is the only cleanup of an aborted run, and it runs before the
+completion source is completed, so no wait for the checkpoint repeats it.
+Because nothing else would release what a task left behind, the cleanup is
+completed even when part of it throws:
+
+- `StateMachineBase.OnAbort` runs every task's `OnAbort`, even if an earlier
+  task's throws.
+- The hybrid-log checkpoint task's `OnAbort` waits for its snapshot flush,
+  releases its devices and flush buffers, and faults `CheckpointTask`, even if
+  the application's `CheckpointFailed` callback throws.
+
+The driver logs what `OnAbort` throws. That exception never replaces the one
+that aborted the run.
 
 The original exception is logged, rethrown, and stored on the completion
 source so a caller awaiting checkpoint completion observes the failure.
