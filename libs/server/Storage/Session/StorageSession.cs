@@ -83,6 +83,11 @@ namespace Garnet.server
         /// </summary>
         public readonly VectorManager vectorManager;
 
+        /// <summary>
+        /// The database this session works on
+        /// </summary>
+        internal readonly int DatabaseId;
+
         public StorageSession(StoreWrapper storeWrapper,
             ScratchBufferBuilder scratchBufferBuilder,
             ScratchBufferAllocator scratchBufferAllocator,
@@ -106,6 +111,7 @@ namespace Garnet.server
             parseState.Initialize();
             this.vectorManager = vectorManager;
 
+            DatabaseId = dbId;
             functionsState = storeWrapper.CreateFunctionsState(dbId, respProtocolVersion);
 
             var functions = new MainSessionFunctions(functionsState, readSessionState);

@@ -255,6 +255,15 @@ Set `MigrationDeleteBatchSize` in `garnet.conf`, or use `--migrate-delete-batch-
 | **ProtectedMode** | ```--protected-mode``` | ```CommandLineBooleanOption``` | true, false, yes, no | Enable protected mode. |
 | **ExtensionBinPaths** | ```--extension-bin-paths``` | ```IEnumerable<string>``` |  | List of directories on server from which custom command binaries can be loaded by admin users. MODULE command also requires enable-module-command to be set |
 | **LoadModuleCS** | ```--loadmodulecs``` | ```IEnumerable<string>``` |  | List of modules to be loaded |
+| **EnableNativeModules** | ```--enable-native-modules``` | ```bool``` |  | Enable hosting of [native modules](../extensions/native-modules.md) written against the Valkey module API (MODULE LOAD, --loadmodule). Linux only. A loaded native module is arbitrary code running inside the server process |
+| **LoadModule** | ```--loadmodule``` | ```IEnumerable<string>``` |  | List of native (Valkey API) modules to load at startup, each as 'path [arg ...]'. Requires enable-native-modules |
+| **ModuleConfig** | ```--module-config``` | ```IEnumerable<string>``` |  | Values for configuration parameters of native modules loaded at startup, each as 'module.parameter=value' |
+| **NativeModuleDirs** | ```--native-module-dir``` | ```IEnumerable<string>``` |  | Directories native modules may be loaded from. MODULE LOAD / LOADEX is refused unless the module's real path lies inside one of them; when set, modules loaded at startup must lie inside one too |
+| **NativeModuleSha256** | ```--native-module-sha256``` | ```IEnumerable<string>``` |  | SHA-256 pins of native modules, each as 'path=hex'. A module that has a pin loads only if its file matches it |
+| **NativeModuleRequirePin** | ```--native-module-require-pin``` | ```bool``` |  | Refuse to load a native module that has no SHA-256 pin |
+| **NativeModuleRelaxedChecks** | ```--native-module-relaxed-checks``` | ```bool``` |  | Skip the ownership, permission, loader-environment and dependency checks on native modules loaded from the module directories (development only) |
+| **NativeModuleShimPath** | ```--native-module-shim-path``` | ```string``` |  | Path of the native module shim library (libgarnet_module_shim.so). When unset, the copy shipped next to the server binaries is used |
+| **DynamicLockWaitTimeout** | ```--dynamic-lock-wait-timeout``` | ```int``` | Integer in range:<br/>[1, MaxValue] | Bound, in milliseconds, on every lock wait a [dynamic procedure](../extensions/dynamic-procedures.md) (or native module command) makes while it already holds a lock (default 100) |
 | **ExtensionAllowUnsignedAssemblies** | ```--extension-allow-unsigned``` | ```bool``` |  | Allow loading custom commands from digitally unsigned assemblies (not recommended) |
 | **IndexResizeFrequencySecs** | ```--index-resize-freq``` | ```int``` | Integer in range:<br/>[1, MaxValue] | Hash-index resize check frequency in seconds |
 | **IndexResizeThreshold** | ```--index-resize-threshold``` | ```int``` | Integer in range:<br/>[1, 100] | Hash-index Overflow bucket count over total index size in percentage to trigger index resize |

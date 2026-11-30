@@ -205,20 +205,28 @@ namespace Garnet.test.cluster
             ClassicAssert.IsTrue(ex.Message.Contains("MOVED") || ex.Message.Contains("read only replica"), ex.Message);
             CollectionAssert.Contains(Strings(Run(replicaServer, "GTX.FLAGS")), "replica");
 
-            // A flush on the primary empties the replica as it is replayed there, and the modules on the replica hear
-            // of it as those on the primary do
-            long Flushes(IServer server)
+            long Event(IServer server, string name)
             {
                 var events = Strings(Run(server, "GTX.SRVEVENTS"));
-                return long.Parse(events[Array.IndexOf(events, "flush_end") + 1]);
+                return long.Parse(events[Array.IndexOf(events, name) + 1]);
             }
 
-            var primaryFlushes = Flushes(primaryServer);
-            var replicaFlushes = Flushes(replicaServer);
+            // The modules heard the replica come online (on the primary) and the link to the primary come up (on the
+            // replica), and nothing of the reverse
+            WaitFor(() => Event(primaryServer, "replica_online") >= 1, "the replica online event on the primary");
+            WaitFor(() => Event(replicaServer, "link_up") >= 1, "the link up event on the replica");
+            ClassicAssert.AreEqual(0, Event(primaryServer, "link_up"));
+            ClassicAssert.AreEqual(0, Event(replicaServer, "replica_online"));
+            ClassicAssert.GreaterOrEqual(Event(replicaServer, "role"), 1);
+
+            // A flush on the primary empties the replica as it is replayed there, and the modules on the replica hear
+            // of it as those on the primary do
+            var primaryFlushes = Event(primaryServer, "flush_end");
+            var replicaFlushes = Event(replicaServer, "flush_end");
             _ = Run(primaryServer, "FLUSHALL");
-            ClassicAssert.AreEqual(primaryFlushes + 1, Flushes(primaryServer));
+            ClassicAssert.AreEqual(primaryFlushes + 1, Event(primaryServer, "flush_end"));
             context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
-            WaitFor(() => Flushes(replicaServer) == replicaFlushes + 1, "the flush event on the replica");
+            WaitFor(() => Event(replicaServer, "flush_end") == replicaFlushes + 1, "the flush event on the replica");
             ClassicAssert.IsTrue(Run(replicaServer, "GET", "{r}1").IsNull);
         }
 

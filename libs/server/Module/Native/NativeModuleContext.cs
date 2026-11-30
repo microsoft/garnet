@@ -63,6 +63,9 @@ namespace Garnet.server.Module.Native
         public RespServerSession AuthSession;
         public bool AuthSucceeded;
 
+        /// <summary>Set by BlockClientOnAuth: the authentication attempt this callback runs for is answered later.</summary>
+        public NativeBlockedClient AuthBlock;
+
         // Thread-safe context locking (ThreadSafeContextLock)
         public int LockDepth;
         public bool ManualLocked;
@@ -386,6 +389,7 @@ namespace Garnet.server.Module.Native
             ClientIdOverride = -1;
             AuthSession = null;
             AuthSucceeded = false;
+            AuthBlock = null;
             postJobs?.Clear();
         }
 

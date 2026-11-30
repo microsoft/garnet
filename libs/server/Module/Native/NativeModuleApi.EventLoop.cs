@@ -197,7 +197,7 @@ namespace Garnet.server.Module.Native
                 {
                     // Interrupted (or failed): look again, without spinning on a failure that persists
                     if (ready < 0)
-                        _ = Thread.Yield();
+                        Thread.Sleep(1);
                     continue;
                 }
 

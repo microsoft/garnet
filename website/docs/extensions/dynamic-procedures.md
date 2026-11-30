@@ -49,7 +49,8 @@ server.Register.NewDynamicProcedure("RINCR", () => new RoutedIncr(),
 ```
 
 - `api` is an `IDynamicGarnetApi`: a curated, typed surface over strings, hashes, lists, sets and sorted sets, plus
-  `DELETE`, `EXISTS`, `EXPIRE` and `RENAME`. Every method locks its keys before it runs.
+  `DELETE`, `EXISTS`, `EXPIRE` and `RENAME`. Every method locks its keys before it runs. `Scan`, `Keys` and `DbSize`
+  look at the whole keyspace without locking it (see *Scans* below).
 - `ctx` is the `DynamicProcedureContext`:
 
   | Member | Meaning |
@@ -85,6 +86,18 @@ them.
 A re-runnable body must have no side effects outside the keyspace before its first write, and its result must not
 depend on how often it ran. There is **no rollback**: a procedure that fails after a write leaves its writes in place
 (and logged). Validate before the first write.
+
+## Scans
+
+`api.Scan(pattern, cursor, keys, out nextCursor, count, type)`, `api.Keys(pattern)` and `api.DbSize()` are the
+facade's `SCAN`, `KEYS` and `DBSIZE`.
+
+- They are **weakly consistent**: there is no snapshot and the keys are not locked, so a key written while the scan
+  runs can be missed or returned twice. A key the body then uses is locked on that use, like any other.
+- A scan reads past the keys its own invocation has locked, and sees what the invocation wrote.
+- A scan does not read a key that another transaction holds exclusively: it waits for it as it waits for any lock,
+  for at most `--dynamic-lock-wait-timeout`, with the same outcome on timeout (a re-run, or `DynamicBusyException`).
+- They are refused in a `Verbatim` procedure, whose replay could not repeat them.
 
 ## Affinity groups
 
@@ -140,9 +153,9 @@ rebuildable state there or use `Verbatim`. A `Verbatim` procedure of a stateful 
   locked; all keys of an invocation must hash to one slot. A procedure whose command info lacks the `ReadOnly` flag is
   refused on a replica.
 - A replica replays `Effects` writes like any other write and re-runs `Verbatim` invocations, so the procedures (and
-  group state) must be registered on every node. Group state reaches a new replica with the checkpoint it syncs
-  from; it is not supported together with diskless replica sync (`--repl-diskless-sync`), and registering group
-  state with that option fails.
+  group state) must be registered on every node. Group state reaches a new replica with the full sync it attaches
+  with: in the checkpoint it receives, or, with diskless replica sync (`--repl-diskless-sync`), alongside the
+  streamed snapshot.
 
 ## Registration
 

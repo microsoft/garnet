@@ -36,6 +36,12 @@ namespace Garnet.server.Module.Native
         public nint PrivData;
         public nint UserData;
 
+        /// <summary>
+        /// Blocked during authentication (BlockClientOnAuth): the callback that finishes the attempt once the module
+        /// has unblocked the client.
+        /// </summary>
+        public nint AuthReplyCallback;
+
         /// <summary>Blocked on keys: served when a key is signaled ready and the reply callback accepts it.</summary>
         public byte[][] Keys;
         public byte[] ReadyKey;
@@ -216,6 +222,47 @@ namespace Garnet.server.Module.Native
             }
             lock (sync)
                 ReleaseLocked();
+        }
+
+        /// <summary>
+        /// Called by the session whose authentication a module blocked: wait until the module unblocks the client
+        /// (true), or until the block ends another way: aborted, or the client, the module or the server going away
+        /// (false).
+        /// </summary>
+        public bool WaitForAuthentication(RespServerSession session)
+        {
+            var host = Module.Host;
+            while (true)
+            {
+                _ = signal.Wait(200);
+                lock (sync)
+                {
+                    if (aborted)
+                        return false;
+                    if (unblocked)
+                        return true;
+                }
+
+                if (host.IsDisposed || Module.Unloaded || session.IsDisposing)
+                    return false;
+            }
+        }
+
+        /// <summary>
+        /// The session is done with an authentication block: the private data and the handle are freed now, or when
+        /// the module unblocks a client that did not wait for it.
+        /// </summary>
+        public void FinishAuthentication()
+        {
+            bool freeNow;
+            lock (sync)
+            {
+                finished = true;
+                freeNow = unblocked;
+            }
+
+            if (freeNow)
+                FreePrivateDataAndRelease();
         }
 
         /// <summary>

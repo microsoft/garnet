@@ -339,12 +339,28 @@ namespace Garnet.server.Module.Native
             context.Module.Host.AddAuthCallback(context.Module, callback);
         }
 
-        /// <summary>Authentication callbacks run synchronously in Garnet: a client cannot be blocked during AUTH.</summary>
+        /// <summary>
+        /// Called by an authentication callback that will answer later, from a thread of the module's: the client
+        /// stays in its AUTH until the module unblocks it, and <paramref name="replyCallback"/> then finishes the
+        /// attempt. NULL outside an authentication callback.
+        /// </summary>
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static nint BlockClientOnAuth(nint ctx, nint replyCallback, nint freePrivdata)
         {
-            NativeModuleHost.SetErrno(Vm.ENOTSUP);
-            return 0;
+            var context = Context(ctx);
+            var session = context?.AuthSession;
+            if (session == null || context.AuthBlock != null)
+            {
+                NativeModuleHost.SetErrno(Vm.EINVAL);
+                return 0;
+            }
+
+            var blocked = new NativeBlockedClient(context.Module, null, session, 0, 0, freePrivdata, 0, [], session.respProtocolVersion, (ulong)session.Id)
+            {
+                AuthReplyCallback = replyCallback,
+            };
+            context.AuthBlock = blocked;
+            return blocked.Pointer;
         }
 
         #endregion
@@ -620,26 +636,60 @@ namespace Garnet.server.Module.Native
             {
                 var result = Vm.AuthNotHandled;
                 var succeeded = false;
-                var failure = RunCallback(module, "MODULE.AUTH", context =>
+                NativeBlockedClient block = null;
+
+                // One call of an authentication function on the module's thread: the registered callback, or the
+                // one that finishes an attempt the module had blocked
+                string Attempt(nint function, NativeBlockedClient finished)
+                    => RunCallback(module, "MODULE.AUTH", context =>
+                    {
+                        context.AuthSession = session;
+                        context.ClientIdOverride = session.Id;
+                        context.BlockedClient = finished;
+                        context.IsBlockedReply = finished != null;
+                        var userString = NativeString.Create(user.Length == 0 ? "default"u8 : user);
+                        var passString = NativeString.Create(pass);
+                        nint err = 0;
+                        try
+                        {
+                            result = ((delegate* unmanaged[Cdecl]<nint, NativeString*, NativeString*, nint*, int>)function)(context.Pointer, userString, passString, &err);
+                            succeeded = context.AuthSucceeded;
+                            block = context.AuthBlock;
+                        }
+                        finally
+                        {
+                            NativeString.Release(userString);
+                            NativeString.Release(passString);
+                            if (err != 0)
+                                NativeString.Release((NativeString*)err);
+                        }
+                    });
+
+                var failure = Attempt(callback, null);
+                if (failure == null && block != null)
                 {
-                    context.AuthSession = session;
-                    context.ClientIdOverride = session.Id;
-                    var userString = NativeString.Create(user.Length == 0 ? "default"u8 : user);
-                    var passString = NativeString.Create(pass);
-                    nint err = 0;
+                    // The module answers later, from a thread of its own. The client waits in its AUTH, as a blocked
+                    // client waits in its command; this thread holds nothing of the module's meanwhile.
+                    var blocked = block;
+                    result = Vm.AuthHandled;
+                    succeeded = false;
                     try
                     {
-                        result = ((delegate* unmanaged[Cdecl]<nint, NativeString*, NativeString*, nint*, int>)callback)(context.Pointer, userString, passString, &err);
-                        succeeded = context.AuthSucceeded;
+                        if (blocked.WaitForAuthentication(session) && blocked.AuthReplyCallback != 0)
+                        {
+                            result = Vm.AuthNotHandled;
+                            block = null;
+                            failure = Attempt(blocked.AuthReplyCallback, blocked);
+
+                            // An attempt is blocked once: a second block is not waited for
+                            block?.FinishAuthentication();
+                        }
                     }
                     finally
                     {
-                        NativeString.Release(userString);
-                        NativeString.Release(passString);
-                        if (err != 0)
-                            NativeString.Release((NativeString*)err);
+                        blocked.FinishAuthentication();
                     }
-                });
+                }
 
                 if (failure != null)
                 {

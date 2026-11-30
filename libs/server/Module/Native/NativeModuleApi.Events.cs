@@ -311,6 +311,20 @@ namespace Garnet.server.Module.Native
         }
 
         /// <summary>
+        /// The expired key deletion scan removed a key whose time had come: the modules that subscribed to expirations
+        /// hear of it. (A key that has expired but has not been removed yet reads as missing, and is not reported.)
+        /// </summary>
+        internal void OnKeyExpired(ReadOnlySpan<byte> key)
+        {
+            if (!NotifiesKeyspace || disposed)
+                return;
+
+            NotifyKeyspace(Vm.NotifyExpired, InternEvent("expired"), key);
+            if (HasKeyWaiters)
+                SignalKeyReady(key, deleted: true);
+        }
+
+        /// <summary>
         /// Set on a thread while a module's key API runs a command on its behalf: such a command is an implementation
         /// detail of the API call and raises no keyspace event.
         /// </summary>
@@ -459,6 +473,8 @@ namespace Garnet.server.Module.Native
             return eventId switch
             {
                 Vm.EventReplicationRoleChanged => any || subevent <= 1,
+                Vm.EventReplicaChange => any || subevent <= 1,
+                Vm.EventPrimaryLinkChange => any || subevent <= 1,
                 Vm.EventPersistence => any || subevent is 0 or 2 or 3 or 4,
                 Vm.EventFlushDb => any || subevent <= 1,
                 Vm.EventLoading => any || subevent is 1 or 3 or 4,
@@ -577,7 +593,7 @@ namespace Garnet.server.Module.Native
             {
                 UpdateHooks();
             }
-            else if (eventId == Vm.EventReplicationRoleChanged && subscribed)
+            else if (eventId is Vm.EventReplicationRoleChanged or Vm.EventReplicaChange or Vm.EventPrimaryLinkChange && subscribed)
             {
                 EnsureRoleWatcher();
             }
@@ -585,10 +601,13 @@ namespace Garnet.server.Module.Native
 
         Timer roleTimer;
         bool lastIsReplica;
+        bool lastLinkUp;
+        HashSet<string> lastReplicas = [];
+        int roleWatcherBusy;
 
         /// <summary>
-        /// The node's role can change in many places of the cluster code; once a module wants to hear about it, the
-        /// host watches the role itself.
+        /// The node's role, the replicas attached to it and its link to its primary change in many places of the
+        /// cluster code; once a module wants to hear about one of them, the host watches all three itself.
         /// </summary>
         void EnsureRoleWatcher()
         {
@@ -601,34 +620,92 @@ namespace Garnet.server.Module.Native
                 if (roleTimer != null || disposed)
                     return;
                 lastIsReplica = provider.IsReplica();
+                lastLinkUp = IsPrimaryLinkUp(provider);
+                lastReplicas = AttachedReplicas(provider);
                 roleTimer = new Timer(_ =>
                 {
+                    // One look at a time: the events of a look are raised in order
+                    if (Interlocked.CompareExchange(ref roleWatcherBusy, 1, 0) != 0)
+                        return;
                     try
                     {
-                        if (disposed)
-                            return;
-                        var isReplica = provider.IsReplica();
-                        if (isReplica == lastIsReplica)
-                            return;
-                        lastIsReplica = isReplica;
-
-                        string primaryAddress = null;
-                        var primaryPort = 0;
-                        if (isReplica)
-                        {
-                            var nodes = provider.GetClusterNodes();
-                            var myself = nodes.Find(n => n.IsMyself);
-                            var primary = nodes.Find(n => n.NodeId == myself.PrimaryId);
-                            primaryAddress = primary.Address;
-                            primaryPort = primary.Port;
-                        }
-                        FireRoleChanged(!isReplica, primaryAddress, primaryPort);
+                        if (!disposed)
+                            WatchReplication(provider);
                     }
                     catch (Exception ex)
                     {
                         Logger?.LogDebug(ex, "Role watcher failed");
                     }
+                    finally
+                    {
+                        Volatile.Write(ref roleWatcherBusy, 0);
+                    }
                 }, null, 100, 100);
+            }
+        }
+
+        static bool IsPrimaryLinkUp(IClusterProvider provider)
+            => provider.TryGetReplicaInfo(out var info) && info.replication_state == "connected";
+
+        /// <summary>The replicas this node streams its log to, as address:port.</summary>
+        static HashSet<string> AttachedReplicas(IClusterProvider provider)
+        {
+            var attached = new HashSet<string>(StringComparer.Ordinal);
+            if (provider.IsReplica())
+                return attached;
+
+            var replicas = provider.GetPrimaryInfo().replicaInfo;
+            if (replicas != null)
+            {
+                foreach (var replica in replicas)
+                    _ = attached.Add($"{replica.address}:{replica.port}");
+            }
+            return attached;
+        }
+
+        void WatchReplication(IClusterProvider provider)
+        {
+            var isReplica = provider.IsReplica();
+            if (isReplica != lastIsReplica)
+            {
+                lastIsReplica = isReplica;
+
+                string primaryAddress = null;
+                var primaryPort = 0;
+                if (isReplica)
+                {
+                    var nodes = provider.GetClusterNodes();
+                    var myself = nodes.Find(n => n.IsMyself);
+                    var primary = nodes.Find(n => n.NodeId == myself.PrimaryId);
+                    primaryAddress = primary.Address;
+                    primaryPort = primary.Port;
+                }
+                FireRoleChanged(!isReplica, primaryAddress, primaryPort);
+            }
+
+            // The link of a replica to its primary: up (0) once it follows the primary's log, down (1) when it stops
+            var linkUp = IsPrimaryLinkUp(provider);
+            if (linkUp != lastLinkUp)
+            {
+                lastLinkUp = linkUp;
+                FireServerEvent(Vm.EventPrimaryLinkChange, linkUp ? 0UL : 1UL);
+            }
+
+            // The replicas of a primary: online (0) when one starts to follow the log, offline (1) when it stops
+            var replicas = AttachedReplicas(provider);
+            if (!replicas.SetEquals(lastReplicas))
+            {
+                foreach (var replica in replicas)
+                {
+                    if (!lastReplicas.Contains(replica))
+                        FireServerEvent(Vm.EventReplicaChange, 0);
+                }
+                foreach (var replica in lastReplicas)
+                {
+                    if (!replicas.Contains(replica))
+                        FireServerEvent(Vm.EventReplicaChange, 1);
+                }
+                lastReplicas = replicas;
             }
         }
 

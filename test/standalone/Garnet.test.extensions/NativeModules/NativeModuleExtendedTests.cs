@@ -213,6 +213,33 @@ namespace Garnet.test.NativeModules
         }
 
         [Test]
+        public void ExpiredKeysAreReportedWhenTheyAreRemoved()
+        {
+            StartServer();
+            using var redis = Connect();
+            var db = redis.GetDatabase(0);
+
+            _ = db.StringSet("lasting", "v");
+            _ = db.StringSet("fleeting", "v", TimeSpan.FromMilliseconds(50));
+            _ = db.HashSet("fleeting:hash", "f", "v");
+            _ = db.KeyExpire("fleeting:hash", TimeSpan.FromMilliseconds(50));
+            WaitFor(() => !db.KeyExists("fleeting") && !db.KeyExists("fleeting:hash"), "the keys to expire");
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.EVENTS", "RESET"));
+
+            // A key whose time has come reads as missing; the module hears of it when the expired key scan removes it
+            _ = db.Execute("EXPDELSCAN");
+            var counts = Counters(db.Execute("GTX.EVENTS"));
+            ClassicAssert.AreEqual(2, counts["expired"]);
+            ClassicAssert.AreEqual(1, counts.Count, string.Join(" ", counts.Keys));
+
+            // Once is enough
+            _ = db.Execute("EXPDELSCAN");
+            ClassicAssert.AreEqual(2, Counters(db.Execute("GTX.EVENTS"))["expired"]);
+            ClassicAssert.IsTrue(db.KeyExists("lasting"));
+            ClassicAssert.AreEqual(0, State(db)[2]);
+        }
+
+        [Test]
         public void FileDescriptorEventLoop()
         {
             StartServer();
@@ -664,6 +691,22 @@ namespace Garnet.test.NativeModules
             using var redis = Connect();
             var db = redis.GetDatabase(0);
             WaitFor(() => State(db)[1] >= 1, "the user-changed callback");
+            ClassicAssert.AreEqual(0, State(db)[2]);
+
+            // A check the module makes on a thread of its own: the client stays in its AUTH until the module has
+            // unblocked it, and the module's second callback then lets it in, or not
+            ClassicAssert.AreEqual("OK", await session.ExecuteAsync("AUTH", "gtxslow", "slowpass").ConfigureAwait(false));
+            ClassicAssert.AreEqual("default", await session.ExecuteAsync("ACL", "WHOAMI").ConfigureAwait(false));
+            denied = Assert.ThrowsAsync<Exception>(async () => await session.ExecuteAsync("AUTH", "gtxslow", "wrong").ConfigureAwait(false));
+            StringAssert.Contains("WRONGPASS", denied.Message);
+
+            // The module gives up on the client: denied, with no second callback
+            denied = Assert.ThrowsAsync<Exception>(async () => await session.ExecuteAsync("AUTH", "gtxabort", "x").ConfigureAwait(false));
+            StringAssert.Contains("WRONGPASS", denied.Message);
+
+            // The connection is as usable as before, and each verdict was freed on the module's thread
+            ClassicAssert.AreEqual("OK", await session.ExecuteAsync("AUTH", "gtxuser", "letmein").ConfigureAwait(false));
+            WaitFor(() => State(db)[4] == 2, "the verdicts to be freed");
             ClassicAssert.AreEqual(0, State(db)[2]);
         }
 

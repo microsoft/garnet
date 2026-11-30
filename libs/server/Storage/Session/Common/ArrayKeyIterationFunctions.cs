@@ -218,8 +218,16 @@ namespace Garnet.server
             {
                 protected override bool DeleteIfExpiredInMemory<TSourceLogRecord>(in TSourceLogRecord logRecord,
                     RecordMetadata recordMetadata)
-                    => GarnetStatus.OK == storageSession.DELIFEXPIM(PinnedSpanByte.FromPinnedSpan(logRecord.Key),
-                        ref storageSession.unifiedBasicContext);
+                {
+                    var key = logRecord.Key;
+                    if (GarnetStatus.OK != storageSession.DELIFEXPIM(PinnedSpanByte.FromPinnedSpan(key), ref storageSession.unifiedBasicContext))
+                        return false;
+
+                    // Native modules that subscribed to expirations hear of the key (their keyspace is database 0)
+                    if (storageSession.DatabaseId == 0)
+                        storageSession.functionsState.storeWrapper.nativeModuleHost?.OnKeyExpired(key);
+                    return true;
+                }
             }
 
             internal abstract class ExpiredKeysBase : IScanIteratorFunctions

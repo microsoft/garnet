@@ -38,6 +38,7 @@ static char LastEventKey[256];
 static long long SrvFlushStart = 0, SrvFlushEnd = 0, SrvPersistStart = 0, SrvPersistEnd = 0, SrvLoading = 0;
 static long long SrvConfig = 0, SrvModule = 0, SrvSwapDb = 0, SrvClientConnected = 0, SrvClientDisconnected = 0;
 static long long SrvCron = 0, SrvShutdown = 0, SrvRole = 0;
+static long long SrvReplicaOnline = 0, SrvReplicaOffline = 0, SrvLinkUp = 0, SrvLinkDown = 0;
 static char LastConfigName[128];
 
 static ValkeyModuleCtx *Detached = NULL;
@@ -547,6 +548,12 @@ static void Server_Event(ValkeyModuleCtx *ctx, ValkeyModuleEvent eid, uint64_t s
     case VALKEYMODULE_EVENT_CRON_LOOP: SrvCron++; break;
     case VALKEYMODULE_EVENT_SHUTDOWN: SrvShutdown++; break;
     case VALKEYMODULE_EVENT_REPLICATION_ROLE_CHANGED: SrvRole++; break;
+    case VALKEYMODULE_EVENT_REPLICA_CHANGE:
+        if (subevent == VALKEYMODULE_SUBEVENT_REPLICA_CHANGE_ONLINE) SrvReplicaOnline++; else SrvReplicaOffline++;
+        break;
+    case VALKEYMODULE_EVENT_PRIMARY_LINK_CHANGE:
+        if (subevent == VALKEYMODULE_SUBEVENT_PRIMARY_LINK_UP) SrvLinkUp++; else SrvLinkDown++;
+        break;
     }
 }
 
@@ -555,9 +562,11 @@ static int SrvEvents_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, in
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
     const char *names[] = {"flush_start", "flush_end", "persist_start", "persist_end", "loading", "config", "module",
-                           "swapdb", "client_connected", "client_disconnected", "cron", "role", "off_main_thread"};
+                           "swapdb", "client_connected", "client_disconnected", "cron", "role", "off_main_thread",
+                           "replica_online", "replica_offline", "link_up", "link_down"};
     long long values[] = {SrvFlushStart, SrvFlushEnd, SrvPersistStart, SrvPersistEnd, SrvLoading, SrvConfig, SrvModule,
-                          SrvSwapDb, SrvClientConnected, SrvClientDisconnected, SrvCron, SrvRole, OffMainThreadCalls};
+                          SrvSwapDb, SrvClientConnected, SrvClientDisconnected, SrvCron, SrvRole, OffMainThreadCalls,
+                          SrvReplicaOnline, SrvReplicaOffline, SrvLinkUp, SrvLinkDown};
     int n = (int)(sizeof(values) / sizeof(values[0]));
     ValkeyModule_ReplyWithArray(ctx, n * 2 + 1);
     for (int i = 0; i < n; i++) {
@@ -879,13 +888,73 @@ static void User_Changed(uint64_t client_id, void *privdata) {
     UserChanged++;
 }
 
+/* Authentication that is decided off the main thread: the thread hands its verdict back as the private data of the
+ * blocked client ("gtxslow"), or gives up on the client ("gtxabort"). */
+typedef struct AuthJob {
+    ValkeyModuleBlockedClient *bc;
+    int abort;
+    char password[64];
+} AuthJob;
+
+static long long AuthVerdictsFreed = 0;
+
+static void *Auth_Thread(void *arg) {
+    AuthJob *job = arg;
+    if (job->abort)
+        ValkeyModule_AbortBlock(job->bc);
+    else
+        ValkeyModule_UnblockClient(job->bc, strdup(strcmp(job->password, "slowpass") == 0 ? "allow" : "deny"));
+    free(job);
+    return NULL;
+}
+
+static void Auth_FreeVerdict(ValkeyModuleCtx *ctx, void *privdata) {
+    VALKEYMODULE_NOT_USED(ctx);
+    CheckMainThread();
+    AuthVerdictsFreed++;
+    free(privdata);
+}
+
+static int Auth_Reply(ValkeyModuleCtx *ctx, ValkeyModuleString *username, ValkeyModuleString *password, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(username);
+    VALKEYMODULE_NOT_USED(password);
+    CheckMainThread();
+    const char *verdict = ValkeyModule_GetBlockedClientPrivateData(ctx);
+    if (ValkeyModule_IsBlockedReplyRequest(ctx) && verdict != NULL && strcmp(verdict, "allow") == 0 &&
+        ValkeyModule_AuthenticateClientWithACLUser(ctx, "default", 7, NULL, NULL, NULL) == VALKEYMODULE_OK)
+        return VALKEYMODULE_AUTH_HANDLED;
+    *err = ValkeyModule_CreateString(ctx, "denied by gtx, later", 20);
+    return VALKEYMODULE_AUTH_HANDLED;
+}
+
 /* Authentication: user "gtxuser" is the module's. With password "letmein" the client becomes the ACL user
- * "default"; with any other password the attempt is denied. Other users are left to the server. */
+ * "default"; with any other password the attempt is denied. "gtxslow" (password "slowpass") and "gtxabort" are
+ * decided by a thread while the client waits. Other users are left to the server. */
 static int Auth_Callback(ValkeyModuleCtx *ctx, ValkeyModuleString *username, ValkeyModuleString *password, ValkeyModuleString **err) {
     CheckMainThread();
     size_t ulen, plen;
     const char *user = ValkeyModule_StringPtrLen(username, &ulen);
     const char *pass = ValkeyModule_StringPtrLen(password, &plen);
+
+    int slow = ulen == 7 && memcmp(user, "gtxslow", 7) == 0;
+    int abort = ulen == 8 && memcmp(user, "gtxabort", 8) == 0;
+    if (slow || abort) {
+        ValkeyModuleBlockedClient *bc = ValkeyModule_BlockClientOnAuth(ctx, Auth_Reply, Auth_FreeVerdict);
+        pthread_t tid;
+        AuthJob *job = calloc(1, sizeof(*job));
+        job->bc = bc;
+        job->abort = abort;
+        snprintf(job->password, sizeof(job->password), "%.*s", (int)plen, pass);
+        if (bc == NULL || pthread_create(&tid, NULL, Auth_Thread, job) != 0) {
+            free(job);
+            if (bc) ValkeyModule_AbortBlock(bc);
+            *err = ValkeyModule_CreateString(ctx, "cannot block", 12);
+            return VALKEYMODULE_AUTH_HANDLED;
+        }
+        pthread_detach(tid);
+        return VALKEYMODULE_AUTH_HANDLED;
+    }
+
     if (ulen != 7 || memcmp(user, "gtxuser", 7) != 0) return VALKEYMODULE_AUTH_NOT_HANDLED;
 
     if (plen == 7 && memcmp(pass, "letmein", 7) == 0) {
@@ -1010,16 +1079,18 @@ static int Cluster_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
     return ValkeyModule_ReplyWithError(ctx, "ERR unknown subcommand");
 }
 
-/* GTX.STATE: [unloads, user changed, off main thread calls, clients blocked on keys so far]. */
+/* GTX.STATE: [unloads, user changed, off main thread calls, clients blocked on keys so far, authentication
+ * verdicts freed]. */
 static int State_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
     CheckMainThread();
-    ValkeyModule_ReplyWithArray(ctx, 4);
+    ValkeyModule_ReplyWithArray(ctx, 5);
     ValkeyModule_ReplyWithLongLong(ctx, UnloadCalls);
     ValkeyModule_ReplyWithLongLong(ctx, UserChanged);
     ValkeyModule_ReplyWithLongLong(ctx, OffMainThreadCalls);
     ValkeyModule_ReplyWithLongLong(ctx, BlockedOnKeys);
+    ValkeyModule_ReplyWithLongLong(ctx, AuthVerdictsFreed);
     return VALKEYMODULE_OK;
 }
 
@@ -1104,10 +1175,13 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 
     if (ValkeyModule_RegisterInfoFunc(ctx, Info_Callback) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
     ValkeyModule_RegisterAuthCallback(ctx, Auth_Callback);
+    /* Blocking for authentication is possible only inside an authentication callback */
+    if (ValkeyModule_BlockClientOnAuth(ctx, Auth_Reply, NULL) != NULL) return VALKEYMODULE_ERR;
     ValkeyModule_RegisterClusterMessageReceiver(ctx, 7, Cluster_Receiver);
 
     if (ValkeyModule_SubscribeToKeyspaceEvents(ctx,
-            VALKEYMODULE_NOTIFY_STRING | VALKEYMODULE_NOTIFY_HASH | VALKEYMODULE_NOTIFY_LIST | VALKEYMODULE_NOTIFY_GENERIC | VALKEYMODULE_NOTIFY_MODULE,
+            VALKEYMODULE_NOTIFY_STRING | VALKEYMODULE_NOTIFY_HASH | VALKEYMODULE_NOTIFY_LIST | VALKEYMODULE_NOTIFY_GENERIC | VALKEYMODULE_NOTIFY_MODULE |
+                VALKEYMODULE_NOTIFY_EXPIRED,
             Keyspace_Callback) != VALKEYMODULE_OK) return VALKEYMODULE_ERR;
 
     ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_FlushDB, Server_Event);
@@ -1119,6 +1193,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_CronLoop, Server_Event);
     ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_Shutdown, Server_Event);
     ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_ReplicationRoleChanged, Server_Event);
+    ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_ReplicaChange, Server_Event);
+    ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_PrimaryLinkChange, Server_Event);
     if (subscribe_clients) ValkeyModule_SubscribeToServerEvent(ctx, ValkeyModuleEvent_ClientChange, Server_Event);
 
     Detached = ValkeyModule_GetDetachedThreadSafeContext(ctx);
