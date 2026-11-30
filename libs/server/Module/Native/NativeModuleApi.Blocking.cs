@@ -257,6 +257,8 @@ namespace Garnet.server.Module.Native
             bool freeNow;
             lock (sync)
             {
+                if (finished)
+                    return;
                 finished = true;
                 freeNow = unblocked;
             }

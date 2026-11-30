@@ -693,6 +693,8 @@ namespace Garnet.server.Module.Native
 
                 if (failure != null)
                 {
+                    // A callback that failed after it had blocked the client: nobody waits for that block
+                    block?.FinishAuthentication();
                     Logger?.LogWarning("Authentication callback of module {module} failed: {failure}", module.Name, failure);
                     continue;
                 }
