@@ -232,12 +232,30 @@ namespace Tsavorite.core
         }
 
         public bool Register(IStateMachine stateMachine, CancellationToken token = default)
+            => Register(stateMachine, out _, token);
+
+        /// <summary>
+        /// Registers <paramref name="stateMachine"/> and starts its run on the thread pool, as <see cref="Register(IStateMachine, CancellationToken)"/>
+        /// does, and returns the run's completion source.
+        /// </summary>
+        /// <param name="stateMachine">The state machine to run.</param>
+        /// <param name="run">The run's completion source, for <see cref="CompleteAsync(TaskCompletionSource{bool}, CancellationToken)"/>; null if
+        /// another state machine owns the driver.</param>
+        /// <param name="token">Cancels the run.</param>
+        /// <returns>Whether the state machine was registered; false if another state machine owns the driver.</returns>
+        /// <remarks>
+        /// When a run ends, the driver completes its completion source and stops referring to it, so <see cref="CompleteAsync(CancellationToken)"/>
+        /// finds a run only while it is in progress: called after a run has ended, it reports nothing, even if the run failed. A caller that keeps
+        /// <paramref name="run"/> learns its own run's outcome however soon the run ends.
+        /// </remarks>
+        internal bool Register(IStateMachine stateMachine, out TaskCompletionSource<bool> run, CancellationToken token = default)
         {
+            run = null;
             if (Interlocked.CompareExchange(ref this.stateMachine, stateMachine, null) != null)
             {
                 return false;
             }
-            stateMachineCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            run = stateMachineCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             _ = Task.Run(async () => await RunStateMachine(token).ConfigureAwait(false));
             return true;
         }
@@ -265,15 +283,33 @@ namespace Tsavorite.core
             return true;
         }
 
+        /// <summary>
+        /// Waits for the run in progress, if any, to end.
+        /// </summary>
+        /// <param name="token">Cancels this wait, and also the run's completion source, so that every waiter on it observes cancellation.</param>
+        /// <returns>True when the run completes; throws if it fails, or if it or this wait is canceled. Returns false at once when no run is in
+        /// progress, including when the latest run has already ended, whatever its outcome.</returns>
         public async Task<bool> CompleteAsync(CancellationToken token = default)
         {
             var _stateMachineCompleted = stateMachineCompleted;
             if (_stateMachineCompleted != null)
             {
-                using var reg = token.Register(() => _stateMachineCompleted.TrySetCanceled());
-                return await _stateMachineCompleted.Task.WithCancellationAsync(token).ConfigureAwait(false);
+                return await CompleteAsync(_stateMachineCompleted, token).ConfigureAwait(false);
             }
             return false;
+        }
+
+        /// <summary>
+        /// Waits for the run whose completion source is <paramref name="run"/> to end, and reports its outcome even if it has already ended.
+        /// </summary>
+        /// <param name="run">The completion source that <see cref="Register(IStateMachine, out TaskCompletionSource{bool}, CancellationToken)"/>
+        /// returned.</param>
+        /// <param name="token">Cancels this wait, and also <paramref name="run"/>, as <see cref="CompleteAsync(CancellationToken)"/> does.</param>
+        /// <returns>True when the run completes; throws if it fails, or if it or this wait is canceled.</returns>
+        internal static async Task<bool> CompleteAsync(TaskCompletionSource<bool> run, CancellationToken token)
+        {
+            using var reg = token.Register(() => run.TrySetCanceled());
+            return await run.Task.WithCancellationAsync(token).ConfigureAwait(false);
         }
 
         /// <summary>

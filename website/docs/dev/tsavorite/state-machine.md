@@ -116,8 +116,12 @@ On success it:
 3. Returns `true` as soon as the operation has been accepted.
 
 The `TryInitiate*Checkpoint` APIs expose this non-blocking behavior.
-`Take*CheckpointAsync` wraps it by calling `CompleteCheckpointAsync` when
-registration succeeds.
+`Take*CheckpointAsync` registers through an internal `Register` overload that
+also returns the run's completion source, and then waits on that source, with
+the same checks, cancellation, and cleanup as `CompleteCheckpointAsync`. It
+therefore reports the outcome of the checkpoint it started, even when the run
+ends before the wait begins, as a run that fails in `PREPARE`, or a FoldOver
+checkpoint after a failed log write, can.
 
 ### Durability waits and streaming compaction
 
@@ -160,6 +164,14 @@ which awaits `stateMachineCompleted`. It cannot be called while the caller
 holds epoch protection. `CompleteCheckpointAsync` resets the index and
 hybrid-log checkpoint structures if that wait throws or is canceled, then
 rethrows.
+
+`RunStateMachine` clears `stateMachineCompleted` before it completes the
+source, so `CompleteAsync` waits only for a run in progress. When none is in
+progress, it returns `false` at once, and `CompleteCheckpointAsync` returns
+normally. So after `TryInitiate*Checkpoint`, a `CompleteCheckpointAsync` call
+made once the checkpoint has ended reports nothing, even if the checkpoint
+failed. To learn the outcome of a checkpoint however soon it ends, use
+`Take*CheckpointAsync`, or `RunAsync`, which awaits the run itself.
 
 `StateMachineDriver.RunAsync` uses the same compare-exchange ownership check
 and the same driver loop, but directly awaits `RunStateMachine` rather than
