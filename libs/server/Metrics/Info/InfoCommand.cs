@@ -13,6 +13,8 @@ namespace Garnet.server
         {
             var count = parseState.Count;
             HashSet<InfoMetricsType> sections = null;
+            HashSet<string> moduleSections = null;
+            var allModuleSections = false;
             bool invalid = false;
             bool reset = false;
             bool help = false;
@@ -33,10 +35,22 @@ namespace Garnet.server
                     else if (sbSection.EqualsUpperCaseSpanIgnoringCase("DEFAULT"u8))
                         sections.UnionWith(GarnetInfoMetrics.DefaultInfo);
                     else if (sbSection.EqualsUpperCaseSpanIgnoringCase("EVERYTHING"u8))
+                    {
                         sections.UnionWith(GarnetInfoMetrics.DefaultInfo);
+                        allModuleSections = true;
+                    }
                     else if (parseState.TryGetInfoMetricsType(i, out var sectionType))
                     {
                         sections.Add(sectionType);
+
+                        // INFO MODULES also lists what the loaded native modules report about themselves
+                        if (sectionType == InfoMetricsType.MODULES)
+                            allModuleSections = true;
+                    }
+                    else if (storeWrapper.nativeModuleHost != null && storeWrapper.nativeModuleHost.IsInfoSection(parseState.GetString(i)))
+                    {
+                        // A section of a native module: "module" or "module_section"
+                        _ = (moduleSections ??= new HashSet<string>(System.StringComparer.OrdinalIgnoreCase)).Add(parseState.GetString(i));
                     }
                     else
                     {
@@ -69,6 +83,13 @@ namespace Garnet.server
                 var sectionsArr = sections == null ? GarnetInfoMetrics.DefaultInfo : [.. sections];
                 var garnetInfo = new GarnetInfoMetrics();
                 var info = garnetInfo.GetRespInfo(sectionsArr, activeDbId, storeWrapper);
+
+                if (storeWrapper.nativeModuleHost != null && (allModuleSections || moduleSections != null))
+                {
+                    var moduleInfo = storeWrapper.nativeModuleHost.CollectInfo(allModuleSections ? null : moduleSections);
+                    if (moduleInfo.Length > 0)
+                        info = string.IsNullOrEmpty(info) ? moduleInfo : info.TrimEnd('\r', '\n') + "\r\n\r\n" + moduleInfo;
+                }
                 if (!string.IsNullOrEmpty(info))
                 {
                     WriteLargeVerbatimString(Encoding.ASCII.GetBytes(info));

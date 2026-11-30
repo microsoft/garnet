@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using Tsavorite.core;
 
 namespace Garnet.server
@@ -399,5 +400,15 @@ namespace Garnet.server
             invocation.Read(key);
             return invocation.Session.transactionalGarnetApi.SortedSetRange(key, min, max, sortedSetOrderOperation, out elements, out error, withScores, reverse, limit);
         }
+
+        /// <inheritdoc />
+        public void Scan(PinnedSpanByte pattern, long cursor, List<byte[]> keys, out long nextCursor, long count = 10, ReadOnlySpan<byte> type = default)
+            => invocation.Scan(pattern, cursor, count, type, keys, out nextCursor);
+
+        /// <inheritdoc />
+        public List<byte[]> Keys(PinnedSpanByte pattern) => invocation.ScanKeys(pattern);
+
+        /// <inheritdoc />
+        public long DbSize() => invocation.ScanDbSize();
     }
 }

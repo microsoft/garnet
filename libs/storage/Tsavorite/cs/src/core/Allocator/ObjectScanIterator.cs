@@ -259,7 +259,10 @@ namespace Tsavorite.core
                             if (store is not null)
                             {
                                 var logRecord = hlogBase._wrapper.CreateLogRecord(currentAddress, physicalAddress);
-                                store.LockForScan(ref stackCtx, logRecord);
+
+                                // A scan lock policy that gave up waiting for the latch ends the scan before this record.
+                                if (!store.LockForScan(ref stackCtx, logRecord))
+                                    return false;
 
                                 // LockForScan may spin via epoch.ProtectAndDrain(), which advances this thread's localCurrentEpoch and may synchronously fire a
                                 // previously-queued OnPagesClosed action (from a concurrent ShiftHeadAddress). If HeadAddress now exceeds currentAddress, the page

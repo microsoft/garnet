@@ -57,9 +57,18 @@ namespace Garnet.server
 
         /// <summary>
         /// Returns true, with the command's call info, if <paramref name="cmd"/> may be called from a dynamic procedure.
+        /// A <paramref name="trusted"/> caller (a native module, which is trusted code with the whole server in its
+        /// address space) may also call the keyless commands that read server state: configuration, ACL users,
+        /// cluster topology, client and command introspection, and publish.
         /// </summary>
-        public static bool TryGet(RespCommand cmd, out DynamicCallInfo info)
+        public static bool TryGet(RespCommand cmd, bool trusted, out DynamicCallInfo info)
         {
+            if (trusted && IsIntrospection(cmd))
+            {
+                info = new DynamicCallInfo(null, false, false, false);
+                return true;
+            }
+
             var normalized = cmd.NormalizeForACLs();
             if (!cache.TryGetValue(normalized, out var entry))
             {
@@ -99,6 +108,21 @@ namespace Garnet.server
 
             return (true, new DynamicCallInfo(simpleInfo.KeySpecs, isSubCommand, isWrite, nonDeterministic));
         }
+
+        /// <summary>Keyless commands that read server state and change nothing in the keyspace, the session or a transaction.</summary>
+        static bool IsIntrospection(RespCommand cmd) => cmd switch
+        {
+            RespCommand.CONFIG_GET or RespCommand.INFO or RespCommand.DBSIZE or RespCommand.TIME or RespCommand.LASTSAVE or
+            RespCommand.ROLE or RespCommand.MODULE_LIST or
+            RespCommand.ACL_GETUSER or RespCommand.ACL_WHOAMI or RespCommand.ACL_USERS or RespCommand.ACL_LIST or RespCommand.ACL_CAT or
+            RespCommand.CLIENT_ID or RespCommand.CLIENT_GETNAME or RespCommand.CLIENT_INFO or RespCommand.CLIENT_LIST or
+            RespCommand.COMMAND or RespCommand.COMMAND_COUNT or RespCommand.COMMAND_INFO or RespCommand.COMMAND_DOCS or
+            RespCommand.COMMAND_GETKEYS or RespCommand.COMMAND_GETKEYSANDFLAGS or
+            RespCommand.CLUSTER_SLOTS or RespCommand.CLUSTER_NODES or RespCommand.CLUSTER_SHARDS or RespCommand.CLUSTER_INFO or
+            RespCommand.CLUSTER_MYID or RespCommand.CLUSTER_KEYSLOT or RespCommand.CLUSTER_COUNTKEYSINSLOT or
+            RespCommand.PUBLISH or RespCommand.SPUBLISH => true,
+            _ => false,
+        };
 
         static bool IsExplicitlyDenied(RespCommand cmd)
         {

@@ -40,7 +40,8 @@ namespace Tsavorite.core
                         // Session needs to wait in PREPARE_GROW phase unless it is in an active transaction.
                         // We cannot avoid spinning on hash table growth: operations (and transactions) in (v) have to drain
                         // out before we grow the hash table because the lock table is co-located with the hash table.
-                        if (!sessionFunctions.Ctx.isAcquiredTransactional)
+                        // A session created by a scan that runs inside a transaction is admitted with that transaction.
+                        if (!sessionFunctions.Ctx.isAcquiredTransactional && !(ScanLockPolicy.Current?.InheritsAdmission ?? false))
                         {
                             epoch.ProtectAndDrain();
                             _ = Thread.Yield();

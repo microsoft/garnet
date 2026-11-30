@@ -83,6 +83,12 @@ namespace Garnet.server.Auth
         protected abstract bool AuthenticateInternal(UserHandle userHandle, ReadOnlySpan<byte> username, ReadOnlySpan<byte> password);
 
         /// <summary>
+        /// Mark the session as authenticated as <paramref name="userHandle"/> without a password check: the decision
+        /// was made by a native module's authentication callback.
+        /// </summary>
+        internal void SetAuthenticatedUser(UserHandle userHandle) => _userHandle = userHandle;
+
+        /// <summary>
         /// Returns the <see cref="UserHandle"/> of the currently authorized user.
         /// </summary>
         /// <returns>Authorized user's <see cref="UserHandle"/> or null if not authorized</returns>

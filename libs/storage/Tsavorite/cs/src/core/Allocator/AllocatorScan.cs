@@ -115,8 +115,12 @@ namespace Tsavorite.core
                 {
                     // Iter records above readOnlyAddress will be in mutable log memory so the chain must be locked.
                     // We hold the epoch so iter does not need to copy, so do not use iter's ISourceLogRecord implementation; create a local LogRecord around the address.
-                    if (iter.CurrentAddress >= readOnlyAddress && !logRecord.Info.IsClosed)
-                        store.LockForScan(ref stackCtx, key);
+                    if (iter.CurrentAddress >= readOnlyAddress && !logRecord.Info.IsClosed && !store.LockForScan(ref stackCtx, key))
+                    {
+                        // The scan lock policy gave up waiting for the latch: stop before this record.
+                        stop = true;
+                        continue;
+                    }
                     stop = !scanFunctions.Reader(in logRecord, new RecordMetadata(iter.CurrentAddress), numRecords, out _);
                 }
                 catch (Exception ex)
@@ -310,6 +314,13 @@ namespace Tsavorite.core
                 if (sessionFunctions.Store.TryFindRecordInMainLogForConditionalOperation<TSourceLogRecord, TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, srcLogRecord, ref stackCtx,
                       currentAddress, minAddress, maxAddress, out internalStatus, out needIO))
                     return Status.CreateFound();
+
+                // A scan lock policy that gives up waiting (for the traceback latch) stops the scan before this record.
+                if (OperationStatusUtils.IsRetry(internalStatus) && ScanLockPolicy.Current is { } policy && policy.GiveUp())
+                {
+                    scanCursorState.stop = true;
+                    return Status.CreateFound();
+                }
             }
             while (sessionFunctions.Store.HandleImmediateNonPendingRetryStatus<TInput, TOutput, TContext, TSessionFunctionsWrapper>(internalStatus, sessionFunctions));
 

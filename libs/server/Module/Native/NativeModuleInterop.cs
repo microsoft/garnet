@@ -204,7 +204,70 @@ namespace Garnet.server.Module.Native
         public const int TypeMethodVersion = 5;
         public const int ApiVersion1 = 1;
 
+        // Configuration parameter flags
+        public const uint ConfigImmutable = 1 << 0;
+        public const uint ConfigSensitive = 1 << 1;
+        public const uint ConfigHidden = 1 << 4;
+        public const uint ConfigProtected = 1 << 5;
+        public const uint ConfigDenyLoading = 1 << 6;
+        public const uint ConfigMemory = 1 << 7;
+        public const uint ConfigBitFlags = 1 << 8;
+
+        // Keyspace notification classes
+        public const int NotifyGeneric = 1 << 2;
+        public const int NotifyString = 1 << 3;
+        public const int NotifyList = 1 << 4;
+        public const int NotifySet = 1 << 5;
+        public const int NotifyHash = 1 << 6;
+        public const int NotifyZset = 1 << 7;
+        public const int NotifyExpired = 1 << 8;
+        public const int NotifyEvicted = 1 << 9;
+        public const int NotifyStream = 1 << 10;
+        public const int NotifyKeyMiss = 1 << 11;
+        public const int NotifyLoaded = 1 << 12;
+        public const int NotifyModule = 1 << 13;
+        public const int NotifyNew = 1 << 14;
+        public const int NotifyAll = NotifyGeneric | NotifyString | NotifyList | NotifySet | NotifyHash | NotifyZset | NotifyExpired | NotifyEvicted | NotifyStream | NotifyModule;
+
+        // Server events
+        public const ulong EventReplicationRoleChanged = 0;
+        public const ulong EventPersistence = 1;
+        public const ulong EventFlushDb = 2;
+        public const ulong EventLoading = 3;
+        public const ulong EventClientChange = 4;
+        public const ulong EventShutdown = 5;
+        public const ulong EventReplicaChange = 6;
+        public const ulong EventPrimaryLinkChange = 7;
+        public const ulong EventCronLoop = 8;
+        public const ulong EventModuleChange = 9;
+        public const ulong EventLoadingProgress = 10;
+        public const ulong EventSwapDb = 11;
+        public const ulong EventForkChild = 13;
+        public const ulong EventReplAsyncLoad = 14;
+        public const ulong EventEventLoop = 15;
+        public const ulong EventConfig = 16;
+        public const ulong EventKey = 17;
+
+        public const int CtxFlagsReplicated = 1 << 12;
+        public const int CtxFlagsReplicaIsOnline = 1 << 17;
+
+        public const int AuthHandled = 0;
+        public const int AuthNotHandled = 1;
+
+        // Cluster node flags
+        public const int NodeMyself = 1 << 0;
+        public const int NodePrimary = 1 << 1;
+        public const int NodeReplica = 1 << 2;
+        public const int NodePFail = 1 << 3;
+        public const int NodeFail = 1 << 4;
+        public const int NodeIdLength = 40;
+
         // errno values (Linux)
+        public const int EACCES = 13;
+        public const int EEXIST = 17;
+        public const int EALREADY = 114;
+        public const int ETIMEDOUT = 110;
+        public const int ENOSYS = 38;
         public const int EPERM = 1;
         public const int ENOENT = 2;
         public const int EBADF = 9;

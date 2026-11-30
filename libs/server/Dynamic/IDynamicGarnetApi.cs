@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using Tsavorite.core;
 
 namespace Garnet.server
@@ -16,7 +17,7 @@ namespace Garnet.server
     /// Anything not listed here is reachable through <see cref="DynamicProcedureContext.Call(ReadOnlySpan{byte}, PinnedSpanByte[])"/>,
     /// which runs any allowed built-in command under the same locking rules. Deliberately excluded: members that take
     /// a raw input header (whose header selects the operation, so a nominal read could mutate under a shared lock),
-    /// scans, slot APIs, custom commands, vector-set and range-index commands, and methods that return or store live
+    /// slot APIs, custom commands, vector-set and range-index commands, and methods that return or store live
     /// objects.
     /// <para>A method throws <see cref="DynamicBusyException"/>, before it has any effect, when a lock could not be taken
     /// within the wait timeout and the attempt cannot be re-run invisibly; and <see cref="DynamicSlotException"/> when, in
@@ -239,5 +240,25 @@ namespace Garnet.server
         /// <summary>A range of a sorted set, by rank, score or lexicographical order.</summary>
         /// <remarks>Read (shared lock).</remarks>
         GarnetStatus SortedSetRange(PinnedSpanByte key, PinnedSpanByte min, PinnedSpanByte max, SortedSetOrderOperation sortedSetOrderOperation, out PinnedSpanByte[] elements, out string error, bool withScores = false, bool reverse = false, (string, int) limit = default);
+
+        /// <summary>
+        /// One batch of the keyspace scan, as <c>SCAN</c>: up to <paramref name="count"/> keys matching
+        /// <paramref name="pattern"/> (and of <paramref name="type"/>, if given) are added to <paramref name="keys"/>,
+        /// and <paramref name="nextCursor"/> is the cursor of the next batch (0 at the end).
+        /// </summary>
+        /// <remarks>
+        /// Weakly consistent: there is no snapshot, the keys are not locked, and a key written while the scan runs can
+        /// be missed or returned twice. A key the body then uses is locked on that use, like any other. Refused in a
+        /// verbatim procedure, whose replay could not repeat it.
+        /// </remarks>
+        void Scan(PinnedSpanByte pattern, long cursor, List<byte[]> keys, out long nextCursor, long count = 10, ReadOnlySpan<byte> type = default);
+
+        /// <summary>Every key matching <paramref name="pattern"/>, as <c>KEYS</c>: the scan run to its end.</summary>
+        /// <remarks>Weakly consistent; refused in a verbatim procedure.</remarks>
+        List<byte[]> Keys(PinnedSpanByte pattern);
+
+        /// <summary>The number of keys in the database, as <c>DBSIZE</c>.</summary>
+        /// <remarks>Weakly consistent; refused in a verbatim procedure.</remarks>
+        long DbSize();
     }
 }

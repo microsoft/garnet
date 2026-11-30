@@ -40,10 +40,15 @@ namespace Garnet.server
             // through the runtime config table. A HashSet de-duplicates repeated parameters (which are
             // invalid in a RESP3 map response) while its insertion order preserves the request order.
             HashSet<ServerConfigType> parameters = null;
+            List<(string Name, string Value)> moduleParameters = null;
             var returnAll = false;
             for (var i = 0; i < parseState.Count; i++)
             {
                 var parameter = parseState.GetArgSliceByRef(i).Span;
+
+                // Parameters of native modules ("module.parameter"), matched by glob pattern
+                storeWrapper.nativeModuleHost?.GetConfigs(parameter, moduleParameters ??= []);
+
                 var serverConfigType = ServerConfig.GetConfig(parameter);
 
                 if (returnAll) continue;
@@ -63,12 +68,12 @@ namespace Garnet.server
             }
 
             // Generate response for matching parameters
-            var totalCount = parameters?.Count ?? 0;
+            var totalCount = (parameters?.Count ?? 0) + (moduleParameters?.Count ?? 0);
             if (totalCount > 0)
             {
                 WriteMapLength(totalCount);
 
-                foreach (var configType in parameters)
+                foreach (var configType in parameters ?? [])
                 {
                     string name, value;
                     if (configType == ServerConfigType.SLAVE_READ_ONLY)
@@ -86,6 +91,15 @@ namespace Garnet.server
                         SendAndReset();
                     while (!RespWriteUtils.TryWriteAsciiBulkString(value, ref dcurr, dend))
                         SendAndReset();
+                }
+
+                if (moduleParameters != null)
+                {
+                    foreach (var (name, value) in moduleParameters)
+                    {
+                        WriteDirectLargeRespString(Encoding.UTF8.GetBytes(name));
+                        WriteDirectLargeRespString(Encoding.UTF8.GetBytes(value));
+                    }
                 }
             }
             else
@@ -122,6 +136,7 @@ namespace Garnet.server
             string readCacheMemorySize = null;
             string index = null;
             List<(ServerConfigType type, string value)> dynamicSets = null;
+            List<(byte[] Name, string Value)> moduleSets = null;
 
             var unknownOption = false;
             var unknownKey = "";
@@ -147,6 +162,8 @@ namespace Garnet.server
                     clusterPassword = Encoding.ASCII.GetString(value);
                 else if (RuntimeServerConfig.TryGetType(key, out var runtimeType))
                     (dynamicSets ??= []).Add((runtimeType, Encoding.ASCII.GetString(value)));
+                else if (storeWrapper.nativeModuleHost != null && storeWrapper.nativeModuleHost.IsModuleConfig(key))
+                    (moduleSets ??= []).Add((key.ToArray(), Encoding.UTF8.GetString(value)));
                 else if (!unknownOption)
                 {
                     unknownOption = true;
@@ -189,6 +206,14 @@ namespace Garnet.server
                 {
                     // Must block, we're on the network thread
                     AsyncUtils.BlockingWait(HandleIndexSizeChangeAsync(index, sbErrorMsg));
+                }
+
+                if (moduleSets != null)
+                {
+                    // Parameters of native modules: set and applied by the module, on its thread
+                    var moduleError = storeWrapper.nativeModuleHost.SetConfigs(moduleSets);
+                    if (moduleError != null)
+                        AppendError(sbErrorMsg, "ERR " + moduleError);
                 }
 
                 if (dynamicSets != null)

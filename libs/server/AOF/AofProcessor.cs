@@ -557,6 +557,10 @@ namespace Garnet.server
                     throw new GarnetException($"Unknown AOF header operation type {header.opType}");
             }
 
+            // Native modules that subscribed to keyspace events hear about replayed changes too (recovery, replicas)
+            if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost)
+                moduleHost.OnReplayedRecord(header.opType, preparedParameters.Key, preparedParameters.PayloadPtr);
+
             return true;
         }
 

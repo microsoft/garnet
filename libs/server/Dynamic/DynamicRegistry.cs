@@ -37,6 +37,9 @@ namespace Garnet.server
         /// <summary>Nothing is logged for an invocation unless its body asks for it (native module propagation).</summary>
         public readonly bool ExplicitPropagation;
 
+        /// <summary>The procedure was unregistered: its name no longer resolves.</summary>
+        public volatile bool Removed;
+
         /// <summary>The instance of an internal procedure (a descriptor that is not in the registry, id -1).</summary>
         public CustomDynamicProcedure InternalInstance;
 
@@ -82,7 +85,10 @@ namespace Garnet.server
     internal sealed class DynamicGroup
     {
         public readonly int Id;
-        public readonly string Name;
+
+        /// <summary>The group's name. It changes only when a provisional group is given its final name.</summary>
+        public volatile string Name;
+
         public readonly DynamicOwner Owner;
 
         /// <summary>State saved with every checkpoint, or null for a stateless group.</summary>
@@ -128,6 +134,9 @@ namespace Garnet.server
                 mask = size - 1;
                 foreach (var d in byId)
                 {
+                    // An unregistered procedure keeps its id (ids are never reused) but no longer resolves by name
+                    if (d.Removed)
+                        continue;
                     var i = (int)(Hash(d.NameBytes) & (uint)mask);
                     while (slots[i] != null)
                         i = (i + 1) & mask;
@@ -150,6 +159,7 @@ namespace Garnet.server
 
         volatile Table table = new([]);
         volatile DynamicGroup[] groups = [];
+        int nextGroupId;
         readonly object registrationLock = new();
         StoreWrapper storeWrapper;
         ILogger logger;
@@ -159,6 +169,9 @@ namespace Garnet.server
 
         /// <summary>True once any dynamic procedure is registered. Existing paths test this before reading dynamic state.</summary>
         internal bool Any => table.byId.Length > 0;
+
+        /// <summary>The registered procedures that resolve by name.</summary>
+        internal IEnumerable<DynamicProcedureDescriptor> ActiveProcedures => table.byId.Where(static d => !d.Removed);
 
         /// <summary>True once any affinity group has registered state.</summary>
         internal bool AnyStatefulGroup { get; private set; }
@@ -353,7 +366,7 @@ namespace Garnet.server
 
                 foreach (var d in table.byId)
                 {
-                    if (d.Group == group && d.ReRunnable)
+                    if (!d.Removed && d.Group == group && d.ReRunnable)
                         throw new GarnetException($"Affinity group '{groupName}': procedure '{d.Name}' is re-runnable, which a stateful group does not allow");
                 }
 
@@ -367,9 +380,60 @@ namespace Garnet.server
             if (TryGetGroup(name, out var group))
                 return group;
 
-            group = new DynamicGroup(groups.Length, name, logger);
+            group = new DynamicGroup(nextGroupId++, name, logger);
             groups = [.. groups, group];
             return group;
+        }
+
+        /// <summary>Create an affinity group that has no procedures yet (its owner thread starts at its first use).</summary>
+        internal DynamicGroup CreateGroup(string name)
+        {
+            lock (registrationLock)
+            {
+                if (TryGetGroup(name, out _))
+                    throw new GarnetException($"Affinity group '{name}' already exists");
+                return GetOrCreateGroupLocked(name);
+            }
+        }
+
+        /// <summary>Give a group its final name. Returns false if another group has that name.</summary>
+        internal bool TryRenameGroup(DynamicGroup group, string name)
+        {
+            lock (registrationLock)
+            {
+                if (TryGetGroup(name, out var existing) && !ReferenceEquals(existing, group))
+                    return false;
+                group.Name = name;
+                return true;
+            }
+        }
+
+        /// <summary>
+        /// Remove procedures from the registry: their names no longer resolve. An invocation that already resolved
+        /// one still runs it; the caller makes sure such an invocation finds nothing to run.
+        /// </summary>
+        internal void Unregister(IEnumerable<DynamicProcedureDescriptor> descriptors)
+        {
+            lock (registrationLock)
+            {
+                foreach (var d in descriptors)
+                    d.Removed = true;
+                table = new Table(table.byId);
+            }
+        }
+
+        /// <summary>
+        /// Remove a group that has no (resolvable) procedures left and stop its owner thread, once what is queued on
+        /// it has run. Must not be called from that thread while it holds the group's run lock for the caller.
+        /// </summary>
+        internal void RemoveGroup(DynamicGroup group)
+        {
+            lock (registrationLock)
+            {
+                groups = [.. groups.Where(g => !ReferenceEquals(g, group))];
+                AnyStatefulGroup = groups.Any(static g => g.Stateful);
+            }
+            group.Owner.Stop();
         }
 
         void ValidateServerOptions(string name)
@@ -422,6 +486,8 @@ namespace Garnet.server
         {
             foreach (var d in table.byId)
             {
+                if (d.Removed)
+                    continue;
                 yield return ($"dynproc_{d.Name}",
                     $"calls={Interlocked.Read(ref d.Calls)},reruns={Interlocked.Read(ref d.ReRuns)},tryagain={Interlocked.Read(ref d.TryAgains)}," +
                     $"busy={Interlocked.Read(ref d.BusyErrors)},failures={Interlocked.Read(ref d.Failures)},slot_failures={Interlocked.Read(ref d.SlotFailures)}," +

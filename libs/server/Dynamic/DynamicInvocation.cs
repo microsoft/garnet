@@ -918,7 +918,8 @@ namespace Garnet.server
         /// <summary>Refuse an operation whose result is not a function of the keyspace in a verbatim frame.</summary>
         internal void RefuseIfVerbatim(string what)
         {
-            if (verbatim)
+            // A frame that propagates explicitly (a native module) decides itself what replay runs.
+            if (verbatim && !(root?.ExplicitPropagation ?? false))
             {
                 PreCall();
                 throw Rejected($"ERR {what} is not deterministic and cannot be used by a verbatim dynamic procedure");

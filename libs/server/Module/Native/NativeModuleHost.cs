@@ -25,13 +25,17 @@ namespace Garnet.server.Module.Native
     /// <para>The API itself is implemented in managed code (<see cref="NativeModuleApi"/>); a small native shim
     /// supplies the variadic entry points, the allocator and stubs for API names that Garnet does not implement.</para>
     /// </remarks>
-    internal sealed unsafe class NativeModuleHost : IDisposable
+    internal sealed unsafe partial class NativeModuleHost : IDisposable
     {
         /// <summary>How long a thread serializing a module value waits for a command frame that holds it for writing.</summary>
         internal const int SerializeWaitTimeoutMs = 5000;
 
         const string ShimFileName = "libgarnet_module_shim.so";
-        const int ShimAbiVersion = 2;
+        const int ShimAbiVersion = 3;
+
+        /// <summary>The Valkey version the host reports to modules (they gate features on it).</summary>
+        internal const string ReportedValkeyVersion = "9.1.0";
+        internal const int ReportedValkeyVersionNumber = (9 << 16) | (1 << 8);
 
         // Process-wide state: the shim and the API table are stateless and shared by every host in the process.
         static readonly object processLock = new();
@@ -39,6 +43,10 @@ namespace Garnet.server.Module.Native
         static delegate* unmanaged[Cdecl]<byte*, nint> shimApi;
         static delegate* unmanaged[Cdecl]<int, nint> shimStub;
         static delegate* unmanaged[Cdecl]<int, void> shimSetErrno;
+        static delegate* unmanaged[Cdecl]<nint, byte*> shimImageOf;
+
+        // Every module loaded in the process, across hosts (a module image is loaded at most once per process)
+        static readonly List<NativeModule> processModules = [];
         static Dictionary<string, nint> apiTable;
         static readonly HashSet<string> loadedImages = new(StringComparer.Ordinal);
 
@@ -59,11 +67,53 @@ namespace Garnet.server.Module.Native
         readonly object sync = new();
         readonly object hostSessionLock = new();
         RespServerSession hostSession;
+        static int loadCounter;
         bool disposed;
 
         internal ILogger Logger { get; }
 
         internal StoreWrapper StoreWrapper => storeWrapper;
+
+        internal bool IsDisposed => disposed;
+
+        /// <summary>
+        /// The module an API call that carries no context belongs to: the module whose image contains
+        /// <paramref name="callback"/>, else the module whose code the calling thread is running, else the only
+        /// module loaded.
+        /// </summary>
+        internal static NativeModule ResolveCurrentModule(nint callback)
+        {
+            if (callback != 0 && shimImageOf != null)
+            {
+                var image = shimImageOf(callback);
+                if (image != null)
+                {
+                    var path = Marshal.PtrToStringUTF8((nint)image);
+                    lock (processLock)
+                    {
+                        foreach (var module in processModules)
+                        {
+                            if (string.Equals(module.Path, path, StringComparison.Ordinal) || string.Equals(System.IO.Path.GetFileName(module.Path), System.IO.Path.GetFileName(path), StringComparison.Ordinal))
+                                return module;
+                        }
+                    }
+                }
+            }
+
+            var loading = LoadingModule;
+            if (loading != null)
+                return loading;
+
+            lock (processLock)
+            {
+                foreach (var module in processModules)
+                {
+                    if (module.IsActiveThread)
+                        return module;
+                }
+                return processModules.Count == 1 ? processModules[0] : null;
+            }
+        }
 
         NativeModuleHost(StoreWrapper storeWrapper, ILogger logger)
         {
@@ -117,6 +167,7 @@ namespace Garnet.server.Module.Native
                 shimApi = (delegate* unmanaged[Cdecl]<byte*, nint>)NativeLibrary.GetExport(handle, "gms_api");
                 shimStub = (delegate* unmanaged[Cdecl]<int, nint>)NativeLibrary.GetExport(handle, "gms_stub");
                 shimSetErrno = (delegate* unmanaged[Cdecl]<int, void>)NativeLibrary.GetExport(handle, "gms_set_errno");
+                shimImageOf = (delegate* unmanaged[Cdecl]<nint, byte*>)NativeLibrary.GetExport(handle, "gms_image_of");
 
                 var hostCallbacks = NativeModuleApi.GetShimCallbacks();
                 fixed (nint* callbacks = hostCallbacks)
@@ -286,6 +337,7 @@ namespace Garnet.server.Module.Native
 
             var module = new NativeModule(this, fullPath, args);
             NativeModuleContext context = null;
+            DynamicGroup group = null;
             var published = false;
             try
             {
@@ -298,9 +350,23 @@ namespace Garnet.server.Module.Native
                     return false;
                 }
 
+                if (!NativeLibrary.TryGetExport(module.LibraryHandle, "ValkeyModule_OnUnload", out module.OnUnload))
+                    _ = NativeLibrary.TryGetExport(module.LibraryHandle, "RedisModule_OnUnload", out module.OnUnload);
+
+                lock (processLock)
+                    processModules.Add(module);
+
                 context = module.RentContext();
                 context.IsLoadContext = true;
                 context.SetArguments(args);
+
+                // The module's affinity group, and with it the owner thread that is the module's "main thread", exists
+                // before OnLoad: OnLoad runs on that thread, like everything else the host calls in the module, so a
+                // module may assume that one thread calls it. The group gets its final name once the module has
+                // given its own.
+                var registry = storeWrapper.customCommandManager.Dynamic;
+                group = registry.CreateGroup($"module:{System.IO.Path.GetFileNameWithoutExtension(fullPath)}#{Interlocked.Increment(ref loadCounter)}");
+                module.Group = group;
 
                 // OnLoad runs inside an invocation of its own, on the host's session, so that what it does besides
                 // registering (a Call, reading a key) works as it does in a command.
@@ -309,24 +375,40 @@ namespace Garnet.server.Module.Native
                 lock (hostSessionLock)
                 {
                     hostSession ??= DynamicRegistry.CreateDetachedSession(storeWrapper);
-                    var failure = RunInInvocation(hostSession, "MODULE.ONLOAD", null, invocation =>
+                    var session = hostSession;
+                    string failure = null;
+                    var item = new DynamicWorkItem();
+                    item.Reset(_ =>
                     {
-                        loadContext.Invocation = invocation;
-                        LoadingHost = this;
-                        LoadingModule = module;
-                        Monitor.Enter(module.ExecutionLock);
-                        try
+                        failure = RunInInvocation(session, "MODULE.ONLOAD", group, invocation =>
                         {
-                            result = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)onLoad)(loadContext.Pointer, loadContext.Argv, loadContext.Argc);
-                        }
-                        finally
-                        {
-                            Monitor.Exit(module.ExecutionLock);
-                            LoadingHost = null;
-                            LoadingModule = null;
-                            loadContext.Invocation = null;
-                        }
-                    });
+                            loadContext.Invocation = invocation;
+                            LoadingHost = this;
+                            LoadingModule = module;
+                            Monitor.Enter(module.ExecutionLock);
+                            var previousActive = module.EnterActive(invocation, loadContext);
+                            try
+                            {
+                                result = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)onLoad)(loadContext.Pointer, loadContext.Argv, loadContext.Argc);
+                            }
+                            finally
+                            {
+                                module.ExitActive(previousActive);
+                                Monitor.Exit(module.ExecutionLock);
+                                LoadingHost = null;
+                                LoadingModule = null;
+                                loadContext.Invocation = null;
+                            }
+                        });
+                    }, null, session.DynamicRuntime);
+
+                    if (!group.Owner.Enqueue(item))
+                    {
+                        error = "ERR Error loading the extension: the server is shutting down";
+                        return false;
+                    }
+                    item.Wait();
+                    failure ??= item.Error?.SourceException.Message;
                     if (failure != null)
                         Logger?.LogError("Native module {path}: OnLoad failed: {failure}", fullPath, failure);
                 }
@@ -338,10 +420,28 @@ namespace Garnet.server.Module.Native
                     return false;
                 }
 
+                lock (sync)
+                {
+                    if (modules.Any(m => string.Equals(m.Name, module.Name, StringComparison.OrdinalIgnoreCase)))
+                    {
+                        error = $"ERR Error loading the extension: a module named '{module.Name}' is already loaded";
+                        return false;
+                    }
+                }
+
+                if (!registry.TryRenameGroup(group, module.GroupName))
+                {
+                    error = $"ERR Error loading the extension: the affinity group '{module.GroupName}' is in use";
+                    return false;
+                }
+
                 if (!TryPublish(module, out error))
                     return false;
 
                 published = true;
+                UpdateHooks();
+                FlushPendingPosts(module);
+                FireModuleChange(module, loaded: true);
                 Logger?.LogWarning("Native module '{name}' version {version} loaded from {path} ({commands} commands, {types} data types)",
                     module.Name, module.Version, fullPath, module.Commands.Count, module.Types.Count);
                 return true;
@@ -366,12 +466,62 @@ namespace Garnet.server.Module.Native
                     }
 
                     module.Unloaded = true;
+                    ReleaseModuleResources(module);
+
+                    // The group goes away with the module; what OnLoad queued on its thread finds the module unloaded
+                    if (group != null)
+                    {
+                        try
+                        {
+                            storeWrapper.customCommandManager.Dynamic.RemoveGroup(group);
+                        }
+                        catch (Exception ex)
+                        {
+                            Logger?.LogWarning(ex, "Error removing the affinity group of a module that failed to load");
+                        }
+                    }
+
                     if (module.LibraryHandle != 0)
                         NativeLibrary.Free(module.LibraryHandle);
                     lock (processLock)
+                    {
                         _ = loadedImages.Remove(fullPath);
+                        _ = processModules.Remove(module);
+                    }
+                    UpdateHooks();
                 }
             }
+        }
+
+        /// <summary>Stop what a module that is going away has running in the host: timers, the cron loop, blocked clients.</summary>
+        void ReleaseModuleResources(NativeModule module)
+        {
+            lock (module.Timers)
+            {
+                foreach (var timer in module.Timers.Values)
+                {
+                    timer.Stopped = true;
+                    timer.Timer?.Dispose();
+                }
+                module.Timers.Clear();
+            }
+
+            lock (module.ServerEvents)
+            {
+                module.CronTimer?.Dispose();
+                module.CronTimer = null;
+                module.ServerEvents.Clear();
+            }
+
+            module.KeyspaceSubscriptions = [];
+            module.Filters = [];
+            RemoveAuthCallbacks(module);
+
+            NativeBlockedClient[] blockedClients;
+            lock (module.BlockedClients)
+                blockedClients = [.. module.BlockedClients];
+            foreach (var blocked in blockedClients)
+                blocked.Shutdown();
         }
 
         bool TryPublish(NativeModule module, out string error)
@@ -380,16 +530,7 @@ namespace Garnet.server.Module.Native
             var manager = storeWrapper.customCommandManager;
             var registry = manager.Dynamic;
 
-            lock (sync)
-            {
-                if (modules.Any(m => string.Equals(m.Name, module.Name, StringComparison.OrdinalIgnoreCase)))
-                {
-                    error = $"ERR Error loading the extension: a module named '{module.Name}' is already loaded";
-                    return false;
-                }
-            }
-
-            // Names are validated before anything is registered: there is no unregister.
+            // Names are validated before anything is registered.
             _ = RespCommandsInfo.TryGetRespCommandNames(out var builtInNames);
             foreach (var command in module.Commands)
             {
@@ -405,7 +546,7 @@ namespace Garnet.server.Module.Native
             // quiesced across a checkpoint's version shift, so no command of the module straddles one.
             var groupName = module.GroupName;
             registry.RegisterGroupState(groupName, new NativeModuleGroupState(module), allowAfterStart: true);
-            if (!registry.TryGetGroup(groupName, out module.Group))
+            if (!registry.TryGetGroup(groupName, out var registered) || !ReferenceEquals(registered, module.Group))
                 throw new GarnetException("Module group was not created");
 
             foreach (var command in module.Commands)
@@ -420,7 +561,7 @@ namespace Garnet.server.Module.Native
                     AllowAfterStart = true,
                 };
                 var captured = command;
-                _ = manager.Register(command.Name, () => new NativeCommandProcedure(captured), options, command.ToCommandInfo());
+                _ = manager.Register(command.Name, () => new NativeCommandProcedure(captured), options, command.ToCommandInfo(), command.ToCommandDocs());
             }
 
             module.Loaded = true;
@@ -471,9 +612,11 @@ namespace Garnet.server.Module.Native
                 }
 
                 Monitor.Enter(module.ExecutionLock);
+                var previousActive = module.EnterActive(invocation, context);
                 try
                 {
                     _ = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)function)(context.Pointer, context.Argv, context.Argc);
+                    context.RunPostNotificationJobs();
 
                     // The frame is over: the values it held for writing are consistent again. Release them, then make
                     // sure each one's record is (still) the mutable one, so that an image flushed mid-frame is superseded.
@@ -481,13 +624,23 @@ namespace Garnet.server.Module.Native
                 }
                 finally
                 {
+                    module.ExitActive(previousActive);
                     _ = context.ReleaseWriteHeld();
                     Monitor.Exit(module.ExecutionLock);
                 }
 
                 // A failure the module could not be told about faithfully replaces its reply
                 if (context.Failure != null)
+                {
+                    context.Blocked?.Abort();
                     throw context.Failure;
+                }
+
+                // The command left its client blocked: the session that runs this invocation waits for the outcome
+                // once the invocation (and its locks) has ended.
+                var blocked = context.Blocked;
+                if (blocked != null && blocked.Session != null && !blocked.IsAborted)
+                    invocation.PendingBlock = blocked;
 
                 CopyReply(context, ref output);
                 return true;
@@ -504,14 +657,16 @@ namespace Garnet.server.Module.Native
         /// owner thread (which must be the calling thread, holding the group's run lock for the session's runtime).
         /// Returns the failure, if any.
         /// </summary>
-        internal string RunInInvocation(RespServerSession session, string name, DynamicGroup group, Action<DynamicInvocation> body)
+        internal string RunInInvocation(RespServerSession session, string name, DynamicGroup group, Action<DynamicInvocation> body, bool inline = false)
         {
             var descriptor = new DynamicProcedureDescriptor(-1, name, null, group == null ? DynamicMode.Keyed : DynamicMode.Affine, group,
                 reRunnable: false, DynamicPropagation.Verbatim, commandInfo: null, registeredAfterStart: false, explicitPropagation: true)
             {
                 InternalInstance = new NativeCallbackProcedure(body),
             };
-            return session.RunInternalDynamic(descriptor);
+
+            // inline: the session is a client's own, inside its command processing
+            return inline ? session.RunInternalDynamicInline(descriptor) : session.RunInternalDynamic(descriptor);
         }
 
         #region Timers
@@ -579,17 +734,12 @@ namespace Garnet.server.Module.Native
             var failure = RunInInvocation(session, "MODULE.TIMER", module.Group, invocation =>
             {
                 var context = module.RentContext();
-                context.Invocation = invocation;
-                Monitor.Enter(module.ExecutionLock);
                 try
                 {
-                    ((delegate* unmanaged[Cdecl]<nint, nint, void>)timer.Callback)(context.Pointer, timer.Data);
-                    NativeModuleApi.FinishWrites(context, context.ReleaseWriteHeld());
+                    RunBody(module, invocation, context, c => ((delegate* unmanaged[Cdecl]<nint, nint, void>)timer.Callback)(c.Pointer, timer.Data));
                 }
                 finally
                 {
-                    _ = context.ReleaseWriteHeld();
-                    Monitor.Exit(module.ExecutionLock);
                     module.ReturnContext(context);
                 }
             });
@@ -682,12 +832,9 @@ namespace Garnet.server.Module.Native
             foreach (var module in toUnload)
             {
                 module.Unloaded = true;
-                lock (module.Timers)
-                {
-                    foreach (var timer in module.Timers.Values)
-                        timer.Timer?.Dispose();
-                    module.Timers.Clear();
-                }
+                ReleaseModuleResources(module);
+                lock (processLock)
+                    _ = processModules.Remove(module);
                 try
                 {
                     if (module.LibraryHandle != 0)

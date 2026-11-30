@@ -20,14 +20,87 @@ namespace Garnet.server.Module.Native
     {
         public readonly NativeModule Module;
         public readonly NativeCtx* Native;
-        readonly GCHandle handle;
+        GCHandle handle;
 
-        /// <summary>The dynamic procedure invocation this context runs in; null outside a command (OnLoad).</summary>
-        public DynamicInvocation Invocation;
+        DynamicInvocation invocation;
+
+        /// <summary>
+        /// The dynamic procedure invocation this context runs in; null where there is none (a thread-safe context that
+        /// is not locked). A thread-safe context used on the module's own thread while the module's code runs there
+        /// (a detached context kept as a general-purpose one) uses the invocation of that code.
+        /// </summary>
+        public DynamicInvocation Invocation
+        {
+            get => invocation ?? (IsThreadSafe && Module.IsActiveThread ? Module.ActiveInvocation : null);
+            set => invocation = value;
+        }
+
         public NativeModuleCommand Command;
         public byte RespVersion = 2;
         public bool AutoMemory;
         public bool IsLoadContext;
+
+        /// <summary>Created by GetThreadSafeContext / GetDetachedThreadSafeContext: owned by the module, not pooled.</summary>
+        public bool IsThreadSafe;
+
+        /// <summary>The blocked client this context serves: in its reply/timeout callback, or a thread-safe context of it.</summary>
+        public NativeBlockedClient BlockedClient;
+
+        /// <summary>The blocked client the command running in this context created with BlockClient.</summary>
+        public NativeBlockedClient Blocked;
+
+        public bool IsBlockedReply;
+        public bool IsBlockedTimeout;
+        public byte[] ReadyKey;
+
+        /// <summary>The user the context's commands run as, when the module set one (SetContextUser).</summary>
+        public Garnet.server.ACL.UserHandle ContextUser;
+
+        /// <summary>The module is running its filter / notification callback for this client.</summary>
+        public long ClientIdOverride = -1;
+
+        /// <summary>The client an authentication callback running in this context decides about.</summary>
+        public RespServerSession AuthSession;
+        public bool AuthSucceeded;
+
+        // Thread-safe context locking (ThreadSafeContextLock)
+        public int LockDepth;
+        public bool ManualLocked;
+        public RespServerSession ManualSession;
+        public DynamicOwner PreviousOwner;
+        public NativeModule.ActiveState PreviousActive;
+
+        // Jobs queued with AddPostNotificationJob, run when the frame's code has returned
+        List<(nint Callback, nint PrivData, nint Free)> postJobs;
+
+        /// <summary>The context of the frame that a job queued through this context belongs to.</summary>
+        public NativeModuleContext JobTarget
+            => invocation == null && IsThreadSafe && Module.ActiveContext != null && Module.IsActiveThread ? Module.ActiveContext : this;
+
+        public void AddPostNotificationJob(nint callback, nint privdata, nint free)
+            => (postJobs ??= []).Add((callback, privdata, free));
+
+        /// <summary>Run the jobs queued while the frame's code ran (they may queue more).</summary>
+        public void RunPostNotificationJobs()
+        {
+            if (postJobs == null)
+                return;
+
+            for (var i = 0; i < postJobs.Count && i < 10_000; i++)
+            {
+                var (callback, privdata, free) = postJobs[i];
+                try
+                {
+                    ((delegate* unmanaged[Cdecl]<nint, nint, void>)callback)(Pointer, privdata);
+                }
+                finally
+                {
+                    if (free != 0)
+                        ((delegate* unmanaged[Cdecl]<nint, void>)free)(privdata);
+                }
+            }
+            postJobs.Clear();
+        }
 
         /// <summary>
         /// The first failure a host call met that the module cannot be told about faithfully (a key that could not be
@@ -55,6 +128,7 @@ namespace Garnet.server.Module.Native
 
         // Resources released when the context ends
         readonly List<nint> autoStrings = [];
+        readonly List<nint> ownedStrings = [];
         readonly List<nint> autoReplies = [];
         readonly List<NativeModuleKey> openKeys = [];
         readonly List<nint> poolAllocations = [];
@@ -123,6 +197,22 @@ namespace Garnet.server.Module.Native
             Argc = count;
         }
 
+        public void SetArguments(byte[][] args)
+        {
+            var count = args.Length;
+            if (count > argvCapacity)
+            {
+                if (Argv != null)
+                    NativeMemory.Free(Argv);
+                argvCapacity = Math.Max(count, 8);
+                Argv = (NativeString**)NativeMemory.Alloc((nuint)(argvCapacity * sizeof(nint)));
+            }
+
+            for (var i = 0; i < count; i++)
+                Argv[i] = NativeString.Create(args[i]);
+            Argc = count;
+        }
+
         public void SetArguments(string[] args)
         {
             var count = args.Length;
@@ -149,6 +239,22 @@ namespace Garnet.server.Module.Native
             if (AutoMemory)
                 autoStrings.Add((nint)s);
             return s;
+        }
+
+        /// <summary>A string the context releases when it ends, whether or not auto memory is on.</summary>
+        public NativeString* CreateOwnedString(ReadOnlySpan<byte> data)
+        {
+            var s = NativeString.Create(data);
+            ownedStrings.Add((nint)s);
+            return s;
+        }
+
+        /// <summary>Close the keys the module left open (their locks end with the invocation).</summary>
+        public void CloseOpenKeys()
+        {
+            for (var i = openKeys.Count - 1; i >= 0; i--)
+                openKeys[i].Close(fromContext: true);
+            openKeys.Clear();
         }
 
         /// <summary>Whether the context would release this string when it ends.</summary>
@@ -241,6 +347,10 @@ namespace Garnet.server.Module.Native
                 NativeString.Release((NativeString*)s);
             autoStrings.Clear();
 
+            foreach (var s in ownedStrings)
+                NativeString.Release((NativeString*)s);
+            ownedStrings.Clear();
+
             foreach (var r in autoReplies)
                 NativeMemory.Free(((NativeReply*)r)->Block);
             autoReplies.Clear();
@@ -262,6 +372,32 @@ namespace Garnet.server.Module.Native
             Failure = null;
             keepAlive.Clear();
             RespVersion = 2;
+            BlockedClient = null;
+            Blocked = null;
+            IsBlockedReply = false;
+            IsBlockedTimeout = false;
+            ReadyKey = null;
+            ContextUser = null;
+            ClientIdOverride = -1;
+            AuthSession = null;
+            AuthSucceeded = false;
+            postJobs?.Clear();
+        }
+
+        /// <summary>Free a context that is not pooled (a thread-safe context).</summary>
+        public void Dispose()
+        {
+            Reset();
+            if (Argv != null)
+            {
+                NativeMemory.Free(Argv);
+                Argv = null;
+            }
+            try { ManualSession?.Dispose(); } catch { }
+            ManualSession = null;
+            NativeMemory.Free(Native);
+            if (handle.IsAllocated)
+                handle.Free();
         }
 
         #endregion

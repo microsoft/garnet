@@ -86,6 +86,18 @@ namespace Garnet.server
         /// <summary>The owner whose thread this is, or null.</summary>
         internal static DynamicOwner Current => current;
 
+        /// <summary>
+        /// Make the calling thread act as <paramref name="owner"/>'s thread (null: stop), returning what it acted as
+        /// before. Only a thread that holds the group's run lock may do this: while it holds the lock the real owner
+        /// thread runs nothing of its own, so the group's code still runs on one thread at a time.
+        /// </summary>
+        internal static DynamicOwner Impersonate(DynamicOwner owner)
+        {
+            var previous = current;
+            current = owner;
+            return previous;
+        }
+
         sealed class Waiter
         {
             public object Token;

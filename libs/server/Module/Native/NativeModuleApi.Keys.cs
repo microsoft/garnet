@@ -137,12 +137,18 @@ namespace Garnet.server.Module.Native
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static nint OpenKey(nint ctx, NativeString* keyname, int mode)
+            => OpenKeyCore(Context(ctx), keyname, mode)?.Pointer ?? 0;
+
+        /// <summary>
+        /// Open a key in the context's invocation: its lock is taken on first use (shared for read, exclusive for
+        /// write) and held to the end of the invocation. Null when the key cannot be opened; errno says why.
+        /// </summary>
+        static NativeModuleKey OpenKeyCore(NativeModuleContext context, NativeString* keyname, int mode)
         {
-            var context = Context(ctx);
             if (context?.Invocation == null || keyname == null || context.Failure != null)
             {
                 NativeModuleHost.SetErrno(Vm.ENOTSUP);
-                return 0;
+                return null;
             }
 
             NativeModuleKey key = null;
@@ -162,18 +168,18 @@ namespace Garnet.server.Module.Native
                 if (!write && ResolveType(key) == Vm.KeyTypeEmpty)
                 {
                     key.Close(fromContext: true);
-                    return 0;
+                    return null;
                 }
 
                 context.TrackKey(key);
-                return key.Pointer;
+                return key;
             }
             catch (Exception ex)
             {
                 key?.Close(fromContext: true);
                 Fail(context, ex);
                 NativeModuleHost.SetErrno(Vm.EBUSY);
-                return 0;
+                return null;
             }
         }
 
@@ -1492,6 +1498,19 @@ namespace Garnet.server.Module.Native
                 var args = new PinnedSpanByte[argc];
                 for (var i = 0; i < argc; i++)
                     args[i] = PinnedSpanByte.FromPinnedPointer(argv[i], (int)argl[i]);
+
+                // Commands whose reply modules parse in Valkey's format are answered in that format
+                var synthesized = TryAnswerInValkeyFormat(context, name, args, (callFlags & DynamicCallFlags.Resp3) != 0);
+                if (synthesized != null)
+                {
+                    var answer = NativeReplyParser.Parse(synthesized);
+                    if (answer != null && context.AutoMemory)
+                    {
+                        answer->IsRoot = NativeReplyParser.RootTracked;
+                        context.TrackReply(answer);
+                    }
+                    return (nint)answer;
+                }
 
                 DynamicReply reply;
                 using (context.EnterStore())

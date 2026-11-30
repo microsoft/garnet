@@ -178,10 +178,12 @@ namespace Garnet.server
             if (!parsed || cmd is RespCommand.INVALID or RespCommand.NONE)
                 throw Rejected($"ERR unknown command '{Encoding.ASCII.GetString(upperName)}'");
 
-            if (!DynamicCallAllowlist.TryGet(cmd, out var info))
+            // A frame that propagates explicitly (a native module) is trusted code that decides itself what replay runs
+            var trusted = root != null && root.ExplicitPropagation;
+            if (!DynamicCallAllowlist.TryGet(cmd, trusted, out var info))
                 throw Rejected($"ERR command '{Encoding.ASCII.GetString(upperName)}' cannot be called from a dynamic procedure");
 
-            if (verbatim && info.NonDeterministic)
+            if (verbatim && !trusted && info.NonDeterministic)
                 throw Rejected($"ERR command '{Encoding.ASCII.GetString(upperName)}' is not deterministic and cannot be called by a verbatim dynamic procedure");
 
             if ((flags & DynamicCallFlags.CheckAcl) != 0)
@@ -212,18 +214,25 @@ namespace Garnet.server
             // Run through the processor with the transaction running, as a transactional script's commands do
             var respVersion = (flags & DynamicCallFlags.Resp3) != 0 ? (byte)3 : (byte)2;
             callProcessor.AttachDatabaseSession(session.ActiveDatabaseSession, respVersion);
+
+            // A command that scans (DBSIZE, INFO's keyspace section) must not wait for this invocation's own locks
+            var policy = InstallScanPolicy(out var previousPolicy);
+            DynamicReply reply;
             try
             {
                 _ = callProcessor.TryConsumeMessages(request, length);
                 var response = callSender.GetResponse();
-                var reply = SetReply(response.ReadOnlySpan);
+                reply = SetReply(response.ReadOnlySpan);
                 callSender.Reset();
-                return reply;
             }
             finally
             {
+                Tsavorite.core.ScanLockPolicy.Current = previousPolicy;
                 session.RestoreStorageProtocol();
             }
+
+            EndScan(policy);
+            return reply;
         }
 
         void EnsureCallProcessor()

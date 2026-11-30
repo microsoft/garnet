@@ -143,16 +143,6 @@ namespace Garnet.server.Module.Native
             return OK;
         }
 
-        /// <summary>Command metadata (arity, key specs, docs) is accepted and ignored: keys come from first/last/step.</summary>
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int SetCommandInfo(nint command, nint info) => OK;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int SetCommandACLCategories(nint command, byte* categories) => OK;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int AddACLCategory(nint ctx, byte* name) => OK;
-
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static void SetModuleOptions(nint ctx, int options)
         {
@@ -214,119 +204,6 @@ namespace Garnet.server.Module.Native
             return OK;
         }
 
-        /// <summary>
-        /// Server events are not delivered yet. Subscribing succeeds so that modules which subscribe defensively load;
-        /// the subscription is logged.
-        /// </summary>
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int SubscribeToServerEvent(nint ctx, ulong eventId, ulong dataVersion, nint callback)
-        {
-            var context = Context(ctx);
-            LoggerOf(context)?.LogWarning("Module {module} subscribed to server event {id}; server events are not delivered", context?.Module.Name, eventId);
-            return OK;
-        }
-
-        /// <summary>Keyspace notifications are not delivered to modules: the subscription is refused.</summary>
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int SubscribeToKeyspaceEvents(nint ctx, int types, nint callback)
-        {
-            var context = Context(ctx);
-            LoggerOf(context)?.LogWarning("Module {module} tried to subscribe to keyspace events, which are not supported", context?.Module.Name);
-            return ERR;
-        }
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int NotifyKeyspaceEvent(nint ctx, int type, byte* eventName, nint key) => OK;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int GetNotifyKeyspaceEvents() => 0;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int SignalModifiedKey(nint ctx, nint keyname) => OK;
-
-        #endregion
-
-        #region Configuration parameters
-
-        static int RegisterConfig(nint ctx, NativeModuleConfig config)
-        {
-            var context = Context(ctx);
-            if (context == null || !context.IsLoadContext || string.IsNullOrEmpty(config.Name))
-                return ERR;
-            context.Module.Configs.Add(config);
-            return OK;
-        }
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int RegisterBoolConfig(nint ctx, byte* name, int defaultValue, uint flags, nint getfn, nint setfn, nint applyfn, nint privdata)
-            => RegisterConfig(ctx, new NativeModuleConfig { Name = CString(name), Kind = 'b', DefaultNumber = defaultValue, GetFn = getfn, SetFn = setfn, ApplyFn = applyfn, PrivData = privdata });
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int RegisterNumericConfig(nint ctx, byte* name, long defaultValue, uint flags, long min, long max, nint getfn, nint setfn, nint applyfn, nint privdata)
-            => RegisterConfig(ctx, new NativeModuleConfig { Name = CString(name), Kind = 'n', DefaultNumber = defaultValue, GetFn = getfn, SetFn = setfn, ApplyFn = applyfn, PrivData = privdata });
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int RegisterStringConfig(nint ctx, byte* name, byte* defaultValue, uint flags, nint getfn, nint setfn, nint applyfn, nint privdata)
-            => RegisterConfig(ctx, new NativeModuleConfig { Name = CString(name), Kind = 's', DefaultString = CString(defaultValue), GetFn = getfn, SetFn = setfn, ApplyFn = applyfn, PrivData = privdata });
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int RegisterEnumConfig(nint ctx, byte* name, int defaultValue, uint flags, byte** enumValues, int* intValues, int count, nint getfn, nint setfn, nint applyfn, nint privdata)
-            => RegisterConfig(ctx, new NativeModuleConfig { Name = CString(name), Kind = 'e', DefaultNumber = defaultValue, GetFn = getfn, SetFn = setfn, ApplyFn = applyfn, PrivData = privdata });
-
-        /// <summary>Apply the default of every registered parameter through its set callback, then the apply callbacks.</summary>
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int LoadConfigs(nint ctx)
-        {
-            var context = Context(ctx);
-            if (context == null || !context.IsLoadContext)
-                return ERR;
-
-            foreach (var config in context.Module.Configs)
-            {
-                if (config.SetFn == 0)
-                    continue;
-
-                nint err = 0;
-                int result;
-                fixed (byte* name = Encoding.UTF8.GetBytes(config.Name + "\0"))
-                {
-                    switch (config.Kind)
-                    {
-                        case 'n':
-                            result = ((delegate* unmanaged[Cdecl]<byte*, long, nint, nint*, int>)config.SetFn)(name, config.DefaultNumber, config.PrivData, &err);
-                            break;
-                        case 's':
-                            var value = config.DefaultString == null ? null : NativeString.Create(Encoding.UTF8.GetBytes(config.DefaultString));
-                            result = ((delegate* unmanaged[Cdecl]<byte*, NativeString*, nint, nint*, int>)config.SetFn)(name, value, config.PrivData, &err);
-                            NativeString.Release(value);
-                            break;
-                        default:
-                            result = ((delegate* unmanaged[Cdecl]<byte*, int, nint, nint*, int>)config.SetFn)(name, (int)config.DefaultNumber, config.PrivData, &err);
-                            break;
-                    }
-                }
-
-                if (err != 0)
-                    NativeString.Release((NativeString*)err);
-                if (result != OK)
-                    return ERR;
-            }
-
-            foreach (var config in context.Module.Configs)
-            {
-                if (config.ApplyFn == 0)
-                    continue;
-                nint err = 0;
-                var result = ((delegate* unmanaged[Cdecl]<nint, nint, nint*, int>)config.ApplyFn)(ctx, config.PrivData, &err);
-                if (err != 0)
-                    NativeString.Release((NativeString*)err);
-                if (result != OK)
-                    return ERR;
-            }
-
-            return OK;
-        }
-
         #endregion
 
         #region Context information
@@ -370,7 +247,7 @@ namespace Garnet.server.Module.Native
 
         /// <summary>Reports a Valkey 9.1-compatible server version (0x00MMmmpp).</summary>
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int GetServerVersion() => (9 << 16) | (1 << 8);
+        public static int GetServerVersion() => NativeModuleHost.ReportedValkeyVersionNumber;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int GetTypeMethodVersion() => Vm.TypeMethodVersion;
@@ -381,17 +258,6 @@ namespace Garnet.server.Module.Native
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int SelectDb(nint ctx, int id)
             => (Context(ctx)?.Invocation?.Session.activeDbId ?? 0) == id ? OK : ERR;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static ulong GetClientId(nint ctx) => (ulong)(Context(ctx)?.Invocation?.Session.Id ?? 0);
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static NativeString* GetCurrentUserName(nint ctx)
-        {
-            var context = Context(ctx);
-            var name = context?.Invocation?.Session.CurrentUserHandle?.User?.Name ?? "default";
-            return context != null ? context.CreateString(Encoding.UTF8.GetBytes(name)) : NativeString.Create(Encoding.UTF8.GetBytes(name));
-        }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int MustObeyClient(nint ctx) => Context(ctx)?.Invocation?.IsReplaying == true ? 1 : 0;

@@ -65,7 +65,15 @@ namespace Tsavorite.core
             {
                 // The EphemeralSLock here is necessary only for the tag chain to avoid record elision/revivification during traceback.
                 if (!TryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
-                    return needIO = false;
+                {
+                    // A scan run inside a transaction that holds this bucket exclusively needs no latch: nothing else can
+                    // elide or revivify a record of the chain while the transaction holds it.
+                    var policy = ScanLockPolicy.Current;
+                    if (policy == null || !policy.IsHeld(LockTable.GetBucketIndex(stackCtx.hei.hash)))
+                        return needIO = false;
+                    internalStatus = OperationStatus.SUCCESS;
+                    stackCtx.SetRecordSourceToHashEntry(hlogBase);
+                }
             }
             else
                 stackCtx.SetRecordSourceToHashEntry(hlogBase);

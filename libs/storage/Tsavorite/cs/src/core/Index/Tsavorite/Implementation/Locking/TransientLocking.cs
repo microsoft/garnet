@@ -58,8 +58,13 @@ namespace Tsavorite.core
                 sessionFunctions.UnlockEphemeralShared(ref stackCtx);
         }
 
+        /// <summary>
+        /// Take the transient shared latch a scan holds while it reads a record. Returns false, with no latch held, if the
+        /// scanning thread's <see cref="ScanLockPolicy"/> gave up waiting for it; the scan must then stop before the record.
+        /// Returns true with no latch held when the policy says the thread's own transaction holds the bucket exclusively.
+        /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void LockForScan<TKey>(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, TKey key)
+        internal bool LockForScan<TKey>(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, TKey key)
             where TKey : IKey, allows ref struct
         {
             Debug.Assert(!stackCtx.recSrc.HasLock, $"Should not call LockForScan if recSrc already has a lock ({stackCtx.recSrc.LockStateString()})");
@@ -69,9 +74,33 @@ namespace Tsavorite.core
             _ = FindTag(ref stackCtx.hei);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
 
-            while (!LockTable.TryLockShared(ref stackCtx.hei))
+            if (LockTable.TryLockShared(ref stackCtx.hei))
+            {
+                stackCtx.recSrc.SetHasEphemeralSLock();
+                return true;
+            }
+
+            return LockForScanContended(ref stackCtx);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        bool LockForScanContended(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+        {
+            var policy = ScanLockPolicy.Current;
+            if (policy != null && policy.IsHeld(LockTable.GetBucketIndex(stackCtx.hei.hash)))
+                return true;
+
+            while (true)
+            {
                 epoch.ProtectAndDrain();
-            stackCtx.recSrc.SetHasEphemeralSLock();
+                if (LockTable.TryLockShared(ref stackCtx.hei))
+                {
+                    stackCtx.recSrc.SetHasEphemeralSLock();
+                    return true;
+                }
+                if (policy != null && policy.GiveUp())
+                    return false;
+            }
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

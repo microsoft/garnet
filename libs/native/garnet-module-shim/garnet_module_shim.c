@@ -19,6 +19,7 @@
  */
 
 #define _GNU_SOURCE
+#include <dlfcn.h>
 #include <errno.h>
 #include <malloc.h>
 #include <stdarg.h>
@@ -508,5 +509,13 @@ GMS_EXPORT void *gms_stub(int kind) {
 /* Lets the managed host set errno for the calling native code (e.g. after OpenKey fails with a busy key). */
 GMS_EXPORT void gms_set_errno(int value) { errno = value; }
 
+/* The path of the loaded image (shared object) that contains 'address', or NULL. Lets the host tell which module a
+ * callback belongs to, for the API calls that carry no module context. */
+GMS_EXPORT const char *gms_image_of(const void *address) {
+    Dl_info info;
+    if (address == NULL || dladdr(address, &info) == 0) return NULL;
+    return info.dli_fname;
+}
+
 /* ABI version of this shim, checked by the managed host at load. */
-GMS_EXPORT int gms_abi_version(void) { return 2; }
+GMS_EXPORT int gms_abi_version(void) { return 3; }

@@ -365,6 +365,10 @@ namespace Garnet.server
                 if (this.networkSender.GetMaxSizeSettings?.MaxOutputSize < sizeof(int))
                     this.networkSender.GetMaxSizeSettings.MaxOutputSize = sizeof(int);
             }
+
+            // Native modules that subscribed to client events hear about the new connection
+            if (storeWrapper.nativeModuleHost is { NotifiesClients: true } moduleHost && this.networkSender is not null and not ScratchBufferNetworkSender)
+                moduleHost.OnSessionOpened(this);
         }
 
         /// <summary>
@@ -514,6 +518,14 @@ namespace Garnet.server
         /// <returns>True if the session has been authenticated successfully, false if the user could not be authenticated.</returns>
         bool AuthenticateUser(ReadOnlySpan<byte> username, ReadOnlySpan<byte> password = default(ReadOnlySpan<byte>))
         {
+            // Native modules that registered an authentication callback get to handle the attempt first
+            if (storeWrapper.nativeModuleHost is { HasAuthCallbacks: true } moduleHost && networkSender is not ScratchBufferNetworkSender)
+            {
+                moduleHost.OnClientUserChanged(Id);
+                if (moduleHost.TryModuleAuthentication(this, username, password, out var moduleAuthenticated))
+                    return moduleAuthenticated;
+            }
+
             // Authenticate user or change to default user if no authentication is supported
             bool success = _authenticator.CanAuthenticate ? _authenticator.Authenticate(password, username) : true;
 
@@ -772,6 +784,8 @@ namespace Garnet.server
                             if (txnManager.state == TxnState.Running)
                             {
                                 _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost)
+                                    moduleHost.OnCommandExecuted(cmd, ref parseState);
                             }
                             else _ = cmd switch
                             {
@@ -785,7 +799,13 @@ namespace Garnet.server
                         else
                         {
                             if (clusterSession == null || CanServeSlot(cmd))
+                            {
                                 _ = ProcessBasicCommands(cmd, ref basicApi);
+
+                                // Native modules that subscribed to keyspace events hear about the keys a command wrote
+                                if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost)
+                                    moduleHost.OnCommandExecuted(cmd, ref parseState);
+                            }
                         }
 
                         if (commandStats != null)

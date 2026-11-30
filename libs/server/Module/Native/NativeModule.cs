@@ -34,6 +34,27 @@ namespace Garnet.server.Module.Native
         public Dictionary<string, NativeModuleCommand> SubCommands;
         public long Calls;
 
+        // Metadata given with SetCommandInfo and SetCommandACLCategories
+        public bool InfoSet;
+        public int InfoArity;
+        public RespCommandKeySpecification[] InfoKeySpecs;
+        public string Summary;
+        public string Complexity;
+        public string Since;
+        public string Tips;
+        public RespAclCategories AclCategories;
+        public string AclCategoryNames;
+
+        /// <summary>Other flags of the command, as the module declared them.</summary>
+        public readonly bool DenyOom;
+        public readonly bool Admin;
+        public readonly bool NoScript;
+        public readonly bool PubSub;
+        public readonly bool Fast;
+        public readonly bool NoMulti;
+        public readonly bool AllowBusy;
+        public readonly bool GetKeysApi;
+
         readonly GCHandle handle;
 
         public unsafe NativeModuleCommand(NativeModule module, string name, string declaredName, nint function, string flags, int firstKey, int lastKey, int keyStep, NativeModuleCommand parent = null)
@@ -58,6 +79,22 @@ namespace Garnet.server.Module.Native
                     ReadOnly = true;
                 else if (flag.Equals("write", StringComparison.OrdinalIgnoreCase))
                     IsWrite = true;
+                else if (flag.Equals("deny-oom", StringComparison.OrdinalIgnoreCase))
+                    DenyOom = true;
+                else if (flag.Equals("admin", StringComparison.OrdinalIgnoreCase))
+                    Admin = true;
+                else if (flag.Equals("noscript", StringComparison.OrdinalIgnoreCase) || flag.Equals("deny-script", StringComparison.OrdinalIgnoreCase))
+                    NoScript = true;
+                else if (flag.Equals("pubsub", StringComparison.OrdinalIgnoreCase))
+                    PubSub = true;
+                else if (flag.Equals("fast", StringComparison.OrdinalIgnoreCase))
+                    Fast = true;
+                else if (flag.Equals("no-multi", StringComparison.OrdinalIgnoreCase))
+                    NoMulti = true;
+                else if (flag.Equals("allow-busy", StringComparison.OrdinalIgnoreCase))
+                    AllowBusy = true;
+                else if (flag.Equals("getkeys-api", StringComparison.OrdinalIgnoreCase))
+                    GetKeysApi = true;
             }
             handle = GCHandle.Alloc(this);
         }
@@ -68,11 +105,14 @@ namespace Garnet.server.Module.Native
         public static NativeModuleCommand FromPointer(nint pointer)
             => pointer == 0 ? null : GCHandle.FromIntPtr(pointer).Target as NativeModuleCommand;
 
-        /// <summary>Command info for the dynamic procedure registry: arity unknown (the module checks it), keys from first/last/step.</summary>
+        /// <summary>
+        /// Command info for the dynamic procedure registry: the arity and key specifications given with SetCommandInfo,
+        /// otherwise an unknown arity (the module checks it) and the keys of first/last/step.
+        /// </summary>
         public RespCommandsInfo ToCommandInfo()
         {
-            RespCommandKeySpecification[] keySpecs = null;
-            if (FirstKey > 0)
+            RespCommandKeySpecification[] keySpecs = InfoKeySpecs;
+            if (keySpecs == null && FirstKey > 0)
             {
                 // (first, last, step) as in Valkey: last is absolute, or negative to count from the end.
                 var lastRelative = LastKey < 0 ? LastKey : Math.Max(0, LastKey - FirstKey);
@@ -92,14 +132,43 @@ namespace Garnet.server.Module.Native
                 flags |= RespCommandFlags.ReadOnly;
             if (IsWrite)
                 flags |= RespCommandFlags.Write;
+            if (DenyOom)
+                flags |= RespCommandFlags.DenyOom;
+            if (Admin)
+                flags |= RespCommandFlags.Admin;
+            if (NoScript)
+                flags |= RespCommandFlags.NoScript;
+            if (PubSub)
+                flags |= RespCommandFlags.PubSub;
+            if (Fast)
+                flags |= RespCommandFlags.Fast;
+            if (NoMulti)
+                flags |= RespCommandFlags.NoMulti;
 
+            // A command with subcommands is a container: the subcommands carry the arity and the keys.
             return new RespCommandsInfo
             {
                 Name = Name,
-                Arity = 0,
+                Arity = SubCommands != null ? 0 : InfoArity,
                 Flags = flags,
-                AclCategories = RespAclCategories.Custom | (ReadOnly ? RespAclCategories.Read : RespAclCategories.Write),
+                AclCategories = RespAclCategories.Custom | AclCategories | (ReadOnly ? RespAclCategories.Read : RespAclCategories.Write),
                 KeySpecifications = keySpecs,
+                Tips = string.IsNullOrEmpty(Tips) ? null : Tips.Split(' ', StringSplitOptions.RemoveEmptyEntries),
+            };
+        }
+
+        /// <summary>Documentation for COMMAND DOCS, when the module supplied any.</summary>
+        public RespCommandDocs ToCommandDocs()
+        {
+            if (Summary == null && Complexity == null)
+                return null;
+            return new RespCommandDocs
+            {
+                Command = RespCommand.CustomDynamicProc,
+                Name = Name,
+                Summary = Summary,
+                Complexity = Complexity,
+                Group = RespCommandGroup.Module,
             };
         }
     }
@@ -347,7 +416,9 @@ namespace Garnet.server.Module.Native
         public int Options;
         public bool Loaded;
         public volatile bool Unloaded;
+        public bool ConfigsLoaded;
         public DynamicGroup Group;
+        public nint OnUnload;
 
         public readonly List<NativeModuleCommand> Commands = [];
         public readonly List<NativeModuleType> Types = [];
@@ -355,6 +426,87 @@ namespace Garnet.server.Module.Native
         public readonly Dictionary<long, NativeModuleTimer> Timers = [];
         public nint InfoCallback;
         public long NextTimerId;
+
+        /// <summary>The invocation the module's code currently runs in (under the execution lock), or null.</summary>
+        public DynamicInvocation ActiveInvocation;
+
+        /// <summary>Callbacks queued before the module's group exists (during OnLoad); they run once it is published.</summary>
+        public List<(string Name, Action<NativeModuleContext> Body)> PendingPosts;
+
+        /// <summary>Keyspace event subscriptions: the event classes and the callback.</summary>
+        public volatile (int Types, nint Callback)[] KeyspaceSubscriptions = [];
+
+        /// <summary>Server event subscriptions by event id.</summary>
+        public readonly Dictionary<ulong, nint> ServerEvents = [];
+
+        /// <summary>Cluster message receivers by message type.</summary>
+        public readonly Dictionary<byte, nint> ClusterReceivers = [];
+
+        /// <summary>Command filters registered by the module.</summary>
+        public volatile NativeModuleFilter[] Filters = [];
+
+        /// <summary>Clients this module currently blocks.</summary>
+        public readonly HashSet<NativeBlockedClient> BlockedClients = [];
+
+        /// <summary>Thread-safe contexts the module holds.</summary>
+        public int ThreadSafeContexts;
+
+        /// <summary>Shared APIs of other modules this module resolved (they cannot be unloaded while it is loaded).</summary>
+        public readonly HashSet<NativeModule> Using = [];
+
+        /// <summary>ACL categories the module added.</summary>
+        public readonly List<string> AclCategories = [];
+
+        /// <summary>The cron-loop timer, when the module subscribed to the cron event.</summary>
+        public Timer CronTimer;
+        public int CronPending;
+
+        /// <summary>The context of the frame the module's code currently runs in (under the execution lock), or null.</summary>
+        public NativeModuleContext ActiveContext;
+
+        /// <summary>
+        /// Managed id of the thread that is running the module's code (a command, a callback, a locked thread-safe
+        /// section), or 0. It stays set while that code is inside a host call, during which the execution lock is released.
+        /// </summary>
+        public volatile int ActiveThread;
+
+        /// <summary>Whether the calling thread is the one currently running this module's code.</summary>
+        public bool IsActiveThread => ActiveThread == Environment.CurrentManagedThreadId;
+
+        /// <summary>What <see cref="EnterActive"/> replaced, to be given back to <see cref="ExitActive"/>.</summary>
+        public readonly struct ActiveState
+        {
+            public readonly DynamicInvocation Invocation;
+            public readonly NativeModuleContext Context;
+            public readonly int Thread;
+
+            public ActiveState(DynamicInvocation invocation, NativeModuleContext context, int thread)
+            {
+                Invocation = invocation;
+                Context = context;
+                Thread = thread;
+            }
+        }
+
+        /// <summary>The calling thread, which holds the execution lock, starts running the module's code in a frame.</summary>
+        public ActiveState EnterActive(DynamicInvocation invocation, NativeModuleContext context)
+        {
+            var previous = new ActiveState(ActiveInvocation, ActiveContext, ActiveThread);
+            ActiveInvocation = invocation ?? ActiveInvocation;
+            ActiveContext = context;
+            ActiveThread = Environment.CurrentManagedThreadId;
+            return previous;
+        }
+
+        public void ExitActive(ActiveState previous)
+        {
+            ActiveInvocation = previous.Invocation;
+            ActiveContext = previous.Context;
+            ActiveThread = previous.Thread;
+        }
+
+        /// <summary>The internal procedure a thread-safe context's locked section runs as.</summary>
+        public DynamicProcedureDescriptor ManualDescriptor;
 
         /// <summary>
         /// Held while the module's native code runs (a command, a timer, a type callback), and released around host
@@ -449,10 +601,17 @@ namespace Garnet.server.Module.Native
     /// <summary>A configuration parameter registered by a module (RegisterBoolConfig and friends).</summary>
     internal sealed class NativeModuleConfig
     {
+        public NativeModule Module;
         public string Name;
         public char Kind;            // 'b', 'n', 's', 'e'
+        public uint Flags;
         public long DefaultNumber;
         public string DefaultString;
+        public long Min = long.MinValue;
+        public long Max = long.MaxValue;
+
+        /// <summary>The name under which CONFIG addresses the parameter: "module.name".</summary>
+        public string FullName => Module.Name + "." + Name;
         public nint GetFn;
         public nint SetFn;
         public nint ApplyFn;

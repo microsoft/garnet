@@ -115,6 +115,10 @@ namespace Garnet.server
             var runtime = DynamicRuntime;
             runtime.Invoke(descriptor, ref parseState);
 
+            // The body left the client blocked: what it replied so far (normally nothing) is sent, then the session
+            // waits for the outcome and sends that.
+            var blocked = runtime.TakePendingBlock();
+
             if (runtime.ErrorReply != null)
             {
                 WriteError(runtime.ErrorReply);
@@ -124,6 +128,10 @@ namespace Garnet.server
                 var output = runtime.Output;
                 runtime.Output = default;
                 SendAndReset(output.MemoryOwner, output.Length);
+            }
+            else if (blocked != null)
+            {
+                // No reply yet
             }
             else if (runtime.Ok)
             {
@@ -135,8 +143,50 @@ namespace Garnet.server
                 WriteError("ERR Command failed."u8);
             }
 
+            while (blocked != null)
+            {
+                var reply = blocked.Complete(this);
+                if (reply != null && reply.Length > 0)
+                    WriteDirectLarge(reply);
+                blocked = runtime.TakePendingBlock();
+            }
+
             return true;
         }
+
+        /// <summary>The session is being disposed (its connection closed).</summary>
+        internal bool IsDisposing => disposing;
+
+        /// <summary>
+        /// Authenticate this session as <paramref name="userHandle"/> on the decision of a native module. Requires the
+        /// ACL authenticator (the only one with users).
+        /// </summary>
+        internal bool TrySetAuthenticatedUser(UserHandle userHandle)
+        {
+            if (_authenticator is not Garnet.server.Auth.GarnetACLAuthenticator aclAuthenticator)
+                return false;
+            aclAuthenticator.SetAuthenticatedUser(userHandle);
+            _userHandle = userHandle;
+            clusterSession?.SetUserHandle(userHandle);
+            sessionScriptCache?.SetUserHandle(userHandle);
+            return true;
+        }
+
+        internal string RemoteEndpoint => networkSender?.RemoteEndpointName;
+
+        internal bool IsTls => storeWrapper.serverOptions.TlsOptions != null;
+
+        internal bool IsSubscribed => isSubscriptionSession;
+
+        internal bool IsInMulti => txnManager.state != TxnState.None;
+
+        internal string ClientName
+        {
+            get => clientName;
+            set => clientName = value;
+        }
+
+        volatile bool disposing;
 
         /// <summary>
         /// Queue a dynamic procedure inside MULTI: arity check with the registry's command info, its key specs added
@@ -316,8 +366,52 @@ namespace Garnet.server
             }
         }
 
+        /// <summary>
+        /// Run an internal procedure as a top-level invocation on this session from inside its own command processing
+        /// (the cluster epoch is already held, and the session's scratch buffers are in use). Returns the failure, or null.
+        /// </summary>
+        internal string RunInternalDynamicInline(DynamicProcedureDescriptor descriptor)
+        {
+            dynamicScratchArgs.Initialize(0);
+            var runtime = DynamicRuntime;
+            runtime.InvokeInternal(descriptor, ref dynamicScratchArgs);
+            return runtime.ErrorReply == null ? null : System.Text.Encoding.ASCII.GetString(runtime.ErrorReply);
+        }
+
+        /// <summary>Begin a manual invocation on this (detached) session; see <see cref="DynamicInvocation.BeginManual"/>.</summary>
+        internal void BeginManualDynamic(DynamicProcedureDescriptor descriptor)
+        {
+            clusterSession?.AcquireCurrentEpoch();
+            try
+            {
+                DynamicRuntime.BeginManual(descriptor);
+            }
+            catch
+            {
+                clusterSession?.ReleaseCurrentEpoch();
+                throw;
+            }
+        }
+
+        /// <summary>End the manual invocation begun with <see cref="BeginManualDynamic"/>.</summary>
+        internal void EndManualDynamic(bool failed)
+        {
+            try
+            {
+                DynamicRuntime.EndManual(failed);
+            }
+            finally
+            {
+                clusterSession?.ReleaseCurrentEpoch();
+                scratchBufferBuilder.Reset();
+            }
+        }
+
         void DisposeDynamic()
         {
+            disposing = true;
+            if (storeWrapper.nativeModuleHost is { } moduleHost && networkSender is not ScratchBufferNetworkSender)
+                moduleHost.OnSessionClosed(this);
             var runtime = dynamicRuntime;
             dynamicRuntime = null;
             runtime?.Dispose();

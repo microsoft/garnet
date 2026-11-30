@@ -236,6 +236,7 @@ namespace Garnet.server
 
             if (storeWrapper.TrySwapDatabases(index1, index2))
             {
+                storeWrapper.nativeModuleHost?.FireSwapDb(index1, index2);
                 while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                     SendAndReset();
             }

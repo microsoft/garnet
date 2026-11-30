@@ -2136,6 +2136,11 @@ namespace Garnet.server
 
         void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog)
         {
+            // Native modules that subscribed to the flush event hear about it before and after
+            var moduleHost = storeWrapper.nativeModuleHost;
+            var flushedDb = cmd == RespCommand.FLUSHALL ? -1 : activeDbId;
+            moduleHost?.FireFlushDb(start: true, flushedDb);
+
             switch (cmd)
             {
                 case RespCommand.FLUSHDB:
@@ -2145,6 +2150,8 @@ namespace Garnet.server
                     storeWrapper.FlushAllDatabases(unsafeTruncateLog);
                     break;
             }
+
+            moduleHost?.FireFlushDb(start: false, flushedDb);
         }
 
         /// <summary>
