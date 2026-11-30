@@ -1280,7 +1280,7 @@ namespace Garnet.server
                 TryTransactionProc(currentCustomTransaction.id,
                     customCommandManagerSession
                         .GetCustomTransactionProcedure(currentCustomTransaction.id, this, txnManager,
-                            scratchBufferAllocator, out _));
+                            scratchBufferAllocator, out _, out _));
                 currentCustomTransaction = null;
                 return true;
             }
