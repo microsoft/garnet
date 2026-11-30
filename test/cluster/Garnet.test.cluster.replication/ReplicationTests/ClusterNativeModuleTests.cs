@@ -204,6 +204,22 @@ namespace Garnet.test.cluster
             var ex = Assert.Throws<RedisServerException>(() => Run(replicaServer, "GT.CNT.INCR", "{a}c", "1"));
             ClassicAssert.IsTrue(ex.Message.Contains("MOVED") || ex.Message.Contains("read only replica"), ex.Message);
             CollectionAssert.Contains(Strings(Run(replicaServer, "GTX.FLAGS")), "replica");
+
+            // A flush on the primary empties the replica as it is replayed there, and the modules on the replica hear
+            // of it as those on the primary do
+            long Flushes(IServer server)
+            {
+                var events = Strings(Run(server, "GTX.SRVEVENTS"));
+                return long.Parse(events[Array.IndexOf(events, "flush_end") + 1]);
+            }
+
+            var primaryFlushes = Flushes(primaryServer);
+            var replicaFlushes = Flushes(replicaServer);
+            _ = Run(primaryServer, "FLUSHALL");
+            ClassicAssert.AreEqual(primaryFlushes + 1, Flushes(primaryServer));
+            context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
+            WaitFor(() => Flushes(replicaServer) == replicaFlushes + 1, "the flush event on the replica");
+            ClassicAssert.IsTrue(Run(replicaServer, "GET", "{r}1").IsNull);
         }
 
         [Test, Order(2), CancelAfter(TestTimeout)]

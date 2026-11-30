@@ -29,8 +29,18 @@ namespace Garnet.server.Module.Native
         /// </summary>
         static DynamicReply InternalCall(NativeModuleContext context, ReadOnlySpan<byte> command, params PinnedSpanByte[] args)
         {
-            using (context.EnterStore())
-                return context.Invocation.Call(DynamicCallFlags.None, command, args);
+            // The key API works below the level of commands: unlike ValkeyModule_Call, what it writes raises no
+            // keyspace event (a module that wants one raises it with ValkeyModule_NotifyKeyspaceEvent).
+            NativeModuleHost.QuietCommands++;
+            try
+            {
+                using (context.EnterStore())
+                    return context.Invocation.Call(DynamicCallFlags.None, command, args);
+            }
+            finally
+            {
+                NativeModuleHost.QuietCommands--;
+            }
         }
 
         static PinnedSpanByte Number(long value, byte* buffer)

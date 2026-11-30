@@ -51,6 +51,37 @@ namespace Garnet.server.Module.Native
         public static int Compare(byte[] x, ReadOnlySpan<byte> y) => x.AsSpan().SequenceCompareTo(y);
     }
 
+    /// <summary>
+    /// The <c>ValkeyModuleKeyOptCtx</c> handed to the newer forms of a data type's callbacks: the key (and database)
+    /// the value belongs to, and for a copy the key it is copied to.
+    /// </summary>
+    internal sealed unsafe class NativeModuleKeyOptContext : IDisposable
+    {
+        public readonly NativeString* FromKey;
+        public readonly NativeString* ToKey;
+        GCHandle handle;
+
+        public NativeModuleKeyOptContext(ReadOnlySpan<byte> fromKey = default)
+        {
+            FromKey = NativeString.Create(fromKey);
+            ToKey = null;
+            handle = GCHandle.Alloc(this);
+        }
+
+        public nint Pointer => GCHandle.ToIntPtr(handle);
+
+        public static NativeModuleKeyOptContext FromPointer(nint pointer)
+            => pointer == 0 ? null : GCHandle.FromIntPtr(pointer).Target as NativeModuleKeyOptContext;
+
+        public void Dispose()
+        {
+            if (!handle.IsAllocated)
+                return;
+            NativeString.Release(FromKey);
+            handle.Free();
+        }
+    }
+
     /// <summary>An iterator over a <see cref="NativeModuleDict"/>.</summary>
     internal sealed unsafe class NativeModuleDictIterator
     {
@@ -211,6 +242,47 @@ namespace Garnet.server.Module.Native
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static ulong DictSize(nint dict) => (ulong)(NativeModuleDict.FromPointer(dict)?.Keys.Count ?? 0);
+
+        /// <summary>The memory a dictionary occupies (its keys and bookkeeping, not what its values point at): an estimate.</summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static nuint MallocSizeDict(nint dictPtr)
+        {
+            var dict = NativeModuleDict.FromPointer(dictPtr);
+            if (dict == null)
+                return 0;
+
+            // Per entry: the key array (its header and bytes), a node of the ordered set and an entry of the table
+            const int EntryOverhead = 24 + 48 + 32;
+            long size = 256;
+            foreach (var key in dict.Keys)
+                size += key.Length + EntryOverhead;
+            return (nuint)size;
+        }
+
+        #endregion
+
+        #region Key contexts of data type callbacks
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static NativeString* GetKeyNameFromOptCtx(nint ctx)
+        {
+            var optContext = NativeModuleKeyOptContext.FromPointer(ctx);
+            return optContext == null ? null : optContext.FromKey;
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static NativeString* GetToKeyNameFromOptCtx(nint ctx)
+        {
+            var optContext = NativeModuleKeyOptContext.FromPointer(ctx);
+            return optContext == null ? null : optContext.ToKey;
+        }
+
+        /// <summary>Values of module types live in database 0.</summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int GetDbIdFromOptCtx(nint ctx) => 0;
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int GetToDbIdFromOptCtx(nint ctx) => 0;
 
         static int DictPut(nint dictPtr, ReadOnlySpan<byte> key, nint value, bool replace)
         {

@@ -311,11 +311,21 @@ namespace Garnet.server.Module.Native
         }
 
         /// <summary>
+        /// Set on a thread while a module's key API runs a command on its behalf: such a command is an implementation
+        /// detail of the API call and raises no keyspace event.
+        /// </summary>
+        [ThreadStatic]
+        internal static int QuietCommands;
+
+        /// <summary>
         /// A session executed a command: if it writes keys, report each key to the subscribed modules and wake the
         /// clients blocked on it. Called only while <see cref="NotifiesKeyspace"/> is set.
         /// </summary>
         internal void OnCommandExecuted(RespCommand cmd, ref SessionParseState parseState)
         {
+            if (QuietCommands > 0)
+                return;
+
             if (!keyEvents.TryGetValue(cmd, out var entry))
             {
                 entry = ClassifyCommand(cmd);

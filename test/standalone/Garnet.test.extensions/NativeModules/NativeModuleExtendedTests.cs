@@ -213,6 +213,79 @@ namespace Garnet.test.NativeModules
         }
 
         [Test]
+        public void FileDescriptorEventLoop()
+        {
+            StartServer();
+            using var redis = Connect();
+            var db = redis.GetDatabase(0);
+
+            RedisResult[] Loop() => (RedisResult[])db.Execute("GTX.LOOP", "STATE");
+
+            // START also checks what the registration refuses
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.LOOP", "START"));
+
+            // Bytes written to the pipe by a command are read by the callback, on the module's thread, two at a time:
+            // a descriptor that stays readable calls back until it is drained
+            ClassicAssert.AreEqual(5, (int)db.Execute("GTX.LOOP", "WRITE", "abcde"));
+            WaitFor(() => (long)Loop()[1] == 5, "the pipe to be read");
+            ClassicAssert.AreEqual("abcde", (string)Loop()[2]);
+            ClassicAssert.GreaterOrEqual((long)Loop()[0], 3);
+
+            // ...and so are bytes written by a thread of the module's own
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.LOOP", "BG", "fgh"));
+            WaitFor(() => (long)Loop()[1] == 8, "the bytes written by the thread");
+            ClassicAssert.AreEqual("abcdefgh", (string)Loop()[2]);
+
+            // A writable event whose callback removes it: one call, though the pipe stays writable
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.LOOP", "WRITABLE"));
+            WaitFor(() => (long)Loop()[3] == 1, "the writable callback");
+            ClassicAssert.AreEqual(1, (int)db.Execute("GTX.LOOP", "WRITE", "i"));
+            WaitFor(() => (long)Loop()[1] == 9, "one more byte");
+            ClassicAssert.AreEqual(1, (long)Loop()[3]);
+
+            // Every callback ran on the module's thread
+            ClassicAssert.AreEqual(0, State(db)[2]);
+
+            // Once removed, the descriptor is no longer watched; a new pipe can take its place
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.LOOP", "STOP"));
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.LOOP", "START"));
+            ClassicAssert.AreEqual(2, (int)db.Execute("GTX.LOOP", "WRITE", "xy"));
+            WaitFor(() => (long)Loop()[1] == 2, "the new pipe to be read");
+            ClassicAssert.AreEqual("xy", (string)Loop()[2]);
+
+            // Unloading a module that still watches a descriptor forgets the descriptor
+            ClassicAssert.AreEqual("OK", (string)db.Execute("MODULE", "UNLOAD", "gtx"));
+        }
+
+        [Test]
+        public void KeyApiWritesRaiseNoKeyspaceEvents()
+        {
+            StartServer();
+            using var redis = Connect();
+            var db = redis.GetDatabase(0);
+
+            _ = db.StringSet("k:d", "to be deleted");
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GTX.EVENTS", "RESET"));
+
+            // A string reference needs an existing hash field; it never shares the module's buffer here, and it gives
+            // the field the buffer's bytes
+            const int ok = 0, err = 1;
+            var results = ((RedisResult[])db.Execute("GTX.KEYAPI", "k")).Select(r => (int)r).ToArray();
+            CollectionAssert.AreEqual(new[] { err, err, ok, 0, ok }, results);
+
+            ClassicAssert.AreEqual("string", (string)db.StringGet("k:s"));
+            ClassicAssert.IsNotNull(db.KeyTimeToLive("k:s"));
+            ClassicAssert.AreEqual(1, db.ListLength("k:l"));
+            ClassicAssert.IsFalse(db.KeyExists("k:d"));
+            ClassicAssert.IsFalse(db.KeyExists("k:nokey"));
+            CollectionAssert.AreEqual(new[] { new HashEntry("f", "other") }, db.HashGetAll("k:h"));
+
+            // The key API works below the level of commands: only the module's own answer is in the list
+            var events = (RedisResult[])db.Execute("GTX.EVENTS");
+            ClassicAssert.AreEqual(1, events.Length, string.Join(" ", events.Select(e => e.ToString())));
+        }
+
+        [Test]
         public void KeyspaceEventsReachTheModuleInOrder()
         {
             StartServer();

@@ -397,6 +397,7 @@ static int Dict_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_DictSetC(d, "a", 1, (void *)9) != VALKEYMODULE_ERR) return ValkeyModule_ReplyWithError(ctx, "ERR set existing");
     if (ValkeyModule_DictReplaceC(d, "c", 1, (void *)3) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR replace");
     if (ValkeyModule_DictSize(d) != 4) return ValkeyModule_ReplyWithError(ctx, "ERR size");
+    if (ValkeyModule_MallocSizeDict(d) < 4) return ValkeyModule_ReplyWithError(ctx, "ERR malloc size");
 
     int nokey = 0;
     if (ValkeyModule_DictGetC(d, "c", 1, &nokey) != (void *)3 || nokey) return ValkeyModule_ReplyWithError(ctx, "ERR get c");
@@ -454,6 +455,93 @@ static int SubName_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
     return ValkeyModule_ReplyWithCString(ctx, ValkeyModule_GetCurrentCommandName(ctx));
 }
 
+/* ------------------------------------------------------------------ a second data type, measured the newer way */
+
+static ValkeyModuleType *BlobType;
+static long long BlobUsageCalls = 0;
+static long long BlobUsageKeyKnown = 0;
+
+typedef struct Blob {
+    size_t size;
+    char *bytes;
+} Blob;
+
+static void *Blob_RdbLoad(ValkeyModuleIO *rdb, int encver) {
+    if (encver != 1) return NULL;
+    Blob *b = ValkeyModule_Alloc(sizeof(*b));
+    b->bytes = ValkeyModule_LoadStringBuffer(rdb, &b->size);
+    if (b->bytes == NULL || ValkeyModule_IsIOError(rdb)) {
+        ValkeyModule_Free(b);
+        return NULL;
+    }
+    return b;
+}
+
+static void Blob_RdbSave(ValkeyModuleIO *rdb, void *value) {
+    Blob *b = value;
+    ValkeyModule_SaveStringBuffer(rdb, b->bytes, b->size);
+}
+
+static void Blob_Free(void *value) {
+    Blob *b = value;
+    ValkeyModule_Free(b->bytes);
+    ValkeyModule_Free(b);
+}
+
+/* mem_usage2 only: the form that is also given the key and a sample size */
+static size_t Blob_MemUsage2(ValkeyModuleKeyOptCtx *ctx, const void *value, size_t sample_size) {
+    VALKEYMODULE_NOT_USED(sample_size);
+    const Blob *b = value;
+    BlobUsageCalls++;
+    if (ValkeyModule_GetKeyNameFromOptCtx(ctx) != NULL && ValkeyModule_GetDbIdFromOptCtx(ctx) == 0) BlobUsageKeyKnown++;
+    return sizeof(*b) + b->size;
+}
+
+/* GT.BLOB.SET key size: a value of the blob type holding size bytes. */
+static int BlobSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    long long size;
+    if (ValkeyModule_StringToLongLong(argv[2], &size) != VALKEYMODULE_OK || size < 0) return ValkeyModule_ReplyWithError(ctx, "ERR invalid size");
+
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+    Blob *b = ValkeyModule_Alloc(sizeof(*b));
+    b->size = (size_t)size;
+    b->bytes = ValkeyModule_Alloc(b->size + 1);
+    memset(b->bytes, 'b', b->size);
+    if (ValkeyModule_ModuleTypeSetValue(key, BlobType, b) != VALKEYMODULE_OK) {
+        Blob_Free(b);
+        ValkeyModule_CloseKey(key);
+        return ValkeyModule_ReplyWithError(ctx, "ERR cannot set the value");
+    }
+    ValkeyModule_CloseKey(key);
+    ValkeyModule_ReplicateVerbatim(ctx);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* GT.BLOB.LEN key: the size of a blob (nil if the key does not hold one), then [mem_usage2 calls, calls that were
+ * given a key name]. */
+static int BlobLen_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[1], VALKEYMODULE_READ);
+    ValkeyModule_ReplyWithArray(ctx, 3);
+    if (key != NULL && ValkeyModule_ModuleTypeGetType(key) == BlobType) {
+        Blob *b = ValkeyModule_ModuleTypeGetValue(key);
+        ValkeyModule_ReplyWithLongLong(ctx, (long long)b->size);
+    } else {
+        ValkeyModule_ReplyWithNull(ctx);
+    }
+    if (key) ValkeyModule_CloseKey(key);
+    ValkeyModule_ReplyWithLongLong(ctx, BlobUsageCalls);
+    ValkeyModule_ReplyWithLongLong(ctx, BlobUsageKeyKnown);
+    return VALKEYMODULE_OK;
+}
+
+/* GT.RUNTIMEARGS [arg ...]: replace the arguments the module reports it was loaded with. */
+static int RuntimeArgs_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (ValkeyModule_UpdateRuntimeArgs(ctx, argv + 1, argc - 1) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR update failed");
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
 /* ------------------------------------------------------------------ configuration */
 
 static long long ConfigLimit_Get(const char *name, void *privdata) {
@@ -509,6 +597,18 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     CounterType = ValkeyModule_CreateDataType(ctx, "gtcounter", 1, &tm);
     if (CounterType == NULL) return VALKEYMODULE_ERR;
 
+    ValkeyModuleTypeMethods blob = {
+        .version = VALKEYMODULE_TYPE_METHOD_VERSION,
+        .rdb_load = Blob_RdbLoad,
+        .rdb_save = Blob_RdbSave,
+        .free = Blob_Free,
+        .mem_usage2 = Blob_MemUsage2,
+    };
+    BlobType = ValkeyModule_CreateDataType(ctx, "gtblobtyp", 1, &blob);
+    if (BlobType == NULL) return VALKEYMODULE_ERR;
+    BlobUsageCalls = 0;
+    BlobUsageKeyKnown = 0;
+
     if (ValkeyModule_CreateCommand(ctx, "gt.hello", Hello_Command, "readonly fast", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.reply", Reply_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.error", Error_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
@@ -526,6 +626,9 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "gt.timer", Timer_Command, "write", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.timer.stop", TimerStop_Command, "write", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.dict", Dict_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.blob.set", BlobSet_Command, "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.blob.len", BlobLen_Command, "readonly", 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.runtimeargs", RuntimeArgs_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
 
     /* A container command with subcommands; names with special characters are refused */
     if (ValkeyModule_CreateCommand(ctx, "gt.bad name", Stats_Command, "", 0, 0, 0) != VALKEYMODULE_ERR) return VALKEYMODULE_ERR;

@@ -242,9 +242,17 @@ namespace Garnet.server.Module.Native
 
         public long MemUsage(nint value)
         {
-            if (value == 0 || Methods.MemUsage == 0)
+            if (value == 0)
                 return 0;
-            return (long)((delegate* unmanaged[Cdecl]<nint, nuint>)Methods.MemUsage)(value);
+            if (Methods.MemUsage != 0)
+                return (long)((delegate* unmanaged[Cdecl]<nint, nuint>)Methods.MemUsage)(value);
+            if (Methods.MemUsage2 == 0)
+                return 0;
+
+            // The newer form is also told the key the value is stored under and how many elements to sample (0: all).
+            // Garnet measures a value where its key is not known, so the name it hands out is empty.
+            using var optContext = new NativeModuleKeyOptContext();
+            return (long)((delegate* unmanaged[Cdecl]<nint, nint, nuint, nuint>)Methods.MemUsage2)(optContext.Pointer, value, 0);
         }
     }
 
@@ -421,7 +429,8 @@ namespace Garnet.server.Module.Native
     {
         public readonly NativeModuleHost Host;
         public readonly string Path;
-        public readonly string[] Args;
+        /// <summary>The arguments the module was loaded with, or those it last reported (UpdateRuntimeArgs).</summary>
+        public volatile string[] Args;
         public nint LibraryHandle;
         public string Name;
         public int Version;

@@ -114,6 +114,14 @@ namespace Garnet.test.NativeModules
             // OnLoad saw its arguments
             var stats = (RedisResult[])db.Execute("GT.STATS");
             ClassicAssert.AreEqual(2, (int)stats[2]);
+
+            // A module may replace the arguments it is reported with
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.RUNTIMEARGS", "three", "four", "five"));
+            fields = (RedisResult[])((RedisResult[])db.Execute("MODULE", "LIST"))[0];
+            CollectionAssert.AreEqual(new[] { "three", "four", "five" }, ((RedisResult[])fields[7]).Select(r => (string)r).ToArray());
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.RUNTIMEARGS"));
+            fields = (RedisResult[])((RedisResult[])db.Execute("MODULE", "LIST"))[0];
+            ClassicAssert.AreEqual(0, ((RedisResult[])fields[7]).Length);
         }
 
         [Test]
@@ -239,6 +247,35 @@ namespace Garnet.test.NativeModules
 
             var total = (int)((RedisResult[])db.Execute("GT.STATS"))[0];
             ClassicAssert.AreEqual(14, total);
+        }
+
+        [Test]
+        public void SecondDataTypeIsMeasuredWithMemUsage2()
+        {
+            StartServer();
+            using var redis = Connect();
+            var db = redis.GetDatabase(0);
+
+            // A module may hold several types; this one has only the newer memory callback, which is also handed a key
+            // context
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.BLOB.SET", "blob", "5000"));
+            ClassicAssert.AreEqual("gtblobtyp", (string)db.Execute("TYPE", "blob"));
+            var state = ((RedisResult[])db.Execute("GT.BLOB.LEN", "blob")).Select(r => (long)r).ToArray();
+            ClassicAssert.AreEqual(5000, state[0]);
+            ClassicAssert.GreaterOrEqual(state[1], 1, "the value was measured through mem_usage2");
+            ClassicAssert.AreEqual(state[1], state[2], "every measurement was given a key context");
+
+            // The two types do not mix
+            ClassicAssert.AreEqual(1, (int)db.Execute("GT.CNT.INCR", "counter", "1"));
+            ClassicAssert.IsTrue(((RedisResult[])db.Execute("GT.BLOB.LEN", "counter"))[0].IsNull);
+            var wrong = Assert.Throws<RedisServerException>(() => db.Execute("GT.CNT.INCR", "blob", "1"));
+            StringAssert.StartsWith("WRONGTYPE", wrong.Message);
+
+            // Replacing a value of one size by another
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.BLOB.SET", "blob", "10"));
+            ClassicAssert.AreEqual(10, (long)((RedisResult[])db.Execute("GT.BLOB.LEN", "blob"))[0]);
+            ClassicAssert.IsTrue(db.KeyDelete("blob"));
+            ClassicAssert.IsTrue(((RedisResult[])db.Execute("GT.BLOB.LEN", "blob"))[0].IsNull);
         }
 
         [Test]

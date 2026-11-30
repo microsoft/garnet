@@ -1098,8 +1098,11 @@ namespace Garnet.server.Module.Native
         public static int DecrExternalMemory(nuint bytes) => OK;
 
         /// <summary>
-        /// Sets a hash field to a buffer the module owns. Garnet's hashes own their values, so the field is given a
-        /// copy; the field is therefore never reported as sharing the module's buffer.
+        /// Valkey replaces the value of an existing hash field with a reference to a buffer the module owns, to keep
+        /// one copy of the bytes instead of two. Garnet's store owns its values (they move between memory and disk),
+        /// so no reference is kept: the field, which must exist, is given the buffer's bytes if it does not already
+        /// hold them, and it is never reported as sharing the module's buffer. As in Valkey, no keyspace event is
+        /// raised.
         /// </summary>
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int HashSetStringRef(nint keyPointer, NativeString* field, byte* buffer, nuint length)
@@ -1110,10 +1113,27 @@ namespace Garnet.server.Module.Native
 
             try
             {
-                var reply = InternalCall(key.Context, "HSET"u8, key.Slice, Slice(field), PinnedSpanByte.FromPinnedPointer(buffer, checked((int)length)));
+                if (ResolveType(key) != Vm.KeyTypeHash)
+                    return ERR;
+
+                var session = key.Context.Invocation.Session;
+                var fieldSlice = Slice(field);
+                var value = PinnedSpanByte.FromPinnedPointer(buffer, checked((int)length));
+                using (key.Context.EnterStore())
+                {
+                    // The field must exist
+                    if (session.transactionalGarnetApi.HashGet(key.Slice, fieldSlice, out var current) != GarnetStatus.OK || current.ToPointer() == null)
+                        return ERR;
+
+                    // The usual case: the module shares the bytes the field already holds. Nothing changes.
+                    if (current.ReadOnlySpan.SequenceEqual(value.ReadOnlySpan))
+                        return OK;
+
+                    _ = session.transactionalGarnetApi.HashSet(key.Slice, fieldSlice, value, out _);
+                }
+
                 key.Context.Invocation.MarkDirty();
-                key.InvalidateType();
-                return reply.IsError ? ERR : OK;
+                return OK;
             }
             catch (Exception ex)
             {

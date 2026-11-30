@@ -96,6 +96,26 @@ namespace Garnet.server.Module.Native
             module.ApiVersion = apiver;
         }
 
+        /// <summary>Replace the arguments the module is reported to have been loaded with (MODULE LIST).</summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int UpdateRuntimeArgs(nint ctx, NativeString** argv, int argc)
+        {
+            var module = Context(ctx)?.Module;
+            if (module == null || argc < 0 || (argc > 0 && argv == null))
+                return ERR;
+
+            var args = new string[argc];
+            for (var i = 0; i < argc; i++)
+            {
+                if (argv[i] == null)
+                    return ERR;
+                args[i] = Encoding.UTF8.GetString(argv[i]->Span);
+            }
+
+            module.Args = args;
+            return OK;
+        }
+
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int IsModuleNameBusy(byte* name)
         {

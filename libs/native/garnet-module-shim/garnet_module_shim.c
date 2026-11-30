@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -550,5 +552,22 @@ GMS_EXPORT int gms_stat(const char *path, uint32_t *uid, uint32_t *mode, int32_t
 
 GMS_EXPORT uint32_t gms_geteuid(void) { return (uint32_t)geteuid(); }
 
+/* The host's file descriptor event loop (ValkeyModule_EventLoopAdd): poll(), and a descriptor that wakes it. */
+GMS_EXPORT int gms_poll(void *fds, size_t count, int timeout_ms) { return poll((struct pollfd *)fds, (nfds_t)count, timeout_ms); }
+
+GMS_EXPORT int gms_wake_create(void) { return eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC); }
+
+GMS_EXPORT void gms_wake_signal(int fd) {
+    uint64_t one = 1;
+    ssize_t ignored = write(fd, &one, sizeof(one));
+    (void)ignored;
+}
+
+GMS_EXPORT void gms_wake_drain(int fd) {
+    uint64_t value;
+    ssize_t ignored = read(fd, &value, sizeof(value));
+    (void)ignored;
+}
+
 /* ABI version of this shim, checked by the managed host at load. */
-GMS_EXPORT int gms_abi_version(void) { return 3; }
+GMS_EXPORT int gms_abi_version(void) { return 4; }

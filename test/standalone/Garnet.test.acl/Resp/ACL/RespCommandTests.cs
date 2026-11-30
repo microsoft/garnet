@@ -5093,6 +5093,33 @@ namespace Garnet.test.Resp.ACL
         }
 
         [Test]
+        public async Task ModuleLoadExACLsAsync()
+        {
+            await CheckCommandsAsync(
+                "MODULE LOADEX",
+                [DoModuleLoadExAsync]
+            ).ConfigureAwait(false);
+
+            static async Task DoModuleLoadExAsync(GarnetClient client)
+            {
+                try
+                {
+                    await client.ExecuteForStringResultAsync("MODULE", ["LOADEX", "/nonexisting/module.so", "CONFIG", "name", "value", "ARGS", "a"]).ConfigureAwait(false);
+                    Assert.Fail("Shouldn't succeed: native modules are not enabled on this server");
+                }
+                catch (Exception e)
+                {
+                    if (e.Message.StartsWith("ERR native modules are disabled") || e.Message.Contains("enable-module-command"))
+                    {
+                        return;
+                    }
+
+                    throw;
+                }
+            }
+        }
+
+        [Test]
         public async Task ModuleListACLsAsync()
         {
             await CheckCommandsAsync(
@@ -5120,11 +5147,11 @@ namespace Garnet.test.Resp.ACL
                 try
                 {
                     await client.ExecuteForStringResultAsync("MODULE", ["UNLOAD", "nosuchmodule"]).ConfigureAwait(false);
-                    Assert.Fail("Shouldn't succeed: unloading native modules is not supported");
+                    Assert.Fail("Shouldn't succeed: no such module is loaded");
                 }
                 catch (Exception e)
                 {
-                    if (e.Message.StartsWith("ERR Error unloading module"))
+                    if (e.Message.StartsWith("ERR Error unloading module") || e.Message.StartsWith("ERR native modules are disabled") || e.Message.Contains("enable-module-command"))
                     {
                         return;
                     }

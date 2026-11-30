@@ -223,11 +223,10 @@ namespace Garnet.server
                     continue;
                 }
 
-                // The run lock is held for the runtime of the owner's own session, so that a state object that needs
-                // the keyspace while it loads can run an invocation on that session (which then releases the lock).
-                object holder = registry.StoreWrapper != null
-                    ? group.Owner.GetOrCreateDetachedSession(registry.StoreWrapper).DynamicRuntime
-                    : new object();
+                // The run lock is held under a token of this load's own. A state object that needs the keyspace while
+                // it loads may run an invocation on the owner's thread: on that thread an invocation runs under
+                // whoever holds the group's run lock.
+                var holder = new object();
                 group.Owner.Acquire(holder);
                 try
                 {

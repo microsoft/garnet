@@ -242,10 +242,10 @@ Legend: ➕ = supported, ➖ = not supported.
 |  | STATS | ➖ |  |
 |  | [USAGE](server.md#memory-usage) | ➕ |  |
 | <span id="module">**MODULE**</span> | HELP | ➖ |  |
-|  | LIST | ➖ |  |
-|  | LOAD | ➖ |  |
-|  | LOADEX | ➖ |  |
-|  | UNLOAD | ➖ |  |
+|  | [LIST](../extensions/native-modules.md) | ➕ | Lists the loaded native (Valkey) modules |
+|  | [LOAD](../extensions/native-modules.md) | ➕ | Loads a native (Valkey) module; needs `--enable-native-modules` (Linux). .NET modules are loaded with [MODULE LOADCS](garnet-specific.md#module-loadcs) |
+|  | [LOADEX](../extensions/native-modules.md) | ➕ | As LOAD, with `CONFIG name value` pairs and `ARGS` |
+|  | [UNLOAD](../extensions/native-modules.md) | ➕ | Refused for modules that registered data types or are still in use |
 | <span id="object">**OBJECT**</span> | ENCODING | ➕ |  |
 |  | FREQ | ➕ | Always returns an error; Garnet does not track access frequency (LFU) |
 |  | HELP | ➕ |  |

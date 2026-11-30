@@ -31,7 +31,7 @@ namespace Garnet.server.Module.Native
         internal const int SerializeWaitTimeoutMs = 5000;
 
         const string ShimFileName = "libgarnet_module_shim.so";
-        const int ShimAbiVersion = 3;
+        const int ShimAbiVersion = 4;
 
         /// <summary>The Valkey version the host reports to modules (they gate features on it).</summary>
         internal const string ReportedValkeyVersion = "9.1.0";
@@ -40,6 +40,9 @@ namespace Garnet.server.Module.Native
         // Process-wide state: the shim and the API table are stateless and shared by every host in the process.
         static readonly object processLock = new();
         static nint shimHandle;
+
+        /// <summary>The loaded shim library (0 before the first host is created).</summary>
+        internal static nint ShimHandle => shimHandle;
         static delegate* unmanaged[Cdecl]<byte*, nint> shimApi;
         static delegate* unmanaged[Cdecl]<int, nint> shimStub;
         static delegate* unmanaged[Cdecl]<int, void> shimSetErrno;
@@ -724,6 +727,7 @@ namespace Garnet.server.Module.Native
             module.KeyspaceSubscriptions = [];
             module.Filters = [];
             RemoveAuthCallbacks(module);
+            NativeModuleEventLoop.RemoveModule(module);
 
             NativeBlockedClient[] blockedClients;
             lock (module.BlockedClients)

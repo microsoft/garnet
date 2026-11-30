@@ -69,6 +69,7 @@ namespace Garnet.test.DynamicProcedures
             _ = server.Register.NewDynamicProcedure("DYN.THROW", () => new WriteAndThrow(), keyed, WriteAndThrow.Info);
             _ = server.Register.NewDynamicProcedure("DYN.POST", () => new Poster(), keyed, Poster.Info);
             _ = server.Register.NewDynamicProcedure("DYN.SET", () => new SetKey(), keyed, SetKey.Info);
+            _ = server.Register.NewDynamicProcedure("DYN.SCAN", () => new ScanKeys(), keyed, ScanKeys.Info);
 
             // Affine group "aff": the same bodies, on the group's owner thread
             var affine = new DynamicProcedureOptions { Mode = DynamicMode.Affine, AffinityGroup = "aff" };
@@ -83,6 +84,9 @@ namespace Garnet.test.DynamicProcedures
                 new DynamicProcedureOptions { Mode = DynamicMode.Affine, AffinityGroup = "lb", Propagation = DynamicPropagation.Verbatim }, LbAdd.Info);
             _ = server.Register.NewDynamicProcedure("LB.BEST", () => new LbBest(state),
                 new DynamicProcedureOptions { Mode = DynamicMode.Affine, AffinityGroup = "lb" }, LbBest.Info);
+            _ = server.Register.NewDynamicProcedure("LB.SCAN", () => new ScanKeys(),
+                new DynamicProcedureOptions { Mode = DynamicMode.Affine, AffinityGroup = "lb", Propagation = DynamicPropagation.Verbatim },
+                new RespCommandsInfo { Name = "LB.SCAN", Arity = -3 });
         }
 
         [Test]
@@ -344,6 +348,87 @@ namespace Garnet.test.DynamicProcedures
             _ = db.StringSet("str", "abc");
             var wrongType = Assert.Throws<RedisServerException>(() => db.Execute("DYN.CALL", "LPUSH", "str", "x"));
             StringAssert.StartsWith("WRONGTYPE", wrongType.Message);
+        }
+
+        [Test]
+        public void ScansSeeTheKeyspace()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var expected = new System.Collections.Generic.SortedSet<string>(StringComparer.Ordinal);
+            for (var i = 0; i < 20; i++)
+            {
+                _ = db.StringSet($"scan:s{i}", i);
+                _ = expected.Add($"scan:s{i}");
+            }
+            _ = db.HashSet("scan:hash", "f", "v");
+            _ = db.ListRightPush("scan:list", "e");
+            _ = expected.Add("scan:hash");
+            _ = expected.Add("scan:list");
+            for (var i = 0; i < 5; i++)
+                _ = db.StringSet($"other:{i}", i);
+            var all = string.Join(",", expected);
+
+            // KEYS, the cursor scan run to its end, and DBSIZE; strings and objects alike
+            ClassicAssert.AreEqual(all, (string)db.Execute("DYN.SCAN", "KEYS", "scan:*"));
+            ClassicAssert.AreEqual(all, (string)db.Execute("DYN.SCAN", "SCAN", "scan:*"));
+            ClassicAssert.AreEqual("scan:hash", (string)db.Execute("DYN.SCAN", "KEYS", "scan:h*"));
+            ClassicAssert.AreEqual("(none)", (string)db.Execute("DYN.SCAN", "KEYS", "nothing:*"));
+            ClassicAssert.AreEqual("27", (string)db.Execute("DYN.SCAN", "DBSIZE", "*"));
+
+            // A scan passes over the keys its own invocation has locked, and sees what the invocation wrote
+            _ = expected.Add("scan:written");
+            all = string.Join(",", expected);
+            ClassicAssert.AreEqual(all, (string)db.Execute("DYN.SCAN", "KEYS", "scan:*", "scan:written"));
+            ClassicAssert.AreEqual(all, (string)db.Execute("DYN.SCAN", "SCAN", "scan:*", "scan:s3"));
+            ClassicAssert.AreEqual("28", (string)db.Execute("DYN.SCAN", "DBSIZE", "*", "scan:s4"));
+
+            // On the owner thread of a group, and through a nested call
+            ClassicAssert.AreEqual(all, (string)db.Execute("AFF.CALL", "DYN.SCAN", "KEYS", "scan:*"));
+
+            // A scan is not repeatable, so a procedure whose replay re-runs its body cannot use one
+            foreach (var op in new[] { "KEYS", "SCAN", "DBSIZE" })
+            {
+                var ex = Assert.Throws<RedisServerException>(() => db.Execute("LB.SCAN", op, "scan:*"));
+                StringAssert.StartsWith("REJECTED", ex.Message);
+                StringAssert.Contains("verbatim", ex.Message);
+            }
+        }
+
+        [Test]
+        public void ScanWaitsForAKeyAnotherInvocationHoldsLikeForAnyLock()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            _ = db.StringSet("scan:held", "v");
+            _ = db.StringSet("scan:free", "v");
+
+            var holder = Task.Run(() =>
+            {
+                using var r = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+                return (string)r.GetDatabase(0).Execute("DYN.HOLD", "scan:held", 30_000);
+            });
+            ClassicAssert.IsTrue(HoldKey.Holding.Wait(TimeSpan.FromSeconds(30)));
+
+            // A scan does not read a key that another invocation holds exclusively: it waits for it as long as an
+            // invocation waits for any lock. An invocation that has written nothing is then re-run, and in the end
+            // answers TRYAGAIN...
+            var before = ScanKeys.Executions;
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute("DYN.SCAN", "KEYS", "scan:*"));
+            StringAssert.StartsWith("TRYAGAIN", ex.Message);
+            ClassicAssert.AreEqual(3, ScanKeys.Executions - before);
+
+            // ...and one that has written gets the busy exception, once
+            before = ScanKeys.Executions;
+            ClassicAssert.AreEqual("BUSY dirty=True attempt=1", (string)db.Execute("DYN.SCAN", "SCAN", "scan:*", "scan:mine"));
+            ClassicAssert.AreEqual(1, ScanKeys.Executions - before);
+            ClassicAssert.AreEqual("BUSY dirty=True attempt=1", (string)db.Execute("DYN.SCAN", "DBSIZE", "*", "scan:mine"));
+
+            HoldKey.Release.Set();
+            ClassicAssert.AreEqual("OK", holder.GetAwaiter().GetResult());
+            ClassicAssert.AreEqual("scan:free,scan:held,scan:mine", (string)db.Execute("DYN.SCAN", "KEYS", "scan:*"));
         }
 
         [Test]

@@ -334,4 +334,65 @@ namespace Garnet.test.DynamicProcedures
             return true;
         }
     }
+
+    /// <summary>
+    /// DYN.SCAN op pattern [key]: the keyspace as the facade's scans see it. op is KEYS, SCAN (cursor batches of three,
+    /// run to the end) or DBSIZE. With key, that key is written first: the scan then runs past a lock of the
+    /// invocation's own, in an invocation that can no longer be re-run.
+    /// </summary>
+    public sealed class ScanKeys : CustomDynamicProcedure
+    {
+        public static readonly RespCommandsInfo Info = new() { Name = "DYN.SCAN", Arity = -3 };
+
+        public static int Executions;
+
+        public override bool Execute<TGarnetApi>(TGarnetApi api, DynamicProcedureContext ctx, ref CustomProcedureInput input, ref MemoryResult<byte> output)
+        {
+            _ = Interlocked.Increment(ref Executions);
+            var idx = 0;
+            var op = Encoding.ASCII.GetString(GetNextArg(ref input, ref idx).ReadOnlySpan).ToUpperInvariant();
+            var pattern = GetNextArg(ref input, ref idx);
+            if (input.parseState.Count > 2)
+                _ = api.SET(GetNextArg(ref input, ref idx), pattern);
+
+            List<byte[]> keys;
+            try
+            {
+                switch (op)
+                {
+                    case "DBSIZE":
+                        WriteSimpleString(ref output, api.DbSize().ToString());
+                        return true;
+                    case "KEYS":
+                        keys = api.Keys(pattern);
+                        break;
+                    default:
+                        keys = [];
+                        long cursor = 0;
+                        do
+                        {
+                            api.Scan(pattern, cursor, keys, out cursor, count: 3);
+                        } while (cursor != 0);
+                        break;
+                }
+            }
+            catch (DynamicCallRejectedException ex)
+            {
+                WriteError(ref output, "REJECTED " + ex.Message);
+                return true;
+            }
+            catch (DynamicBusyException)
+            {
+                WriteSimpleString(ref output, $"BUSY dirty={ctx.IsDirty} attempt={ctx.Attempt}");
+                return true;
+            }
+
+            // A scan may return a key twice
+            var names = new SortedSet<string>(StringComparer.Ordinal);
+            foreach (var key in keys)
+                _ = names.Add(Encoding.UTF8.GetString(key));
+            WriteSimpleString(ref output, names.Count == 0 ? "(none)" : string.Join(",", names));
+            return true;
+        }
+    }
 }

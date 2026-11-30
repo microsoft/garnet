@@ -5,7 +5,8 @@
  * gtxmodule: a native module written against the Valkey module API (valkeymodule.h), used to test the parts of
  * Garnet's native module host that go beyond commands and data types: blocking clients, thread-safe contexts,
  * keyspace notifications, server events, scans, configuration parameters, INFO, command metadata, ACL and client
- * information, authentication callbacks, command filters and cluster messages.
+ * information, authentication callbacks, command filters, cluster messages, the file descriptor event loop and the
+ * key API's silence towards keyspace events.
  *
  * It registers no data type, so it can be unloaded.
  */
@@ -13,6 +14,8 @@
 #define _GNU_SOURCE
 #include "valkeymodule.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -341,6 +344,179 @@ static int Notify_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int a
     if (argc != 2) return ValkeyModule_WrongArity(ctx);
     ValkeyModule_NotifyKeyspaceEvent(ctx, VALKEYMODULE_NOTIFY_MODULE, "gtx.custom", argv[1]);
     return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* ------------------------------------------------------------------ the key API, below the level of commands */
+
+/* Newer than the bundled header: found by name, as a module built against a newer header finds them. */
+static int (*HashSetStringRef_Api)(ValkeyModuleKey *key, ValkeyModuleString *field, const char *buf, size_t len) = NULL;
+static int (*HashHasStringRef_Api)(ValkeyModuleKey *key, ValkeyModuleString *field) = NULL;
+static const char SharedBuffer[] = "shared-value";
+
+static ValkeyModuleKey *OpenSuffixed(ValkeyModuleCtx *ctx, const char *prefix, const char *suffix) {
+    ValkeyModuleString *name = ValkeyModule_CreateStringPrintf(ctx, "%s:%s", prefix, suffix);
+    return ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ | VALKEYMODULE_WRITE);
+}
+
+/* GTX.KEYAPI prefix: write through the key API, which raises no keyspace events: set <prefix>:s (with an expiry),
+ * push to <prefix>:l, delete <prefix>:d and set a field of <prefix>:h. Replies with the outcomes of the hash string
+ * reference calls: [on a missing key, on a missing field, with the bytes the field holds, whether the field then
+ * shares the buffer, with other bytes]. */
+static int KeyApi_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    ValkeyModule_AutoMemory(ctx);
+    const char *prefix = ValkeyModule_StringPtrLen(argv[1], NULL);
+    size_t shared_len = strlen(SharedBuffer);
+
+    ValkeyModuleString *value = ValkeyModule_CreateString(ctx, "string", 6);
+    ValkeyModuleKey *key = OpenSuffixed(ctx, prefix, "s");
+    ValkeyModule_StringSet(key, value);
+    ValkeyModule_SetExpire(key, 600000);
+    ValkeyModule_CloseKey(key);
+
+    key = OpenSuffixed(ctx, prefix, "l");
+    ValkeyModule_ListPush(key, VALKEYMODULE_LIST_TAIL, value);
+    ValkeyModule_CloseKey(key);
+
+    key = OpenSuffixed(ctx, prefix, "d");
+    ValkeyModule_DeleteKey(key);
+    ValkeyModule_CloseKey(key);
+
+    ValkeyModuleString *field = ValkeyModule_CreateString(ctx, "f", 1);
+    ValkeyModuleString *missing = ValkeyModule_CreateString(ctx, "nofield", 7);
+    int results[5];
+
+    key = OpenSuffixed(ctx, prefix, "nokey");
+    results[0] = HashSetStringRef_Api(key, field, SharedBuffer, shared_len);
+    ValkeyModule_CloseKey(key);
+
+    key = OpenSuffixed(ctx, prefix, "h");
+    ValkeyModule_HashSet(key, VALKEYMODULE_HASH_NONE, field, ValkeyModule_CreateString(ctx, SharedBuffer, shared_len), NULL);
+    results[1] = HashSetStringRef_Api(key, missing, SharedBuffer, shared_len);
+    results[2] = HashSetStringRef_Api(key, field, SharedBuffer, shared_len);
+    results[3] = HashHasStringRef_Api(key, field);
+    results[4] = HashSetStringRef_Api(key, field, "other", 5);
+    ValkeyModule_CloseKey(key);
+
+    ValkeyModule_ReplyWithArray(ctx, 5);
+    for (int i = 0; i < 5; i++) ValkeyModule_ReplyWithLongLong(ctx, results[i]);
+    return VALKEYMODULE_OK;
+}
+
+/* ------------------------------------------------------------------ the file descriptor event loop */
+
+static int LoopPipe[2] = {-1, -1};
+static long long LoopReadCalls = 0, LoopBytes = 0, LoopWriteCalls = 0;
+static char LoopText[128];
+
+/* Reads at most two bytes: a descriptor that stays readable calls back again. */
+static void Loop_Readable(int fd, void *user_data, int mask) {
+    CheckMainThread();
+    if (fd != LoopPipe[0] || user_data != (void *)LoopText || mask != VALKEYMODULE_EVENTLOOP_READABLE) return;
+    char buffer[2];
+    ssize_t n = read(fd, buffer, sizeof(buffer));
+    if (n <= 0) return;
+    LoopReadCalls++;
+    for (ssize_t i = 0; i < n && LoopBytes < (long long)sizeof(LoopText) - 1; i++) LoopText[LoopBytes++] = buffer[i];
+    LoopText[LoopBytes < (long long)sizeof(LoopText) ? LoopBytes : (long long)sizeof(LoopText) - 1] = 0;
+}
+
+/* Removes itself: one call, although the descriptor stays writable. */
+static void Loop_Writable(int fd, void *user_data, int mask) {
+    VALKEYMODULE_NOT_USED(user_data);
+    CheckMainThread();
+    if (mask != VALKEYMODULE_EVENTLOOP_WRITABLE) return;
+    LoopWriteCalls++;
+    ValkeyModule_EventLoopDel(fd, VALKEYMODULE_EVENTLOOP_WRITABLE);
+}
+
+static void *Loop_Thread(void *arg) {
+    char *text = arg;
+    ssize_t ignored = write(LoopPipe[1], text, strlen(text));
+    (void)ignored;
+    free(text);
+    return NULL;
+}
+
+/* GTX.LOOP START | WRITE text | BG text | WRITABLE | STATE | STOP: a pipe watched through the event loop.
+ * STATE replies [read callbacks, bytes read, the text read, writable callbacks]. */
+static int Loop_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    const char *op = ValkeyModule_StringPtrLen(argv[1], NULL);
+
+    if (strcasecmp(op, "START") == 0) {
+        if (LoopPipe[0] != -1) return ValkeyModule_ReplyWithError(ctx, "ERR already started");
+
+        /* What the registration refuses */
+        errno = 0;
+        if (ValkeyModule_EventLoopAdd(-1, VALKEYMODULE_EVENTLOOP_READABLE, Loop_Readable, NULL) != VALKEYMODULE_ERR || errno != ERANGE)
+            return ValkeyModule_ReplyWithError(ctx, "ERR a negative descriptor was accepted");
+        errno = 0;
+        if (ValkeyModule_EventLoopAdd(0, 0, Loop_Readable, NULL) != VALKEYMODULE_ERR || errno != EINVAL)
+            return ValkeyModule_ReplyWithError(ctx, "ERR an empty mask was accepted");
+        errno = 0;
+        if (ValkeyModule_EventLoopAdd(0, VALKEYMODULE_EVENTLOOP_READABLE, NULL, NULL) != VALKEYMODULE_ERR || errno != EINVAL)
+            return ValkeyModule_ReplyWithError(ctx, "ERR a missing callback was accepted");
+        errno = 0;
+        if (ValkeyModule_EventLoopDel(-1, VALKEYMODULE_EVENTLOOP_READABLE) != VALKEYMODULE_ERR || errno != ERANGE)
+            return ValkeyModule_ReplyWithError(ctx, "ERR removing a negative descriptor succeeded");
+
+        if (pipe2(LoopPipe, O_NONBLOCK | O_CLOEXEC) != 0) return ValkeyModule_ReplyWithError(ctx, "ERR pipe");
+        LoopReadCalls = LoopBytes = LoopWriteCalls = 0;
+        LoopText[0] = 0;
+        if (ValkeyModule_EventLoopAdd(LoopPipe[0], VALKEYMODULE_EVENTLOOP_READABLE, Loop_Readable, LoopText) != VALKEYMODULE_OK)
+            return ValkeyModule_ReplyWithError(ctx, "ERR cannot watch the pipe");
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+
+    if (strcasecmp(op, "STATE") == 0) {
+        ValkeyModule_ReplyWithArray(ctx, 4);
+        ValkeyModule_ReplyWithLongLong(ctx, LoopReadCalls);
+        ValkeyModule_ReplyWithLongLong(ctx, LoopBytes);
+        ValkeyModule_ReplyWithCString(ctx, LoopText);
+        ValkeyModule_ReplyWithLongLong(ctx, LoopWriteCalls);
+        return VALKEYMODULE_OK;
+    }
+
+    if (LoopPipe[0] == -1) return ValkeyModule_ReplyWithError(ctx, "ERR not started");
+
+    if (strcasecmp(op, "WRITE") == 0 && argc == 3) {
+        size_t len;
+        const char *text = ValkeyModule_StringPtrLen(argv[2], &len);
+        ssize_t written = write(LoopPipe[1], text, len);
+        return ValkeyModule_ReplyWithLongLong(ctx, (long long)written);
+    }
+
+    if (strcasecmp(op, "BG") == 0 && argc == 3) {
+        pthread_t tid;
+        char *text = strdup(ValkeyModule_StringPtrLen(argv[2], NULL));
+        if (pthread_create(&tid, NULL, Loop_Thread, text) != 0) {
+            free(text);
+            return ValkeyModule_ReplyWithError(ctx, "ERR cannot start a thread");
+        }
+        pthread_detach(tid);
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+
+    if (strcasecmp(op, "WRITABLE") == 0) {
+        if (ValkeyModule_EventLoopAdd(LoopPipe[1], VALKEYMODULE_EVENTLOOP_WRITABLE, Loop_Writable, NULL) != VALKEYMODULE_OK)
+            return ValkeyModule_ReplyWithError(ctx, "ERR cannot watch the pipe");
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+
+    if (strcasecmp(op, "STOP") == 0) {
+        if (ValkeyModule_EventLoopDel(LoopPipe[0], VALKEYMODULE_EVENTLOOP_READABLE) != VALKEYMODULE_OK)
+            return ValkeyModule_ReplyWithError(ctx, "ERR cannot stop watching");
+        /* Removing what is not watched is not an error */
+        if (ValkeyModule_EventLoopDel(LoopPipe[0], VALKEYMODULE_EVENTLOOP_READABLE | VALKEYMODULE_EVENTLOOP_WRITABLE) != VALKEYMODULE_OK)
+            return ValkeyModule_ReplyWithError(ctx, "ERR removing twice failed");
+        close(LoopPipe[0]);
+        close(LoopPipe[1]);
+        LoopPipe[0] = LoopPipe[1] = -1;
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+
+    return ValkeyModule_ReplyWithError(ctx, "ERR unknown subcommand");
 }
 
 /* ------------------------------------------------------------------ server events */
@@ -885,6 +1061,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     CREATE("gtx.echo", Echo_Command, "readonly", 0, 0, 0);
     CREATE("gtx.cluster", Cluster_Command, "readonly", 0, 0, 0);
     CREATE("gtx.state", State_Command, "readonly", 0, 0, 0);
+    CREATE("gtx.keyapi", KeyApi_Command, "write", 0, 0, 0);
+    CREATE("gtx.loop", Loop_Command, "readonly", 0, 0, 0);
+
+    ValkeyModule_GetApi("ValkeyModule_HashSetStringRef", (void *)&HashSetStringRef_Api);
+    ValkeyModule_GetApi("ValkeyModule_HashHasStringRef", (void *)&HashHasStringRef_Api);
+    if (HashSetStringRef_Api == NULL || HashHasStringRef_Api == NULL) return VALKEYMODULE_ERR;
 
     /* GTX.KS declares its two keys, its arity and its documentation through command info */
     ValkeyModuleCommand *ks = ValkeyModule_GetCommand(ctx, "gtx.ks");
@@ -949,6 +1131,12 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
 int ValkeyModule_OnUnload(ValkeyModuleCtx *ctx) {
     VALKEYMODULE_NOT_USED(ctx);
     UnloadCalls++;
+    if (LoopPipe[0] != -1) {
+        /* Still watched: the host forgets the descriptors of a module it unloads */
+        close(LoopPipe[0]);
+        close(LoopPipe[1]);
+        LoopPipe[0] = LoopPipe[1] = -1;
+    }
     if (Filter) {
         ValkeyModule_UnregisterCommandFilter(ctx, Filter);
         Filter = NULL;

@@ -353,11 +353,10 @@ namespace Garnet.server
             root = descriptor;
             if (descriptor.Mode == DynamicMode.Keyed || ReferenceEquals(DynamicOwner.Current, descriptor.Group.Owner))
             {
-                if (descriptor.Mode == DynamicMode.Affine)
-                {
-                    // Already on the owner's thread (a posted or replayed invocation that the owner dequeued).
-                    Debug.Assert(descriptor.Group.Owner.IsHeldBy(this));
-                }
+                // An affine root reaches this branch already on the owner's thread: a posted or replayed invocation
+                // that the owner dequeued (it holds the run lock for this runtime), or one started by code the owner is
+                // running for another holder of the run lock (state being loaded). Either way the group's code runs on
+                // its one thread, for the one current holder.
                 RunTopLevel();
                 return;
             }
@@ -839,7 +838,9 @@ namespace Garnet.server
             var group = descriptor.Group;
             var owner = group.Owner;
 
-            if (!owner.IsHeldBy(this))
+            // On the owner's own thread the frame runs under whoever holds the run lock (this invocation, or the holder
+            // whose work the owner is running): nothing to acquire.
+            if (!owner.IsHeldBy(this) && !ReferenceEquals(DynamicOwner.Current, owner))
             {
                 // The invocation already holds a version (and possibly buckets): the wait is bounded.
                 if (!owner.TryAcquire(this, replaying ? Timeout.InfiniteTimeSpan : WaitTimeout))

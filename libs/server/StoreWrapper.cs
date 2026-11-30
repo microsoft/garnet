@@ -779,7 +779,11 @@ namespace Garnet.server
             if (dbId != 0 && !CheckMultiDatabaseCompatibility())
                 throw new GarnetException($"Unable to call {nameof(databaseManager.FlushDatabase)} with DB ID: {dbId}");
 
+            // Native modules that subscribed to the flush event hear about it before and after, whoever flushes: a
+            // client, the replay of a flush (recovery, or a replica following its primary), the embedding application
+            nativeModuleHost?.FireFlushDb(start: true, dbId);
             databaseManager.FlushDatabase(unsafeTruncateLog, dbId);
+            nativeModuleHost?.FireFlushDb(start: false, dbId);
         }
 
         /// <summary>
@@ -788,7 +792,9 @@ namespace Garnet.server
         /// <param name="unsafeTruncateLog">Truncate log</param>
         public void FlushAllDatabases(bool unsafeTruncateLog)
         {
+            nativeModuleHost?.FireFlushDb(start: true, dbId: -1);
             databaseManager.FlushAllDatabases(unsafeTruncateLog);
+            nativeModuleHost?.FireFlushDb(start: false, dbId: -1);
         }
 
         /// <summary>
