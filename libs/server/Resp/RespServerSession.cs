@@ -818,6 +818,12 @@ namespace Garnet.server
 
                         // Track rejected command (ACL or script permission failure)
                         commandStats?.IncrementRejected(cmd);
+
+                        // If we're in a transaction, abort it on error
+                        if (txnManager.state != TxnState.None)
+                        {
+                            txnManager.Abort();
+                        }
                     }
                 }
                 else
