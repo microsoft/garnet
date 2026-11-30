@@ -3,13 +3,8 @@
 
 using System;
 using System.Collections.Generic;
-using System.Diagnostics;
-using System.IO;
 using System.Linq;
 using System.Net;
-using System.Net.Sockets;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -26,15 +21,14 @@ namespace Garnet.test.NativeModules
     /// NativeModules/build-valkey-modules.sh builds the modules at the commits these tests were written against.
     /// </summary>
     /// <remarks>
-    /// The server runs as a process of its own, as it does in a deployment, and a restart is a new process: a
-    /// module's image has one set of globals for the life of a process, and these modules (like most) expect to be
-    /// loaded into a fresh one.
+    /// The server runs as a process of its own (<see cref="GarnetServerProcess"/>), and a restart is a new process.
+    /// <see cref="ValkeyModuleClusterCompatibilityTests"/> runs the same modules on the nodes of a cluster.
     /// </remarks>
     [TestFixture]
     [NonParallelizable]
     public class ValkeyModuleCompatibilityTests : TestBase
     {
-        Process server;
+        GarnetServerProcess server;
         string serverDirectory;
 
         [SetUp]
@@ -48,130 +42,45 @@ namespace Garnet.test.NativeModules
         public void TearDown()
         {
             // What the server said is the only trace of a failure inside it
-            if (TestContext.CurrentContext.Result.Outcome.Status == TestStatus.Failed)
-                TestContext.Out.WriteLine($"GarnetServer output:\n{ServerOutput()}");
+            if (TestContext.CurrentContext.Result.Outcome.Status == TestStatus.Failed && server != null)
+                TestContext.Out.WriteLine($"GarnetServer output:\n{server.Output}");
             StopServer();
             TestUtils.DeleteDirectory(serverDirectory);
             TestUtils.OnTearDown();
         }
 
-        static string ModulePath(string variable)
-        {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                Assert.Ignore("Native modules are supported on Linux only");
+        static string Bloom => ValkeyModules.Bloom;
 
-            var path = Environment.GetEnvironmentVariable(variable);
-            if (string.IsNullOrWhiteSpace(path))
-                Assert.Ignore($"Set {variable} to the module's shared object to run this test (see NativeModules/build-valkey-modules.sh)");
-            if (!File.Exists(path))
-                Assert.Fail($"{variable} points at '{path}', which does not exist");
-            return path;
-        }
+        static string Json => ValkeyModules.Json;
 
-        static string Bloom => ModulePath("GARNET_TEST_VALKEY_BLOOM");
-
-        static string Json => ModulePath("GARNET_TEST_VALKEY_JSON");
-
-        static string Search => ModulePath("GARNET_TEST_VALKEY_SEARCH");
+        static string Search => ValkeyModules.Search;
 
         static int Port => ((IPEndPoint)TestUtils.EndPoint).Port;
 
-        /// <summary>Start GarnetServer (the build next to this test assembly) as a child process with the modules loaded.</summary>
+        /// <summary>Start GarnetServer as a child process with the modules loaded.</summary>
         void StartServer(string[] modules, bool recover = false, IEnumerable<string> moduleConfig = null)
         {
-            var baseDirectory = Path.GetDirectoryName(typeof(ValkeyModuleCompatibilityTests).Assembly.Location);
-            var serverAssembly = Path.Combine(baseDirectory, "GarnetServer.dll");
-            ClassicAssert.IsTrue(File.Exists(serverAssembly), $"{serverAssembly} not found");
-
-            var psi = new ProcessStartInfo("dotnet")
-            {
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false,
-                WorkingDirectory = baseDirectory,
-            };
-            foreach (var arg in new[]
-            {
-                serverAssembly, "--port", Port.ToString(), "--bind", "127.0.0.1",
-                "--storage-tier", "--logdir", Path.Combine(serverDirectory, "log"), "--checkpointdir", Path.Combine(serverDirectory, "checkpoint"),
-                "--aof", "--enable-native-modules", "--logger-level", "Warning",
-            })
-                psi.ArgumentList.Add(arg);
+            var arguments = new List<string>();
             if (recover)
-                psi.ArgumentList.Add("--recover");
+                arguments.Add("--recover");
             foreach (var module in modules)
             {
-                psi.ArgumentList.Add("--loadmodule");
-                psi.ArgumentList.Add(module);
+                arguments.Add("--loadmodule");
+                arguments.Add(module);
             }
             if (moduleConfig != null)
             {
-                psi.ArgumentList.Add("--module-config");
-                psi.ArgumentList.Add(string.Join(",", moduleConfig));
+                arguments.Add("--module-config");
+                arguments.Add(string.Join(",", moduleConfig));
             }
 
-            var output = new StringBuilder();
-            server = new Process { StartInfo = psi };
-            server.OutputDataReceived += (_, e) => { if (e.Data != null) lock (output) _ = output.AppendLine(e.Data); };
-            server.ErrorDataReceived += (_, e) => { if (e.Data != null) lock (output) _ = output.AppendLine(e.Data); };
-            ClassicAssert.IsTrue(server.Start());
-            server.BeginOutputReadLine();
-            server.BeginErrorReadLine();
-            serverOutput = output;
-
-            // Ready when it answers
-            var deadline = Environment.TickCount64 + 60_000;
-            while (true)
-            {
-                if (server.HasExited)
-                    Assert.Fail($"GarnetServer exited with code {server.ExitCode}:\n{ServerOutput()}");
-                try
-                {
-                    using var probe = new TcpClient();
-                    probe.Connect(IPAddress.Loopback, Port);
-                    break;
-                }
-                catch (SocketException)
-                {
-                    if (Environment.TickCount64 > deadline)
-                        Assert.Fail($"GarnetServer did not start listening:\n{ServerOutput()}");
-                    Thread.Sleep(20);
-                }
-            }
-        }
-
-        StringBuilder serverOutput;
-
-        string ServerOutput()
-        {
-            if (serverOutput == null)
-                return string.Empty;
-            lock (serverOutput)
-                return serverOutput.ToString();
+            server = GarnetServerProcess.Start(Port, serverDirectory, arguments);
         }
 
         void StopServer()
         {
-            var process = server;
+            server?.Dispose();
             server = null;
-            if (process == null)
-                return;
-            try
-            {
-                if (!process.HasExited)
-                {
-                    process.Kill();
-                    _ = process.WaitForExit(30_000);
-                }
-            }
-            catch (InvalidOperationException)
-            {
-                // already gone
-            }
-            finally
-            {
-                process.Dispose();
-            }
         }
 
         /// <summary>Make the append-only file durable, end the server process, and start a new one that recovers.</summary>

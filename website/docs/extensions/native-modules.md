@@ -88,6 +88,37 @@ A module command is a [dynamic procedure](dynamic-procedures.md) with a native b
   it. AUX data (`aux_save` / `aux_load`) is saved with every checkpoint and sent to a replica with a full sync,
   diskless or not; `aux_load` runs with keyspace access.
 
+## Cluster mode and replication
+
+Garnet replicates in cluster mode (`--cluster`); a module must be loaded on every node, with the same arguments.
+
+- **Replication.** A replica re-runs the commands a module propagated, as it applies its primary's stream, and tells
+  its modules of every key it changes. A change that is replicated as an operation on the key (`HSET`, `RPUSH`,
+  `INCR`, `EXPIRE`, `DEL`, ...) is reported under the name it has on the primary. A change that is replicated as a
+  whole value or as a removal is reported as that: the target of a `RENAME` as `restore` and its source as `del`; a
+  key that expires as `expired` on the primary, which removes it, and as `del` on the replica. A replica that
+  attaches later gets the modules' values and their AUX data with the full sync.
+- **Roles.** `GetContextFlags` reports the node's role, and the `ReplicationRoleChanged`, `ReplicaChange` and
+  `PrimaryLinkChange` events follow failovers. A replica refuses a module command that is flagged `write`, like any
+  other write.
+- **Keys the command line declares** are checked like those of any command before the command runs (`MOVED`, `ASK`,
+  `CROSSSLOT`, `CLUSTERDOWN`).
+- **Other keys follow Valkey's rules.** The key API (`OpenKey` and the calls that take a key name) is not checked
+  against the slots of the node: a module reads, scans and indexes what the node holds, on a replica too and whatever
+  the slots. A command issued with `Call` is checked by itself: its keys must hash to one slot that the node serves to
+  the client the module is running for (a replica serves reads to a client that sent `READONLY`; a timer or a
+  background thread runs for no client and is served by a primary only). Otherwise `Call` returns `NULL` with `errno`
+  `EPERM` (`ENETDOWN` when the cluster is down), or an error reply with the `E` flag, and the module carries on.
+  As in Valkey, nothing stops a module from writing through the key API on a replica, or to a key of a slot the node
+  does not own: such a write stays on that node. Modules that write on their own check the node's role first.
+- **Slot migration.** Values of module data types migrate with their slots. A module that follows the keyspace is
+  told of each key that arrives (`restore`) and of each key that leaves (`del`), on the nodes involved and on their
+  replicas.
+- **Cluster API.** `GetClusterNodesList`, `GetClusterNodeInfo`, `GetMyClusterID`, `GetClusterSize`, the slot helpers
+  and `SendClusterMessage` / `RegisterClusterMessageReceiver` work over Garnet's cluster bus. A module's `Call` of
+  `CONFIG GET` for `port`, `tls-port`, `bind` or `loglevel`, which Garnet's own `CONFIG GET` does not know, is
+  answered as Valkey answers it.
+
 ## What is supported
 
 | Area | Notes |
@@ -114,10 +145,15 @@ Garnet publishes no keyspace events to pub/sub channels; modules are told direct
 
 - A module hears of the keys a command wrote after the command has run, in the order the commands ran, on its own
   thread. A module command issued after a write sees that write's notification first.
-- Writes made through `Call`, writes replayed from the AOF (recovery, replicas) and a module's own
-  `NotifyKeyspaceEvent` are reported. Writes made through the key API are not, as in Valkey.
+- Writes made through `Call`, writes replayed from the AOF (recovery, replicas), keys that arrive or leave with a
+  migrating slot and a module's own `NotifyKeyspaceEvent` are reported. Writes made through the key API are not, as
+  in Valkey. A value written whole (the target of a `RENAME`, a key that arrived with its slot, such a write
+  replayed on a replica) is reported as `restore`.
 - `expired` is reported when the expired key deletion scan removes a key (`--expired-key-deletion-scan-freq`, or
-  `EXPDELSCAN`). A key whose time has come but that has not been removed yet reads as missing and is not reported.
+  `EXPDELSCAN`). A key whose time has come but that has not been removed yet reads as missing and is not reported:
+  **a module that indexes keys with a time to live needs the scan enabled**, or its index keeps such keys until
+  something else touches them. While a module follows the keyspace, the scan's removals are written to the AOF as
+  deletes, so that replicas remove the keys and report `del`.
   Garnet does not evict keys, so there is no `evicted` event; `keymiss` and `new` are not raised.
 
 ## Differences from Valkey
@@ -153,13 +189,32 @@ Garnet's automated tests load two purpose-built modules
 standalone and in cluster mode.
 
 The host is also tested against three real modules: **valkey-bloom** (Rust), **valkey-json** (C++) and
-**valkey-search** (C++), including checkpoints, AOF recovery, index backfill and vector search.
-`ValkeyModuleCompatibilityTests` runs them in a child server process when their paths are given:
+**valkey-search** (C++). The tests run them in server processes of their own when their paths are given:
+
+- `ValkeyModuleCompatibilityTests`, on one server: the modules' commands, checkpoints, AOF recovery, index backfill,
+  vector search, search over JSON documents.
+- `ValkeyModuleClusterCompatibilityTests`, on clusters of two to four nodes: replication to a replica that attaches
+  before the data, after it, or after a checkpoint, with disk-based and diskless full sync; module commands inside
+  `MULTI`/`EXEC` and Lua scripts; a replica that attaches under load, is killed and comes back; failover; slot
+  migration; expiring keys; and valkey-search's coordinator, with searches that cover every shard from any node.
 
 ```bash
 test/standalone/Garnet.test.extensions/NativeModules/build-valkey-modules.sh /some/work/dir
 export GARNET_TEST_VALKEY_BLOOM=... GARNET_TEST_VALKEY_JSON=... GARNET_TEST_VALKEY_SEARCH=...   # printed by the script
-dotnet test test/standalone/Garnet.test.extensions --filter FullyQualifiedName~ValkeyModuleCompatibilityTests
+dotnet test test/standalone/Garnet.test.extensions --filter FullyQualifiedName~ValkeyModule
 ```
 
 Without the variables the tests are reported as ignored.
+
+### Notes on valkey-search
+
+- **Across shards.** Without `--use-coordinator` (a module argument: `--loadmodule "libsearch.so --use-coordinator"`)
+  each primary has its own indexes, replicated to its replicas, and a search covers the keys of the node it runs on.
+  With it, an index created on any node exists on all of them and a search covers the cluster. The coordinator of a
+  node listens on the node's port plus 20294, which must be free and reachable from the other nodes.
+- **Index definitions after a restart, with the coordinator.** They are restored from the checkpoint (they are part
+  of the module's AUX data). A definition created since the last checkpoint is in the AOF as valkey-search's
+  `FT.INTERNAL_UPDATE`, which the module, when it is replayed at start-up on a primary, records without creating the
+  index. Take a checkpoint (`SAVE`, or `--checkpoint-freq`) after creating or dropping indexes. Without the
+  coordinator, and on replicas, index definitions are replayed from the AOF as well.
+- **Keys that expire.** Enable the expired key deletion scan (see *Keyspace notifications*).
