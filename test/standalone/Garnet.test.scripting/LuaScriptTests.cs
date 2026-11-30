@@ -4156,5 +4156,17 @@ return count";
                 }
             });
         }
+
+        [Test]
+        public async Task LuaStructUnpackBoundsChecksAsync()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            const string Script = "return { struct.unpack('ic0','\\xff\\xff\\xff\\xffABC') }";
+
+            var exc = Assert.ThrowsAsync<RedisServerException>(() => db.ScriptEvaluateAsync(Script));
+            ClassicAssert.AreEqual("ERR Lua encountered an error: bad argument to unpack", exc.Message);
+        }
     }
 }
