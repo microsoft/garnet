@@ -294,6 +294,28 @@ namespace Garnet.server
             scratchBufferAllocator.Reset();
         }
 
+        /// <summary>
+        /// Run an internal procedure (not in the registry) as a top-level invocation on this (detached) session.
+        /// Returns the failure, or null.
+        /// </summary>
+        internal string RunInternalDynamic(DynamicProcedureDescriptor descriptor)
+        {
+            clusterSession?.AcquireCurrentEpoch();
+            try
+            {
+                dynamicScratchArgs.Initialize(0);
+                var runtime = DynamicRuntime;
+                runtime.InvokeInternal(descriptor, ref dynamicScratchArgs);
+                return runtime.ErrorReply == null ? null : System.Text.Encoding.ASCII.GetString(runtime.ErrorReply);
+            }
+            finally
+            {
+                clusterSession?.ReleaseCurrentEpoch();
+                scratchBufferBuilder.Reset();
+                scratchBufferAllocator.Reset();
+            }
+        }
+
         void DisposeDynamic()
         {
             var runtime = dynamicRuntime;

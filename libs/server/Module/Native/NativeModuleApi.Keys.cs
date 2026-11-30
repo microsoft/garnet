@@ -528,16 +528,93 @@ namespace Garnet.server.Module.Native
 
         #region Lists
 
+        // The list API reports failures through errno, which modules test: EINVAL for a NULL key or bad argument,
+        // ENOTSUP for a key of another type (or an empty key where a list is needed), EBADF for a key not opened in
+        // the required mode, EDOM for an index out of range.
+
+        static int ListError(int errno)
+        {
+            NativeModuleHost.SetErrno(errno);
+            return ERR;
+        }
+
+        static NativeString* ListNull(int errno)
+        {
+            NativeModuleHost.SetErrno(errno);
+            return null;
+        }
+
+        /// <summary>Read the whole list (used by the index-based operations the store has no direct command for).</summary>
+        static List<byte[]> ReadList(NativeModuleKey key)
+        {
+            var reply = InternalCall(key.Context, "LRANGE"u8, key.Slice, Literal("0"u8), Literal("-1"u8));
+            var elements = new List<byte[]>();
+            var resp = reply.Resp;
+            fixed (byte* start = resp)
+            {
+                var ptr = start;
+                var end = start + resp.Length;
+                if (!RespReadUtils.TryReadUnsignedArrayLength(out var count, ref ptr, end))
+                    return elements;
+                for (var i = 0; i < count; i++)
+                {
+                    if (!RespReadUtils.TryReadByteArrayWithLengthHeader(out var element, ref ptr, end))
+                        break;
+                    elements.Add(element);
+                }
+            }
+            return elements;
+        }
+
+        /// <summary>Replace the list's contents, keeping the key's expiration when the list stays non-empty.</summary>
+        static void WriteList(NativeModuleKey key, List<byte[]> elements)
+        {
+            var session = key.Context.Invocation.Session;
+            key.Context.Invocation.MarkDirty();
+
+            if (elements.Count == 0)
+            {
+                using (key.Context.EnterStore())
+                    _ = session.transactionalGarnetApi.DELETE(key.Slice);
+                key.InvalidateType();
+                return;
+            }
+
+            // Trim to nothing but the first element's slot, then rebuild in place: LTRIM keeps the key (and its TTL)
+            var expire = InternalCall(key.Context, "PEXPIRETIME"u8, key.Slice);
+            _ = expire.TryGetInteger(out var expireAt);
+            using (key.Context.EnterStore())
+                _ = session.transactionalGarnetApi.DELETE(key.Slice);
+            foreach (var element in elements)
+            {
+                fixed (byte* ptr = element)
+                {
+                    using (key.Context.EnterStore())
+                        _ = session.transactionalGarnetApi.ListRightPush(key.Slice, PinnedSpanByte.FromPinnedPointer(ptr, element.Length), out _);
+                }
+            }
+
+            if (expireAt > 0)
+            {
+                var buffer = stackalloc byte[24];
+                _ = InternalCall(key.Context, "PEXPIREAT"u8, key.Slice, Number(expireAt, buffer));
+            }
+            key.KeyType = Vm.KeyTypeList;
+            key.TypeResolved = true;
+        }
+
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static int ListPush(nint keyPtr, int where, NativeString* element)
         {
             var key = NativeModuleKey.FromPointer(keyPtr);
-            if (!Usable(key, true) || element == null)
-                return ERR;
+            if (key == null || element == null)
+                return ListError(Vm.EINVAL);
+            if (!Usable(key, true))
+                return ListError(Vm.EBADF);
             try
             {
                 if (ResolveType(key) is not (Vm.KeyTypeEmpty or Vm.KeyTypeList))
-                    return ERR;
+                    return ListError(Vm.ENOTSUP);
 
                 var session = key.Context.Invocation.Session;
                 key.Context.Invocation.MarkDirty();
@@ -562,12 +639,14 @@ namespace Garnet.server.Module.Native
         public static NativeString* ListPop(nint keyPtr, int where)
         {
             var key = NativeModuleKey.FromPointer(keyPtr);
+            if (key == null || where is not (Vm.ListHead or Vm.ListTail))
+                return ListNull(Vm.EINVAL);
             if (!Usable(key, true))
-                return null;
+                return ListNull(Vm.EBADF);
             try
             {
                 if (ResolveType(key) != Vm.KeyTypeList)
-                    return null;
+                    return ListNull(Vm.ENOTSUP);
 
                 var session = key.Context.Invocation.Session;
                 key.Context.Invocation.MarkDirty();
@@ -580,9 +659,9 @@ namespace Garnet.server.Module.Native
                         : session.transactionalGarnetApi.ListRightPop(key.Slice, out element);
                 }
                 key.InvalidateType();
-                return status == GarnetStatus.OK && element.Length >= 0 && element.ToPointer() != null
+                return status == GarnetStatus.OK && element.ToPointer() != null
                     ? key.Context.CreateString(element.ReadOnlySpan)
-                    : null;
+                    : ListNull(Vm.ENOTSUP);
             }
             catch (Exception ex)
             {
@@ -595,15 +674,17 @@ namespace Garnet.server.Module.Native
         public static NativeString* ListGet(nint keyPtr, nint index)
         {
             var key = NativeModuleKey.FromPointer(keyPtr);
+            if (key == null)
+                return ListNull(Vm.EINVAL);
             if (!Usable(key, false))
-                return null;
+                return ListNull(Vm.EBADF);
             try
             {
                 if (ResolveType(key) != Vm.KeyTypeList)
-                    return null;
+                    return ListNull(Vm.ENOTSUP);
                 var buffer = stackalloc byte[24];
                 var reply = InternalCall(key.Context, "LINDEX"u8, key.Slice, Number(index, buffer));
-                return reply.TryGetString(out var value) ? key.Context.CreateString(value.ReadOnlySpan) : null;
+                return reply.TryGetString(out var value) ? key.Context.CreateString(value.ReadOnlySpan) : ListNull(Vm.EDOM);
             }
             catch (Exception ex)
             {
@@ -616,14 +697,80 @@ namespace Garnet.server.Module.Native
         public static int ListSet(nint keyPtr, nint index, NativeString* value)
         {
             var key = NativeModuleKey.FromPointer(keyPtr);
-            if (!Usable(key, true) || value == null)
-                return ERR;
+            if (key == null || value == null)
+                return ListError(Vm.EINVAL);
+            if (!Usable(key, true))
+                return ListError(Vm.EBADF);
             try
             {
                 if (ResolveType(key) != Vm.KeyTypeList)
-                    return ERR;
+                    return ListError(Vm.ENOTSUP);
                 var buffer = stackalloc byte[24];
-                return InternalCall(key.Context, "LSET"u8, key.Slice, Number(index, buffer), Slice(value)).IsError ? ERR : OK;
+                return InternalCall(key.Context, "LSET"u8, key.Slice, Number(index, buffer), Slice(value)).IsError ? ListError(Vm.EDOM) : OK;
+            }
+            catch (Exception ex)
+            {
+                Fail(key.Context, ex);
+                return ERR;
+            }
+        }
+
+        /// <summary>
+        /// Insert before the element at <paramref name="index"/> (or, for a negative index, after the element it
+        /// names); index 0 on an empty key creates the list, as does -1.
+        /// </summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int ListInsert(nint keyPtr, nint index, NativeString* value)
+        {
+            var key = NativeModuleKey.FromPointer(keyPtr);
+            if (key == null || value == null)
+                return ListError(Vm.EINVAL);
+            if (!Usable(key, true))
+                return ListError(Vm.EBADF);
+            try
+            {
+                var type = ResolveType(key);
+                if (type is not (Vm.KeyTypeEmpty or Vm.KeyTypeList))
+                    return ListError(Vm.ENOTSUP);
+
+                var elements = type == Vm.KeyTypeList ? ReadList(key) : [];
+                var count = elements.Count;
+                var position = index >= 0 ? (long)index : count + (long)index + 1;
+                if (position < 0 || position > count)
+                    return ListError(Vm.EDOM);
+
+                elements.Insert((int)position, value->Span.ToArray());
+                WriteList(key, elements);
+                return OK;
+            }
+            catch (Exception ex)
+            {
+                Fail(key.Context, ex);
+                return ERR;
+            }
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int ListDelete(nint keyPtr, nint index)
+        {
+            var key = NativeModuleKey.FromPointer(keyPtr);
+            if (key == null)
+                return ListError(Vm.EINVAL);
+            if (!Usable(key, true))
+                return ListError(Vm.EBADF);
+            try
+            {
+                if (ResolveType(key) != Vm.KeyTypeList)
+                    return ListError(Vm.ENOTSUP);
+
+                var elements = ReadList(key);
+                var position = index >= 0 ? (long)index : elements.Count + (long)index;
+                if (position < 0 || position >= elements.Count)
+                    return ListError(Vm.EDOM);
+
+                elements.RemoveAt((int)position);
+                WriteList(key, elements);
+                return OK;
             }
             catch (Exception ex)
             {
@@ -637,19 +784,22 @@ namespace Garnet.server.Module.Native
         #region Hashes
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static int Host_HashSet(nint keyPtr, int flags, int count, byte** fields, nuint* fieldLengths, byte** values, nuint* valueLengths)
+        public static int Host_HashSet(nint keyPtr, int flags, int count, byte** fields, nuint* fieldLengths, byte** values, nuint* valueLengths, int* err)
         {
+            // When the result is zero the shim sets errno from *err, as Valkey documents: ENOENT when no field was
+            // counted, ENOTSUP for a key of another type, EBADF for a key not opened for writing.
+            *err = Vm.ENOENT;
             var key = NativeModuleKey.FromPointer(keyPtr);
             if (!Usable(key, true))
             {
-                NativeModuleHost.SetErrno(Vm.EBADF);
+                *err = Vm.EBADF;
                 return 0;
             }
             try
             {
                 if (ResolveType(key) is not (Vm.KeyTypeEmpty or Vm.KeyTypeHash))
                 {
-                    NativeModuleHost.SetErrno(Vm.ENOTSUP);
+                    *err = Vm.ENOTSUP;
                     return 0;
                 }
 

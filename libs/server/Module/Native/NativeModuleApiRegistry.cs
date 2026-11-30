@@ -7,7 +7,8 @@ namespace Garnet.server.Module.Native
     /// The names Valkey's module API registry resolves (the REGISTER_API list of the pinned Valkey source), each with
     /// the generic stub used when Garnet does not implement it: 0 returns 0 / NULL / nothing, 1 returns VALKEYMODULE_ERR,
     /// 2 returns NULL with errno ENOTSUP, 3 returns -1, 4 returns 0.0. Generated from valkeymodule.h and module.c;
-    /// names outside this list do not resolve, exactly as in Valkey.
+    /// names outside this list do not resolve, exactly as in Valkey. A few int-returning APIs are stubbed with 0 rather
+    /// than VALKEYMODULE_ERR because their result is a count or a "more to do" flag (Scan must report that it is done).
     /// </summary>
     internal static class NativeModuleApiRegistry
     {
@@ -197,12 +198,12 @@ namespace Garnet.server.Module.Native
             ("GetDbIdFromIO", 1),
             ("GetKeyNameFromOptCtx", 2),
             ("GetToKeyNameFromOptCtx", 2),
-            ("GetDbIdFromOptCtx", 1),
-            ("GetToDbIdFromOptCtx", 1),
+            ("GetDbIdFromOptCtx", 0),
+            ("GetToDbIdFromOptCtx", 0),
             ("GetKeyNameFromDefragCtx", 2),
-            ("GetDbIdFromDefragCtx", 1),
+            ("GetDbIdFromDefragCtx", 0),
             ("GetKeyNameFromDigest", 2),
-            ("GetDbIdFromDigest", 1),
+            ("GetDbIdFromDigest", 0),
             ("BlockClient", 2),
             ("BlockClientGetPrivateData", 2),
             ("BlockClientSetPrivateData", 0),
@@ -216,8 +217,8 @@ namespace Garnet.server.Module.Native
             ("MonotonicMicroseconds", 0),
             ("Microseconds", 0),
             ("CachedMicroseconds", 0),
-            ("BlockedClientMeasureTimeStart", 1),
-            ("BlockedClientMeasureTimeEnd", 1),
+            ("BlockedClientMeasureTimeStart", 0),
+            ("BlockedClientMeasureTimeEnd", 0),
             ("GetThreadSafeContext", 2),
             ("GetDetachedThreadSafeContext", 2),
             ("FreeThreadSafeContext", 0),
@@ -324,8 +325,8 @@ namespace Garnet.server.Module.Native
             ("ScanCursorCreate", 2),
             ("ScanCursorDestroy", 0),
             ("ScanCursorRestart", 0),
-            ("Scan", 1),
-            ("ScanKey", 1),
+            ("Scan", 0),
+            ("ScanKey", 0),
             ("CreateModuleUser", 2),
             ("SetContextUser", 0),
             ("SetModuleUserACL", 1),
@@ -345,7 +346,7 @@ namespace Garnet.server.Module.Native
             ("GetContextFlagsAll", 1),
             ("GetModuleOptionsAll", 1),
             ("GetKeyspaceNotificationFlagsAll", 1),
-            ("IsSubEventSupported", 1),
+            ("IsSubEventSupported", 0),
             ("GetServerVersion", 1),
             ("GetClientCertificate", 2),
             ("RedactClientCommandArgument", 1),

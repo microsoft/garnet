@@ -438,6 +438,42 @@ namespace Garnet.test.NativeModules
         }
 
         [Test]
+        public void TimersDictionariesSubcommandsAndConfigs()
+        {
+            StartServer();
+            using var redis = Connect();
+            var db = redis.GetDatabase(0);
+
+            // OnLoad ran a Call (PING) and LoadConfigs applied the default of its numeric parameter
+            var stats = (RedisResult[])db.Execute("GT.STATS");
+            ClassicAssert.AreEqual(1, (int)stats[3]);
+            ClassicAssert.AreEqual(77, (int)stats[4]);
+
+            // Timers fire on the module's thread as invocations of their own, with keyspace access
+            var id = (long)db.Execute("GT.TIMER", "timed", "50");
+            ClassicAssert.Greater(id, 0);
+            for (var i = 0; i < 500 && db.StringGet("timed").IsNull; i++)
+                System.Threading.Thread.Sleep(10);
+            ClassicAssert.AreEqual("1", (string)db.StringGet("timed"));
+
+            // A stopped timer never fires
+            var stopped = (long)db.Execute("GT.TIMER", "never", "60000");
+            ClassicAssert.AreEqual(1, (int)db.Execute("GT.TIMER.STOP", stopped));
+            ClassicAssert.AreEqual(0, (int)db.Execute("GT.TIMER.STOP", stopped));
+            ClassicAssert.IsTrue(db.StringGet("never").IsNull);
+
+            // The dictionary API, checked inside the module
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.DICT"));
+
+            // Subcommands
+            ClassicAssert.AreEqual("OK", (string)db.Execute("GT.SUB", "SET", "subkey", "v"));
+            ClassicAssert.AreEqual("v", (string)db.Execute("gt.sub", "get", "subkey"));
+            ClassicAssert.AreEqual("gt.sub|name", (string)db.Execute("GT.SUB", "NAME"));
+            var unknown = Assert.Throws<RedisServerException>(() => db.Execute("GT.SUB", "NOSUCH"));
+            StringAssert.Contains("unknown subcommand", unknown.Message);
+        }
+
+        [Test]
         public void ModuleCommandsAreRefusedInsideMultiExec()
         {
             StartServer();

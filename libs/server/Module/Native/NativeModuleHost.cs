@@ -31,7 +31,7 @@ namespace Garnet.server.Module.Native
         internal const int SerializeWaitTimeoutMs = 5000;
 
         const string ShimFileName = "libgarnet_module_shim.so";
-        const int ShimAbiVersion = 1;
+        const int ShimAbiVersion = 2;
 
         // Process-wide state: the shim and the API table are stateless and shared by every host in the process.
         static readonly object processLock = new();
@@ -57,6 +57,8 @@ namespace Garnet.server.Module.Native
         readonly Dictionary<string, NativeModuleType> types = new(StringComparer.Ordinal);
         readonly Dictionary<string, nint> sharedApis = new(StringComparer.Ordinal);
         readonly object sync = new();
+        readonly object hostSessionLock = new();
+        RespServerSession hostSession;
         bool disposed;
 
         internal ILogger Logger { get; }
@@ -300,19 +302,33 @@ namespace Garnet.server.Module.Native
                 context.IsLoadContext = true;
                 context.SetArguments(args);
 
-                int result;
-                LoadingHost = this;
-                LoadingModule = module;
-                Monitor.Enter(module.ExecutionLock);
-                try
+                // OnLoad runs inside an invocation of its own, on the host's session, so that what it does besides
+                // registering (a Call, reading a key) works as it does in a command.
+                var result = Vm.ERR;
+                var loadContext = context;
+                lock (hostSessionLock)
                 {
-                    result = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)onLoad)(context.Pointer, context.Argv, context.Argc);
-                }
-                finally
-                {
-                    Monitor.Exit(module.ExecutionLock);
-                    LoadingHost = null;
-                    LoadingModule = null;
+                    hostSession ??= DynamicRegistry.CreateDetachedSession(storeWrapper);
+                    var failure = RunInInvocation(hostSession, "MODULE.ONLOAD", null, invocation =>
+                    {
+                        loadContext.Invocation = invocation;
+                        LoadingHost = this;
+                        LoadingModule = module;
+                        Monitor.Enter(module.ExecutionLock);
+                        try
+                        {
+                            result = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)onLoad)(loadContext.Pointer, loadContext.Argv, loadContext.Argc);
+                        }
+                        finally
+                        {
+                            Monitor.Exit(module.ExecutionLock);
+                            LoadingHost = null;
+                            LoadingModule = null;
+                            loadContext.Invocation = null;
+                        }
+                    });
+                    if (failure != null)
+                        Logger?.LogError("Native module {path}: OnLoad failed: {failure}", fullPath, failure);
                 }
 
                 if (result != Vm.OK || string.IsNullOrEmpty(module.Name))
@@ -450,6 +466,7 @@ namespace Garnet.server.Module.Native
                     else
                     {
                         function = sub.Function;
+                        context.Command = sub;
                     }
                 }
 
@@ -480,6 +497,138 @@ namespace Garnet.server.Module.Native
                 module.ReturnContext(context);
             }
         }
+
+        /// <summary>
+        /// Run module code that is not a command inside an invocation of its own on <paramref name="session"/>:
+        /// keyed on the calling thread when <paramref name="group"/> is null, otherwise as a frame of the group on its
+        /// owner thread (which must be the calling thread, holding the group's run lock for the session's runtime).
+        /// Returns the failure, if any.
+        /// </summary>
+        internal string RunInInvocation(RespServerSession session, string name, DynamicGroup group, Action<DynamicInvocation> body)
+        {
+            var descriptor = new DynamicProcedureDescriptor(-1, name, null, group == null ? DynamicMode.Keyed : DynamicMode.Affine, group,
+                reRunnable: false, DynamicPropagation.Verbatim, commandInfo: null, registeredAfterStart: false, explicitPropagation: true)
+            {
+                InternalInstance = new NativeCallbackProcedure(body),
+            };
+            return session.RunInternalDynamic(descriptor);
+        }
+
+        #region Timers
+
+        internal long CreateTimer(NativeModule module, long periodMs, nint callback, nint data)
+        {
+            var timer = new NativeModuleTimer
+            {
+                Id = Interlocked.Increment(ref module.NextTimerId),
+                Callback = callback,
+                Data = data,
+                DueTicks = Environment.TickCount64 + Math.Max(0, periodMs),
+            };
+
+            lock (module.Timers)
+                module.Timers[timer.Id] = timer;
+            timer.Timer = new Timer(static state =>
+            {
+                var (host, timerModule, moduleTimer) = ((NativeModuleHost, NativeModule, NativeModuleTimer))state;
+                host.FireTimer(timerModule, moduleTimer);
+            }, (this, module, timer), Math.Max(0, periodMs), Timeout.Infinite);
+            return timer.Id;
+        }
+
+        /// <summary>A timer is due: queue its callback on the module's owner thread, where it runs as an invocation.</summary>
+        void FireTimer(NativeModule module, NativeModuleTimer timer)
+        {
+            try
+            {
+                if (disposed || module.Unloaded || timer.Stopped)
+                    return;
+
+                var group = module.Group;
+                if (group == null)
+                {
+                    // Created during OnLoad, which has not finished yet: try again shortly
+                    _ = timer.Timer?.Change(10, Timeout.Infinite);
+                    return;
+                }
+
+                var session = group.Owner.GetOrCreateDetachedSession(storeWrapper);
+                var item = new DynamicWorkItem();
+                item.Reset(_ => RunTimer(module, timer, session), null, session.DynamicRuntime);
+                item.Detached = true;
+                _ = group.Owner.Enqueue(item);
+            }
+            catch (Exception ex)
+            {
+                Logger?.LogError(ex, "Failed to schedule a timer of module {module}", module.Name);
+            }
+        }
+
+        void RunTimer(NativeModule module, NativeModuleTimer timer, RespServerSession session)
+        {
+            lock (module.Timers)
+            {
+                if (timer.Stopped || !module.Timers.Remove(timer.Id))
+                    return;
+                timer.Stopped = true;
+            }
+            timer.Timer?.Dispose();
+            if (module.Unloaded)
+                return;
+
+            var failure = RunInInvocation(session, "MODULE.TIMER", module.Group, invocation =>
+            {
+                var context = module.RentContext();
+                context.Invocation = invocation;
+                Monitor.Enter(module.ExecutionLock);
+                try
+                {
+                    ((delegate* unmanaged[Cdecl]<nint, nint, void>)timer.Callback)(context.Pointer, timer.Data);
+                    NativeModuleApi.FinishWrites(context, context.ReleaseWriteHeld());
+                }
+                finally
+                {
+                    _ = context.ReleaseWriteHeld();
+                    Monitor.Exit(module.ExecutionLock);
+                    module.ReturnContext(context);
+                }
+            });
+            if (failure != null)
+                Logger?.LogWarning("Timer callback of module {module} failed: {failure}", module.Name, failure);
+        }
+
+        internal bool TryStopTimer(NativeModule module, long id, out nint data)
+        {
+            data = 0;
+            NativeModuleTimer timer;
+            lock (module.Timers)
+            {
+                if (!module.Timers.Remove(id, out timer) || timer.Stopped)
+                    return false;
+                timer.Stopped = true;
+            }
+            timer.Timer?.Dispose();
+            data = timer.Data;
+            return true;
+        }
+
+        internal static bool TryGetTimer(NativeModule module, long id, out long remainingMs, out nint data)
+        {
+            lock (module.Timers)
+            {
+                if (module.Timers.TryGetValue(id, out var timer) && !timer.Stopped)
+                {
+                    remainingMs = Math.Max(0, timer.DueTicks - Environment.TickCount64);
+                    data = timer.Data;
+                    return true;
+                }
+            }
+            remainingMs = 0;
+            data = 0;
+            return false;
+        }
+
+        #endregion
 
         static void CopyReply(NativeModuleContext context, ref MemoryResult<byte> output)
         {
@@ -525,13 +674,20 @@ namespace Garnet.server.Module.Native
                 sharedApis.Clear();
             }
 
+            try { hostSession?.Dispose(); } catch { }
+            hostSession = null;
+
             // Owner threads have stopped by now (the registry shuts down before the host is disposed), so no module
             // code runs; pending frees are dropped with the images.
             foreach (var module in toUnload)
             {
                 module.Unloaded = true;
-                foreach (var timer in module.Timers.Values)
-                    timer.Timer?.Dispose();
+                lock (module.Timers)
+                {
+                    foreach (var timer in module.Timers.Values)
+                        timer.Timer?.Dispose();
+                    module.Timers.Clear();
+                }
                 try
                 {
                     if (module.LibraryHandle != 0)

@@ -301,6 +301,24 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Run an internal procedure (one that is not in the registry: a module's OnLoad or timer callback) as a
+        /// top-level invocation on this session, so that it has the keyspace access of a command.
+        /// </summary>
+        internal void InvokeInternal(DynamicProcedureDescriptor descriptor, ref SessionParseState args)
+        {
+            ResetResult();
+            if (active)
+                throw new GarnetException("An invocation is already running on this session");
+
+            rootArgs = args;
+            posted = true;
+            replaying = false;
+            replayTrace = null;
+            replayLockSet = null;
+            RunRoot(descriptor);
+        }
+
+        /// <summary>
         /// Replay a built-in command that an invocation propagated explicitly (a native module's Replicate, or its
         /// Call with '!'): the command runs through Call inside a transaction of its own on the replay session.
         /// </summary>
@@ -691,13 +709,11 @@ namespace Garnet.server
 
         #region Frames
 
-        CustomDynamicProcedure replayBuiltInInstance;
-
         CustomDynamicProcedure GetInstance(DynamicProcedureDescriptor descriptor)
         {
-            // Internal procedures are not in the registry and have no id
+            // Internal procedures are not in the registry and have no id; the descriptor carries their one instance
             if (descriptor.Id < 0)
-                return replayBuiltInInstance ??= descriptor.Factory();
+                return descriptor.InternalInstance ??= descriptor.Factory();
 
             if (descriptor.Id >= instances.Length)
                 Array.Resize(ref instances, Math.Max(descriptor.Id + 1, instances.Length * 2));

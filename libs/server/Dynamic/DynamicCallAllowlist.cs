@@ -72,6 +72,10 @@ namespace Garnet.server
 
         static (bool, DynamicCallInfo) Classify(RespCommand cmd)
         {
+            // Keyless commands with no effect on the keyspace or the session
+            if (cmd is RespCommand.PING or RespCommand.ECHO)
+                return (true, new DynamicCallInfo(null, false, false, false));
+
             if (IsExplicitlyDenied(cmd))
                 return default;
 
@@ -106,7 +110,7 @@ namespace Garnet.server
                 // Transaction and connection control
                 RespCommand.MULTI or RespCommand.EXEC or RespCommand.DISCARD or RespCommand.WATCH or RespCommand.WATCHMS or
                 RespCommand.WATCHOS or RespCommand.UNWATCH or RespCommand.SELECT or RespCommand.AUTH or RespCommand.HELLO or
-                RespCommand.QUIT or RespCommand.PING or RespCommand.ECHO or RespCommand.ASYNC => true,
+                RespCommand.QUIT or RespCommand.ASYNC => true,
 
                 // Cross-database and whole-keyspace commands, scans and introspection
                 RespCommand.SWAPDB or RespCommand.FLUSHDB or RespCommand.FLUSHALL or RespCommand.SCAN or RespCommand.KEYS or

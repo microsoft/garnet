@@ -36,6 +36,9 @@ namespace Garnet.server
         /// <summary>Nothing is logged for an invocation unless its body asks for it (native module propagation).</summary>
         public readonly bool ExplicitPropagation;
 
+        /// <summary>The instance of an internal procedure (a descriptor that is not in the registry, id -1).</summary>
+        public CustomDynamicProcedure InternalInstance;
+
         // Counters (INFO / diagnostics)
         public long Calls;
         public long ReRuns;

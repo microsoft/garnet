@@ -20,6 +20,9 @@ namespace Garnet.server.Module.Native
         public readonly NativeModule Module;
         public readonly string Name;
         public readonly byte[] NameBytes;
+
+        /// <summary>The full name as the module declared it ("parent|sub" for a subcommand), NUL-terminated, in native memory.</summary>
+        public readonly nint DeclaredName;
         public readonly nint Function;
         public readonly string Flags;
         public readonly int FirstKey;
@@ -33,11 +36,16 @@ namespace Garnet.server.Module.Native
 
         readonly GCHandle handle;
 
-        public NativeModuleCommand(NativeModule module, string name, nint function, string flags, int firstKey, int lastKey, int keyStep, NativeModuleCommand parent = null)
+        public unsafe NativeModuleCommand(NativeModule module, string name, string declaredName, nint function, string flags, int firstKey, int lastKey, int keyStep, NativeModuleCommand parent = null)
         {
             Module = module;
             Name = name;
             NameBytes = Encoding.ASCII.GetBytes(name);
+            var declared = Encoding.UTF8.GetBytes(declaredName);
+            var native = (byte*)NativeMemory.Alloc((nuint)declared.Length + 1);
+            declared.CopyTo(new Span<byte>(native, declared.Length));
+            native[declared.Length] = 0;
+            DeclaredName = (nint)native;
             Function = function;
             Flags = flags ?? string.Empty;
             FirstKey = firstKey;
@@ -384,12 +392,23 @@ namespace Garnet.server.Module.Native
                 contextPool.Push(context);
         }
 
+        /// <summary>Find a command by name, or a subcommand by "parent|sub".</summary>
         public NativeModuleCommand FindCommand(string name)
         {
+            if (name == null)
+                return null;
+
+            var separator = name.IndexOf('|');
+            var parentName = separator < 0 ? name : name[..separator];
             foreach (var command in Commands)
             {
-                if (string.Equals(command.Name, name, StringComparison.OrdinalIgnoreCase))
+                if (!string.Equals(command.Name, parentName, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (separator < 0)
                     return command;
+                NativeModuleCommand sub = null;
+                _ = command.SubCommands?.TryGetValue(name[(separator + 1)..].ToUpperInvariant(), out sub);
+                return sub;
             }
             return null;
         }
@@ -546,6 +565,26 @@ namespace Garnet.server.Module.Native
                     io.Dispose();
                 }
             }
+        }
+    }
+
+    /// <summary>
+    /// An internal procedure whose body is a managed callback: used to run module code that is not a command (OnLoad,
+    /// a timer callback) inside an invocation, so that it has the keyspace access of a command.
+    /// </summary>
+    internal sealed class NativeCallbackProcedure : CustomDynamicProcedure
+    {
+        readonly Action<DynamicInvocation> body;
+
+        public NativeCallbackProcedure(Action<DynamicInvocation> body)
+        {
+            this.body = body;
+        }
+
+        public override bool Execute<TGarnetApi>(TGarnetApi api, DynamicProcedureContext ctx, ref CustomProcedureInput input, ref MemoryResult<byte> output)
+        {
+            body(ctx.Invocation);
+            return true;
         }
     }
 

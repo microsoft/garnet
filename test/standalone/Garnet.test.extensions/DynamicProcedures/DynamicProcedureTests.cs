@@ -5,6 +5,7 @@ using System;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -34,13 +35,24 @@ namespace Garnet.test.DynamicProcedures
             TestUtils.OnTearDown();
         }
 
-        void StartServer(bool tryRecover, bool enableAOF = false, bool enableLua = false)
+        void StartServer(bool tryRecover, bool enableAOF = false, bool enableLua = false, bool luaTransactionMode = false, bool enableModuleCommand = false)
         {
             HoldKey.Holding.Reset();
             HoldKey.Release.Reset();
-            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: tryRecover, enableAOF: enableAOF, enableLua: enableLua);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: tryRecover, enableAOF: enableAOF, enableLua: enableLua,
+                luaTransactionMode: luaTransactionMode,
+                enableModuleCommand: enableModuleCommand ? Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes : Garnet.server.Auth.Settings.ConnectionProtectionOption.No,
+                extensionBinPaths: enableModuleCommand ? [System.IO.Path.GetDirectoryName(typeof(DynamicSum).Assembly.Location)] : null,
+                extensionAllowUnsignedAssemblies: true);
             RegisterSamples(server, out lbState);
             server.Start();
+        }
+
+        void RestartServer(bool enableLua = false, bool luaTransactionMode = false, bool enableModuleCommand = false)
+        {
+            server.Dispose();
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            StartServer(tryRecover: false, enableLua: enableLua, luaTransactionMode: luaTransactionMode, enableModuleCommand: enableModuleCommand);
         }
 
         internal static void RegisterSamples(GarnetServer server, out LbState lbState)
@@ -353,6 +365,133 @@ namespace Garnet.test.DynamicProcedures
             // The session and the groups are usable afterwards (run locks and key locks were released)
             ClassicAssert.AreEqual("OK", (string)db.Execute("AFF.SET", "aff", "3"));
             ClassicAssert.AreEqual("2", (string)db.Execute("RINCR", "router"));
+        }
+
+        [Test]
+        public void VerbatimStatefulProcedureIsRefusedInsideMultiExec()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // LB.ADD is a verbatim procedure of a stateful group: its state change is logged by re-running it, which an
+            // EXEC (that logs effects) cannot do, so inside an EXEC it is refused with that command's error.
+            var tran = db.CreateTransaction();
+            var set = tran.StringSetAsync("plain", "1");
+            var add = tran.ExecuteAsync("LB.ADD", "board", "m", "1");
+            var best = tran.ExecuteAsync("AFF.SET", "k", "v");
+            ClassicAssert.IsTrue(tran.Execute());
+            ClassicAssert.IsTrue(set.Result);
+            var ex = Assert.Throws<AggregateException>(() => _ = add.Result);
+            StringAssert.Contains("cannot run inside MULTI/EXEC", ex.InnerException.Message);
+            ClassicAssert.AreEqual("OK", (string)best.Result);
+            ClassicAssert.IsFalse(db.KeyExists("board"));
+            ClassicAssert.IsFalse(lbState.Best.ContainsKey("board"));
+
+            // Outside, it runs
+            ClassicAssert.AreEqual("OK", (string)db.Execute("LB.ADD", "board", "m", "1"));
+        }
+
+        [Test]
+        public void DynamicProceduresFromLuaScripts()
+        {
+            RestartServer(enableLua: true);
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            _ = db.StringSet("router", "counter");
+
+            // A non-transactional script: each call is an invocation of its own on the script's session
+            ClassicAssert.AreEqual("1", (string)db.ScriptEvaluate("return redis.call('RINCR', KEYS[1])", ["router"]));
+            ClassicAssert.AreEqual("3", (string)db.ScriptEvaluate("redis.call('RINCR', KEYS[1]); return redis.call('RINCR', KEYS[1])", ["router"]));
+            ClassicAssert.AreEqual("3", (string)db.StringGet("counter"));
+
+            // An affine procedure called from a script runs on its owner thread while the script's thread waits
+            ClassicAssert.AreEqual("OK", (string)db.ScriptEvaluate("return redis.call('AFF.SET', KEYS[1], ARGV[1])", ["fromlua"], ["v"]));
+            ClassicAssert.AreEqual("garnet-dyn-aff", SetKey.LastThreadName);
+            ClassicAssert.AreEqual("v", (string)db.StringGet("fromlua"));
+
+            // The argument vector survives the body growing the script processor's scratch buffer
+            ClassicAssert.AreEqual("OK", (string)db.ScriptEvaluate("return redis.call('DYN.CALL', 'SET', KEYS[1], string.rep('x', 100000))", ["big"]));
+            ClassicAssert.AreEqual(100000, db.StringLength("big"));
+
+            // A script inside MULTI/EXEC runs on a thread that holds the EXEC's locks: a dynamic call from it is refused
+            var tran = db.CreateTransaction();
+            var inExec = tran.ScriptEvaluateAsync("return redis.pcall('RINCR', KEYS[1])", ["router"]);
+            ClassicAssert.IsTrue(tran.Execute());
+            var refused = Assert.Throws<AggregateException>(() => _ = inExec.Result);
+            StringAssert.Contains("cannot be called from a script that runs inside MULTI/EXEC", refused.InnerException.Message);
+            ClassicAssert.AreEqual("3", (string)db.StringGet("counter"));
+        }
+
+        [Test]
+        public void DynamicProceduresJoinTransactionalScripts()
+        {
+            RestartServer(enableLua: true, luaTransactionMode: true);
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            _ = db.StringSet("router", "counter");
+
+            // A transactional script locks its KEYS up front; the dynamic procedure joins the script's transaction and
+            // adds the key it finds at run time ("counter") to the script's lock set.
+            ClassicAssert.AreEqual("1", (string)db.ScriptEvaluate("return redis.call('RINCR', KEYS[1])", ["router"]));
+            ClassicAssert.AreEqual("2", (string)db.ScriptEvaluate("redis.call('SET', KEYS[2], 'x'); return redis.call('RINCR', KEYS[1])", ["router", "other"]));
+            ClassicAssert.AreEqual("2", (string)db.StringGet("counter"));
+            ClassicAssert.AreEqual("x", (string)db.StringGet("other"));
+
+            // All locks were released with the script
+            ClassicAssert.AreEqual("3", (string)db.Execute("RINCR", "router"));
+            _ = db.StringSet("counter", "10");
+            ClassicAssert.AreEqual("11", (string)db.Execute("RINCR", "router"));
+
+            // A verbatim procedure of a stateful group is refused inside a transactional script
+            var ex = Assert.Throws<RedisServerException>(() => db.ScriptEvaluate("return redis.call('LB.ADD', KEYS[1], 'm', '1')", ["board"]));
+            StringAssert.Contains("cannot run inside MULTI/EXEC or a transactional script", ex.Message);
+        }
+
+        [Test]
+        public void RegisterCsDynamic()
+        {
+            RestartServer(enableModuleCommand: true);
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // The class supplies its own options (DynamicSum: keyed); each session gets an instance of its own
+            var assembly = typeof(DynamicSum).Assembly.Location;
+            ClassicAssert.AreEqual("OK", (string)db.Execute("REGISTERCS", "DYNAMIC", "DSUM", "0", "DynamicSum", "SRC", assembly));
+
+            _ = db.StringSet("a", 1);
+            _ = db.StringSet("b", 41);
+            ClassicAssert.AreEqual("42", (string)db.Execute("DSUM", "a", "b", "missing"));
+
+            using var second = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            ClassicAssert.AreEqual("1", (string)second.GetDatabase(0).Execute("dsum", "a"));
+        }
+
+        [Test]
+        public void RegistrationIsValidated()
+        {
+            var keyed = new DynamicProcedureOptions { Mode = DynamicMode.Keyed };
+
+            // Mode is required; a keyed procedure names no group; an affine one must
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X1", () => new SetKey(), new DynamicProcedureOptions()));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X2", () => new SetKey(), new DynamicProcedureOptions { Mode = DynamicMode.Keyed, AffinityGroup = "g" }));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X3", () => new SetKey(), new DynamicProcedureOptions { Mode = DynamicMode.Affine }));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X4", null, keyed));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X5", () => new SetKey(), null));
+
+            // Names are unique, and a procedure of a stateful group cannot be re-runnable
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("RINCR", () => new RoutedIncr(), keyed));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X6", () => new SetKey(),
+                new DynamicProcedureOptions { Mode = DynamicMode.Affine, AffinityGroup = "lb", ReRunnable = true }));
+
+            // After the server started: no new group state, and no new verbatim procedures (replay re-runs them)
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicGroupState("late", new LbState()));
+            _ = Assert.Throws<GarnetException>(() => server.Register.NewDynamicProcedure("X7", () => new SetKey(),
+                new DynamicProcedureOptions { Mode = DynamicMode.Keyed, Propagation = DynamicPropagation.Verbatim }));
+
+            // An effects procedure can still be registered at run time, and is callable at once
+            _ = server.Register.NewDynamicProcedure("LATE.SET", () => new SetKey(), keyed, new RespCommandsInfo { Name = "LATE.SET", Arity = 3, KeySpecifications = SetKey.Info.KeySpecifications });
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            ClassicAssert.AreEqual("OK", (string)redis.GetDatabase(0).Execute("LATE.SET", "k", "v"));
         }
 
         static void WaitFor(Func<bool> condition, int timeoutMs = 10_000)

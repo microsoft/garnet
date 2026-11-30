@@ -47,7 +47,7 @@ typedef struct GmsHost {
     void (*log_io)(void *io, const char *level, const char *msg, size_t len);
     int (*reply_error)(void *ctx, const char *msg, size_t len);
     void *(*create_string)(void *ctx, const char *ptr, size_t len);
-    int (*hash_set)(void *key, int flags, int count, const void **fields, const size_t *fieldl, const void **vals, const size_t *vall);
+    int (*hash_set)(void *key, int flags, int count, const void **fields, const size_t *fieldl, const void **vals, const size_t *vall, int *err);
     int (*hash_get)(void *key, int flags, const void *field, size_t fieldlen, void *out);
     int (*reply_double)(void *ctx, double d);
     void *(*create_string_from_double)(void *ctx, double d);
@@ -390,8 +390,12 @@ static int VM_HashSet(void *key, int flags, ...) {
     }
     va_end(ap);
 
-    int result = gms_host.hash_set(key, flags, count, fields, fieldl, vals, vall);
+    /* The host reports the errno Valkey documents for a zero result (ENOENT, ENOTSUP, EBADF); it is set here,
+     * after the call into managed code has returned. */
+    int err = 0;
+    int result = gms_host.hash_set(key, flags, count, fields, fieldl, vals, vall, &err);
     if (fields != stack_fields) { free((void *)fields); free((void *)vals); free(fieldl); free(vall); }
+    if (result == 0) errno = err;
     return result;
 }
 
@@ -505,4 +509,4 @@ GMS_EXPORT void *gms_stub(int kind) {
 GMS_EXPORT void gms_set_errno(int value) { errno = value; }
 
 /* ABI version of this shim, checked by the managed host at load. */
-GMS_EXPORT int gms_abi_version(void) { return 1; }
+GMS_EXPORT int gms_abi_version(void) { return 2; }

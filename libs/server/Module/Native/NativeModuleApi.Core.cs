@@ -111,14 +111,16 @@ namespace Garnet.server.Module.Native
                 return ERR;
 
             var commandName = CString(name);
-            if (string.IsNullOrEmpty(commandName) || commandName.IndexOfAny([' ', '\r', '\n', '|']) >= 0)
-                return ERR;
-            if (context.Module.FindCommand(commandName) != null)
+            if (!IsValidCommandName(commandName) || context.Module.FindCommand(commandName) != null)
                 return ERR;
 
-            context.Module.Commands.Add(new NativeModuleCommand(context.Module, commandName.ToUpperInvariant(), cmdfunc, CString(strflags), firstkey, lastkey, keystep));
+            context.Module.Commands.Add(new NativeModuleCommand(context.Module, commandName.ToUpperInvariant(), commandName, cmdfunc, CString(strflags), firstkey, lastkey, keystep));
             return OK;
         }
+
+        /// <summary>As in Valkey: a command or subcommand name is not empty and has none of the characters "\r\n @=|".</summary>
+        static bool IsValidCommandName(string name)
+            => !string.IsNullOrEmpty(name) && name.IndexOfAny(['\r', '\n', ' ', '@', '=', '|']) < 0;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static nint GetCommand(nint ctx, byte* name)
@@ -129,14 +131,15 @@ namespace Garnet.server.Module.Native
         {
             var command = NativeModuleCommand.FromPointer(parent);
             var subName = CString(name);
-            if (command == null || command.Parent != null || string.IsNullOrEmpty(subName))
+            if (command == null || command.Parent != null || !IsValidCommandName(subName))
                 return ERR;
 
             command.SubCommands ??= new Dictionary<string, NativeModuleCommand>(StringComparer.Ordinal);
             var upper = subName.ToUpperInvariant();
             if (command.SubCommands.ContainsKey(upper))
                 return ERR;
-            command.SubCommands[upper] = new NativeModuleCommand(command.Module, command.Name + "|" + upper, cmdfunc, CString(strflags), firstkey, lastkey, keystep, command);
+            var declared = System.Runtime.InteropServices.Marshal.PtrToStringUTF8(command.DeclaredName) + "|" + subName;
+            command.SubCommands[upper] = new NativeModuleCommand(command.Module, command.Name + "|" + upper, declared, cmdfunc, CString(strflags), firstkey, lastkey, keystep, command);
             return OK;
         }
 
@@ -172,8 +175,8 @@ namespace Garnet.server.Module.Native
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static byte* GetCurrentCommandName(nint ctx)
         {
-            var context = Context(ctx);
-            return context != null && context.Argc > 0 && context.Command != null ? context.Argv[0]->Ptr : null;
+            var command = Context(ctx)?.Command;
+            return command == null ? null : (byte*)command.DeclaredName;
         }
 
         /// <summary>The getkeys-api protocol is not used: undeclared keys are locked when the module opens them.</summary>

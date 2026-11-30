@@ -17,6 +17,8 @@ static ValkeyModuleType *CounterType;
 static long long TotalIncrements = 0;
 static long long FreedCounters = 0;
 static long long LoadArgCount = 0;
+static long long PingInOnLoad = 0;
+static long long ConfigLimit = -1;
 
 typedef struct Counter {
     long long value;
@@ -333,14 +335,139 @@ static int CounterGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, i
     return VALKEYMODULE_OK;
 }
 
-/* GT.STATS: [total increments, freed counters, OnLoad argc]. */
+/* GT.STATS: [total increments, freed counters, OnLoad argc, ping-in-OnLoad worked, numeric config]. */
 static int Stats_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     VALKEYMODULE_NOT_USED(argv);
     VALKEYMODULE_NOT_USED(argc);
-    ValkeyModule_ReplyWithArray(ctx, 3);
+    ValkeyModule_ReplyWithArray(ctx, 5);
     ValkeyModule_ReplyWithLongLong(ctx, TotalIncrements);
     ValkeyModule_ReplyWithLongLong(ctx, FreedCounters);
-    return ValkeyModule_ReplyWithLongLong(ctx, LoadArgCount);
+    ValkeyModule_ReplyWithLongLong(ctx, LoadArgCount);
+    ValkeyModule_ReplyWithLongLong(ctx, PingInOnLoad);
+    return ValkeyModule_ReplyWithLongLong(ctx, ConfigLimit);
+}
+
+/* ------------------------------------------------------------------ timers */
+
+static void Timer_Callback(ValkeyModuleCtx *ctx, void *data) {
+    /* data is a retained key name; the timer increments it and propagates the increment */
+    ValkeyModuleString *keyname = data;
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "INCR", "!s", keyname);
+    if (reply) ValkeyModule_FreeCallReply(reply);
+    ValkeyModule_FreeString(ctx, keyname);
+}
+
+/* GT.TIMER key ms: after ms milliseconds, increments key from a timer callback. Replies with the timer id. */
+static int Timer_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    long long ms;
+    if (ValkeyModule_StringToLongLong(argv[2], &ms) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR ms");
+    ValkeyModule_RetainString(ctx, argv[1]);
+    ValkeyModuleTimerID id = ValkeyModule_CreateTimer(ctx, ms, Timer_Callback, argv[1]);
+    uint64_t remaining = 0;
+    void *data = NULL;
+    if (ValkeyModule_GetTimerInfo(ctx, id, &remaining, &data) != VALKEYMODULE_OK || data != argv[1])
+        return ValkeyModule_ReplyWithError(ctx, "ERR timer info");
+    return ValkeyModule_ReplyWithLongLong(ctx, (long long)id);
+}
+
+/* GT.TIMER.STOP id: stops a timer; replies 1 if it was pending. */
+static int TimerStop_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 2) return ValkeyModule_WrongArity(ctx);
+    long long id;
+    if (ValkeyModule_StringToLongLong(argv[1], &id) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR id");
+    void *data = NULL;
+    if (ValkeyModule_StopTimer(ctx, (ValkeyModuleTimerID)id, &data) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithLongLong(ctx, 0);
+    ValkeyModule_FreeString(ctx, data);
+    return ValkeyModule_ReplyWithLongLong(ctx, 1);
+}
+
+/* ------------------------------------------------------------------ dictionary API */
+
+/* GT.DICT: a self-test of the dictionary API; replies OK or the first failed check. */
+static int Dict_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    ValkeyModuleDict *d = ValkeyModule_CreateDict(ctx);
+    if (d == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR create");
+
+    if (ValkeyModule_DictSetC(d, "b", 1, (void *)2) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR set b");
+    if (ValkeyModule_DictSetC(d, "a", 1, (void *)1) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR set a");
+    if (ValkeyModule_DictSetC(d, "d", 1, (void *)4) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR set d");
+    if (ValkeyModule_DictSetC(d, "a", 1, (void *)9) != VALKEYMODULE_ERR) return ValkeyModule_ReplyWithError(ctx, "ERR set existing");
+    if (ValkeyModule_DictReplaceC(d, "c", 1, (void *)3) != VALKEYMODULE_OK) return ValkeyModule_ReplyWithError(ctx, "ERR replace");
+    if (ValkeyModule_DictSize(d) != 4) return ValkeyModule_ReplyWithError(ctx, "ERR size");
+
+    int nokey = 0;
+    if (ValkeyModule_DictGetC(d, "c", 1, &nokey) != (void *)3 || nokey) return ValkeyModule_ReplyWithError(ctx, "ERR get c");
+    if (ValkeyModule_DictGetC(d, "zz", 2, &nokey) != NULL || !nokey) return ValkeyModule_ReplyWithError(ctx, "ERR get missing");
+
+    /* Forward from ">= b": b c d */
+    char seen[16];
+    size_t n = 0, keylen;
+    void *data;
+    char *key;
+    ValkeyModuleDictIter *it = ValkeyModule_DictIteratorStartC(d, ">=", "b", 1);
+    while ((key = ValkeyModule_DictNextC(it, &keylen, &data)) != NULL) seen[n++] = key[0];
+    if (n != 3 || memcmp(seen, "bcd", 3) != 0) return ValkeyModule_ReplyWithError(ctx, "ERR forward");
+
+    /* Backward from the end: d c b a */
+    n = 0;
+    ValkeyModule_DictIteratorReseekC(it, "$", NULL, 0);
+    while ((key = ValkeyModule_DictPrevC(it, &keylen, &data)) != NULL) seen[n++] = key[0];
+    if (n != 4 || memcmp(seen, "dcba", 4) != 0) return ValkeyModule_ReplyWithError(ctx, "ERR backward");
+    ValkeyModule_DictIteratorStop(it);
+
+    void *old = NULL;
+    if (ValkeyModule_DictDelC(d, "b", 1, &old) != VALKEYMODULE_OK || old != (void *)2) return ValkeyModule_ReplyWithError(ctx, "ERR del");
+    if (ValkeyModule_DictDelC(d, "b", 1, NULL) != VALKEYMODULE_ERR) return ValkeyModule_ReplyWithError(ctx, "ERR del twice");
+    if (ValkeyModule_DictSize(d) != 3) return ValkeyModule_ReplyWithError(ctx, "ERR size after del");
+
+    ValkeyModule_FreeDict(ctx, d);
+    return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+}
+
+/* ------------------------------------------------------------------ subcommands */
+
+/* GT.SUB SET key value / GT.SUB GET key / GT.SUB NAME */
+static int SubSet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 4) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "SET", "!ss", argv[2], argv[3]);
+    if (reply == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR call failed");
+    ValkeyModule_ReplyWithCallReply(ctx, reply);
+    ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
+}
+
+static int SubGet_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc != 3) return ValkeyModule_WrongArity(ctx);
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "GET", "s", argv[2]);
+    if (reply == NULL) return ValkeyModule_ReplyWithError(ctx, "ERR call failed");
+    ValkeyModule_ReplyWithCallReply(ctx, reply);
+    ValkeyModule_FreeCallReply(reply);
+    return VALKEYMODULE_OK;
+}
+
+static int SubName_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    VALKEYMODULE_NOT_USED(argv);
+    VALKEYMODULE_NOT_USED(argc);
+    return ValkeyModule_ReplyWithCString(ctx, ValkeyModule_GetCurrentCommandName(ctx));
+}
+
+/* ------------------------------------------------------------------ configuration */
+
+static long long ConfigLimit_Get(const char *name, void *privdata) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    return ConfigLimit;
+}
+
+static int ConfigLimit_Set(const char *name, long long value, void *privdata, ValkeyModuleString **err) {
+    VALKEYMODULE_NOT_USED(name);
+    VALKEYMODULE_NOT_USED(privdata);
+    VALKEYMODULE_NOT_USED(err);
+    ConfigLimit = value;
+    return VALKEYMODULE_OK;
 }
 
 int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -355,6 +482,19 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     LoadArgCount = argc;
     TotalIncrements = 0;
     FreedCounters = 0;
+
+    /* A Call inside OnLoad works as in a command */
+    ValkeyModuleCallReply *pong = ValkeyModule_Call(ctx, "PING", "");
+    size_t ponglen = 0;
+    PingInOnLoad = pong != NULL && ValkeyModule_CallReplyType(pong) == VALKEYMODULE_REPLY_STRING &&
+                   ValkeyModule_CallReplyStringPtr(pong, &ponglen) != NULL && ponglen == 4;
+    if (pong) ValkeyModule_FreeCallReply(pong);
+
+    /* A numeric configuration parameter, applied from its default by LoadConfigs */
+    ConfigLimit = -1;
+    if (ValkeyModule_RegisterNumericConfig(ctx, "limit", 77, VALKEYMODULE_CONFIG_DEFAULT, 0, 1000, ConfigLimit_Get, ConfigLimit_Set, NULL, NULL) == VALKEYMODULE_ERR)
+        return VALKEYMODULE_ERR;
+    if (ValkeyModule_LoadConfigs(ctx) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
 
     ValkeyModuleTypeMethods tm = {
         .version = VALKEYMODULE_TYPE_METHOD_VERSION,
@@ -383,6 +523,20 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     if (ValkeyModule_CreateCommand(ctx, "gt.cnt.incr", CounterIncr_Command, "write deny-oom", 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.cnt.get", CounterGet_Command, "readonly", 1, 1, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
     if (ValkeyModule_CreateCommand(ctx, "gt.stats", Stats_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.timer", Timer_Command, "write", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.timer.stop", TimerStop_Command, "write", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.dict", Dict_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+
+    /* A container command with subcommands; names with special characters are refused */
+    if (ValkeyModule_CreateCommand(ctx, "gt.bad name", Stats_Command, "", 0, 0, 0) != VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateCommand(ctx, "gt.sub", NULL, "", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    ValkeyModuleCommand *parent = ValkeyModule_GetCommand(ctx, "gt.sub");
+    if (parent == NULL) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateSubcommand(parent, "set", SubSet_Command, "write", 2, 2, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateSubcommand(parent, "get", SubGet_Command, "readonly", 2, 2, 1) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateSubcommand(parent, "name", SubName_Command, "readonly", 0, 0, 0) == VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_CreateSubcommand(parent, "bad|name", SubName_Command, "", 0, 0, 0) != VALKEYMODULE_ERR) return VALKEYMODULE_ERR;
+    if (ValkeyModule_GetCommand(ctx, "gt.sub|get") == NULL) return VALKEYMODULE_ERR;
 
     ValkeyModule_Log(ctx, "notice", "gtmodule loaded with %d argument(s)", argc);
     return VALKEYMODULE_OK;

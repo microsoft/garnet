@@ -46,6 +46,7 @@ namespace Garnet.test.Resp.ACL
             server.Register.NewCommand("MYDICTGET", CommandType.Read, new MyDictFactory(), new MyDictGet(), respCustomCommandsInfo["MYDICTGET"]);
             server.Register.NewTransactionProc("READWRITETX", () => new ReadWriteTxn(), new RespCommandsInfo { Arity = 4 });
             server.Register.NewProcedure("SUM", () => new Sum());
+            server.Register.NewDynamicProcedure("DYNSUM", () => new DynamicSum(), new DynamicProcedureOptions { Mode = DynamicMode.Keyed }, new RespCommandsInfo { Arity = -1 });
 
             server.Start();
         }
@@ -2882,6 +2883,24 @@ namespace Garnet.test.Resp.ACL
         }
 
         [Test]
+        public async Task CustomDynamicProcACLsAsync()
+        {
+            // Dynamic procedures are ACL'd per name, like the other custom command kinds
+            await CheckCommandsAsync(
+                "CustomDynamicProc",
+                [DoDynSumAsync],
+                knownCategories: ["garnet", "custom", "dangerous"],
+                aclCheckCommandOverride: "DYNSUM"
+            ).ConfigureAwait(false);
+
+            async Task DoDynSumAsync(GarnetClient client)
+            {
+                string res = await client.ExecuteForStringResultAsync("DYNSUM", ["key1", "key2", "key3"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("0", res.ToString());
+            }
+        }
+
+        [Test]
         public async Task DebugACLsAsync()
         {
             await CheckCommandsAsync(
@@ -5037,6 +5056,75 @@ namespace Garnet.test.Resp.ACL
                 catch (Exception e)
                 {
                     if (e.Message == "ERR unable to access one or more binary files.")
+                    {
+                        return;
+                    }
+
+                    throw;
+                }
+            }
+        }
+
+        [Test]
+        public async Task ModuleLoadACLsAsync()
+        {
+            await CheckCommandsAsync(
+                "MODULE LOAD",
+                [DoModuleLoadAsync]
+            ).ConfigureAwait(false);
+
+            static async Task DoModuleLoadAsync(GarnetClient client)
+            {
+                try
+                {
+                    await client.ExecuteForStringResultAsync("MODULE", ["LOAD", "/nonexisting/module.so"]).ConfigureAwait(false);
+                    Assert.Fail("Shouldn't succeed: native modules are not enabled on this server");
+                }
+                catch (Exception e)
+                {
+                    if (e.Message.StartsWith("ERR native modules are disabled") || e.Message.Contains("enable-module-command"))
+                    {
+                        return;
+                    }
+
+                    throw;
+                }
+            }
+        }
+
+        [Test]
+        public async Task ModuleListACLsAsync()
+        {
+            await CheckCommandsAsync(
+                "MODULE LIST",
+                [DoModuleListAsync]
+            ).ConfigureAwait(false);
+
+            static async Task DoModuleListAsync(GarnetClient client)
+            {
+                string[] res = await client.ExecuteForStringArrayResultAsync("MODULE", ["LIST"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual(0, res.Length);
+            }
+        }
+
+        [Test]
+        public async Task ModuleUnloadACLsAsync()
+        {
+            await CheckCommandsAsync(
+                "MODULE UNLOAD",
+                [DoModuleUnloadAsync]
+            ).ConfigureAwait(false);
+
+            static async Task DoModuleUnloadAsync(GarnetClient client)
+            {
+                try
+                {
+                    await client.ExecuteForStringResultAsync("MODULE", ["UNLOAD", "nosuchmodule"]).ConfigureAwait(false);
+                    Assert.Fail("Shouldn't succeed: unloading native modules is not supported");
+                }
+                catch (Exception e)
+                {
+                    if (e.Message.StartsWith("ERR Error unloading module"))
                     {
                         return;
                     }
