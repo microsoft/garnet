@@ -130,7 +130,8 @@ namespace Garnet.server
             if (cmd is RespCommand.CustomRawStringCmd
                 or RespCommand.CustomObjCmd
                 or RespCommand.CustomTxn
-                or RespCommand.CustomProcedure)
+                or RespCommand.CustomProcedure
+                or RespCommand.CustomDynamicProc)
             {
                 return CheckACLPermissionsForCustomCommand(cmd);
             }
@@ -164,6 +165,7 @@ namespace Garnet.server
                 RespCommand.CustomObjCmd => currentCustomObjectCommand?.NameStr,
                 RespCommand.CustomTxn => currentCustomTransaction?.NameStr,
                 RespCommand.CustomProcedure => currentCustomProcedure?.NameStr,
+                RespCommand.CustomDynamicProc => currentDynamicProcedure?.Name,
                 _ => null,
             };
 
@@ -209,6 +211,10 @@ namespace Garnet.server
             else if (cmd == RespCommand.CustomProcedure)
             {
                 self.currentCustomProcedure = null;
+            }
+            else if (cmd == RespCommand.CustomDynamicProc)
+            {
+                self.currentDynamicProcedure = null;
             }
         }
 
@@ -451,6 +457,10 @@ namespace Garnet.server
                                             token.EqualsUpperCaseSpanIgnoringCase(CmdStrings.TXN)))
                 {
                     args = new RegisterTxnArgs();
+                }
+                else if (!readPathsOnly && token.EqualsUpperCaseSpanIgnoringCase(CmdStrings.DYNAMIC))
+                {
+                    args = new RegisterDynamicArgs();
                 }
                 else if (token.EqualsUpperCaseSpanIgnoringCase(CmdStrings.INFO))
                 {

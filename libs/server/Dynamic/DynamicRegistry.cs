@@ -1,0 +1,429 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Linq;
+using System.Text;
+using System.Threading;
+using Garnet.common;
+using Microsoft.Extensions.Logging;
+
+namespace Garnet.server
+{
+    /// <summary>
+    /// A registered dynamic procedure.
+    /// </summary>
+    internal sealed class DynamicProcedureDescriptor
+    {
+        public readonly int Id;
+        public readonly string Name;
+        public readonly byte[] NameBytes;
+        public readonly Func<CustomDynamicProcedure> Factory;
+        public readonly DynamicMode Mode;
+        public readonly DynamicGroup Group;
+        public readonly bool ReRunnable;
+        public readonly DynamicPropagation Propagation;
+        public readonly RespCommandsInfo CommandInfo;
+        public readonly SimpleRespKeySpec[] KeySpecs;
+        public readonly int Arity;
+
+        /// <summary>The command info carries the ReadOnly flag: the procedure may run on a replica.</summary>
+        public readonly bool ReadOnly;
+
+        /// <summary>Registered after the server started: refused when a verbatim invocation calls it.</summary>
+        public readonly bool RegisteredAfterStart;
+
+        // Counters (INFO / diagnostics)
+        public long Calls;
+        public long ReRuns;
+        public long TryAgains;
+        public long BusyErrors;
+        public long Failures;
+        public long SlotFailures;
+        public long ReplicaRefusals;
+        public long PostsDropped;
+
+        public DynamicProcedureDescriptor(int id, string name, Func<CustomDynamicProcedure> factory, DynamicMode mode, DynamicGroup group,
+            bool reRunnable, DynamicPropagation propagation, RespCommandsInfo commandInfo, bool registeredAfterStart)
+        {
+            Id = id;
+            Name = name;
+            NameBytes = Encoding.ASCII.GetBytes(name);
+            Factory = factory;
+            Mode = mode;
+            Group = group;
+            ReRunnable = reRunnable;
+            Propagation = propagation;
+            CommandInfo = commandInfo;
+            Arity = commandInfo?.Arity ?? 0;
+            ReadOnly = commandInfo != null && (commandInfo.Flags & RespCommandFlags.ReadOnly) != 0;
+            RegisteredAfterStart = registeredAfterStart;
+
+            if (commandInfo != null)
+            {
+                var simple = SimpleRespCommandInfo.Default;
+                commandInfo.PopulateSimpleCommandInfo(ref simple);
+                KeySpecs = simple.KeySpecs;
+            }
+        }
+    }
+
+    /// <summary>
+    /// An affinity group: the procedures naming it run one at a time on its owner thread, under its run lock.
+    /// </summary>
+    internal sealed class DynamicGroup
+    {
+        public readonly int Id;
+        public readonly string Name;
+        public readonly DynamicOwner Owner;
+
+        /// <summary>State saved with every checkpoint, or null for a stateless group.</summary>
+        public IDynamicGroupState State;
+
+        public bool Stateful => State != null;
+
+        // Counters
+        public long Hops;
+        public long Posts;
+        public long SaveTicks;
+
+        public DynamicGroup(int id, string name, ILogger logger)
+        {
+            Id = id;
+            Name = name;
+            Owner = new DynamicOwner(this, logger);
+        }
+    }
+
+    /// <summary>
+    /// Registry of dynamic procedures and affinity groups. Lookups are lock-free against an immutable snapshot;
+    /// registrations are serialized and publish a new snapshot.
+    /// </summary>
+    public sealed partial class DynamicRegistry
+    {
+        /// <summary>Largest number of dynamic procedures that can be registered.</summary>
+        public const int MaxProcedures = 1 << 14;
+
+        sealed class Table
+        {
+            public readonly DynamicProcedureDescriptor[] slots;
+            public readonly DynamicProcedureDescriptor[] byId;
+            public readonly int mask;
+
+            public Table(DynamicProcedureDescriptor[] byId)
+            {
+                this.byId = byId;
+                var size = 16;
+                while (size < byId.Length * 2)
+                    size <<= 1;
+                slots = new DynamicProcedureDescriptor[size];
+                mask = size - 1;
+                foreach (var d in byId)
+                {
+                    var i = (int)(Hash(d.NameBytes) & (uint)mask);
+                    while (slots[i] != null)
+                        i = (i + 1) & mask;
+                    slots[i] = d;
+                }
+            }
+        }
+
+        static uint Hash(ReadOnlySpan<byte> name)
+        {
+            // FNV-1a; names are short ASCII command names
+            var h = 2166136261u;
+            foreach (var b in name)
+            {
+                h ^= b;
+                h *= 16777619u;
+            }
+            return h;
+        }
+
+        volatile Table table = new([]);
+        volatile DynamicGroup[] groups = [];
+        readonly object registrationLock = new();
+        StoreWrapper storeWrapper;
+        ILogger logger;
+        volatile bool started;
+        volatile bool shutdown;
+        DynamicPostWorker postWorker;
+
+        /// <summary>True once any dynamic procedure is registered. Existing paths test this before reading dynamic state.</summary>
+        internal bool Any => table.byId.Length > 0;
+
+        /// <summary>True once any affinity group has registered state.</summary>
+        internal bool AnyStatefulGroup { get; private set; }
+
+        internal bool IsShutdown => shutdown;
+
+        internal bool Started => started;
+
+        internal StoreWrapper StoreWrapper => storeWrapper;
+
+        internal ILogger Logger => logger;
+
+        internal void Attach(StoreWrapper storeWrapper, ILogger logger)
+        {
+            // A cloned store wrapper shares the custom command manager; the registry stays with the first one
+            if (this.storeWrapper != null)
+                return;
+            this.storeWrapper = storeWrapper;
+            this.logger = logger;
+        }
+
+        /// <summary>Called when the server starts (before recovery): later registrations are "after start".</summary>
+        internal void MarkStarted() => started = true;
+
+        /// <summary>Number of registered dynamic procedures.</summary>
+        public int Count => table.byId.Length;
+
+        internal DynamicProcedureDescriptor[] Procedures => table.byId;
+
+        internal DynamicGroup[] Groups => groups;
+
+        /// <summary>The stateful groups, in ascending id.</summary>
+        internal DynamicGroup[] StatefulGroups => [.. groups.Where(static g => g.Stateful)];
+
+        internal bool TryGet(ReadOnlySpan<byte> upperCaseName, out DynamicProcedureDescriptor descriptor)
+        {
+            var t = table;
+            if (t.byId.Length == 0)
+            {
+                descriptor = null;
+                return false;
+            }
+
+            var i = (int)(Hash(upperCaseName) & (uint)t.mask);
+            while (true)
+            {
+                var d = t.slots[i];
+                if (d == null)
+                {
+                    descriptor = null;
+                    return false;
+                }
+                if (upperCaseName.SequenceEqual(d.NameBytes))
+                {
+                    descriptor = d;
+                    return true;
+                }
+                i = (i + 1) & t.mask;
+            }
+        }
+
+        internal bool TryGet(string name, out DynamicProcedureDescriptor descriptor)
+        {
+            Span<byte> buffer = stackalloc byte[128];
+            var upper = name.ToUpperInvariant();
+            if (upper.Length > buffer.Length)
+                return TryGet(Encoding.ASCII.GetBytes(upper), out descriptor);
+            var len = Encoding.ASCII.GetBytes(upper, buffer);
+            return TryGet(buffer[..len], out descriptor);
+        }
+
+        internal bool TryGetById(int id, out DynamicProcedureDescriptor descriptor)
+        {
+            var t = table;
+            if ((uint)id < (uint)t.byId.Length)
+            {
+                descriptor = t.byId[id];
+                return true;
+            }
+            descriptor = null;
+            return false;
+        }
+
+        internal bool TryGetGroup(string name, out DynamicGroup group)
+        {
+            foreach (var g in groups)
+            {
+                if (string.Equals(g.Name, name, StringComparison.Ordinal))
+                {
+                    group = g;
+                    return true;
+                }
+            }
+            group = null;
+            return false;
+        }
+
+        /// <summary>
+        /// Register a dynamic procedure. Throws <see cref="GarnetException"/>, leaving nothing behind, when the
+        /// registration is invalid.
+        /// </summary>
+        internal int Register(string name, Func<CustomDynamicProcedure> factory, DynamicProcedureOptions options, RespCommandsInfo commandInfo)
+        {
+            if (string.IsNullOrWhiteSpace(name))
+                throw new GarnetException("Dynamic procedure name is null or empty");
+            if (factory == null)
+                throw new GarnetException($"Dynamic procedure '{name}': factory is null");
+            if (options == null)
+                throw new GarnetException($"Dynamic procedure '{name}': options are null");
+            if (options.Mode is not (DynamicMode.Keyed or DynamicMode.Affine))
+                throw new GarnetException($"Dynamic procedure '{name}': Mode must be Keyed or Affine");
+            if (options.Mode == DynamicMode.Keyed && options.AffinityGroup != null)
+                throw new GarnetException($"Dynamic procedure '{name}': a keyed procedure cannot name an affinity group");
+            if (options.Mode == DynamicMode.Affine && string.IsNullOrWhiteSpace(options.AffinityGroup))
+                throw new GarnetException($"Dynamic procedure '{name}': an affine procedure must name an affinity group");
+
+            var upperName = name.ToUpperInvariant();
+            foreach (var c in upperName)
+            {
+                if (c is <= ' ' or > '~')
+                    throw new GarnetException($"Dynamic procedure '{name}': name must be printable ASCII without spaces");
+            }
+
+            ValidateServerOptions(upperName);
+
+            lock (registrationLock)
+            {
+                if (shutdown)
+                    throw new GarnetException("Server is shutting down");
+
+                var current = table;
+                if (current.byId.Length >= MaxProcedures)
+                    throw new GarnetException("Out of registration space");
+                if (TryGet(Encoding.ASCII.GetBytes(upperName), out _))
+                    throw new GarnetException($"Dynamic procedure '{upperName}' is already registered");
+                if (storeWrapper?.customCommandManager.IsCustomCommandRegistered(upperName) == true)
+                    throw new GarnetException($"A custom command named '{upperName}' is already registered");
+
+                var afterStart = started;
+                if (afterStart && options.Propagation == DynamicPropagation.Verbatim)
+                    throw new GarnetException($"Dynamic procedure '{upperName}': a Verbatim procedure must be registered before the server starts (replay re-runs it)");
+
+                DynamicGroup group = null;
+                var reRunnable = options.ReRunnable ?? (options.Mode == DynamicMode.Keyed);
+                if (options.Mode == DynamicMode.Affine)
+                {
+                    group = GetOrCreateGroupLocked(options.AffinityGroup);
+                    if (group.Stateful && reRunnable)
+                        throw new GarnetException($"Dynamic procedure '{upperName}': a procedure of a stateful group cannot be re-runnable");
+                }
+
+                var descriptor = new DynamicProcedureDescriptor(current.byId.Length, upperName, factory, options.Mode, group,
+                    reRunnable, options.Propagation, commandInfo, afterStart);
+
+                // Publish: the descriptor, its group's run lock and owner thread exist before the name resolves.
+                table = new Table([.. current.byId, descriptor]);
+                return descriptor.Id;
+            }
+        }
+
+        /// <summary>
+        /// Register the state object of an affinity group; it is saved with every checkpoint and loaded at recovery.
+        /// </summary>
+        internal void RegisterGroupState(string groupName, IDynamicGroupState state)
+        {
+            if (string.IsNullOrWhiteSpace(groupName))
+                throw new GarnetException("Affinity group name is null or empty");
+            if (state == null)
+                throw new GarnetException($"Affinity group '{groupName}': state is null");
+
+            if (storeWrapper != null)
+            {
+                var opts = storeWrapper.serverOptions;
+                if (opts.ReplicaDisklessSync)
+                    throw new GarnetException("Dynamic group state is not supported with diskless replica sync");
+            }
+
+            lock (registrationLock)
+            {
+                if (started)
+                    throw new GarnetException($"Affinity group '{groupName}': group state must be registered before the server starts");
+
+                var group = GetOrCreateGroupLocked(groupName);
+                if (group.State != null)
+                    throw new GarnetException($"Affinity group '{groupName}' already has registered state");
+
+                foreach (var d in table.byId)
+                {
+                    if (d.Group == group && d.ReRunnable)
+                        throw new GarnetException($"Affinity group '{groupName}': procedure '{d.Name}' is re-runnable, which a stateful group does not allow");
+                }
+
+                group.State = state;
+                AnyStatefulGroup = true;
+            }
+        }
+
+        DynamicGroup GetOrCreateGroupLocked(string name)
+        {
+            if (TryGetGroup(name, out var group))
+                return group;
+
+            group = new DynamicGroup(groups.Length, name, logger);
+            groups = [.. groups, group];
+            return group;
+        }
+
+        void ValidateServerOptions(string name)
+        {
+            if (storeWrapper == null)
+                return;
+
+            var opts = storeWrapper.serverOptions;
+
+            // A lazily started frame cannot fill in the participation vector that several sublogs or replay tasks need.
+            if (opts.AofPhysicalSublogCount > 1 || opts.AofReplayTaskCount > 1)
+                throw new GarnetException($"Dynamic procedure '{name}': dynamic procedures require a single AOF sublog and a single replay task");
+        }
+
+        /// <summary>The worker that runs posts to keyed procedures, created at first use.</summary>
+        internal DynamicPostWorker PostWorker
+        {
+            get
+            {
+                var worker = postWorker;
+                if (worker != null)
+                    return worker;
+                lock (registrationLock)
+                    return postWorker ??= new DynamicPostWorker(this);
+            }
+        }
+
+        /// <summary>Refuse new invocations and posts; in-flight invocations finish.</summary>
+        internal void BeginShutdown()
+        {
+            shutdown = true;
+        }
+
+        /// <summary>Stop owner threads and the post worker. Called after checkpoint work has finished.</summary>
+        internal void Shutdown()
+        {
+            shutdown = true;
+            lock (registrationLock)
+            {
+                postWorker?.Dispose();
+                foreach (var g in groups)
+                    g.Owner.Stop();
+            }
+        }
+
+        /// <summary>Append INFO-style counters for diagnostics.</summary>
+        internal void WriteInfo(StringBuilder sb)
+        {
+            foreach (var d in table.byId)
+            {
+                sb.Append("dynproc_").Append(d.Name).Append(":calls=").Append(Interlocked.Read(ref d.Calls))
+                  .Append(",reruns=").Append(Interlocked.Read(ref d.ReRuns))
+                  .Append(",tryagain=").Append(Interlocked.Read(ref d.TryAgains))
+                  .Append(",busy=").Append(Interlocked.Read(ref d.BusyErrors))
+                  .Append(",failures=").Append(Interlocked.Read(ref d.Failures))
+                  .Append(",slot_failures=").Append(Interlocked.Read(ref d.SlotFailures))
+                  .Append(",replica_refusals=").Append(Interlocked.Read(ref d.ReplicaRefusals))
+                  .Append(",posts_dropped=").Append(Interlocked.Read(ref d.PostsDropped))
+                  .Append("\r\n");
+            }
+            foreach (var g in groups)
+            {
+                sb.Append("dyngroup_").Append(g.Name).Append(":hops=").Append(Interlocked.Read(ref g.Hops))
+                  .Append(",posts=").Append(Interlocked.Read(ref g.Posts))
+                  .Append(",save_ms=").Append(TimeSpan.FromTicks(Interlocked.Read(ref g.SaveTicks)).TotalMilliseconds.ToString("F0"))
+                  .Append(",stateful=").Append(g.Stateful ? 1 : 0)
+                  .Append("\r\n");
+            }
+        }
+    }
+}

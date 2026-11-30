@@ -1,0 +1,276 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System.Collections.Generic;
+using Garnet.common;
+using Garnet.server.ACL;
+using Tsavorite.core;
+
+namespace Garnet.server
+{
+    /// <summary>
+    /// Server session for RESP protocol - dynamic procedures are in this file
+    /// </summary>
+    internal sealed unsafe partial class RespServerSession : ServerSessionBase
+    {
+        /// <summary>
+        /// Current dynamic procedure to be executed in the session.
+        /// </summary>
+        DynamicProcedureDescriptor currentDynamicProcedure = null;
+
+        /// <summary>
+        /// Runtime of dynamic procedure invocations on this session, created at the first one.
+        /// </summary>
+        DynamicInvocation dynamicRuntime;
+
+        /// <summary>
+        /// Affinity groups of the dynamic commands queued by the current MULTI; EXEC takes their run locks before it runs.
+        /// </summary>
+        List<DynamicGroup> dynamicExecGroups;
+
+        /// <summary>
+        /// The database session currently active on this session.
+        /// </summary>
+        GarnetDatabaseSession activeDatabaseSession;
+
+        SessionParseState dynamicScratchArgs;
+
+        internal DynamicInvocation DynamicRuntime => dynamicRuntime ??= new DynamicInvocation(this, storeWrapper);
+
+        /// <summary>
+        /// False for sessions whose requests are built in a scratch buffer that later operations can grow and move
+        /// (script processors, call processors, detached sessions): their argv must be copied before a procedure runs.
+        /// </summary>
+        internal bool HasStableReceiveBuffer => networkSender is not ScratchBufferNetworkSender;
+
+        internal UserHandle CurrentUserHandle => _userHandle;
+
+        internal bool CanCurrentUserRun(RespCommand cmd) => _userHandle != null && _userHandle.User.CanAccessCommand(cmd);
+
+        internal GarnetDatabaseSession ActiveDatabaseSession => activeDatabaseSession;
+
+        /// <summary>
+        /// Attach this (processor) session to another session's database session, so that the commands it runs share
+        /// that session's storage session and running transaction, and reply in the given protocol.
+        /// </summary>
+        internal void AttachDatabaseSession(GarnetDatabaseSession dbSession, byte respVersion)
+        {
+            respProtocolVersion = respVersion;
+            SwitchActiveDatabaseSession(dbSession);
+        }
+
+        /// <summary>Return a processor session to its own database session.</summary>
+        internal void DetachDatabaseSession()
+        {
+            var own = databaseSessions.Map[0];
+            if (own != null && !ReferenceEquals(own, activeDatabaseSession))
+                SwitchActiveDatabaseSession(own);
+        }
+
+        /// <summary>
+        /// Restore the storage session's reply protocol after a call processor borrowed it.
+        /// </summary>
+        internal void RestoreStorageProtocol() => storageSession.UpdateRespProtocolVersion(respProtocolVersion);
+
+        /// <summary>
+        /// Parse one complete RESP command without running it: returns the command and leaves its arguments in
+        /// <see cref="parseState"/>. Used by a dynamic procedure's Call to learn a built-in command's keys before it runs.
+        /// </summary>
+        internal RespCommand ParseForCall(byte* request, int length, out bool success)
+        {
+            recvBufferPtr = request;
+            bytesRead = length;
+            readHead = 0;
+            endReadHead = 0;
+            try
+            {
+                return ParseCommand(writeErrorOnFailure: false, out success);
+            }
+            finally
+            {
+                recvBufferPtr = null;
+                readHead = 0;
+                endReadHead = 0;
+            }
+        }
+
+        /// <summary>
+        /// Run a dynamic procedure parsed as a command.
+        /// </summary>
+        bool NetworkCustomDynamicProc()
+        {
+            var descriptor = currentDynamicProcedure;
+            currentDynamicProcedure = null;
+
+            if (!IsCommandArityValid(descriptor.Name, descriptor.Arity, parseState.Count))
+                return true;
+
+            var runtime = DynamicRuntime;
+            runtime.Invoke(descriptor, ref parseState);
+
+            if (runtime.ErrorReply != null)
+            {
+                WriteError(runtime.ErrorReply);
+            }
+            else if (runtime.Output.MemoryOwner != null)
+            {
+                var output = runtime.Output;
+                runtime.Output = default;
+                SendAndReset(output.MemoryOwner, output.Length);
+            }
+            else if (runtime.Ok)
+            {
+                while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+                    SendAndReset();
+            }
+            else
+            {
+                WriteError("ERR Command failed."u8);
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// Queue a dynamic procedure inside MULTI: arity check with the registry's command info, its key specs added
+        /// to the transaction's lock set, every store type, and its affinity group recorded for EXEC planning.
+        /// </summary>
+        bool NetworkSkipDynamic()
+        {
+            var descriptor = currentDynamicProcedure;
+            currentDynamicProcedure = null;
+
+            var count = parseState.Count;
+            var arity = descriptor.Arity;
+            if (arity != 0 && (arity > 0 ? count != arity - 1 : count < -arity - 1))
+            {
+                var err = string.Format(CmdStrings.GenericErrWrongNumArgs, descriptor.Name);
+                while (!RespWriteUtils.TryWriteError(err, ref dcurr, dend))
+                    SendAndReset();
+                txnManager.Abort();
+                return true;
+            }
+
+            // An unbegun context that refreshes while the index grows would spin, so every context is begun.
+            txnManager.AddTransactionStoreTypes(TransactionStoreTypes.Main | TransactionStoreTypes.Object | TransactionStoreTypes.Unified);
+
+            var specs = descriptor.KeySpecs;
+            if (specs != null)
+            {
+                foreach (var spec in specs)
+                {
+                    if (!parseState.TryGetKeySearchArgsFromSimpleKeySpec(spec, false, out var search))
+                        continue;
+                    var lockType = (spec.Flags & KeySpecificationFlags.RO) == KeySpecificationFlags.RO ? LockType.Shared : LockType.Exclusive;
+                    for (var i = search.firstIdx; i <= search.lastIdx; i += search.step)
+                    {
+                        var key = parseState.GetArgSliceByRef(i);
+                        txnManager.SaveKeyEntryToLock(key, lockType);
+                        txnManager.SaveKeyArgSlice(key);
+                    }
+                }
+            }
+
+            if (descriptor.Group != null)
+                (dynamicExecGroups ??= []).Add(descriptor.Group);
+
+            // The transaction now has dynamic state (planned groups, later a ledger) that ends with it
+            txnManager.DynamicEnclosing = true;
+
+            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_QUEUED, ref dcurr, dend))
+                SendAndReset();
+
+            txnManager.operationCntTxn++;
+            return true;
+        }
+
+        /// <summary>
+        /// EXEC planning: take the run locks of the groups the queued dynamic commands recorded, in ascending group id,
+        /// holding nothing. They are released when the transaction ends.
+        /// </summary>
+        void DynamicPlanExec()
+        {
+            var groups = dynamicExecGroups;
+            dynamicExecGroups = null;
+            txnManager.DynamicEnclosing = true;
+            DynamicRuntime.PlanExec(groups);
+        }
+
+        /// <summary>
+        /// The transaction that dynamic commands were queued in or joined has ended (committed, aborted or discarded).
+        /// </summary>
+        internal void DynamicOnEnclosingTransactionEnded()
+        {
+            dynamicExecGroups = null;
+            dynamicRuntime?.OnEnclosingTransactionEnded();
+        }
+
+        /// <summary>
+        /// Run a posted invocation on this (detached) session, as the poster's user and in the poster's database.
+        /// </summary>
+        internal void RunPostedDynamic(DynamicPost post)
+        {
+            if (post.User != null)
+                SetUserHandle(post.User);
+
+            if (post.DbId != activeDbId && !TrySwitchActiveDatabaseSession(post.DbId))
+                return;
+
+            var buffer = post.Buffer;
+            if (buffer == null)
+                return;
+
+            clusterSession?.AcquireCurrentEpoch();
+            try
+            {
+                fixed (byte* ptr = buffer)
+                {
+                    var curr = ptr;
+                    var argc = *(int*)curr;
+                    curr += sizeof(int);
+                    dynamicScratchArgs.Initialize(argc);
+                    for (var i = 0; i < argc; i++)
+                    {
+                        var length = *(int*)curr;
+                        curr += sizeof(int);
+                        dynamicScratchArgs.SetArgument(i, PinnedSpanByte.FromPinnedPointer(curr, length));
+                        curr += length;
+                    }
+
+                    DynamicRuntime.InvokePosted(post.Target, ref dynamicScratchArgs);
+                }
+            }
+            finally
+            {
+                clusterSession?.ReleaseCurrentEpoch();
+                scratchBufferBuilder.Reset();
+                scratchBufferAllocator.Reset();
+            }
+        }
+
+        /// <summary>
+        /// Replay a <see cref="AofEntryType.DynamicProcedure"/> entry: look the procedure up by name and re-run it as a
+        /// top-level invocation on this (replay) session, with the recorded lock set and outcome trace.
+        /// </summary>
+        internal void ReplayDynamicProcedure(byte* payload, int length)
+        {
+            DynamicProcedureAofEntry.Decode(payload, length, out var name, ref dynamicScratchArgs, out var lockSet, out var outcomes);
+
+            if (!storeWrapper.customCommandManager.Dynamic.TryGet(name, out var descriptor))
+                throw new GarnetException($"Dynamic procedure '{System.Text.Encoding.ASCII.GetString(name)}' in the append-only file is not registered; register it before the server starts");
+
+            if (!DynamicRuntime.InvokeReplay(descriptor, ref dynamicScratchArgs, lockSet, outcomes))
+                throw new GarnetException($"Dynamic procedure '{descriptor.Name}' could not be replayed");
+
+            scratchBufferBuilder.Reset();
+            scratchBufferAllocator.Reset();
+        }
+
+        void DisposeDynamic()
+        {
+            var runtime = dynamicRuntime;
+            dynamicRuntime = null;
+            runtime?.Dispose();
+        }
+    }
+}

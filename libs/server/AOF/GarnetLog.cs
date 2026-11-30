@@ -1054,6 +1054,26 @@ namespace Garnet.server
             }
         }
 
+        /// <summary>
+        /// Append the entry of a verbatim dynamic procedure invocation. Dynamic procedures require a single log.
+        /// </summary>
+        internal unsafe void EnqueueDynamicProcedure(long txnVersion, int sessionId, ref DynamicProcedureAofEntry entry)
+        {
+            if (!usingSingleLog)
+                throw new GarnetException("Dynamic procedures require a single AOF sublog and a single replay task");
+
+            backpressure?.Wait(0, GetTailAddress(0));
+
+            var header = new AofHeader
+            {
+                HeaderType = AofHeaderType.BasicHeader,
+                opType = AofEntryType.DynamicProcedure,
+                storeVersion = txnVersion,
+                sessionID = sessionId,
+            };
+            singleLog.log.Enqueue(header, ref entry, out _);
+        }
+
         internal unsafe void EnqueueTxn(AofEntryType opType, long txnVersion, int sessionId, ulong physicalSublogAccessVector, BitVector[] virtualSublogAccessVector, int virtualSublogParticipantCount)
         {
             if (usingSinglePhysicalLog)

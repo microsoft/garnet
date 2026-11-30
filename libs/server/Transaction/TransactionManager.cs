@@ -265,6 +265,10 @@ namespace Garnet.server
                     stateMachineDriver.EndTransaction(txnVersion);
                 }
             }
+            // Only set when dynamic procedures joined (or an EXEC planned run locks for) this transaction
+            if (DynamicEnclosing)
+                EndDynamicEnclosing();
+
             this.txnVersion = 0;
             this.txnStartHead = 0;
             this.operationCntTxn = 0;

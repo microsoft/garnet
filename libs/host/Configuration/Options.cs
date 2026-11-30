@@ -691,6 +691,19 @@ namespace Garnet
         public bool? ExtensionAllowUnsignedAssemblies { get; set; }
 
         [IntRangeValidation(1, int.MaxValue, isRequired: false)]
+        [Option("dynamic-lock-wait-timeout", Required = false, HelpText = "Bound, in milliseconds, on every lock wait a dynamic procedure (or native module command) makes while it already holds a lock. On timeout a clean invocation is re-run with the learned keys, otherwise the operation reports busy.")]
+        public int DynamicLockWaitTimeout { get; set; }
+
+        [Option("enable-native-modules", Required = false, HelpText = "Enable hosting of native modules written against the Valkey module API (MODULE LOAD, --loadmodule). Linux only. A loaded native module is arbitrary code running inside the server process.")]
+        public bool? EnableNativeModules { get; set; }
+
+        [Option("loadmodule", Separator = ',', Required = false, HelpText = "List of native (Valkey API) modules to load at startup, each as 'path [arg ...]'. Requires enable-native-modules.")]
+        public IEnumerable<string> LoadModule { get; set; }
+
+        [Option("native-module-shim-path", Required = false, HelpText = "Path of the native module shim library (libgarnet_module_shim.so). When unset, the copy shipped next to the server binaries is used.")]
+        public string NativeModuleShimPath { get; set; }
+
+        [IntRangeValidation(1, int.MaxValue, isRequired: false)]
         [Option("index-resize-freq", Required = false, HelpText = "Hash-index resize check frequency in seconds")]
         public int IndexResizeFrequencySecs { get; set; }
 
@@ -1130,6 +1143,10 @@ namespace Garnet
                 MaxInlineValueSize = MaxInlineValueSize,
                 InitialIORecordSize = InitialIORecordSize,
                 LoadModuleCS = LoadModuleCS,
+                DynamicLockWaitTimeout = TimeSpan.FromMilliseconds(DynamicLockWaitTimeout <= 0 ? 100 : DynamicLockWaitTimeout),
+                EnableNativeModules = EnableNativeModules.GetValueOrDefault(),
+                LoadModule = LoadModule,
+                NativeModuleShimPath = NativeModuleShimPath,
                 FailOnRecoveryError = FailOnRecoveryError.GetValueOrDefault(),
                 LuaOptions = EnableLua.GetValueOrDefault() ? new LuaOptions(LuaMemoryManagementMode, LuaScriptMemoryLimit, LuaScriptTimeoutMs == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(LuaScriptTimeoutMs), LuaLoggingMode, LuaAllowedFunctions, logger) : null,
                 UnixSocketPath = UnixSocketPath,

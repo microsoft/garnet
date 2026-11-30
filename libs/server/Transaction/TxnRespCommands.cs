@@ -88,6 +88,10 @@ namespace Garnet.server
                     }
                 }
 
+                // If dynamic procedures were queued, take their groups' run locks (ascending, holding nothing)
+                if (dynamicExecGroups != null)
+                    DynamicPlanExec();
+
                 var startTxn = txnManager.Run();
 
                 if (startTxn)
@@ -115,6 +119,10 @@ namespace Garnet.server
         /// </summary>
         private bool NetworkSKIP(RespCommand cmd)
         {
+            // A dynamic procedure is queued with its registry's command info (arity and key specs)
+            if (cmd == RespCommand.CustomDynamicProc)
+                return NetworkSkipDynamic();
+
             // Retrieve the meta-data for the command to do basic sanity checking for command arguments
             // Normalize will turn internal "not-real commands" such as SETEXNX, and SETEXXX to the command info parent
             cmd = cmd.NormalizeForACLs();

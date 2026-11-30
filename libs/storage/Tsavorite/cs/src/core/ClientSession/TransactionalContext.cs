@@ -352,6 +352,17 @@ namespace Tsavorite.core
             where TOpKey : IKey, allows ref struct
             => clientSession.store.GetKeyHash(key);
 
+        /// <summary>
+        /// Index of the lock-table bucket that <paramref name="keyHash"/> maps to. Keys that map to the same bucket
+        /// share one latch, so a caller that locks keys one at a time (rather than as one sorted batch) uses this to
+        /// tell whether it already holds the latch a key needs.
+        /// </summary>
+        /// <remarks>
+        /// The mapping depends on the current index size, so the result is stable only while the caller holds a
+        /// transaction version (index grow waits for active transactions to drain).
+        /// </remarks>
+        public long GetBucketIndex(long keyHash) => clientSession.store.LockTable.GetBucketIndex(keyHash);
+
         /// <inheritdoc/>
         public bool CompletePending(bool wait = false, bool spinWaitForCommit = false)
         {

@@ -410,6 +410,7 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> TRANSACTION => "TRANSACTION"u8;
         public static ReadOnlySpan<byte> transaction => "transaction"u8;
         public static ReadOnlySpan<byte> TXN => "TXN"u8;
+        public static ReadOnlySpan<byte> DYNAMIC => "DYNAMIC"u8;
         public static ReadOnlySpan<byte> txn => "txn"u8;
         public static ReadOnlySpan<byte> SRC => "SRC"u8;
         public static ReadOnlySpan<byte> src => "src"u8;

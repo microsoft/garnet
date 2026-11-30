@@ -1030,6 +1030,23 @@ namespace Garnet.server
         /// <summary>List of modules to load</summary>
         public IEnumerable<string> LoadModuleCS;
 
+        /// <summary>
+        /// Bound on every lock wait a dynamic procedure (or native module command) makes while it already holds a lock.
+        /// On timeout a clean, re-runnable invocation is re-run with the learned keys; otherwise the operation reports busy.
+        /// </summary>
+        public TimeSpan DynamicLockWaitTimeout = TimeSpan.FromMilliseconds(100);
+
+        /// <summary>
+        /// Enables hosting of native modules written against the Valkey module API (MODULE LOAD, --loadmodule).
+        /// </summary>
+        public bool EnableNativeModules;
+
+        /// <summary>List of native (Valkey API) modules to load at startup, each as "path [arg ...]".</summary>
+        public IEnumerable<string> LoadModule;
+
+        /// <summary>Path of the native module shim library; null uses the copy shipped next to the server binaries.</summary>
+        public string NativeModuleShimPath;
+
         /// <summary>Whether the read cache is enabled</summary>
         public bool EnableReadCache = false;
 

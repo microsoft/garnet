@@ -69,6 +69,12 @@ namespace Garnet.server
         /// StoredProcedure
         /// </summary>
         StoredProcedure = 0x50,
+        /// <summary>
+        /// One invocation of a dynamic procedure with verbatim propagation: procedure name, arguments, lock set and
+        /// outcome trace. Replay re-runs the procedure. Unlike <see cref="StoredProcedure"/> it is filtered by store
+        /// version as ordinary records are.
+        /// </summary>
+        DynamicProcedure = 0x51,
 
         /// <summary>
         /// Flush all

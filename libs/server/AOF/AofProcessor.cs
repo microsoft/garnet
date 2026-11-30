@@ -501,6 +501,15 @@ namespace Garnet.server
             if (!BeginReplayOp(replayContext, header.opType, ShouldSkipRecord(virtualSublogIdx, replayContext.inFuzzyRegion, entryPtr, length, asReplica), out var bufferPtr, out var bufferLength))
                 return false;
 
+            // A verbatim dynamic procedure invocation: keyless, filtered by version like a record (above), and
+            // replayed by re-running the procedure. Taken ahead of key preparation.
+            if (header.opType == AofEntryType.DynamicProcedure)
+            {
+                var payload = AofHeader.SkipHeader(entryPtr);
+                replayContext.respServerSession.ReplayDynamicProcedure(payload, (int)(entryPtr + length - payload));
+                return true;
+            }
+
             preprocessKey.PrepareKey(virtualSublogIdx, entryPtr, logAddressSequenceNumber, out var preparedParameters);
 
             // Entries written before AOF header version 4 used the legacy RespCommand numbering

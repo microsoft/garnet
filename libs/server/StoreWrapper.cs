@@ -222,6 +222,7 @@ namespace Garnet.server
             this.sessionLogger = loggerFactory?.CreateLogger("Session");
             this.accessControlList = accessControlList;
             this.GarnetObjectSerializer = new GarnetObjectSerializer(this.customCommandManager);
+            this.customCommandManager.Dynamic.Attach(this, loggerFactory?.CreateLogger("DynamicProcedures"));
             this.taskManager = new TaskManager(loggerFactory?.CreateLogger("TaskManager"));
             this.loggingFrequency = TimeSpan.FromSeconds(serverOptions.LoggingFrequency);
             this.rangeIndexManager = DefaultDatabase.RangeIndexManager;
@@ -383,6 +384,10 @@ namespace Garnet.server
 
         internal async ValueTask RecoverAsync()
         {
+            // Registrations from here on are "after start": group state, verbatim procedures and their callees must
+            // be registered before recovery, which re-runs them.
+            customCommandManager.Dynamic.MarkStarted();
+
             if (serverOptions.EnableCluster)
             {
                 if (serverOptions.Recover)
@@ -711,6 +716,7 @@ namespace Garnet.server
 
         internal void Start()
         {
+            customCommandManager.Dynamic.MarkStarted();
             monitor?.Start();
             clusterProvider?.Start();
             luaTimeoutManager?.Start();
@@ -792,6 +798,10 @@ namespace Garnet.server
                 return;
             disposed = true;
 
+            // Refuse new dynamic invocations and posts; owner threads keep running until checkpoint work has finished
+            if (ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
+                customCommandManager.Dynamic.BeginShutdown();
+
             clusterProvider?.Dispose();
             itemBroker?.Dispose();
             monitor?.Dispose();
@@ -801,6 +811,10 @@ namespace Garnet.server
             checkpointFrequencyChanged.Dispose();
             rangeIndexManager?.Dispose();
             databaseManager.Dispose();
+
+            // Checkpoint work (which needs owner threads to save group state) is done: stop them
+            if (ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
+                customCommandManager.Dynamic.Shutdown();
 
             ctsCommit?.Dispose();
         }

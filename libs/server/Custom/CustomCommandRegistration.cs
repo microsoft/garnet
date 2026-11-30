@@ -56,6 +56,13 @@ namespace Garnet.server.Custom
     }
 
     /// <summary>
+    /// Dynamic procedure registration arguments
+    /// </summary>
+    internal sealed class RegisterDynamicArgs : RegisterArgsBase
+    {
+    }
+
+    /// <summary>
     /// Factory for registration providers
     /// </summary>
     internal class RegisterCustomCommandProviderFactory
@@ -75,6 +82,11 @@ namespace Garnet.server.Custom
             if (instance is CustomTransactionProcedure ctp && args is RegisterTxnArgs ctpa)
             {
                 return new RegisterCustomTransactionProcedureProvider(ctp, ctpa);
+            }
+
+            if (instance is CustomDynamicProcedure cdp && args is RegisterDynamicArgs cdpa)
+            {
+                return new RegisterCustomDynamicProcedureProvider(cdp, cdpa);
             }
 
             return null;
@@ -251,6 +263,27 @@ namespace Garnet.server.Custom
         public override void Register(CustomCommandManager customCommandManager)
         {
             customCommandManager.Register(this.RegisterArgs.Name, () => this.Instance, this.RegisterArgs.CommandInfo, this.RegisterArgs.CommandDocs);
+        }
+    }
+
+    /// <summary>
+    /// Dynamic procedure registration provider (REGISTERCS DYNAMIC): the class supplies its own options.
+    /// </summary>
+    internal sealed class RegisterCustomDynamicProcedureProvider : RegisterCustomCommandProviderBase<CustomDynamicProcedure, RegisterDynamicArgs>
+    {
+        public RegisterCustomDynamicProcedureProvider(CustomDynamicProcedure instance, RegisterDynamicArgs args) : base(instance, args)
+        {
+        }
+
+        public override void Register(CustomCommandManager customCommandManager)
+        {
+            var options = this.Instance.Options
+                ?? throw new Garnet.common.GarnetException($"Dynamic procedure class {this.Instance.GetType().Name} does not define Options");
+
+            // Each session gets an instance of its own
+            var type = this.Instance.GetType();
+            customCommandManager.Register(this.RegisterArgs.Name, () => (CustomDynamicProcedure)Activator.CreateInstance(type), options,
+                this.RegisterArgs.CommandInfo, this.RegisterArgs.CommandDocs);
         }
     }
 }

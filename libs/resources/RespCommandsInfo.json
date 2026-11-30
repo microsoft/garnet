@@ -1116,6 +1116,13 @@
     "StoreType": "Object"
   },
   {
+    "Command": "CustomDynamicProc",
+    "Name": "CustomDynamicProc",
+    "IsInternal": true,
+    "Arity": 1,
+    "AclCategories": "Dangerous, Slow, Garnet, Custom"
+  },
+  {
     "Command": "CustomObjCmd",
     "Name": "CustomObjCmd",
     "IsInternal": true,

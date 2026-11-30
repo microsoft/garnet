@@ -38,6 +38,12 @@ namespace Garnet.server
         // Map holding all registered modules by module name
         private readonly ConcurrentDictionary<string, ModuleLoadContext> modules;
 
+        /// <summary>
+        /// Registry of dynamic procedures and their affinity groups. Consulted by the parser only after the built-in
+        /// and the other custom lookups miss.
+        /// </summary>
+        public DynamicRegistry Dynamic { get; } = new();
+
         // Maps holding custom command info and docs by command name
         private readonly ConcurrentDictionary<string, RespCommandsInfo> customCommandsInfo = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, RespCommandDocs> customCommandsDocs = new(StringComparer.OrdinalIgnoreCase);
@@ -196,6 +202,33 @@ namespace Garnet.server
             RegisterMetadata(newCmd.NameStr, commandInfo, commandDocs);
             return cmdId;
         }
+
+        /// <summary>
+        /// Register a dynamic procedure
+        /// </summary>
+        /// <param name="name">Name of the procedure (the command name)</param>
+        /// <param name="factory">Delegate for creating the per-session procedure instance</param>
+        /// <param name="options">Mode, affinity group, re-run and propagation options</param>
+        /// <param name="commandInfo">Command info: arity and the key specifications that form the declared batch</param>
+        /// <param name="commandDocs">Command docs</param>
+        /// <returns>Procedure ID</returns>
+        /// <exception cref="Garnet.common.GarnetException">The registration is invalid; nothing is left behind</exception>
+        internal int Register(string name, Func<CustomDynamicProcedure> factory, DynamicProcedureOptions options,
+            RespCommandsInfo commandInfo = null, RespCommandDocs commandDocs = null)
+        {
+            if (name != null && (rawStringCommandMap.MatchCommand(System.Text.Encoding.ASCII.GetBytes(name.ToUpperInvariant()), out _) ||
+                                 customCommandNames.ContainsKey(name)))
+                throw new Garnet.common.GarnetException($"A custom command named '{name}' is already registered");
+
+            var id = Dynamic.Register(name, factory, options, commandInfo);
+            RegisterMetadata(name.ToUpperInvariant(), commandInfo, commandDocs);
+            return id;
+        }
+
+        /// <summary>
+        /// Register the state object of a dynamic affinity group; it is saved with every checkpoint and loaded at recovery.
+        /// </summary>
+        internal void RegisterGroupState(string group, IDynamicGroupState state) => Dynamic.RegisterGroupState(group, state);
 
         private void RegisterMetadata(string name, RespCommandsInfo commandInfo, RespCommandDocs commandDocs)
         {

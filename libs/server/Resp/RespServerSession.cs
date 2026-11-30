@@ -434,6 +434,9 @@ namespace Garnet.server
                 try { if (recvHandle.IsAllocated) recvHandle.Free(); } catch { }
             }
 
+            // Release what dynamic procedure invocations on this session hold (call processor, run locks)
+            DisposeDynamic();
+
             // Dispose read session state
             readSessionState?.Dispose();
             // Dispose special consistent read database session
@@ -1209,6 +1212,7 @@ namespace Garnet.server
                 RespCommand.CustomRawStringCmd => NetworkCustomRawStringCmd(ref storageApi),
                 RespCommand.CustomObjCmd => NetworkCustomObjCmd(ref storageApi),
                 RespCommand.CustomProcedure => NetworkCustomProcedure(),
+                RespCommand.CustomDynamicProc => NetworkCustomDynamicProc(),
                 //General key commands
                 RespCommand.DBSIZE => NetworkDBSIZE(ref storageApi),
                 RespCommand.KEYS => NetworkKEYS(ref storageApi),
@@ -1827,6 +1831,7 @@ namespace Garnet.server
         private void SwitchActiveDatabaseSession(GarnetDatabaseSession dbSession)
         {
             this.activeDbId = dbSession.Id;
+            this.activeDatabaseSession = dbSession;
             this.txnManager = dbSession.TransactionManager;
             this.storageSession = dbSession.StorageSession;
             this.basicGarnetApi = dbSession.GarnetApi;

@@ -170,6 +170,55 @@ namespace Garnet.server
             customCommandManager.Register(name, customScriptProc, commandInfo, commandDocs);
             return ModuleActionStatus.Success;
         }
+
+        /// <summary>
+        /// Registers a dynamic procedure: a procedure invoked by name whose keys are locked as it runs
+        /// </summary>
+        /// <param name="name">Procedure name</param>
+        /// <param name="dynamicProcedure">Delegate for creating the per-session procedure instance</param>
+        /// <param name="options">Mode, affinity group, re-run and propagation options</param>
+        /// <param name="commandInfo">Command info</param>
+        /// <param name="commandDocs">Command docs</param>
+        /// <returns>Registration status</returns>
+        public ModuleActionStatus RegisterDynamicProcedure(string name, Func<CustomDynamicProcedure> dynamicProcedure, DynamicProcedureOptions options, RespCommandsInfo commandInfo = null, RespCommandDocs commandDocs = null)
+        {
+            if (string.IsNullOrEmpty(name) || dynamicProcedure == null || options == null)
+                return ModuleActionStatus.InvalidRegistrationInfo;
+
+            try
+            {
+                customCommandManager.Register(name, dynamicProcedure, options, commandInfo, commandDocs);
+            }
+            catch (Garnet.common.GarnetException ex)
+            {
+                Logger?.LogError(ex, "Failed to register dynamic procedure {name}", name);
+                return ModuleActionStatus.InvalidRegistrationInfo;
+            }
+            return ModuleActionStatus.Success;
+        }
+
+        /// <summary>
+        /// Registers the state object of a dynamic affinity group; it is saved with every checkpoint and loaded at recovery
+        /// </summary>
+        /// <param name="group">Affinity group name</param>
+        /// <param name="state">State object</param>
+        /// <returns>Registration status</returns>
+        public ModuleActionStatus RegisterDynamicGroupState(string group, IDynamicGroupState state)
+        {
+            if (string.IsNullOrEmpty(group) || state == null)
+                return ModuleActionStatus.InvalidRegistrationInfo;
+
+            try
+            {
+                customCommandManager.RegisterGroupState(group, state);
+            }
+            catch (Garnet.common.GarnetException ex)
+            {
+                Logger?.LogError(ex, "Failed to register state of dynamic group {group}", group);
+                return ModuleActionStatus.InvalidRegistrationInfo;
+            }
+            return ModuleActionStatus.Success;
+        }
     }
 
     public sealed class ModuleRegistrar

@@ -343,6 +343,7 @@ namespace Garnet.server
         CustomRawStringCmd,
         CustomObjCmd,
         CustomProcedure,
+        CustomDynamicProc,
 
         // Script commands
         SCRIPT,
@@ -1040,6 +1041,11 @@ namespace Garnet.server
                 cmd = RespCommand.CustomObjCmd;
                 return true;
             }
+            else if (storeWrapper.customCommandManager.Dynamic.TryGet(command, out currentDynamicProcedure))
+            {
+                cmd = RespCommand.CustomDynamicProc;
+                return true;
+            }
             cmd = RespCommand.NONE;
             return false;
         }
@@ -1190,7 +1196,8 @@ namespace Garnet.server
                 if (Vector128.IsHardwareAccelerated &&
                     cmd != RespCommand.INVALID && cmd != RespCommand.NONE &&
                     cmd != RespCommand.CustomTxn && cmd != RespCommand.CustomProcedure &&
-                    cmd != RespCommand.CustomRawStringCmd && cmd != RespCommand.CustomObjCmd)
+                    cmd != RespCommand.CustomRawStringCmd && cmd != RespCommand.CustomObjCmd &&
+                    cmd != RespCommand.CustomDynamicProc)
                 {
                     UpdateCommandCache(cmdStartOffset, cmd, count);
                 }

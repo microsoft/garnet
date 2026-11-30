@@ -87,6 +87,29 @@ namespace Garnet.server
             => provider.StoreWrapper.customCommandManager.Register(name, customProcedure, commandInfo, commandDocs);
 
         /// <summary>
+        /// Register a dynamic procedure with Garnet: a procedure invoked by name whose keys are locked as it runs.
+        /// </summary>
+        /// <param name="name">Name of the procedure (the command name)</param>
+        /// <param name="dynamicProcedure">Delegate for creating the per-session procedure instance</param>
+        /// <param name="options">Mode (keyed or affine), affinity group, re-run and propagation options</param>
+        /// <param name="commandInfo">RESP command info; its arity is checked and its key specifications are locked before the body runs</param>
+        /// <param name="commandDocs">RESP command docs</param>
+        /// <returns>ID of the registered procedure</returns>
+        /// <exception cref="Garnet.common.GarnetException">The registration is invalid</exception>
+        public int NewDynamicProcedure(string name, Func<CustomDynamicProcedure> dynamicProcedure, DynamicProcedureOptions options, RespCommandsInfo commandInfo = null, RespCommandDocs commandDocs = null)
+            => provider.StoreWrapper.customCommandManager.Register(name, dynamicProcedure, options, commandInfo, commandDocs);
+
+        /// <summary>
+        /// Register the state object of a dynamic affinity group. The state is saved with every checkpoint and loaded
+        /// at recovery, on the group's owner thread. Must be called before the server starts.
+        /// </summary>
+        /// <param name="group">Affinity group name</param>
+        /// <param name="state">State object</param>
+        /// <exception cref="Garnet.common.GarnetException">The registration is invalid</exception>
+        public void NewDynamicGroupState(string group, IDynamicGroupState state)
+            => provider.StoreWrapper.customCommandManager.RegisterGroupState(group, state);
+
+        /// <summary>
         /// Register custom module with Garnet
         /// </summary>
         /// <param name="module"></param>

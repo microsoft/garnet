@@ -126,6 +126,7 @@ namespace CommandInfoUpdater
             new("CustomObjCmd", RespCommand.CustomObjCmd, StoreType.Object),
             new("CustomTxn", RespCommand.CustomTxn),
             new("CustomProcedure", RespCommand.CustomProcedure),
+            new("CustomDynamicProc", RespCommand.CustomDynamicProc),
             new("DBSIZE", RespCommand.DBSIZE),
             new("DEBUG", RespCommand.DEBUG),
             new("DECR", RespCommand.DECR, StoreType.Main),

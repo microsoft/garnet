@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Garnet.common;
@@ -105,6 +106,85 @@ namespace Garnet.server
             keys[keyCount].lockType = type;
             ++keyCount;
         }
+
+        #region Lock-as-you-go support (dynamic procedures)
+
+        /// <summary>Lock type of the entry at <paramref name="index"/>.</summary>
+        internal LockType GetLockType(int index) => keys[index].lockType;
+
+        /// <summary>Hash of <paramref name="key"/>, as used for locking.</summary>
+        internal long GetKeyHash(PinnedSpanByte key) => comparison.UnifiedTransactionalContext.GetKeyHash((FixedSpanByteKey)key);
+
+        /// <summary>
+        /// Lock-table bucket that <paramref name="keyHash"/> maps to. Stable only while a transaction version is held.
+        /// </summary>
+        internal long GetBucketIndex(long keyHash) => comparison.UnifiedTransactionalContext.GetBucketIndex(keyHash);
+
+        /// <summary>
+        /// Add a key to the batch by its hash (used when the key bytes are no longer available, e.g. keys learned by an
+        /// earlier attempt of a dynamic procedure, or a replayed lock set).
+        /// </summary>
+        internal void AddKeyHash(long keyHash, LockType type)
+        {
+            EnsureCapacity(keyCount + 1);
+            keys[keyCount].keyHash = keyHash;
+            keys[keyCount].lockType = type;
+            ++keyCount;
+        }
+
+        /// <summary>
+        /// Make room for <paramref name="capacity"/> entries. Called before a lock-as-you-go acquisition so that
+        /// recording a latch that was just taken cannot fail.
+        /// </summary>
+        internal void EnsureCapacity(int capacity)
+        {
+            if (capacity <= keys.Length)
+                return;
+            var newLength = keys.Length;
+            while (newLength < capacity)
+                newLength *= 2;
+            var oldKeys = keys;
+            keys = new TxnKeyEntry[newLength];
+            Array.Copy(oldKeys, keys, keyCount);
+        }
+
+        /// <summary>
+        /// Try to latch a single bucket that this transaction does not hold yet, waiting at most <paramref name="timeout"/>,
+        /// and on success append it as an already-locked entry so that <see cref="UnlockAllKeys"/> releases it.
+        /// </summary>
+        /// <remarks>
+        /// The caller guarantees (through its ledger) that no entry of this transaction maps to the same bucket, so the
+        /// appended entry forms a bucket run of its own and the run-based unlock releases it exactly once.
+        /// </remarks>
+        /// <returns>The index of the appended entry, or -1 if the latch was not acquired within the timeout.</returns>
+        internal int TryLockAndAddKey(long keyHash, LockType type, TimeSpan timeout)
+        {
+            EnsureCapacity(keyCount + 1);
+
+            // Stage the entry in the slot it will occupy; it is not counted until the latch is held.
+            keys[keyCount].keyHash = keyHash;
+            keys[keyCount].lockType = type;
+            if (!comparison.UnifiedTransactionalContext.TryLock<TxnKeyEntry>(keys.AsSpan().Slice(keyCount, 1), timeout))
+                return -1;
+
+            unifiedStoreKeyLocked = true;
+            return keyCount++;
+        }
+
+        /// <summary>
+        /// Try to promote the shared latch recorded by the entry at <paramref name="index"/> to exclusive, waiting at most
+        /// <paramref name="timeout"/>. On success the entry's lock type becomes exclusive, so the unlock releases it as such.
+        /// </summary>
+        internal bool TryPromoteKey(int index, TimeSpan timeout)
+        {
+            Debug.Assert(keys[index].lockType == LockType.Shared);
+            if (!comparison.UnifiedTransactionalContext.TryPromoteLock(keys[index], timeout))
+                return false;
+            keys[index].lockType = LockType.Exclusive;
+            return true;
+        }
+
+        #endregion
 
         internal void LockAllKeys()
         {
