@@ -155,6 +155,50 @@ namespace Garnet.test
         internal static bool IsPortFree(int port) => TestPortAllocator.IsPortFree(port);
 
         /// <summary>
+        /// Compile NativeModules/&lt;name&gt;.c (copied next to the test assembly) into a shared object with the system C
+        /// compiler, once. Ignores the calling test when native modules cannot be built here.
+        /// </summary>
+        internal static string BuildNativeTestModule(string name)
+        {
+            if (!System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux))
+                Assert.Ignore("Native modules are supported on Linux only");
+
+            var baseDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            var source = Path.Combine(baseDir, "NativeModules", name + ".c");
+            var include = Path.Combine(baseDir, "NativeModules", "include");
+            var output = Path.Combine(baseDir, "NativeModules", $"lib{name}.so");
+            if (File.Exists(output) && File.GetLastWriteTimeUtc(output) >= File.GetLastWriteTimeUtc(source))
+                return output;
+
+            var compiler = Environment.GetEnvironmentVariable("CC") ?? "cc";
+            try
+            {
+                // Built under a temporary name and moved into place, so a concurrent test process never maps a partial file
+                var temporary = output + "." + Environment.ProcessId + ".tmp";
+                var psi = new ProcessStartInfo(compiler)
+                {
+                    RedirectStandardError = true,
+                    RedirectStandardOutput = true,
+                    UseShellExecute = false,
+                };
+                foreach (var arg in new[] { "-std=gnu11", "-O1", "-g", "-fPIC", "-shared", "-pthread", "-I", include, "-o", temporary, source })
+                    psi.ArgumentList.Add(arg);
+                using var process = Process.Start(psi);
+                var stderr = process.StandardError.ReadToEnd();
+                process.WaitForExit();
+                if (process.ExitCode != 0)
+                    Assert.Fail($"Compiling {source} failed:\n{stderr}");
+                File.Move(temporary, output, overwrite: true);
+            }
+            catch (System.ComponentModel.Win32Exception)
+            {
+                Assert.Ignore($"No C compiler ('{compiler}') available to build the native test module");
+            }
+
+            return output;
+        }
+
+        /// <summary>
         /// Adds port-allocation context to a test that failed because a server could not bind, so the reader
         /// can tell an environment conflict on this machine from a defect in Garnet or in the test.
         /// <para>
@@ -853,7 +897,8 @@ namespace Garnet.test
             int replicaDiskBasedSyncWriteBuffers = 1,
             bool replicaDiskBasedSyncWriteBuffersConcurrently = false,
             string migrationSendBufferSize = null,
-            int migrationPipelineDepth = 1)
+            int migrationPipelineDepth = 1,
+            Action<int, GarnetServerOptions> configureOptions = null)
         {
             if (UseAzureStorage)
                 IgnoreIfNotRunningAzureTests();
@@ -932,6 +977,9 @@ namespace Garnet.test
 
                 opts[i].MigrationSendBufferSize = migrationSendBufferSize;
                 opts[i].MigrationPipelineDepth = migrationPipelineDepth;
+
+                // Options without a parameter of their own
+                configureOptions?.Invoke(i, opts[i]);
 
                 ClassicAssert.IsNotNull(opts);
 

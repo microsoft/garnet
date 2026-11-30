@@ -20,6 +20,16 @@
     <None Include="..\..\testcerts\testcert.pfx" Link="testcert.pfx">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- Sources of the native test modules (compiled by the tests with the system C compiler) -->
+    <None Include="..\..\standalone\Garnet.test.extensions\NativeModules\gtmodule.c" Link="NativeModules\gtmodule.c">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\standalone\Garnet.test.extensions\NativeModules\gtxmodule.c" Link="NativeModules\gtxmodule.c">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Include="..\..\standalone\Garnet.test.extensions\NativeModules\include\valkeymodule.h" Link="NativeModules\include\valkeymodule.h">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
   <ItemGroup>

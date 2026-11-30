@@ -1092,10 +1092,10 @@ namespace Garnet.server.Module.Native
 
         /// <summary>Memory a module holds outside the allocator API; accepted, and not part of Garnet's accounting.</summary>
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static void IncrExternalMemory(nuint bytes) { }
+        public static int IncrExternalMemory(nuint bytes) => OK;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static void DecrExternalMemory(nuint bytes) { }
+        public static int DecrExternalMemory(nuint bytes) => OK;
 
         /// <summary>
         /// Sets a hash field to a buffer the module owns. Garnet's hashes own their values, so the field is given a

@@ -146,7 +146,12 @@ namespace Garnet.server.Module.Native
         public nint Pointer => (nint)Native;
 
         public static NativeModuleContext FromPointer(nint ctx)
-            => ctx == 0 ? null : GCHandle.FromIntPtr(((NativeCtx*)ctx)->Handle).Target as NativeModuleContext;
+        {
+            if (ctx == 0)
+                return null;
+            var handle = ((NativeCtx*)ctx)->Handle;
+            return handle == 0 ? null : GCHandle.FromIntPtr(handle).Target as NativeModuleContext;
+        }
 
         #region Execution lock
 
@@ -395,6 +400,8 @@ namespace Garnet.server.Module.Native
             }
             try { ManualSession?.Dispose(); } catch { }
             ManualSession = null;
+
+            Native->Handle = 0;
             NativeMemory.Free(Native);
             if (handle.IsAllocated)
                 handle.Free();

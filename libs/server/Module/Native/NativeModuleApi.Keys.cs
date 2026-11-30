@@ -1417,7 +1417,7 @@ namespace Garnet.server.Module.Native
         public static int IsIOError(nint io) => NativeModuleIO.FromPointer(io)?.Error == true ? 1 : 0;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static nint GetContextFromIO(nint io) => 0;
+        public static nint GetContextFromIO(nint io) => NativeModuleIO.FromPointer(io)?.Context?.Pointer ?? 0;
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static NativeString* GetKeyNameFromIO(nint io)

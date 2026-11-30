@@ -321,6 +321,8 @@ namespace Garnet.test.cluster
         /// <param name="replicaDiskBasedSyncWriteBuffersConcurrently">Issue checkpoint writes concurrently.</param>
         /// <param name="beforeStart">Called with each node's index and server after it is created and before it starts
         /// (for registrations that must precede startup).</param>
+        /// <param name="configureOptions">Called with each node's index and options before its server is created (for
+        /// options that have no parameter here).</param>
         public void CreateInstances(
             int shards,
             bool enableCluster = true,
@@ -382,7 +384,8 @@ namespace Garnet.test.cluster
             bool replicaDiskBasedSyncWriteBuffersConcurrently = false,
             string migrationSendBufferSize = null,
             int migrationPipelineDepth = 1,
-            Action<int, GarnetServer> beforeStart = null)
+            Action<int, GarnetServer> beforeStart = null,
+            Action<int, GarnetServerOptions> configureOptions = null)
         {
             var ipAddress = IPAddress.Loopback;
             TestUtils.EndPoint = new IPEndPoint(ipAddress, Port);
@@ -451,7 +454,8 @@ namespace Garnet.test.cluster
                 replicaDiskBasedSyncWriteBuffers: replicaDiskBasedSyncWriteBuffers,
                 replicaDiskBasedSyncWriteBuffersConcurrently: replicaDiskBasedSyncWriteBuffersConcurrently,
                 migrationSendBufferSize: migrationSendBufferSize,
-                migrationPipelineDepth: migrationPipelineDepth);
+                migrationPipelineDepth: migrationPipelineDepth,
+                configureOptions: configureOptions);
 
             for (var i = 0; i < nodes.Length; i++)
             {

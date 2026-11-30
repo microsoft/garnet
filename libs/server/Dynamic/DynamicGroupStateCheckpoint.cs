@@ -209,7 +209,6 @@ namespace Garnet.server
             using var ms = new MemoryStream(state);
             using var reader = new BinaryReader(ms, Encoding.UTF8);
             var count = reader.ReadInt32();
-            var holder = new object();
             for (var i = 0; i < count; i++)
             {
                 var name = reader.ReadString();
@@ -224,6 +223,11 @@ namespace Garnet.server
                     continue;
                 }
 
+                // The run lock is held for the runtime of the owner's own session, so that a state object that needs
+                // the keyspace while it loads can run an invocation on that session (which then releases the lock).
+                object holder = registry.StoreWrapper != null
+                    ? group.Owner.GetOrCreateDetachedSession(registry.StoreWrapper).DynamicRuntime
+                    : new object();
                 group.Owner.Acquire(holder);
                 try
                 {

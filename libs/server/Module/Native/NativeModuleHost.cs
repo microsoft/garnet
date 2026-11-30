@@ -60,6 +60,10 @@ namespace Garnet.server.Module.Native
         [ThreadStatic]
         internal static NativeModule LoadingModule;
 
+        /// <summary>The module whose type callback (rdb_save, rdb_load, aux) is running on this thread, which need not be its own thread.</summary>
+        [ThreadStatic]
+        internal static NativeModule CallbackModule;
+
         readonly StoreWrapper storeWrapper;
         readonly List<NativeModule> modules = [];
         readonly Dictionary<string, NativeModuleType> types = new(StringComparer.Ordinal);
@@ -132,7 +136,7 @@ namespace Garnet.server.Module.Native
                 }
             }
 
-            var loading = LoadingModule;
+            var loading = LoadingModule ?? CallbackModule;
             if (loading != null)
                 return loading;
 

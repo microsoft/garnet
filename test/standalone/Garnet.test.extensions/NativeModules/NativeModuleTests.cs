@@ -2,11 +2,8 @@
 // Licensed under the MIT license.
 
 using System;
-using System.Diagnostics;
 using System.IO;
 using System.Linq;
-using System.Reflection;
-using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Garnet.server.Auth.Settings;
 using NUnit.Framework;
@@ -33,42 +30,7 @@ namespace Garnet.test.NativeModules
         }
 
         /// <summary>Compile NativeModules/&lt;name&gt;.c into a shared object; ignores the test when that is not possible.</summary>
-        internal static string BuildTestModule(string name)
-        {
-            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
-                Assert.Ignore("Native modules are supported on Linux only");
-
-            var baseDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            var source = Path.Combine(baseDir, "NativeModules", name + ".c");
-            var include = Path.Combine(baseDir, "NativeModules", "include");
-            var output = Path.Combine(baseDir, "NativeModules", $"lib{name}.so");
-            if (File.Exists(output) && File.GetLastWriteTimeUtc(output) >= File.GetLastWriteTimeUtc(source))
-                return output;
-
-            var compiler = Environment.GetEnvironmentVariable("CC") ?? "cc";
-            try
-            {
-                var psi = new ProcessStartInfo(compiler)
-                {
-                    RedirectStandardError = true,
-                    RedirectStandardOutput = true,
-                    UseShellExecute = false,
-                };
-                foreach (var arg in new[] { "-std=gnu11", "-O1", "-g", "-fPIC", "-shared", "-pthread", "-I", include, "-o", output, source })
-                    psi.ArgumentList.Add(arg);
-                using var process = Process.Start(psi);
-                var stderr = process.StandardError.ReadToEnd();
-                process.WaitForExit();
-                if (process.ExitCode != 0)
-                    Assert.Fail($"Compiling {source} failed:\n{stderr}");
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                Assert.Ignore($"No C compiler ('{compiler}') available to build the native test module");
-            }
-
-            return output;
-        }
+        internal static string BuildTestModule(string name) => TestUtils.BuildNativeTestModule(name);
 
         [SetUp]
         public void Setup()

@@ -278,7 +278,14 @@ namespace Garnet.server.Module.Native
             if (input == null)
                 writer = new MemoryStream();
             handle = GCHandle.Alloc(this);
+
+            // The context GetContextFromIO hands out: it serves logging and resolving the module, not the keyspace
+            Context = type.Module.RentContext();
+            previousCallbackModule = NativeModuleHost.CallbackModule;
+            NativeModuleHost.CallbackModule = type.Module;
         }
+
+        readonly NativeModule previousCallbackModule;
 
         public nint Pointer => GCHandle.ToIntPtr(handle);
 
@@ -394,6 +401,12 @@ namespace Garnet.server.Module.Native
 
         public void Dispose()
         {
+            NativeModuleHost.CallbackModule = previousCallbackModule;
+            if (Context != null)
+            {
+                Type.Module.ReturnContext(Context);
+                Context = null;
+            }
             if (handle.IsAllocated)
                 handle.Free();
             writer?.Dispose();
@@ -661,6 +674,32 @@ namespace Garnet.server.Module.Native
 
             lock (module.ExecutionLock)
             {
+                // The aux callbacks run on the module's thread, as its code
+                var previousActive = module.EnterActive(null, null);
+                try
+                {
+                    SaveAux(records);
+                }
+                finally
+                {
+                    module.ExitActive(previousActive);
+                }
+            }
+
+            writer.Write(records.Count);
+            foreach (var (name, encver, when, bytes) in records)
+            {
+                writer.Write(name);
+                writer.Write(encver);
+                writer.Write(when);
+                writer.Write(bytes.Length);
+                writer.Write(bytes);
+            }
+        }
+
+        void SaveAux(List<(string Name, int Encver, int When, byte[] Bytes)> records)
+        {
+            {
                 foreach (var type in module.Types)
                 {
                     var save = type.Methods.AuxSave2 != 0 ? type.Methods.AuxSave2 : type.Methods.AuxSave;
@@ -689,50 +728,77 @@ namespace Garnet.server.Module.Native
                     }
                 }
             }
-
-            writer.Write(records.Count);
-            foreach (var (name, encver, when, bytes) in records)
-            {
-                writer.Write(name);
-                writer.Write(encver);
-                writer.Write(when);
-                writer.Write(bytes.Length);
-                writer.Write(bytes);
-            }
         }
 
         public void Load(Stream stream)
         {
             using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
             var count = reader.ReadInt32();
+            var records = new List<(string Name, int Encver, int When, byte[] Bytes)>(count);
             for (var i = 0; i < count; i++)
             {
                 var name = reader.ReadString();
                 var encver = reader.ReadInt32();
                 var when = reader.ReadInt32();
                 var bytes = reader.ReadBytes(reader.ReadInt32());
+                records.Add((name, encver, when, bytes));
+            }
 
-                var type = module.FindType(name);
-                if (type == null || type.Methods.AuxLoad == 0)
-                {
-                    module.Host.Logger?.LogWarning("Discarding aux data of module type {type}: not registered by module {module}", name, module.Name);
-                    continue;
-                }
+            if (records.Count == 0)
+                return;
 
-                var io = new NativeModuleIO(type, bytes);
+            // aux_load runs on the module's thread inside an invocation: a module may read the keys that were just
+            // loaded (an index that re-reads the keys it covered). The caller holds the group's run lock for the
+            // runtime of the owner's session, which is the session the invocation runs on.
+            Exception failure = null;
+            var host = module.Host;
+            var session = module.Group.Owner.GetOrCreateDetachedSession(host.StoreWrapper);
+            var invocationFailure = host.RunInInvocation(session, "MODULE.AUXLOAD", module.Group, invocation =>
+            {
+                Monitor.Enter(module.ExecutionLock);
                 try
                 {
-                    int result;
-                    lock (module.ExecutionLock)
-                        result = ((delegate* unmanaged[Cdecl]<nint, int, int, int>)type.Methods.AuxLoad)(io.Pointer, encver, when);
-                    if (result != Vm.OK || io.Error)
-                        throw new GarnetException($"Module {module.Name} failed to load aux data of type {name}");
+                    foreach (var (name, encver, when, bytes) in records)
+                    {
+                        var type = module.FindType(name);
+                        if (type == null || type.Methods.AuxLoad == 0)
+                        {
+                            host.Logger?.LogWarning("Discarding aux data of module type {type}: not registered by module {module}", name, module.Name);
+                            continue;
+                        }
+
+                        var io = new NativeModuleIO(type, bytes);
+                        io.Context.Invocation = invocation;
+                        var previousActive = module.EnterActive(invocation, io.Context);
+                        try
+                        {
+                            var result = ((delegate* unmanaged[Cdecl]<nint, int, int, int>)type.Methods.AuxLoad)(io.Pointer, encver, when);
+                            io.Context.RunPostNotificationJobs();
+                            NativeModuleApi.FinishWrites(io.Context, io.Context.ReleaseWriteHeld());
+                            if (result != Vm.OK || io.Error)
+                            {
+                                failure = new GarnetException($"Module {module.Name} failed to load aux data of type {name}");
+                                return;
+                            }
+                        }
+                        finally
+                        {
+                            module.ExitActive(previousActive);
+                            _ = io.Context.ReleaseWriteHeld();
+                            io.Dispose();
+                        }
+                    }
                 }
                 finally
                 {
-                    io.Dispose();
+                    Monitor.Exit(module.ExecutionLock);
                 }
-            }
+            });
+
+            if (failure != null)
+                throw failure;
+            if (invocationFailure != null)
+                throw new GarnetException($"Module {module.Name} failed to load its aux data: {invocationFailure}");
         }
     }
 
