@@ -8,7 +8,7 @@ using NUnit.Framework;
 namespace Garnet.test;
 
 [TestFixture]
-public class ModuleUtilsTests
+public class ModuleUtilsTests : TestBase
 {
     [TestCase(SearchOption.TopDirectoryOnly, true)]
     [TestCase(SearchOption.AllDirectories, false)]
