@@ -16,7 +16,8 @@ namespace Garnet.test.cluster
     /// <summary>
     /// Native modules in cluster mode: replication of what module commands propagate (alone, as a unit, inside
     /// MULTI/EXEC, from a background thread), module state reaching a replica with a full sync (disk-based and
-    /// diskless), keyspace notifications on a replica, and messages between the module's instances on two nodes.
+    /// diskless), keyspace notifications on a replica, messages between the module's instances on two nodes, the
+    /// slot rules for keys a command did not declare, and the notifications of a slot migration.
     /// </summary>
     [TestFixture]
     [NonParallelizable]
@@ -90,6 +91,53 @@ namespace Garnet.test.cluster
         static long[] Longs(RedisResult result) => ((RedisResult[])result).Select(r => (long)r).ToArray();
 
         static string[] Strings(RedisResult result) => ((RedisResult[])result).Select(r => r.IsNull ? null : r.ToString()).ToArray();
+
+        /// <summary>How many keyspace events of a name the gtx module on a node has seen (GTX.EVENTS: name, count, ..., last key).</summary>
+        static long KeyEvents(IServer server, string name)
+        {
+            var events = Strings(Run(server, "GTX.EVENTS"));
+            for (var i = 0; i + 1 < events.Length; i += 2)
+            {
+                if (events[i] == name)
+                    return long.Parse(events[i + 1]);
+            }
+            return 0;
+        }
+
+        /// <summary>A key name with the prefix whose slot the predicate accepts.</summary>
+        static string KeyInSlot(string prefix, Func<int, bool> accept)
+        {
+            for (var i = 0; ; i++)
+            {
+                var key = $"{prefix}{i}";
+                if (accept(ClusterTestUtils.HashSlot(System.Text.Encoding.ASCII.GetBytes(key))))
+                    return key;
+            }
+        }
+
+        /// <summary>Nodes 0 and 1 are primaries with half of the slots each; node 2 is a replica of <paramref name="replicaOf"/>.</summary>
+        void CreateTwoShardsAndReplica(int replicaOf)
+        {
+            CreateNodes(3, diskless: false, "gtxmodule");
+
+            _ = context.clusterTestUtils.AddDelSlotsRange(0, [(0, 8191)], addslot: true, logger: context.logger);
+            _ = context.clusterTestUtils.AddDelSlotsRange(1, [(8192, 16383)], addslot: true, logger: context.logger);
+            for (var node = 0; node < 3; node++)
+                context.clusterTestUtils.SetConfigEpoch(node, node + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(0, 1, logger: context.logger);
+            context.clusterTestUtils.Meet(0, 2, logger: context.logger);
+            for (var a = 0; a < 3; a++)
+            {
+                for (var b = 0; b < 3; b++)
+                {
+                    if (a != b)
+                        context.clusterTestUtils.WaitUntilNodeIsKnown(a, b, logger: context.logger);
+                }
+            }
+
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.ClusterReplicate(2, replicaOf, logger: context.logger));
+            context.clusterTestUtils.WaitForReplicaRecovery(2, context.logger);
+        }
 
         /// <summary>When the replica attaches, relative to the workload.</summary>
         public enum AttachPoint
@@ -298,6 +346,192 @@ namespace Garnet.test.cluster
 
             ClassicAssert.AreEqual(0, Longs(Run(node0, "GTX.STATE"))[2]);
             ClassicAssert.AreEqual(0, Longs(Run(node1, "GTX.STATE"))[2]);
+        }
+
+        /// <summary>
+        /// The keys a module names beyond those its command line declared follow Valkey's rules. The key API is not
+        /// checked against the slots of the node: a module reads the keys the node holds, whatever their slots, on a
+        /// replica too. A command the module calls is checked by itself: its keys hash to one slot that the node
+        /// serves to the client the module runs for, or the call fails with EPERM and the module carries on.
+        /// </summary>
+        [Test, Order(3), CancelAfter(TestTimeout)]
+        [Category("REPLICATION")]
+        public void ClusterNativeModuleKeysNotDeclared()
+        {
+            const int primary = 0;
+            const int other = 1;
+            const int replica = 2;
+
+            CreateTwoShardsAndReplica(replicaOf: primary);
+            var node = context.clusterTestUtils.GetServer(primary);
+            var otherNode = context.clusterTestUtils.GetServer(other);
+            var replicaNode = context.clusterTestUtils.GetServer(replica);
+
+            // Two keys of this primary in different slots, and a key of the other primary
+            var local1 = KeyInSlot("a", slot => slot <= 8191);
+            var slot1 = ClusterTestUtils.HashSlot(System.Text.Encoding.ASCII.GetBytes(local1));
+            var local2 = KeyInSlot("b", slot => slot <= 8191 && slot != slot1);
+            var remote = KeyInSlot("c", slot => slot > 8191);
+            var tagged = KeyInSlot("t", slot => slot <= 8191);
+            _ = Run(node, "SET", local1, "one");
+            _ = Run(node, "SET", local2, "two");
+            _ = Run(node, "SET", $"{{{tagged}}}x", "1");
+            _ = Run(node, "SET", $"{{{tagged}}}y", "1");
+            _ = Run(otherNode, "SET", remote, "far");
+
+            // The key API, on keys of two slots in one command; a key the node does not hold reads as missing
+            CollectionAssert.AreEqual(new[] { "one", "two", null }, Strings(Run(node, "GTX.LATE", "READ", local1, local2, remote)));
+
+            // A command the module calls: a local key, and two keys of one slot
+            ClassicAssert.AreEqual("one", (string)Run(node, "GTX.LATE", "CALL", local1));
+            ClassicAssert.AreEqual(2, (int)Run(node, "GTX.LATE", "CALL", $"{{{tagged}}}x", $"{{{tagged}}}y"));
+
+            // ... a key of another node, keys of two slots: EPERM (1), or the error as a reply when the module asks
+            // for one. The command that made the call goes on and replies as it sees fit.
+            var ex = Assert.Throws<RedisServerException>(() => Run(node, "GTX.LATE", "CALL", remote));
+            StringAssert.Contains("errno 1", ex.Message);
+            ex = Assert.Throws<RedisServerException>(() => Run(node, "GTX.LATE", "CALL", local1, local2));
+            StringAssert.Contains("errno 1", ex.Message);
+            ex = Assert.Throws<RedisServerException>(() => Run(node, "GTX.LATE", "CALLE", remote));
+            StringAssert.Contains("Attempted to access a non local key in a cluster node", ex.Message);
+            ex = Assert.Throws<RedisServerException>(() => Run(node, "GTX.LATEW", "CALLSET", remote, "changed"));
+            StringAssert.Contains("errno 1", ex.Message);
+            ClassicAssert.AreEqual("far", (string)Run(otherNode, "GET", remote));
+            ClassicAssert.AreEqual("OK", (string)Run(node, "GTX.LATEW", "CALLSET", local1, "uno"));
+
+            // Outside any command (a timer): the same on a primary
+            ClassicAssert.AreEqual("OK", (string)Run(node, "GTX.LATE", "TIMER", local1));
+            WaitFor(() => (string)Run(node, "GTX.LATE", "LAST") == "uno|called", "the timer on the primary");
+
+            // On the replica the key API reads what the replica holds, for a client that did not send READONLY and
+            // for the module's own timer. A command the module calls is served as it would be to that client: not at
+            // all without READONLY, and never for a timer, which runs for no client. (The client library may have
+            // sent READONLY on its own: READWRITE undoes it.)
+            context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
+            ClassicAssert.AreEqual("OK", (string)Run(replicaNode, "READWRITE"));
+            CollectionAssert.AreEqual(new[] { "uno", "two", null }, Strings(Run(replicaNode, "GTX.LATE", "READ", local1, local2, remote)));
+            ex = Assert.Throws<RedisServerException>(() => Run(replicaNode, "GTX.LATE", "CALL", local1));
+            StringAssert.Contains("errno 1", ex.Message);
+            ClassicAssert.AreEqual("OK", (string)Run(replicaNode, "GTX.LATE", "TIMER", local1));
+            WaitFor(() => (string)Run(replicaNode, "GTX.LATE", "LAST") == "uno|errno 1", "the timer on the replica");
+            context.clusterTestUtils.ReadOnly(replica, context.logger);
+            ClassicAssert.AreEqual("uno", (string)Run(replicaNode, "GTX.LATE", "CALL", local1));
+
+            // A hash that is renamed reaches the replica as a whole value under its new name; the module there hears
+            // of it, as it does of a change made field by field
+            ClassicAssert.AreEqual("OK", (string)Run(replicaNode, "GTX.EVENTS", "RESET"));
+            _ = Run(node, "HSET", $"{{{tagged}}}h", "f", "v");
+            _ = Run(node, "RENAME", $"{{{tagged}}}h", $"{{{tagged}}}renamed");
+            context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
+            WaitFor(() => KeyEvents(replicaNode, "restore") == 1 && KeyEvents(replicaNode, "del") == 1, "the rename to be reported on the replica");
+            ClassicAssert.AreEqual(1, KeyEvents(replicaNode, "hset"));
+
+            // A change replayed on the replica is reported under the name it has on the primary
+            ClassicAssert.AreEqual("OK", (string)Run(replicaNode, "GTX.EVENTS", "RESET"));
+            ClassicAssert.AreEqual("OK", (string)Run(node, "GTX.EVENTS", "RESET"));
+            _ = Run(node, "RPUSH", $"{{{tagged}}}list", "a");
+            _ = Run(node, "LPUSH", $"{{{tagged}}}list", "b");
+            _ = Run(node, "HSET", $"{{{tagged}}}renamed", "g", "w");
+            _ = Run(node, "HDEL", $"{{{tagged}}}renamed", "g");
+            _ = Run(node, "INCR", $"{{{tagged}}}n");
+            _ = Run(node, "APPEND", $"{{{tagged}}}str", "abc");
+            _ = Run(node, "EXPIRE", $"{{{tagged}}}str", "1000");
+            _ = Run(node, "DEL", $"{{{tagged}}}n");
+            context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
+            var primaryEvents = Strings(Run(node, "GTX.EVENTS"))[..^1];
+            WaitFor(() => Strings(Run(replicaNode, "GTX.EVENTS")).Length == primaryEvents.Length + 1, "the events on the replica");
+            CollectionAssert.AreEqual(primaryEvents, Strings(Run(replicaNode, "GTX.EVENTS"))[..^1]);
+            CollectionAssert.AreEqual(new[] { "rpush", "1", "lpush", "1", "hset", "1", "hdel", "1", "incrby", "1", "append", "1", "expire", "1", "del", "1" }, primaryEvents);
+
+            // A key whose time has come is removed by the primary, which tells its modules that the key expired; the
+            // removal reaches the replica as a delete, and the modules there hear of that
+            _ = Run(node, "SET", $"{{{tagged}}}short", "v");
+            _ = Run(node, "HSET", $"{{{tagged}}}shorthash", "f", "v");
+            context.clusterTestUtils.WaitForReplicaAofSync(primary, replica, context.logger);
+            ClassicAssert.AreEqual("OK", (string)Run(replicaNode, "GTX.EVENTS", "RESET"));
+            ClassicAssert.AreEqual("OK", (string)Run(node, "GTX.EVENTS", "RESET"));
+            ClassicAssert.AreEqual(1, (int)Run(node, "PEXPIRE", $"{{{tagged}}}short", "50"));
+            ClassicAssert.AreEqual(1, (int)Run(node, "PEXPIRE", $"{{{tagged}}}shorthash", "50"));
+            WaitFor(() => (int)Run(node, "EXISTS", $"{{{tagged}}}short", $"{{{tagged}}}shorthash") == 0, "the keys to expire");
+            _ = Run(node, "EXPDELSCAN");
+            WaitFor(() => KeyEvents(node, "expired") == 2, "the expirations to be reported on the primary");
+            ClassicAssert.AreEqual(0, KeyEvents(node, "del"));
+            WaitFor(() => KeyEvents(replicaNode, "del") == 2, "the removals to be reported on the replica");
+            ClassicAssert.AreEqual(0, KeyEvents(replicaNode, "expired"));
+            ClassicAssert.AreEqual(2, KeyEvents(replicaNode, "expire"));
+
+            // Configuration parameters every Valkey server has, which modules read through CONFIG GET
+            var port = ((System.Net.IPEndPoint)node.EndPoint).Port.ToString();
+            CollectionAssert.AreEqual(new[] { "port", port }, Strings(Run(node, "GTX.LATE", "CONFIG", "port")));
+            CollectionAssert.AreEqual(new[] { "tls-port", "0" }, Strings(Run(node, "GTX.LATE", "CONFIG", "tls-port")));
+            ClassicAssert.AreEqual(2, ((RedisResult[])Run(node, "GTX.LATE", "CONFIG", "loglevel")).Length);
+            ClassicAssert.AreEqual(2, ((RedisResult[])Run(node, "GTX.LATE", "CONFIG", "bind")).Length);
+            ClassicAssert.AreEqual(0, ((RedisResult[])Run(node, "GTX.LATE", "CONFIG", "no-such-parameter")).Length);
+
+            // The address of a node is written as a string and no further (GTX.CLUSTER INFO checks)
+            ClassicAssert.AreEqual(3, (int)((RedisResult[])Run(node, "GTX.CLUSTER", "INFO"))[2]);
+
+            foreach (var server in new[] { node, otherNode, replicaNode })
+                ClassicAssert.AreEqual(0, Longs(Run(server, "GTX.STATE"))[2]);
+        }
+
+        /// <summary>
+        /// A module that follows the keyspace follows a slot migration: it hears of each key as it arrives on the
+        /// target ("restore"), as it leaves the source ("del"), and on the target's replica as the replica applies it.
+        /// </summary>
+        [Test, Order(4), CancelAfter(TestTimeout)]
+        [Category("REPLICATION")]
+        public void ClusterNativeModuleSlotMigration()
+        {
+            const int source = 0;
+            const int target = 1;
+            const int targetReplica = 2;
+
+            CreateTwoShardsAndReplica(replicaOf: target);
+            var sourceNode = context.clusterTestUtils.GetServer(source);
+            var targetNode = context.clusterTestUtils.GetServer(target);
+            var replicaNode = context.clusterTestUtils.GetServer(targetReplica);
+
+            // A string, a hash and a list in one slot of the source
+            var tag = KeyInSlot("mig", slot => slot <= 8191);
+            var slot = ClusterTestUtils.HashSlot(System.Text.Encoding.ASCII.GetBytes(tag));
+            _ = Run(sourceNode, "SET", $"{{{tag}}}s", "string");
+            _ = Run(sourceNode, "HSET", $"{{{tag}}}h", "f", "v");
+            _ = Run(sourceNode, "RPUSH", $"{{{tag}}}l", "a", "b");
+            foreach (var server in new[] { sourceNode, targetNode, replicaNode })
+                ClassicAssert.AreEqual("OK", (string)Run(server, "GTX.EVENTS", "RESET"));
+
+            context.clusterTestUtils.MigrateSlotsIndex(source, target, [slot], logger: context.logger);
+            context.clusterTestUtils.WaitForMigrationCleanup(source, logger: context.logger);
+
+            WaitFor(() => KeyEvents(targetNode, "restore") == 3, "the keys to be reported on the target");
+            WaitFor(() => KeyEvents(sourceNode, "del") == 3, "the keys to be reported gone on the source");
+            ClassicAssert.AreEqual(0, KeyEvents(sourceNode, "restore"));
+            ClassicAssert.AreEqual(0, KeyEvents(targetNode, "del"));
+
+            // The values are on the target
+            WaitFor(() =>
+            {
+                try
+                {
+                    return (string)Run(targetNode, "GET", $"{{{tag}}}s") == "string";
+                }
+                catch (RedisServerException)
+                {
+                    // the slot is still changing hands
+                    return false;
+                }
+            }, "the target to serve the migrated slot");
+            ClassicAssert.AreEqual("v", (string)Run(targetNode, "HGET", $"{{{tag}}}h", "f"));
+            ClassicAssert.AreEqual(2, (int)Run(targetNode, "LLEN", $"{{{tag}}}l"));
+
+            // The target's replica applies the same keys: the string as a write of a string, the hash and the list as
+            // whole values
+            context.clusterTestUtils.WaitForReplicaAofSync(target, targetReplica, context.logger);
+            WaitFor(() => KeyEvents(replicaNode, "restore") == 2 && KeyEvents(replicaNode, "set") == 1, "the keys to be reported on the target's replica");
+
+            foreach (var server in new[] { sourceNode, targetNode, replicaNode })
+                ClassicAssert.AreEqual(0, Longs(Run(server, "GTX.STATE"))[2]);
         }
     }
 }

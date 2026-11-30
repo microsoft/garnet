@@ -640,7 +640,7 @@ namespace Garnet.server
                             continue;
                         var mode = (spec.Flags & KeySpecificationFlags.RO) == KeySpecificationFlags.RO ? LockType.Shared : LockType.Exclusive;
                         for (var i = search.firstIdx; i <= search.lastIdx; i += search.step)
-                            EnsureLocked(rootArgs.GetArgSliceByRef(i), mode);
+                            EnsureLocked(rootArgs.GetArgSliceByRef(i), mode, declared: true);
                     }
                 }
 
@@ -718,17 +718,23 @@ namespace Garnet.server
             txn.DynamicEnclosing = true;
 
             if (clusterEnabled && !txn.DynamicIsReplaying)
+                SeedJoinedSlotCache(txn);
+        }
+
+        /// <summary>
+        /// Neither EXEC's multi-key check nor a script's dispatch check leaves an iterative result: reset the cache
+        /// (once per enclosing transaction, and again after a check that used it for something else) and seed it with
+        /// that transaction's first key.
+        /// </summary>
+        void SeedJoinedSlotCache(TransactionManager txn)
+        {
+            var cs = session.clusterSession;
+            cs.ResetCachedSlotVerificationResult();
+            var firstKey = txn.DynamicEnclosingFirstKey();
+            if (firstKey != null && firstKey.Length > 0)
             {
-                // Neither EXEC's multi-key check nor a script's dispatch check leaves an iterative result: reset the
-                // cache once per enclosing transaction and seed it with that transaction's first key.
-                var cs = session.clusterSession;
-                cs.ResetCachedSlotVerificationResult();
-                var firstKey = txn.DynamicEnclosingFirstKey();
-                if (firstKey != null && firstKey.Length > 0)
-                {
-                    fixed (byte* ptr = firstKey)
-                        _ = cs.NetworkIterativeSlotVerify(PinnedSpanByte.FromPinnedPointer(ptr, firstKey.Length), readOnly: true, session.SessionAsking, waitForStableSlot: false);
-                }
+                fixed (byte* ptr = firstKey)
+                    _ = cs.NetworkIterativeSlotVerify(PinnedSpanByte.FromPinnedPointer(ptr, firstKey.Length), readOnly: true, session.SessionAsking, waitForStableSlot: false);
             }
         }
 
@@ -1010,15 +1016,16 @@ namespace Garnet.server
         /// <summary>
         /// Make sure the invocation holds <paramref name="key"/>'s bucket in at least <paramref name="mode"/>:
         /// nothing to do if it does, a bounded promotion if it holds it shared and needs exclusive, a bounded
-        /// acquisition otherwise. In cluster mode the key's slot is verified first.
+        /// acquisition otherwise. In cluster mode the key's slot is verified first, unless the invocation is a native
+        /// module's and the key is not one a command line declared (see <see cref="ModuleSlotRules"/>).
         /// </summary>
-        internal void EnsureLocked(PinnedSpanByte key, LockType mode)
+        internal void EnsureLocked(PinnedSpanByte key, LockType mode, bool declared = false)
         {
             var txn = session.txnManager;
             var entries = txn.DynamicKeyEntries;
             var hash = entries.GetKeyHash(key);
 
-            if (clusterEnabled && !replaying && !txn.DynamicIsReplaying)
+            if (clusterEnabled && !replaying && !txn.DynamicIsReplaying && (declared || !ModuleSlotRules))
                 VerifyLateKey(key, hash, mode);
 
             var bucket = entries.GetBucketIndex(hash);
@@ -1146,6 +1153,79 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// A native module's invocation follows Valkey's cluster rules for the keys its command line did not declare,
+        /// not those of a dynamic procedure. The key API is not checked against slot ownership (ValkeyModule_OpenKey
+        /// is not): a module indexes, scans and answers from the keys the node holds, on a replica too, and whatever
+        /// their slots. The keys of a command the module calls are checked for that call alone (see
+        /// <see cref="VerifyCallKeys"/>). A dynamic procedure, in contrast, is held to one slot that this node serves
+        /// for everything it touches.
+        /// </summary>
+        bool ModuleSlotRules => root != null && root.ExplicitPropagation;
+
+        /// <summary>
+        /// Set while a native module's key API runs a command to do its work (reading a hash's fields, say): that
+        /// command is part of the key API, not a call of the module's.
+        /// </summary>
+        internal bool KeyApiCall;
+
+        /// <summary>
+        /// Under <see cref="ModuleSlotRules"/>, verify the keys of one called command by themselves, as
+        /// ValkeyModule_Call does: they hash to one slot, which this node serves to the client the invocation runs
+        /// for (a replica serves reads to a client that sent READONLY; an invocation without a client is served by a
+        /// primary only). A failure fails that call, not the invocation.
+        /// </summary>
+        void VerifyCallKeys(ref SessionParseState args, SimpleRespKeySpec[] specs, bool isSubCommand, bool readOnly)
+        {
+            var txn = session.txnManager;
+            if (!clusterEnabled || KeyApiCall || replaying || txn.DynamicIsReplaying || specs == null)
+                return;
+
+            var cs = session.clusterSession;
+            cs.ResetCachedSlotVerificationResult();
+            var served = true;
+            foreach (var spec in specs)
+            {
+                if (!args.TryGetKeySearchArgsFromSimpleKeySpec(spec, isSubCommand, out var search))
+                    continue;
+                for (var i = search.firstIdx; served && i <= search.lastIdx; i += search.step)
+                    served = cs.NetworkIterativeSlotVerify(args.GetArgSliceByRef(i), readOnly, session.SessionAsking, waitForStableSlot: false);
+                if (!served)
+                    break;
+            }
+
+            var message = served ? null : CachedSlotMessage(cs);
+
+            // Inside a transaction or a script the cache holds the enclosing transaction's own check
+            if (joined)
+                SeedJoinedSlotCache(txn);
+
+            if (served)
+                return;
+
+            if (frame != null)
+                _ = Interlocked.Increment(ref frame.SlotFailures);
+            RecordOutcome(DynamicOutcome.Slot, message);
+            throw new DynamicSlotException(message);
+        }
+
+        /// <summary>The cluster error of the iterative check that just failed, without its RESP framing.</summary>
+        static string CachedSlotMessage(IClusterSession cs)
+        {
+            var output = new MemoryResult<byte>(null, 0);
+            cs.WriteCachedSlotVerificationMessage(ref output);
+            var message = "TRYAGAIN";
+            if (output.MemoryOwner != null)
+            {
+                // "-<message>\r\n"
+                var span = output.MemoryOwner.Memory.Span[..output.Length];
+                if (span.Length > 3)
+                    message = Encoding.ASCII.GetString(span[1..^2]);
+                output.MemoryOwner.Dispose();
+            }
+            return message;
+        }
+
+        /// <summary>
         /// Verify the slot of a key first named after the declared batch, before it is locked, promoted or used under
         /// a bucket the invocation already holds. A key verified in a mode is not verified again in it.
         /// </summary>
@@ -1170,18 +1250,7 @@ namespace Garnet.server
                 throw DynamicAttemptAbortedException.Instance;
             }
 
-            var output = new MemoryResult<byte>(null, 0);
-            cs.WriteCachedSlotVerificationMessage(ref output);
-            var message = "TRYAGAIN";
-            if (output.MemoryOwner != null)
-            {
-                // "-<message>\r\n"
-                var span = output.MemoryOwner.Memory.Span[..output.Length];
-                if (span.Length > 3)
-                    message = Encoding.ASCII.GetString(span[1..^2]);
-                output.MemoryOwner.Dispose();
-            }
-
+            var message = CachedSlotMessage(cs);
             RecordOutcome(DynamicOutcome.Slot, message);
             throw new DynamicSlotException(message);
         }

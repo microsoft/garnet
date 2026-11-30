@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -410,7 +411,58 @@ namespace Garnet.server.Module.Native
                 return Encoding.UTF8.GetBytes(sb.ToString());
             }
 
+            // CONFIG GET of a parameter every Valkey server has and Garnet's CONFIG GET does not know: modules read
+            // these at load (valkey-search finds the port of its coordinator from the server's) and do not expect
+            // an empty reply.
+            if (command.Length == 6 && args.Length == 2 &&
+                Garnet.common.AsciiUtils.EqualsUpperCaseSpanIgnoringCase(command, "CONFIG"u8) &&
+                Garnet.common.AsciiUtils.EqualsUpperCaseSpanIgnoringCase(args[0].ReadOnlySpan, "GET"u8))
+            {
+                var name = Encoding.ASCII.GetString(args[1].ReadOnlySpan).ToLowerInvariant();
+                var value = ValkeyConfigValue(context.Module.Host.StoreWrapper.serverOptions, name);
+                if (value == null)
+                    return null;
+
+                var sb = new StringBuilder();
+                _ = sb.Append(resp3 ? "%1\r\n" : "*2\r\n");
+                AppendBulk(sb, name);
+                AppendBulk(sb, value);
+                return Encoding.UTF8.GetBytes(sb.ToString());
+            }
+
             return null;
+        }
+
+        /// <summary>The value of a Valkey configuration parameter that has no Garnet parameter of the same name, or null.</summary>
+        static string ValkeyConfigValue(GarnetServerOptions options, string name)
+        {
+            IPEndPoint endpoint = null;
+            foreach (var candidate in options.EndPoints)
+            {
+                if (candidate is IPEndPoint ip)
+                {
+                    endpoint = ip;
+                    break;
+                }
+            }
+
+            // Garnet listens on one port, which speaks TLS when TLS is enabled
+            var tls = options.TlsOptions != null;
+            var port = endpoint?.Port ?? 0;
+            return name switch
+            {
+                "port" => (tls ? 0 : port).ToString(),
+                "tls-port" => (tls ? port : 0).ToString(),
+                "bind" => endpoint?.Address.ToString() ?? string.Empty,
+                "loglevel" => options.LogLevel switch
+                {
+                    LogLevel.Trace or LogLevel.Debug => "debug",
+                    LogLevel.Information => "notice",
+                    LogLevel.None => "nothing",
+                    _ => "warning",
+                },
+                _ => null,
+            };
         }
 
         static void AppendBulk(StringBuilder sb, string value)

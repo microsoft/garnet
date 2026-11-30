@@ -68,8 +68,14 @@ namespace Garnet.server
             unsafeContext.BeginUnsafe();
             try
             {
+                var modules = storeWrapper.nativeModuleHost;
                 foreach (var key in keys)
-                    _ = storageSession.DELETE(key, ref unsafeContext);
+                {
+                    // Keys leave this way when they have been migrated to another node: modules that follow the
+                    // keyspace are told, as they are of any other delete
+                    if (storageSession.DELETE(key, ref unsafeContext) == GarnetStatus.OK)
+                        modules?.OnKeyMoved(key.ReadOnlySpan, removed: true);
+                }
             }
             finally
             {

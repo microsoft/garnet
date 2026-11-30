@@ -1029,6 +1029,24 @@ static int Cluster_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
         size_t count = 0;
         char **ids = ValkeyModule_GetClusterNodesList(ctx, &count);
         const char *me = ValkeyModule_GetMyClusterID();
+
+        /* The address is written as a string: the bytes after its terminator are the caller's, and modules pass
+         * buffers shorter than the longest address there is. */
+        for (size_t i = 0; i < count; i++) {
+            struct {
+                char ip[16];
+                unsigned char guard[48];
+            } address;
+            memset(&address, 0x5A, sizeof(address));
+            if (ValkeyModule_GetClusterNodeInfo(ctx, ids[i], address.ip, NULL, NULL, NULL) != VALKEYMODULE_OK) continue;
+            size_t length = strnlen(address.ip, sizeof(address));
+            for (size_t b = length + 1; b < sizeof(address); b++) {
+                if (((unsigned char *)&address)[b] != 0x5A) {
+                    ValkeyModule_FreeClusterNodesList(ids);
+                    return ValkeyModule_ReplyWithError(ctx, "ERR GetClusterNodeInfo wrote past the end of the address");
+                }
+            }
+        }
         ValkeyModule_ReplyWithArray(ctx, 3 + (long)count * 4);
         ValkeyModule_ReplyWithLongLong(ctx, (long long)ValkeyModule_GetClusterSize());
         if (me) ValkeyModule_ReplyWithCString(ctx, me); else ValkeyModule_ReplyWithNull(ctx);
@@ -1075,6 +1093,99 @@ static int Cluster_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int 
         ValkeyModule_FreeString(ctx, check);
         return VALKEYMODULE_OK;
     }
+
+    return ValkeyModule_ReplyWithError(ctx, "ERR unknown subcommand");
+}
+
+/* ------------------------------------------------------------------ keys a command did not declare */
+
+static char LateTimerKey[300];
+static char LateTimerResult[400];
+
+/* Outside any command: read a key through the key API, then through a command. */
+static void Late_Timer(ValkeyModuleCtx *ctx, void *data) {
+    VALKEYMODULE_NOT_USED(data);
+    CheckMainThread();
+    ValkeyModuleString *name = ValkeyModule_CreateString(ctx, LateTimerKey, strlen(LateTimerKey));
+    char value[200] = "(nil)";
+    ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, name, VALKEYMODULE_READ);
+    if (key != NULL) {
+        size_t len;
+        const char *bytes = ValkeyModule_StringDMA(key, &len, VALKEYMODULE_READ);
+        snprintf(value, sizeof(value), "%.*s", (int)len, bytes ? bytes : "");
+        ValkeyModule_CloseKey(key);
+    }
+
+    errno = 0;
+    ValkeyModuleCallReply *reply = ValkeyModule_Call(ctx, "GET", "s", name);
+    if (reply == NULL) {
+        snprintf(LateTimerResult, sizeof(LateTimerResult), "%s|errno %d", value, errno);
+    } else {
+        snprintf(LateTimerResult, sizeof(LateTimerResult), "%s|called", value);
+        ValkeyModule_FreeCallReply(reply);
+    }
+    ValkeyModule_FreeString(ctx, name);
+}
+
+/* GTX.LATE READ key ... | CALL key ... | CALLE key ... | CONFIG name | TIMER key | LAST
+ * GTX.LATEW CALLSET key value
+ * Neither command declares keys, so the server has checked none of them when it runs. READ uses the key API;
+ * CALL runs GET (one key) or EXISTS (several) and CALLSET runs SET, through ValkeyModule_Call, and report the
+ * errno of a call that failed (CALLE asks for the error as a reply instead). TIMER does a READ and a CALL of one
+ * key from a timer, outside any command; LAST replies with what it found. */
+static int Late_Command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 2) return ValkeyModule_WrongArity(ctx);
+    const char *op = ValkeyModule_StringPtrLen(argv[1], NULL);
+
+    if (strcasecmp(op, "READ") == 0 && argc >= 3) {
+        ValkeyModule_ReplyWithArray(ctx, argc - 2);
+        for (int i = 2; i < argc; i++) {
+            ValkeyModuleKey *key = ValkeyModule_OpenKey(ctx, argv[i], VALKEYMODULE_READ);
+            if (key == NULL) {
+                ValkeyModule_ReplyWithNull(ctx);
+                continue;
+            }
+            size_t len;
+            const char *bytes = ValkeyModule_StringDMA(key, &len, VALKEYMODULE_READ);
+            ValkeyModule_ReplyWithStringBuffer(ctx, bytes ? bytes : "", bytes ? len : 0);
+            ValkeyModule_CloseKey(key);
+        }
+        return VALKEYMODULE_OK;
+    }
+
+    int as_reply = strcasecmp(op, "CALLE") == 0;
+    if ((as_reply || strcasecmp(op, "CALL") == 0 || strcasecmp(op, "CALLSET") == 0 || strcasecmp(op, "CONFIG") == 0) && argc >= 3) {
+        errno = 0;
+        ValkeyModuleCallReply *reply;
+        if (strcasecmp(op, "CONFIG") == 0)
+            reply = ValkeyModule_Call(ctx, "CONFIG", "cs", "GET", argv[2]);
+        else if (strcasecmp(op, "CALLSET") == 0)
+            reply = argc == 4 ? ValkeyModule_Call(ctx, "SET", "ss!", argv[2], argv[3]) : NULL;
+        else if (argc == 3)
+            reply = ValkeyModule_Call(ctx, "GET", as_reply ? "sE" : "s", argv[2]);
+        else
+            reply = ValkeyModule_Call(ctx, "EXISTS", as_reply ? "vE" : "v", argv + 2, (size_t)(argc - 2));
+
+        if (reply == NULL) {
+            char message[64];
+            snprintf(message, sizeof(message), "ERR call failed with errno %d", errno);
+            return ValkeyModule_ReplyWithError(ctx, message);
+        }
+        ValkeyModule_ReplyWithCallReply(ctx, reply);
+        ValkeyModule_FreeCallReply(reply);
+        return VALKEYMODULE_OK;
+    }
+
+    if (strcasecmp(op, "TIMER") == 0 && argc == 3) {
+        size_t len;
+        const char *name = ValkeyModule_StringPtrLen(argv[2], &len);
+        snprintf(LateTimerKey, sizeof(LateTimerKey), "%.*s", (int)len, name);
+        LateTimerResult[0] = 0;
+        ValkeyModule_CreateTimer(ctx, 1, Late_Timer, NULL);
+        return ValkeyModule_ReplyWithSimpleString(ctx, "OK");
+    }
+
+    if (strcasecmp(op, "LAST") == 0) return ValkeyModule_ReplyWithCString(ctx, LateTimerResult);
 
     return ValkeyModule_ReplyWithError(ctx, "ERR unknown subcommand");
 }
@@ -1134,6 +1245,8 @@ int ValkeyModule_OnLoad(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int arg
     CREATE("gtx.state", State_Command, "readonly", 0, 0, 0);
     CREATE("gtx.keyapi", KeyApi_Command, "write", 0, 0, 0);
     CREATE("gtx.loop", Loop_Command, "readonly", 0, 0, 0);
+    CREATE("gtx.late", Late_Command, "readonly", 0, 0, 0);
+    CREATE("gtx.latew", Late_Command, "write", 0, 0, 0);
 
     ValkeyModule_GetApi("ValkeyModule_HashSetStringRef", (void *)&HashSetStringRef_Api);
     ValkeyModule_GetApi("ValkeyModule_HashHasStringRef", (void *)&HashHasStringRef_Api);

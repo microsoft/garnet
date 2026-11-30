@@ -133,11 +133,12 @@ namespace Garnet.server.Module.Native
 
                 if (ip != null)
                 {
-                    // NET_IP_STR_LEN (46) bytes, NUL-terminated
-                    var buffer = new Span<byte>(ip, 46);
-                    buffer.Clear();
+                    // As Valkey's strlcpy into a buffer of at most NET_IP_STR_LEN (46) bytes: the address and its
+                    // terminator, and not a byte more (callers pass buffers smaller than 46 bytes).
                     var address = node.Address ?? string.Empty;
-                    _ = Encoding.ASCII.GetBytes(address.AsSpan(0, Math.Min(address.Length, 45)), buffer);
+                    var length = Math.Min(Encoding.ASCII.GetByteCount(address), 45);
+                    _ = Encoding.ASCII.GetBytes(address.AsSpan(0, length), new Span<byte>(ip, length));
+                    ip[length] = 0;
                 }
 
                 if (primaryId != null)

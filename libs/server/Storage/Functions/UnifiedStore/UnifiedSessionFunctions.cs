@@ -9,6 +9,12 @@ namespace Garnet.server
     public readonly partial struct UnifiedSessionFunctions : ISessionFunctions<UnifiedInput, UnifiedOutput, long>
     {
         const byte NeedAofLog = 0x1;
+
+        /// <summary>
+        /// The operation removed a key whose time had come (DELIFEXPIM) and the removal is to be logged as a delete.
+        /// </summary>
+        const byte NeedAofDelete = 0x2;
+
         readonly FunctionsState functionsState;
         readonly ReadSessionState readSessionState;
 

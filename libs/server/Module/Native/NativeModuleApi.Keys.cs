@@ -30,16 +30,21 @@ namespace Garnet.server.Module.Native
         static DynamicReply InternalCall(NativeModuleContext context, ReadOnlySpan<byte> command, params PinnedSpanByte[] args)
         {
             // The key API works below the level of commands: unlike ValkeyModule_Call, what it writes raises no
-            // keyspace event (a module that wants one raises it with ValkeyModule_NotifyKeyspaceEvent).
+            // keyspace event (a module that wants one raises it with ValkeyModule_NotifyKeyspaceEvent), and in
+            // cluster mode it is not checked against slot ownership.
+            var invocation = context.Invocation;
+            var nested = invocation.KeyApiCall;
+            invocation.KeyApiCall = true;
             NativeModuleHost.QuietCommands++;
             try
             {
                 using (context.EnterStore())
-                    return context.Invocation.Call(DynamicCallFlags.None, command, args);
+                    return invocation.Call(DynamicCallFlags.None, command, args);
             }
             finally
             {
                 NativeModuleHost.QuietCommands--;
+                invocation.KeyApiCall = nested;
             }
         }
 
@@ -1555,6 +1560,28 @@ namespace Garnet.server.Module.Native
                 *err = ex.Message.Contains("unknown command", StringComparison.Ordinal) ? Vm.ENOENT
                     : ex.Message.StartsWith("NOPERM", StringComparison.Ordinal) ? Vm.EPERM
                     : Vm.ENOTSUP;
+                return 0;
+            }
+            catch (DynamicSlotException ex)
+            {
+                // In cluster mode a key of the command is in a slot this node does not serve (or the keys are in more
+                // than one slot): the call fails as it does in Valkey, and the module carries on.
+                var down = ex.Message.StartsWith("CLUSTERDOWN", StringComparison.Ordinal);
+                if (errorsAsReplies)
+                {
+                    var text = down
+                        ? Encoding.UTF8.GetBytes($"-Can not execute a command '{Encoding.UTF8.GetString(name)}' while the cluster is down\r\n")
+                        : "-Attempted to access a non local key in a cluster node\r\n"u8.ToArray();
+                    var node = NativeReplyParser.Parse(text);
+                    if (node != null && context.AutoMemory)
+                    {
+                        node->IsRoot = NativeReplyParser.RootTracked;
+                        context.TrackReply(node);
+                    }
+                    return (nint)node;
+                }
+
+                *err = down ? Vm.ENETDOWN : Vm.EPERM;
                 return 0;
             }
             catch (Exception ex)

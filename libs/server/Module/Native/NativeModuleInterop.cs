@@ -277,6 +277,7 @@ namespace Garnet.server.Module.Native
         public const int ERANGE = 34;
         public const int EDOM = 33;
         public const int EROFS = 30;
+        public const int ENETDOWN = 100;
         public const int ENOTSUP = 95;
     }
 }

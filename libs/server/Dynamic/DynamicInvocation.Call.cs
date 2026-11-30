@@ -109,6 +109,8 @@ namespace Garnet.server
 
             // Its declared keys are acquired with bounded waits, since the invocation already holds locks.
             var specs = callee.KeySpecs;
+            if (ModuleSlotRules)
+                VerifyCallKeys(ref nestedArgs, specs, isSubCommand: false, callee.ReadOnly);
             if (specs != null)
             {
                 foreach (var spec in specs)
@@ -196,6 +198,8 @@ namespace Garnet.server
 
             // Every key comes from the command's key specs and is locked before the command is forwarded
             ref var callArgs = ref callProcessor.parseState;
+            if (ModuleSlotRules)
+                VerifyCallKeys(ref callArgs, info.KeySpecs, info.IsSubCommand, !info.IsWrite);
             if (info.KeySpecs != null)
             {
                 foreach (var spec in info.KeySpecs)

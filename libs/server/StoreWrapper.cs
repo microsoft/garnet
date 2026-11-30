@@ -181,6 +181,12 @@ namespace Garnet.server
         /// A message a native module on another node sent to its instance on this node arrived over the cluster.
         /// </summary>
         public void DeliverModuleClusterMessage(ReadOnlySpan<byte> message) => nativeModuleHost?.OnClusterMessage(message);
+
+        /// <summary>
+        /// A key of database 0 arrived on this node with a slot that is being migrated to it: native modules that
+        /// follow the keyspace are told.
+        /// </summary>
+        public void NotifyModulesOfMigratedKey(ReadOnlySpan<byte> key) => nativeModuleHost?.OnKeyMoved(key, removed: false);
         internal readonly GarnetServerMonitor monitor;
         internal readonly IClusterProvider clusterProvider;
         internal readonly SlowLogContainer slowLogContainer;

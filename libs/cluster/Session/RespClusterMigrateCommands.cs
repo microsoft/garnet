@@ -207,7 +207,10 @@ namespace Garnet.cluster
                                                 // Set if key replace flag is set or key does not exist
                                                 var keySlice = PinnedSpanByte.FromPinnedSpan(diskLogRecord.Key);
                                                 if (replaceOption || !Exists(keySlice))
+                                                {
                                                     _ = basicGarnetApi.SET(in diskLogRecord);
+                                                    storeWrapper.NotifyModulesOfMigratedKey(diskLogRecord.Key);
+                                                }
                                             }
 
                                             storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
@@ -301,7 +304,10 @@ namespace Garnet.cluster
                                     // Set if key replace flag is set or key does not exist
                                     var keySlice = PinnedSpanByte.FromPinnedSpan(diskLogRecord.Key);
                                     if (replaceOption || !Exists(keySlice))
+                                    {
                                         _ = basicGarnetApi.SET(in diskLogRecord);
+                                        storeWrapper.NotifyModulesOfMigratedKey(diskLogRecord.Key);
+                                    }
 
                                     storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
                                     diskLogRecord.Dispose();

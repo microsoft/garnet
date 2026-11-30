@@ -950,7 +950,7 @@ namespace Garnet.server
             else
             {
                 var step = keySpec.BeginSearch.Index < 0 ? -1 : 1;
-                for (var i = beginSearchIdx; i < parseState.Count; i += step)
+                for (var i = beginSearchIdx; i >= 0 && i < parseState.Count; i += step)
                 {
                     if (parseState.GetArgSliceByRef(i).ReadOnlySpan
                         .EqualsUpperCaseSpanIgnoringCase(keySpec.BeginSearch.Keyword))

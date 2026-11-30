@@ -293,6 +293,10 @@ namespace Garnet.server.Module.Native
             if ((info.Flags & RespCommandFlags.Write) == 0 || simple.KeySpecs == null || simple.KeySpecs.Length == 0)
                 return default;
 
+            // The keys MIGRATE moves are reported one by one as they leave (see OnKeyMoved)
+            if (normalized == RespCommand.MIGRATE)
+                return default;
+
             var name = normalized.ToString();
             var type = ClassOf(info.AclCategories);
             var eventName = name.ToLowerInvariant();
@@ -322,6 +326,21 @@ namespace Garnet.server.Module.Native
             NotifyKeyspace(Vm.NotifyExpired, InternEvent("expired"), key);
             if (HasKeyWaiters)
                 SignalKeyReady(key, deleted: true);
+        }
+
+        /// <summary>
+        /// A key moved between nodes with its slot: it arrived on this node (reported as Valkey reports a key that
+        /// RESTORE created, "restore"), or it was removed from this node after it was sent, or because its slot is
+        /// no longer this node's ("del"). A module that indexes keys follows a slot migration through these.
+        /// </summary>
+        internal void OnKeyMoved(ReadOnlySpan<byte> key, bool removed)
+        {
+            if (!NotifiesKeyspace || disposed)
+                return;
+
+            NotifyKeyspace(Vm.NotifyGeneric, InternEvent(removed ? "del" : "restore"), key);
+            if (HasKeyWaiters)
+                SignalKeyReady(key, deleted: removed);
         }
 
         /// <summary>
@@ -377,8 +396,15 @@ namespace Garnet.server.Module.Native
         /// A record was applied from the append-only file (at recovery or on a replica): report its key, as the
         /// command that produced it would have been reported.
         /// </summary>
-        internal void OnReplayedRecord(AofEntryType opType, ReadOnlySpan<byte> key, byte* payload)
+        /// <param name="opType">The kind of record.</param>
+        /// <param name="key">Its key.</param>
+        /// <param name="input">The record's serialized input (a read-modify-write record's operation), or null.</param>
+        /// <param name="legacyFormat">The record was written before append-only file header version 4.</param>
+        internal void OnReplayedRecord(AofEntryType opType, ReadOnlySpan<byte> key, byte* input, bool legacyFormat = false)
         {
+            // A serialized input starts with its header, length-prefixed
+            var header = input == null ? null : (RespInputHeader*)(input + sizeof(int));
+
             int type;
             nint name;
             switch (opType)
@@ -405,7 +431,9 @@ namespace Garnet.server.Module.Native
                 case AofEntryType.StoreRMW:
                 case AofEntryType.UnifiedStoreRMW:
                     {
-                        var cmd = ((RespInputHeader*)payload)->cmd;
+                        if (header == null)
+                            return;
+                        var cmd = legacyFormat ? LegacyRespCommand.FromV3(header->cmd) : header->cmd;
                         if (!keyEvents.TryGetValue(cmd, out var entry))
                         {
                             entry = ClassifyCommand(cmd);
@@ -426,29 +454,45 @@ namespace Garnet.server.Module.Native
 
                 case AofEntryType.ObjectStoreRMW:
                     {
-                        var header = (RespInputHeader*)payload;
+                        if (header == null)
+                            return;
+
+                        // The operation on the object: a byte of its own, or (legacy) the low 5 bits of the flags
+                        var operation = legacyFormat ? (byte)((byte)header->flags & 0x1F) : header->subId;
+                        string operationName;
                         switch (header->type)
                         {
                             case GarnetObjectType.Hash:
                                 type = Vm.NotifyHash;
-                                name = InternEvent(((HashOperation)header->subId).ToString().ToLowerInvariant());
+                                operationName = ((HashOperation)operation).ToString();
                                 break;
                             case GarnetObjectType.List:
                                 type = Vm.NotifyList;
-                                name = InternEvent(((ListOperation)header->subId).ToString().ToLowerInvariant());
+                                operationName = ((ListOperation)operation).ToString();
                                 break;
                             case GarnetObjectType.Set:
                                 type = Vm.NotifySet;
-                                name = InternEvent(((SetOperation)header->subId).ToString().ToLowerInvariant());
+                                operationName = ((SetOperation)operation).ToString();
                                 break;
                             case GarnetObjectType.SortedSet:
                                 type = Vm.NotifyZset;
-                                name = InternEvent(((SortedSetOperation)header->subId).ToString().ToLowerInvariant());
+                                operationName = ((SortedSetOperation)operation).ToString();
                                 break;
                             default:
                                 type = Vm.NotifyGeneric;
-                                name = InternEvent("update");
+                                operationName = "update";
                                 break;
+                        }
+
+                        // The operations are named after their commands: the event is the one the command raises
+                        if (eventOverrides.TryGetValue(operationName, out var overridden))
+                        {
+                            type = overridden.Type;
+                            name = InternEvent(overridden.Name);
+                        }
+                        else
+                        {
+                            name = InternEvent(operationName.ToLowerInvariant());
                         }
                         break;
                     }

@@ -113,6 +113,15 @@ namespace Garnet.server
                     default:
                         throw new GarnetException($"Unexpected chunked op type: {acc.opType}");
                 }
+
+                // Native modules that subscribed to keyspace events hear about replayed changes too (recovery, replicas),
+                // as for a record that was not chunked. Every upsert of a whole object arrives this way: a key that was
+                // renamed, or one that came with its slot from another node.
+                if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost && acc.hasKey)
+                {
+                    fixed (byte* inputPtr = acc.input)
+                        moduleHost.OnReplayedRecord(acc.opType, new ReadOnlySpan<byte>(acc.key, 0, acc.keyOffset), acc.hasInput ? inputPtr : null);
+                }
             }
             finally
             {

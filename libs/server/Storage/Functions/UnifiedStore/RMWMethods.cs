@@ -63,6 +63,8 @@ namespace Garnet.server
             if (cmd == RespCommand.DELIFEXPIM && srcLogRecord.DataHeader.HasExpiration && input.header.CheckExpiry(srcLogRecord.Expiration))
             {
                 rmwInfo.Action = RMWAction.ExpireAndStop;
+                if (LogsExpiredKeyDeletion)
+                    rmwInfo.UserData |= NeedAofDelete;
                 return false;
             }
 
@@ -178,6 +180,8 @@ namespace Garnet.server
                 // Heap disposal and cache size tracking are handled by
                 // OnDispose(Deleted) in InternalRMW for both ExpireAndStop and ExpireAndResume.
                 rmwInfo.Action = cmd == RespCommand.DELIFEXPIM ? RMWAction.ExpireAndStop : RMWAction.ExpireAndResume;
+                if (cmd == RespCommand.DELIFEXPIM && LogsExpiredKeyDeletion)
+                    rmwInfo.UserData |= NeedAofDelete;
                 return IPUResult.Failed;
             }
 
@@ -261,6 +265,17 @@ namespace Garnet.server
         {
             if ((rmwInfo.UserData & NeedAofLog) == NeedAofLog) // Check if we need to write to AOF
                 WriteLogRMW(key.KeyBytes, ref input, rmwInfo.Version, rmwInfo.SessionID, epochAccessor);
+            else if ((rmwInfo.UserData & NeedAofDelete) == NeedAofDelete)
+                WriteLogDelete(key.KeyBytes, rmwInfo.Version, rmwInfo.SessionID, epochAccessor);
         }
+
+        /// <summary>
+        /// The expired key deletion scan removes a key in memory and logs nothing: a replica, which has the key's
+        /// expiration, stops serving the key on its own. A native module that follows the keyspace cannot know that,
+        /// so when one does, the removal is logged as a delete, as Valkey propagates a DEL for a key its primary
+        /// expires: replicas (and recovery) then remove the key and tell their modules.
+        /// </summary>
+        bool LogsExpiredKeyDeletion
+            => functionsState.appendOnlyFile != null && functionsState.storeWrapper.nativeModuleHost is { NotifiesKeyspace: true };
     }
 }

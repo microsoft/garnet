@@ -441,7 +441,9 @@ namespace Garnet.server
                     cursorRecordResult = CursorRecordResult.Skip;
                     if (slots.Contains(HashSlotUtils.HashSlot(logRecord.Key)))
                     {
-                        _ = storageSession.DELETE(PinnedSpanByte.FromPinnedSpan(logRecord.Key), ref storageSession.unifiedBasicContext);
+                        var status = storageSession.DELETE(PinnedSpanByte.FromPinnedSpan(logRecord.Key), ref storageSession.unifiedBasicContext);
+                        if (status == GarnetStatus.OK && storageSession.DatabaseId == 0)
+                            storageSession.functionsState.storeWrapper.nativeModuleHost?.OnKeyMoved(logRecord.Key, removed: true);
                         cursorRecordResult = CursorRecordResult.Accept;
                     }
                     return true;
