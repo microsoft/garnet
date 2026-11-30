@@ -15,7 +15,7 @@ namespace Garnet.server.ACL
         /// The <see cref="User"/> referred to by the <see cref="UserHandle"/>.
         /// </summary>
         private User user;
-        bool isValid = true;
+        private bool isValid;
 
         /// <summary>
         /// Constructor for a <see cref="UserHandle"/>.
@@ -30,6 +30,7 @@ namespace Garnet.server.ACL
             }
 
             this.user = user;
+            this.isValid = true;
         }
 
 
@@ -42,9 +43,9 @@ namespace Garnet.server.ACL
         /// <summary>
         /// Whether this handle has not been invalidated by deletion or ACL replacement.
         /// </summary>
-        public bool IsValid => Volatile.Read(ref isValid);
+        public bool IsValid => isValid;
 
-        internal void Invalidate() => Volatile.Write(ref isValid, false);
+        internal void Invalidate() => isValid = false;
 
         /// <summary>
         /// Attempts to set the <see cref="User"/> for a handle.

@@ -44,7 +44,7 @@ namespace Garnet.server.Auth
         /// <summary>
         /// Check if the authenticated user's handle is still present in the current ACL.
         /// </summary>
-        public virtual bool IsAuthenticated => _userHandle != null && _userHandle.IsValid;
+        public virtual bool IsAuthenticated => _userHandle?.IsValid ?? false;
 
         /// <summary>
         /// ACL authenticator is can use ACL.

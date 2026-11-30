@@ -58,14 +58,11 @@ namespace Garnet.server.ACL
         /// <returns>Matching user object, or null if no user with the given name was found.</returns>
         public UserHandle GetUserHandle(string username)
         {
-            lock (userHandlesLock)
+            if (_userHandles.TryGetValue(username, out var userHandle))
             {
-                if (_userHandles.TryGetValue(username, out var userHandle))
-                {
-                    return userHandle;
-                }
-                return null;
+                return userHandle;
             }
+            return null;
         }
 
         /// <summary>
@@ -74,10 +71,7 @@ namespace Garnet.server.ACL
         /// <returns>The default user of this access control list.</returns>
         public UserHandle GetDefaultUserHandle()
         {
-            lock (userHandlesLock)
-            {
-                return _defaultUserHandle;
-            }
+            return _defaultUserHandle;
         }
 
         /// <summary>
@@ -147,10 +141,7 @@ namespace Garnet.server.ACL
         /// <returns>Dictionary of username/user pairs.</returns>
         public IReadOnlyDictionary<string, UserHandle> GetUserHandles()
         {
-            lock (userHandlesLock)
-            {
-                return _userHandles;
-            }
+            return _userHandles;
         }
 
         /// <summary>
@@ -246,7 +237,7 @@ namespace Garnet.server.ACL
                 foreach (var userHandle in _userHandles.Values)
                     userHandle.Invalidate();
 
-                // Publish the default handle and directory together for cold-path lookups.
+                // Publish replacement handles after invalidating the old directory.
                 _defaultUserHandle = defaultUserHandle;
                 _userHandles = acl._userHandles;
             }
