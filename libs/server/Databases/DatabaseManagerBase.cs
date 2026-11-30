@@ -626,16 +626,30 @@ namespace Garnet.server
             // With a stateful dynamic group registered, the groups are quiesced across the version shift and their
             // state is saved with the checkpoint. That path continues on a task of its own, which holds nothing: the
             // caller may be a network thread inside an EXEC that holds locks the checkpoint would wait for.
+            // Native modules that subscribed to the persistence event hear about the checkpoint (0: start, 3: ended, 4: failed)
+            var moduleHost = StoreWrapper.nativeModuleHost;
+            moduleHost?.FirePersistence(0);
+
             var dynamicRegistry = StoreWrapper.customCommandManager.Dynamic;
-            if (dynamicRegistry.AnyStatefulGroup && db.Id == 0)
+            try
             {
-                var driver = db.StateMachineDriver;
-                checkpointResult.success = await Task.Run(() => DynamicGroupStateCheckpoint.RunCheckpointAsync(dynamicRegistry, driver, sm, logger ?? Logger)).ConfigureAwait(false);
+                if (dynamicRegistry.AnyStatefulGroup && db.Id == 0)
+                {
+                    var driver = db.StateMachineDriver;
+                    checkpointResult.success = await Task.Run(() => DynamicGroupStateCheckpoint.RunCheckpointAsync(dynamicRegistry, driver, sm, logger ?? Logger)).ConfigureAwait(false);
+                }
+                else
+                {
+                    checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false);
+                }
             }
-            else
+            catch
             {
-                checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false);
+                moduleHost?.FirePersistence(4);
+                throw;
             }
+
+            moduleHost?.FirePersistence(checkpointResult.success ? 3UL : 4UL);
 
             if (!checkpointResult.success)
             {

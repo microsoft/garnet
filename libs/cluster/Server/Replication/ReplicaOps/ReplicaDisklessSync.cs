@@ -256,6 +256,10 @@ namespace Garnet.cluster
                 // Before advertising updated replication offset, wait for Vector Set ops to finish
                 storeWrapper.DefaultDatabase.VectorManager?.WaitForVectorOperationsToComplete();
 
+                // The primary's dynamic group state (native module aux data) as of the streamed snapshot
+                if (primarySyncMetadata.fullSync && primarySyncMetadata.groupState != null)
+                    storeWrapper.LoadDynamicGroupState(primarySyncMetadata.groupState);
+
                 // Full sync only: a partial sync replays AOF instead of streaming raw records.
                 if (primarySyncMetadata.fullSync)
                 {

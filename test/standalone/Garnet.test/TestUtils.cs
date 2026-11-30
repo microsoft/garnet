@@ -534,7 +534,12 @@ namespace Garnet.test
             bool replicaDiskBasedSyncWriteBuffersConcurrently = false,
             bool enableNativeModules = false,
             IEnumerable<string> loadNativeModules = null,
-            int dynamicLockWaitTimeoutMs = 100
+            int dynamicLockWaitTimeoutMs = 100,
+            IEnumerable<string> nativeModuleDirs = null,
+            IEnumerable<string> nativeModuleSha256 = null,
+            bool nativeModuleRequirePin = false,
+            bool nativeModuleRelaxedChecks = true,
+            IEnumerable<string> moduleConfig = null
         )
         {
             if (useAzureStorage)
@@ -623,6 +628,11 @@ namespace Garnet.test
                 EnableNativeModules = enableNativeModules,
                 LoadModule = loadNativeModules,
                 DynamicLockWaitTimeout = TimeSpan.FromMilliseconds(dynamicLockWaitTimeoutMs),
+                NativeModuleDirs = nativeModuleDirs,
+                NativeModuleSha256 = nativeModuleSha256,
+                NativeModuleRequirePin = nativeModuleRequirePin,
+                NativeModuleRelaxedChecks = nativeModuleRelaxedChecks,
+                ModuleConfig = moduleConfig,
                 EnableCluster = enableCluster,
                 EnableDebugCommand = enableDebugCommand,
                 EnableModuleCommand = enableModuleCommand,

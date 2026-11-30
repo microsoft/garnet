@@ -76,6 +76,7 @@ namespace Garnet.server
                 RespCommand.MODULE_LOAD => NetworkNativeModuleLoad(),
                 RespCommand.MODULE_LIST => NetworkNativeModuleList(),
                 RespCommand.MODULE_UNLOAD => NetworkNativeModuleUnload(),
+                RespCommand.MODULE_LOADEX => NetworkNativeModuleLoadEx(),
                 _ => cmdFound = false
             };
 
@@ -609,7 +610,7 @@ namespace Garnet.server
             for (var i = 0; i < args.Length; i++)
                 args[i] = parseState.GetArgSliceByRef(i + 1).ToString();
 
-            if (!host.TryLoad(path, args, out var error))
+            if (!host.TryLoad(path, args, out var error, fromClient: true, requestedBy: $"client {Id} ({networkSender?.RemoteEndpointName}) as user {_userHandle?.User?.Name ?? "default"}"))
             {
                 WriteError(Encoding.UTF8.GetBytes(error ?? "ERR Error loading the extension. Please check the server logs."));
                 return true;
@@ -655,13 +656,84 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// MODULE UNLOAD name - not supported: a native module's commands and data types stay registered
+        /// MODULE UNLOAD name - unload a native module (one that registered no data type)
         /// </summary>
         private bool NetworkNativeModuleUnload()
         {
             if (parseState.Count != 1)
                 return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|UNLOAD");
-            return AbortWithErrorMessage("ERR Error unloading module: unloading native modules is not supported, restart the server without it"u8);
+            if (!CanRunModule())
+                return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.MODULE, "enable-module-command");
+
+            var host = storeWrapper.nativeModuleHost;
+            if (host == null)
+                return AbortWithErrorMessage("ERR native modules are disabled (start the server with --enable-native-modules)"u8);
+            if (txnManager.state != TxnState.None)
+                return AbortWithErrorMessage("ERR MODULE UNLOAD is not allowed inside a transaction"u8);
+
+            if (!host.TryUnload(parseState.GetArgSliceByRef(0).ToString(), out var error))
+            {
+                WriteError(Encoding.UTF8.GetBytes(error ?? "ERR Error unloading module"));
+                return true;
+            }
+
+            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+                SendAndReset();
+            return true;
+        }
+
+        /// <summary>
+        /// MODULE LOADEX path [CONFIG name value [CONFIG name value ...]] [ARGS arg [arg ...]] - load a native module,
+        /// giving values to its configuration parameters
+        /// </summary>
+        private bool NetworkNativeModuleLoadEx()
+        {
+            if (parseState.Count < 1)
+                return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|LOADEX");
+            if (!CanRunModule())
+                return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.MODULE, "enable-module-command");
+
+            var host = storeWrapper.nativeModuleHost;
+            if (host == null)
+                return AbortWithErrorMessage("ERR native modules are disabled (start the server with --enable-native-modules)"u8);
+            if (txnManager.state != TxnState.None)
+                return AbortWithErrorMessage("ERR MODULE LOADEX is not allowed inside a transaction"u8);
+
+            var path = parseState.GetArgSliceByRef(0).ToString();
+            var configs = new List<(string Name, string Value)>();
+            var args = new List<string>();
+            var i = 1;
+            while (i < parseState.Count)
+            {
+                var token = parseState.GetArgSliceByRef(i).ReadOnlySpan;
+                if (token.EqualsUpperCaseSpanIgnoringCase("CONFIG"u8))
+                {
+                    // CONFIG is followed by a name and a value
+                    if (i + 2 >= parseState.Count)
+                        return AbortWithErrorMessage(CmdStrings.RESP_SYNTAX_ERROR);
+                    configs.Add((parseState.GetArgSliceByRef(i + 1).ToString(), parseState.GetArgSliceByRef(i + 2).ToString()));
+                    i += 3;
+                }
+                else if (token.EqualsUpperCaseSpanIgnoringCase("ARGS"u8))
+                {
+                    for (i++; i < parseState.Count; i++)
+                        args.Add(parseState.GetArgSliceByRef(i).ToString());
+                }
+                else
+                {
+                    return AbortWithErrorMessage(CmdStrings.RESP_SYNTAX_ERROR);
+                }
+            }
+
+            if (!host.TryLoad(path, [.. args], out var error, configs, fromClient: true, requestedBy: $"client {Id} ({networkSender?.RemoteEndpointName}) as user {_userHandle?.User?.Name ?? "default"}"))
+            {
+                WriteError(Encoding.UTF8.GetBytes(error ?? "ERR Error loading the extension. Please check the server logs."));
+                return true;
+            }
+
+            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+                SendAndReset();
+            return true;
         }
 
         private bool NetworkModuleLoad(CustomCommandManager customCommandManager)

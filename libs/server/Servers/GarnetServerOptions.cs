@@ -1047,6 +1047,27 @@ namespace Garnet.server
         /// <summary>Path of the native module shim library; null uses the copy shipped next to the server binaries.</summary>
         public string NativeModuleShimPath;
 
+        /// <summary>Values for configuration parameters of native modules loaded at startup, each as "module.parameter=value".</summary>
+        public IEnumerable<string> ModuleConfig;
+
+        /// <summary>
+        /// Directories native modules may be loaded from. A runtime load (MODULE LOAD / LOADEX) is refused unless the
+        /// module's real path lies inside one of them; when set, modules loaded at startup must lie inside one too.
+        /// </summary>
+        public IEnumerable<string> NativeModuleDirs;
+
+        /// <summary>SHA-256 pins of native modules, each as "path=hex". A module that has a pin loads only if its file matches it.</summary>
+        public IEnumerable<string> NativeModuleSha256;
+
+        /// <summary>Refuse to load a native module that has no SHA-256 pin.</summary>
+        public bool NativeModuleRequirePin;
+
+        /// <summary>
+        /// Skip the ownership, permission, loader-environment and dependency checks on native modules loaded from the
+        /// module directories. For development and tests.
+        /// </summary>
+        public bool NativeModuleRelaxedChecks;
+
         /// <summary>Whether the read cache is enabled</summary>
         public bool EnableReadCache = false;
 

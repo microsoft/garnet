@@ -24,6 +24,9 @@ namespace Garnet.cluster
         readonly AofProcessor aofProcessor;
         readonly CheckpointStore checkpointStore;
         readonly ReplicationSyncManager replicationSyncManager;
+
+        /// <summary>State of the stateful dynamic groups captured with the most recent streaming snapshot.</summary>
+        internal byte[] StreamedGroupState => replicationSyncManager?.StreamedGroupState;
         readonly CancellationTokenSource ctsRepManager = new();
         CancellationTokenSource resetHandler = new();
 

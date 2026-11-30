@@ -3481,6 +3481,13 @@
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
+        "Command": "MODULE_LOADEX",
+        "Name": "MODULE|LOADEX",
+        "Arity": -3,
+        "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript",
+        "AclCategories": "Admin, Dangerous, Slow"
+      },
+      {
         "Command": "MODULE_LOADCS",
         "Name": "MODULE|LOADCS",
         "Arity": -3,

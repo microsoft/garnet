@@ -926,6 +926,168 @@ namespace Garnet.server.Module.Native
 
         #endregion
 
+        #region Publish, command keys, eviction hints
+
+        static int Publish(nint ctx, NativeString* channel, NativeString* message, ReadOnlySpan<byte> command)
+        {
+            var context = Context(ctx);
+            if (context == null || channel == null || message == null)
+                return 0;
+
+            try
+            {
+                // Inside an invocation the message is published like a client's PUBLISH (and forwarded in a cluster)
+                if (context.Invocation != null && context.Failure == null)
+                {
+                    var reply = InternalCall(context, command, Slice(channel), Slice(message));
+                    return reply.TryGetInteger(out var receivers) ? (int)receivers : 0;
+                }
+
+                var broker = context.Module.Host.StoreWrapper.subscribeBroker;
+                return broker == null ? 0 : broker.PublishNow(Slice(channel), Slice(message));
+            }
+            catch (Exception ex)
+            {
+                context.Module.Host.Logger?.LogWarning(ex, "PublishMessage failed in module {module}", context.Module.Name);
+                return 0;
+            }
+        }
+
+        /// <summary>Publish a message to the subscribers of a channel. Returns the number of clients that received it on this node.</summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int PublishMessage(nint ctx, NativeString* channel, NativeString* message) => Publish(ctx, channel, message, "PUBLISH"u8);
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int PublishMessageShard(nint ctx, NativeString* channel, NativeString* message) => Publish(ctx, channel, message, "SPUBLISH"u8);
+
+        static int* CommandKeys(nint ctx, NativeString** argv, int argc, int* numKeys, int** outFlags)
+        {
+            if (numKeys != null)
+                *numKeys = 0;
+            if (outFlags != null)
+                *outFlags = null;
+            if (argv == null || argc < 1 || numKeys == null)
+            {
+                NativeModuleHost.SetErrno(Vm.EINVAL);
+                return null;
+            }
+
+            var name = argv[0]->Span;
+            Span<byte> upper = stackalloc byte[Math.Min(name.Length, 128)];
+            if (name.Length > upper.Length)
+            {
+                NativeModuleHost.SetErrno(Vm.ENOENT);
+                return null;
+            }
+            name.CopyTo(upper);
+            AsciiUtils.ToUpperInPlace(upper);
+
+            SimpleRespKeySpec[] specs = null;
+            var isSubCommand = false;
+            RespCommand cmd;
+            fixed (byte* namePtr = upper)
+                cmd = RespCommandHashLookup.Lookup(namePtr, upper.Length, out _, out _);
+
+            if (cmd != RespCommand.NONE)
+            {
+                if (RespCommandsInfo.TryGetSimpleRespCommandInfo(cmd.NormalizeForACLs(), out var simple))
+                {
+                    specs = simple.KeySpecs;
+                    isSubCommand = simple.IsSubCommand;
+                }
+            }
+            else
+            {
+                var host = Context(ctx)?.Module.Host ?? NativeModuleHost.ResolveCurrentModule(0)?.Host;
+                if (host == null || !host.StoreWrapper.customCommandManager.Dynamic.TryGet(Encoding.ASCII.GetString(upper), out var descriptor))
+                {
+                    NativeModuleHost.SetErrno(Vm.ENOENT);
+                    return null;
+                }
+                specs = descriptor.KeySpecs;
+            }
+
+            var positions = new List<(int Position, int Flags)>();
+            if (specs != null && argc > 1)
+            {
+                SessionParseState state = default;
+                state.Initialize(argc - 1);
+                for (var i = 1; i < argc; i++)
+                    state.SetArgument(i - 1, Slice(argv[i]));
+
+                foreach (var spec in specs)
+                {
+                    if (!state.TryGetKeySearchArgsFromSimpleKeySpec(spec, isSubCommand, out var search))
+                        continue;
+                    for (var i = search.firstIdx; i <= search.lastIdx && i < state.Count; i += Math.Max(1, search.step))
+                        positions.Add((i + 1, (int)spec.Flags));
+                }
+            }
+
+            if (positions.Count == 0)
+            {
+                NativeModuleHost.SetErrno(Vm.EINVAL);
+                return null;
+            }
+
+            // Allocated with malloc: the module frees the arrays with ValkeyModule_Free
+            var result = (int*)NativeMemory.Alloc((nuint)(positions.Count * sizeof(int)));
+            var flags = outFlags != null ? (int*)NativeMemory.Alloc((nuint)(positions.Count * sizeof(int))) : null;
+            for (var i = 0; i < positions.Count; i++)
+            {
+                result[i] = positions[i].Position;
+                if (flags != null)
+                    flags[i] = ConvertToModuleKeyFlags((KeySpecificationFlags)positions[i].Flags);
+            }
+            if (outFlags != null)
+                *outFlags = flags;
+            *numKeys = positions.Count;
+            return result;
+        }
+
+        static int ConvertToModuleKeyFlags(KeySpecificationFlags flags)
+        {
+            var result = 0;
+            if ((flags & KeySpecificationFlags.RO) != 0) result |= 1 << 0;
+            if ((flags & KeySpecificationFlags.RW) != 0) result |= 1 << 1;
+            if ((flags & KeySpecificationFlags.OW) != 0) result |= 1 << 2;
+            if ((flags & KeySpecificationFlags.RM) != 0) result |= 1 << 3;
+            if ((flags & KeySpecificationFlags.Access) != 0) result |= 1 << 4;
+            if ((flags & KeySpecificationFlags.Update) != 0) result |= 1 << 5;
+            if ((flags & KeySpecificationFlags.Insert) != 0) result |= 1 << 6;
+            if ((flags & KeySpecificationFlags.Delete) != 0) result |= 1 << 7;
+            return result;
+        }
+
+        /// <summary>
+        /// The positions, in argv, of the keys of a command (argv[0] is the command name): an array the module frees
+        /// with ValkeyModule_Free. NULL with errno ENOENT for an unknown command, EINVAL for a command without keys.
+        /// </summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int* GetCommandKeys(nint ctx, NativeString** argv, int argc, int* numKeys) => CommandKeys(ctx, argv, argc, numKeys, null);
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int* GetCommandKeysWithFlags(nint ctx, NativeString** argv, int argc, int* numKeys, int** outFlags) => CommandKeys(ctx, argv, argc, numKeys, outFlags);
+
+        /// <summary>Garnet keeps no per-key idle time or access frequency: the value is reported as unknown (-1).</summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int GetLRU(nint keyPointer, long* idle)
+        {
+            if (idle != null)
+                *idle = -1;
+            return NativeModuleKey.FromPointer(keyPointer) != null ? OK : ERR;
+        }
+
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        public static int GetLFU(nint keyPointer, long* frequency)
+        {
+            if (frequency != null)
+                *frequency = -1;
+            return NativeModuleKey.FromPointer(keyPointer) != null ? OK : ERR;
+        }
+
+        #endregion
+
         #region Memory accounting and shared buffers
 
         /// <summary>Memory a module holds outside the allocator API; accepted, and not part of Garnet's accounting.</summary>

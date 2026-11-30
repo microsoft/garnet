@@ -475,6 +475,7 @@ namespace Garnet.server
             ("LOAD", RespCommand.MODULE_LOAD),
             ("LIST", RespCommand.MODULE_LIST),
             ("UNLOAD", RespCommand.MODULE_UNLOAD),
+            ("LOADEX", RespCommand.MODULE_LOADEX),
         ];
 
         private static readonly (string Name, RespCommand Command)[] PubsubSubcommands =

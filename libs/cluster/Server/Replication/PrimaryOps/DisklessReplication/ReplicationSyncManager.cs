@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
-using Tsavorite.core;
 
 namespace Garnet.cluster
 {
@@ -25,6 +24,12 @@ namespace Garnet.cluster
         public ReplicaSyncSession[] Sessions { get; private set; }
 
         public ClusterProvider ClusterProvider { get; }
+
+        /// <summary>
+        /// State of the stateful dynamic groups captured with the most recent streaming snapshot, for the replicas
+        /// that take that snapshot; null if there is none.
+        /// </summary>
+        public byte[] StreamedGroupState { get; private set; }
 
         SingleWriterMultiReaderLock disposed;
 
@@ -300,9 +305,18 @@ namespace Garnet.cluster
                 // Store snapshot iterator manager
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
-                // Iterate through store
-                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.store.
-                    TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, cancellationToken: cts.Token, streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator);
+                // Iterate through store. With stateful dynamic groups (native modules among them) their state is
+                // captured consistently with the streamed records and travels to the replicas with the sync metadata.
+                StreamedGroupState = null;
+                var streamingTask = ClusterProvider.storeWrapper.TakeStreamingCheckpointAsync(manager.StoreSnapshotIterator, cts.Token);
+                var mainStoreCheckpointTask = new ValueTask<(bool success, Guid token)>(ObserveAsync());
+
+                async Task<(bool success, Guid token)> ObserveAsync()
+                {
+                    var (ok, token, groupState) = await streamingTask.ConfigureAwait(false);
+                    StreamedGroupState = groupState;
+                    return (ok, token);
+                }
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)

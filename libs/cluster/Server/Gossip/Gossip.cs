@@ -372,6 +372,39 @@ namespace Garnet.cluster
         }
 
         /// <summary>
+        /// Send a native module's message to one node, or to every other node, as a cluster publish on the channel
+        /// reserved for module messages. Messages to one node are sent in the order of the calls.
+        /// </summary>
+        public bool TrySendModuleMessage(string targetNodeId, byte[] message)
+        {
+            CurrentConfig.GetAllNodeIds(out var nodeEntries);
+            var channel = ClusterModuleMessaging.Channel.ToArray();
+            var sent = false;
+            foreach (var (nodeId, endpoint) in nodeEntries)
+            {
+                if (targetNodeId != null && !string.Equals(nodeId, targetNodeId, StringComparison.Ordinal))
+                    continue;
+
+                try
+                {
+                    var (_, gsn) = AsyncUtils.BlockingWait(clusterConnectionStore.GetOrAddAsync(clusterProvider, endpoint, tlsOptions, nodeId, logger: logger));
+                    if (gsn == null)
+                        continue;
+
+                    // Initialization is best effort, as for publish forwarding
+                    _ = AsyncUtils.BlockingWait(gsn.TryInitializeAsync());
+                    gsn.TryClusterPublish(RespCommand.PUBLISH, channel, message);
+                    sent = true;
+                }
+                catch (Exception ex)
+                {
+                    logger?.LogWarning(ex, "Failed to send a module message to node {nodeId}", nodeId);
+                }
+            }
+            return sent;
+        }
+
+        /// <summary>
         /// Forward message by issuing CLUSTER PUBLISH|SPUBLISH
         /// </summary>
         /// <param name="cmd"></param>

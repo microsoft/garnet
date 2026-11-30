@@ -230,6 +230,7 @@ namespace CommandInfoUpdater
                 new("MODULE|LOAD", RespCommand.MODULE_LOAD),
                 new("MODULE|LIST", RespCommand.MODULE_LIST),
                 new("MODULE|UNLOAD", RespCommand.MODULE_UNLOAD),
+                new("MODULE|LOADEX", RespCommand.MODULE_LOADEX),
             ]),
             new("MONITOR", RespCommand.MONITOR),
             new("OBJECT", RespCommand.OBJECT, StoreType.None,

@@ -599,6 +599,7 @@ namespace Garnet.test
                 RespCommand.MONITOR,
                 RespCommand.MODULE_LOADCS,
                 RespCommand.MODULE_LOAD,
+                RespCommand.MODULE_LOADEX,
                 RespCommand.MODULE_LIST,
                 RespCommand.MODULE_UNLOAD,
                 RespCommand.REGISTERCS,

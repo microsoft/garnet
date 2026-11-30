@@ -567,6 +567,59 @@ namespace Garnet.server.Module.Native
             {
                 UpdateHooks();
             }
+            else if (eventId == Vm.EventReplicationRoleChanged && subscribed)
+            {
+                EnsureRoleWatcher();
+            }
+        }
+
+        Timer roleTimer;
+        bool lastIsReplica;
+
+        /// <summary>
+        /// The node's role can change in many places of the cluster code; once a module wants to hear about it, the
+        /// host watches the role itself.
+        /// </summary>
+        void EnsureRoleWatcher()
+        {
+            var provider = storeWrapper.clusterProvider;
+            if (provider == null || !storeWrapper.serverOptions.EnableCluster)
+                return;
+
+            lock (sync)
+            {
+                if (roleTimer != null || disposed)
+                    return;
+                lastIsReplica = provider.IsReplica();
+                roleTimer = new Timer(_ =>
+                {
+                    try
+                    {
+                        if (disposed)
+                            return;
+                        var isReplica = provider.IsReplica();
+                        if (isReplica == lastIsReplica)
+                            return;
+                        lastIsReplica = isReplica;
+
+                        string primaryAddress = null;
+                        var primaryPort = 0;
+                        if (isReplica)
+                        {
+                            var nodes = provider.GetClusterNodes();
+                            var myself = nodes.Find(n => n.IsMyself);
+                            var primary = nodes.Find(n => n.NodeId == myself.PrimaryId);
+                            primaryAddress = primary.Address;
+                            primaryPort = primary.Port;
+                        }
+                        FireRoleChanged(!isReplica, primaryAddress, primaryPort);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logger?.LogDebug(ex, "Role watcher failed");
+                    }
+                }, null, 100, 100);
+            }
         }
 
         /// <summary>FLUSHDB / FLUSHALL is about to run (<paramref name="start"/>) or has run.</summary>

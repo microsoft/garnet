@@ -54,7 +54,7 @@ namespace Garnet.test.NativeModules
                     RedirectStandardOutput = true,
                     UseShellExecute = false,
                 };
-                foreach (var arg in new[] { "-std=gnu11", "-O1", "-g", "-fPIC", "-shared", "-I", include, "-o", output, source })
+                foreach (var arg in new[] { "-std=gnu11", "-O1", "-g", "-fPIC", "-shared", "-pthread", "-I", include, "-o", output, source })
                     psi.ArgumentList.Add(arg);
                 using var process = Process.Start(psi);
                 var stderr = process.StandardError.ReadToEnd();
@@ -89,6 +89,7 @@ namespace Garnet.test.NativeModules
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: tryRecover, enableAOF: enableAOF, lowMemory: lowMemory,
                 enableNativeModules: true,
                 enableModuleCommand: ConnectionProtectionOption.Yes,
+                nativeModuleDirs: [Path.GetDirectoryName(modulePath)],
                 loadNativeModules: loadAtStartup ? [moduleArgs == null ? modulePath : $"{modulePath} {moduleArgs}"] : null);
             server.Start();
         }
@@ -440,8 +441,10 @@ namespace Garnet.test.NativeModules
             var twice = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "LOAD", modulePath));
             StringAssert.Contains("already loaded", twice.Message);
 
+            // A module that registered a data type cannot be unloaded: its values could no longer be read
             var unload = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "UNLOAD", "gtmodule"));
-            StringAssert.Contains("not supported", unload.Message);
+            StringAssert.Contains("data types", unload.Message);
+            ClassicAssert.AreEqual(3, (int)((RedisResult[])db.Execute("GT.CNT.GET", "c"))[0]);
         }
 
         [Test]
@@ -481,25 +484,44 @@ namespace Garnet.test.NativeModules
         }
 
         [Test]
-        public void ModuleCommandsAreRefusedInsideMultiExec()
+        public async Task ModuleCommandsRunInsideMultiExec()
         {
-            StartServer();
-            using var redis = Connect();
-            var db = redis.GetDatabase(0);
+            StartServer(enableAOF: true);
+            using (var redis = Connect())
+            {
+                var db = redis.GetDatabase(0);
 
-            // A module command's changes are propagated by re-running the command; an EXEC logs effects, so module
-            // commands (which are verbatim procedures of a stateful group) cannot run inside one.
-            var tran = db.CreateTransaction();
-            var set = tran.StringSetAsync("plain", "1");
-            var incr = tran.ExecuteAsync("GT.CNT.INCR", "c", "1");
-            ClassicAssert.IsTrue(tran.Execute());
-            ClassicAssert.IsTrue(set.Result);
-            var ex = Assert.Throws<AggregateException>(() => _ = incr.Result);
-            StringAssert.Contains("cannot run inside MULTI/EXEC", ex.InnerException.Message);
-            ClassicAssert.IsTrue(db.Execute("GT.CNT.GET", "c").IsNull);
+                // A module command inside MULTI/EXEC joins the transaction: it sees and changes values of its data
+                // type with the transaction's other commands, and what it propagates is logged in the transaction.
+                var tran = db.CreateTransaction();
+                var set = tran.StringSetAsync("plain", "1");
+                var incr = tran.ExecuteAsync("GT.CNT.INCR", "c", "5");
+                var again = tran.ExecuteAsync("GT.CNT.INCR", "c", "2");
+                var get = tran.ExecuteAsync("GT.CNT.GET", "c");
+                ClassicAssert.IsTrue(tran.Execute());
+                ClassicAssert.IsTrue(set.Result);
+                ClassicAssert.AreEqual(5, (int)incr.Result);
+                ClassicAssert.AreEqual(7, (int)again.Result);
+                ClassicAssert.AreEqual(7, (int)((RedisResult[])get.Result)[0]);
 
-            // Outside the transaction it works, and the session is healthy
-            ClassicAssert.AreEqual(1, (int)db.Execute("GT.CNT.INCR", "c", "1"));
+                // A discarded transaction leaves nothing
+                var discarded = db.CreateTransaction();
+                discarded.AddCondition(Condition.KeyExists("nosuchkey"));
+                _ = discarded.ExecuteAsync("GT.CNT.INCR", "c", "100");
+                ClassicAssert.IsFalse(discarded.Execute());
+                ClassicAssert.AreEqual(7, (int)((RedisResult[])db.Execute("GT.CNT.GET", "c"))[0]);
+
+                ClassicAssert.AreEqual(8, (int)db.Execute("GT.CNT.INCR", "c", "1"));
+            }
+
+            // The transaction's module commands are replayed from the append-only file
+            await RestartAsync().ConfigureAwait(false);
+            using (var redis = Connect())
+            {
+                var db = redis.GetDatabase(0);
+                ClassicAssert.AreEqual(8, (int)((RedisResult[])db.Execute("GT.CNT.GET", "c"))[0]);
+                ClassicAssert.AreEqual("1", (string)db.StringGet("plain"));
+            }
         }
 
         [Test]

@@ -183,12 +183,15 @@ namespace Garnet.server.Module.Native
         public static int ExportSharedAPI(nint ctx, byte* apiname, nint func)
         {
             var context = Context(ctx);
-            return context != null && context.Module.Host.TryExportSharedApi(CString(apiname), func) ? OK : ERR;
+            return context != null && context.Module.Host.TryExportSharedApi(context.Module, CString(apiname), func) ? OK : ERR;
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static nint GetSharedAPI(nint ctx, byte* apiname)
-            => Context(ctx)?.Module.Host.GetSharedApi(CString(apiname)) ?? 0;
+        {
+            var context = Context(ctx);
+            return context?.Module.Host.GetSharedApi(context.Module, CString(apiname)) ?? 0;
+        }
 
         /// <summary>Defragmentation callbacks are accepted and never invoked.</summary>
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
@@ -213,9 +216,9 @@ namespace Garnet.server.Module.Native
         {
             var context = Context(ctx);
             var host = context?.Module.Host ?? NativeModuleHost.LoadingHost;
-            var flags = Vm.CtxFlagsDenyBlocking;
+            var flags = 0;
             if (host == null)
-                return flags;
+                return Vm.CtxFlagsDenyBlocking;
 
             var storeWrapper = host.StoreWrapper;
             var isReplica = storeWrapper.serverOptions.EnableCluster && storeWrapper.clusterProvider != null && storeWrapper.clusterProvider.IsReplica();
@@ -224,15 +227,36 @@ namespace Garnet.server.Module.Native
                 flags |= Vm.CtxFlagsCluster;
             if (storeWrapper.serverOptions.EnableAOF)
                 flags |= Vm.CtxFlagsAof;
+            var canBlock = false;
             if (context != null)
             {
                 if (context.RespVersion >= 3)
                     flags |= Vm.CtxFlagsResp3;
                 if (context.IsLoadContext && !storeWrapper.customCommandManager.Dynamic.Started)
                     flags |= Vm.CtxFlagsServerStartup;
-                if (context.Invocation != null && context.Invocation.IsReplaying)
-                    flags |= Vm.CtxFlagsLoading;
+
+                var invocation = context.Invocation;
+                if (invocation != null)
+                {
+                    // Re-run from the append-only file: at recovery the server is loading; on a replica the command
+                    // arrived over the replication stream.
+                    if (invocation.IsReplaying)
+                        flags |= isReplica ? Vm.CtxFlagsReplicated : Vm.CtxFlagsLoading;
+
+                    var inScript = context.Command != null && !invocation.Session.HasStableReceiveBuffer;
+                    if (invocation.IsJoined)
+                        flags |= Vm.CtxFlagsMulti;
+                    if (inScript)
+                        flags |= Vm.CtxFlagsLua;
+
+                    // A command run for a client directly (not in a script, a transaction or another command) may block it
+                    canBlock = context.Command != null && !context.IsThreadSafe && !inScript && !invocation.IsJoined &&
+                               !invocation.IsReplaying && invocation.Depth <= 1;
+                }
             }
+
+            if (!canBlock)
+                flags |= Vm.CtxFlagsDenyBlocking;
             return flags;
         }
 
@@ -273,15 +297,6 @@ namespace Garnet.server.Module.Native
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static void LatencyAddSample(byte* eventName, long latency) { }
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static nuint GetClusterSize() => 0;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static byte* GetMyClusterID() => null;
-
-        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        public static void SetClusterFlags(nint ctx, ulong flags) { }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         public static uint ClusterKeySlot(NativeString* key)

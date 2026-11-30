@@ -152,6 +152,33 @@ namespace Garnet.server.Module.Native
                 }
             }
 
+            // The calling thread holds the module's run lock for an EXEC: the module's thread runs only that holder's
+            // hops until the transaction ends, so the callback is sent as one (it runs without an invocation of its own).
+            var holder = DynamicInvocation.ThreadRunLockHolder;
+            if (holder != null && group.Owner.IsHeldBy(holder))
+            {
+                try
+                {
+                    group.Owner.Hop(holder, _ =>
+                    {
+                        var context = module.RentContext();
+                        try
+                        {
+                            RunBody(module, null, context, body);
+                        }
+                        finally
+                        {
+                            module.ReturnContext(context);
+                        }
+                    }, null);
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    return ex.Message;
+                }
+            }
+
             var session = group.Owner.GetOrCreateDetachedSession(storeWrapper);
             string failure = null;
             var item = new DynamicWorkItem();

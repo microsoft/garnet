@@ -703,6 +703,21 @@ namespace Garnet
         [Option("native-module-shim-path", Required = false, HelpText = "Path of the native module shim library (libgarnet_module_shim.so). When unset, the copy shipped next to the server binaries is used.")]
         public string NativeModuleShimPath { get; set; }
 
+        [Option("module-config", Separator = ',', Required = false, HelpText = "Values for configuration parameters of native modules loaded at startup, each as 'module.parameter=value'.")]
+        public IEnumerable<string> ModuleConfig { get; set; }
+
+        [Option("native-module-dir", Separator = ',', Required = false, HelpText = "Directories native modules may be loaded from. MODULE LOAD / LOADEX is refused unless the module's real path lies inside one of them; when set, modules loaded at startup must lie inside one too.")]
+        public IEnumerable<string> NativeModuleDirs { get; set; }
+
+        [Option("native-module-sha256", Separator = ',', Required = false, HelpText = "SHA-256 pins of native modules, each as 'path=hex'. A module that has a pin loads only if its file matches it.")]
+        public IEnumerable<string> NativeModuleSha256 { get; set; }
+
+        [Option("native-module-require-pin", Required = false, HelpText = "Refuse to load a native module that has no SHA-256 pin (native-module-sha256).")]
+        public bool? NativeModuleRequirePin { get; set; }
+
+        [Option("native-module-relaxed-checks", Required = false, HelpText = "Skip the ownership, permission, loader-environment and dependency checks on native modules loaded from the module directories (development only).")]
+        public bool? NativeModuleRelaxedChecks { get; set; }
+
         [IntRangeValidation(1, int.MaxValue, isRequired: false)]
         [Option("index-resize-freq", Required = false, HelpText = "Hash-index resize check frequency in seconds")]
         public int IndexResizeFrequencySecs { get; set; }
@@ -1147,6 +1162,11 @@ namespace Garnet
                 EnableNativeModules = EnableNativeModules.GetValueOrDefault(),
                 LoadModule = LoadModule,
                 NativeModuleShimPath = NativeModuleShimPath,
+                ModuleConfig = ModuleConfig,
+                NativeModuleDirs = NativeModuleDirs,
+                NativeModuleSha256 = NativeModuleSha256,
+                NativeModuleRequirePin = NativeModuleRequirePin.GetValueOrDefault(),
+                NativeModuleRelaxedChecks = NativeModuleRelaxedChecks.GetValueOrDefault(),
                 FailOnRecoveryError = FailOnRecoveryError.GetValueOrDefault(),
                 LuaOptions = EnableLua.GetValueOrDefault() ? new LuaOptions(LuaMemoryManagementMode, LuaScriptMemoryLimit, LuaScriptTimeoutMs == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(LuaScriptTimeoutMs), LuaLoggingMode, LuaAllowedFunctions, logger) : null,
                 UnixSocketPath = UnixSocketPath,

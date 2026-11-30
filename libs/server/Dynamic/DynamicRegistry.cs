@@ -348,13 +348,6 @@ namespace Garnet.server
             if (state == null)
                 throw new GarnetException($"Affinity group '{groupName}': state is null");
 
-            if (storeWrapper != null)
-            {
-                var opts = storeWrapper.serverOptions;
-                if (opts.ReplicaDisklessSync)
-                    throw new GarnetException("Dynamic group state is not supported with diskless replica sync");
-            }
-
             lock (registrationLock)
             {
                 if (started && !allowAfterStart)

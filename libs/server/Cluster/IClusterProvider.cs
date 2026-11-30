@@ -181,5 +181,64 @@ namespace Garnet.server
         /// allows the node to change roles again.
         /// </summary>
         void AllowRoleChange();
+
+        /// <summary>
+        /// The nodes of the cluster as this node currently knows them, this node first.
+        /// </summary>
+        List<ClusterNodeDescription> GetClusterNodes();
+
+        /// <summary>
+        /// Send a message of a native module to another node's instance of that module, over the connection the
+        /// cluster keeps to that node; to every other node when <paramref name="targetNodeId"/> is null. Delivery is
+        /// best effort. Returns false if the target is not a known node or nothing could be sent.
+        /// </summary>
+        bool TrySendModuleMessage(string targetNodeId, ReadOnlySpan<byte> message);
+    }
+
+    /// <summary>
+    /// A cluster node as the local node knows it.
+    /// </summary>
+    public readonly struct ClusterNodeDescription
+    {
+        /// <summary>The node's 40-character id.</summary>
+        public readonly string NodeId;
+
+        /// <summary>The node's address.</summary>
+        public readonly string Address;
+
+        /// <summary>The node's client port.</summary>
+        public readonly int Port;
+
+        /// <summary>Whether the node is a primary.</summary>
+        public readonly bool IsPrimary;
+
+        /// <summary>The id of the node's primary, when it is a replica.</summary>
+        public readonly string PrimaryId;
+
+        /// <summary>Whether this is the local node.</summary>
+        public readonly bool IsMyself;
+
+        /// <summary>Create a node description.</summary>
+        public ClusterNodeDescription(string nodeId, string address, int port, bool isPrimary, string primaryId, bool isMyself)
+        {
+            NodeId = nodeId;
+            Address = address;
+            Port = port;
+            IsPrimary = isPrimary;
+            PrimaryId = primaryId;
+            IsMyself = isMyself;
+        }
+    }
+
+    /// <summary>
+    /// Constants of the cluster transport used by native modules.
+    /// </summary>
+    public static class ClusterModuleMessaging
+    {
+        /// <summary>
+        /// The reserved channel under which a native module's cluster message travels between nodes (as a cluster
+        /// publish). It is never delivered to pub/sub subscribers.
+        /// </summary>
+        public static ReadOnlySpan<byte> Channel => "__garnet:module:message__"u8;
     }
 }

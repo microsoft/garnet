@@ -67,6 +67,7 @@ namespace Garnet.server.Module.Native
         readonly object sync = new();
         readonly object hostSessionLock = new();
         RespServerSession hostSession;
+        NativeModuleLoadPolicy loadPolicy;
         static int loadCounter;
         bool disposed;
 
@@ -74,7 +75,38 @@ namespace Garnet.server.Module.Native
 
         internal StoreWrapper StoreWrapper => storeWrapper;
 
-        internal bool IsDisposed => disposed;
+        internal bool IsDisposed => disposed || shuttingDown;
+
+        volatile bool shuttingDown;
+
+        /// <summary>
+        /// The server is shutting down: raise the shutdown event (once), then stop blocking clients: the ones that
+        /// are blocked are released without a reply, and a command that tries to block from now on is refused.
+        /// </summary>
+        internal void BeginShutdown()
+        {
+            if (shuttingDown || disposed)
+                return;
+
+            try
+            {
+                FireShutdown();
+            }
+            catch (Exception ex)
+            {
+                Logger?.LogWarning(ex, "Error raising the shutdown event for native modules");
+            }
+
+            shuttingDown = true;
+            foreach (var module in Modules)
+            {
+                NativeBlockedClient[] blockedClients;
+                lock (module.BlockedClients)
+                    blockedClients = [.. module.BlockedClients];
+                foreach (var blocked in blockedClients)
+                    blocked.Shutdown();
+            }
+        }
 
         /// <summary>
         /// The module an API call that carries no context belongs to: the module whose image contains
@@ -134,6 +166,7 @@ namespace Garnet.server.Module.Native
             EnsureShim(storeWrapper.serverOptions.NativeModuleShimPath, logger);
 
             var host = new NativeModuleHost(storeWrapper, logger);
+            host.loadPolicy = new NativeModuleLoadPolicy(storeWrapper.serverOptions, shimHandle);
             storeWrapper.customCommandManager.RegisterNativeModuleObjectType(new NativeModuleValueFactory(host), new NativeModuleTouchFunctions());
             return host;
         }
@@ -280,17 +313,157 @@ namespace Garnet.server.Module.Native
                 return modules.Any(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase));
         }
 
-        internal bool TryExportSharedApi(string name, nint function)
+        readonly Dictionary<string, NativeModule> sharedApiOwners = new(StringComparer.Ordinal);
+
+        internal bool TryExportSharedApi(NativeModule owner, string name, nint function)
         {
             lock (sync)
-                return sharedApis.TryAdd(name, function);
+            {
+                if (!sharedApis.TryAdd(name, function))
+                    return false;
+                sharedApiOwners[name] = owner;
+                owner.SharedApis.Add(name);
+                return true;
+            }
         }
 
-        internal nint GetSharedApi(string name)
+        /// <summary>A shared API exported by a module; the module that asks is recorded as a user of the exporter.</summary>
+        internal nint GetSharedApi(NativeModule user, string name)
         {
             lock (sync)
-                return sharedApis.TryGetValue(name, out var function) ? function : 0;
+            {
+                if (!sharedApis.TryGetValue(name, out var function))
+                    return 0;
+                if (user != null && sharedApiOwners.TryGetValue(name, out var owner) && !ReferenceEquals(owner, user))
+                {
+                    _ = owner.UsedBy.Add(user);
+                    _ = user.Using.Add(owner);
+                }
+                return function;
+            }
         }
+
+        /// <summary>
+        /// Unload a module: its OnUnload runs on its thread, its commands stop resolving, its owner thread stops and
+        /// its image is unmapped. As in Valkey, a module that registered a data type (whose values could no longer be
+        /// read), that blocks clients, that holds timers, or whose shared APIs another module uses, cannot be unloaded.
+        /// </summary>
+        public bool TryUnload(string name, out string error)
+        {
+            error = null;
+            NativeModule module;
+            lock (sync)
+                module = modules.FirstOrDefault(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase));
+
+            if (module == null)
+            {
+                error = "ERR Error unloading module: no such module with that name";
+                return false;
+            }
+
+            lock (unloadLock)
+            {
+                if (module.Unloaded)
+                {
+                    error = "ERR Error unloading module: no such module with that name";
+                    return false;
+                }
+                if (module.Types.Count > 0)
+                {
+                    error = "ERR Error unloading module: the module exports one or more module-side data types, can't unload";
+                    return false;
+                }
+                lock (module.BlockedClients)
+                {
+                    if (module.BlockedClients.Count > 0)
+                    {
+                        error = "ERR Error unloading module: the module has blocked clients. Please wait for them to be unblocked and try again";
+                        return false;
+                    }
+                }
+                lock (sync)
+                {
+                    if (module.UsedBy.Count > 0)
+                    {
+                        error = "ERR Error unloading module: the module exports APIs used by other modules. Please unload them and try again";
+                        return false;
+                    }
+                }
+                lock (module.Timers)
+                {
+                    if (module.Timers.Count > 0)
+                    {
+                        error = "ERR Error unloading module: the module holds timer that is not fired. Please stop the timer or wait until it fires";
+                        return false;
+                    }
+                }
+
+                // OnUnload, on the module's thread; a module may refuse
+                if (module.OnUnload != 0)
+                {
+                    var result = Vm.OK;
+                    var failure = RunCallback(module, "MODULE.ONUNLOAD", context =>
+                        result = ((delegate* unmanaged[Cdecl]<nint, int>)module.OnUnload)(context.Pointer));
+                    if (failure != null || result != Vm.OK)
+                    {
+                        error = "ERR Error unloading module: the module refused to be unloaded";
+                        if (failure != null)
+                            Logger?.LogWarning("OnUnload of module {module} failed: {failure}", module.Name, failure);
+                        return false;
+                    }
+                }
+
+                // The commands stop resolving; one that was already dispatched finds the module unloaded.
+                storeWrapper.customCommandManager.UnregisterDynamic(module.Descriptors);
+                module.Unloaded = true;
+                ReleaseModuleResources(module);
+
+                lock (sync)
+                {
+                    _ = modules.Remove(module);
+                    foreach (var api in module.SharedApis)
+                    {
+                        _ = sharedApis.Remove(api);
+                        _ = sharedApiOwners.Remove(api);
+                    }
+                    foreach (var used in module.Using)
+                        _ = used.UsedBy.Remove(module);
+                }
+                UpdateHooks();
+                FireModuleChange(module, loaded: false);
+
+                // Stops the module's thread once what is queued on it has run (and found the module unloaded)
+                try
+                {
+                    storeWrapper.customCommandManager.Dynamic.RemoveGroup(module.Group);
+                }
+                catch (Exception ex)
+                {
+                    Logger?.LogWarning(ex, "Error removing the affinity group of module {module}", module.Name);
+                }
+
+                try
+                {
+                    if (module.LibraryHandle != 0)
+                        NativeLibrary.Free(module.LibraryHandle);
+                }
+                catch (Exception ex)
+                {
+                    Logger?.LogWarning(ex, "Error unmapping native module {name}", module.Name);
+                }
+
+                lock (processLock)
+                {
+                    _ = loadedImages.Remove(module.Path);
+                    _ = processModules.Remove(module);
+                }
+
+                Logger?.LogWarning("Native module '{name}' unloaded", module.Name);
+                return true;
+            }
+        }
+
+        readonly object unloadLock = new();
 
         internal bool TryRegisterType(NativeModuleType type)
         {
@@ -302,26 +475,22 @@ namespace Garnet.server.Module.Native
         /// Load a module: map the image, run its OnLoad (which registers commands and types) and, if that succeeds,
         /// publish its commands as dynamic procedures of the module's affinity group.
         /// </summary>
-        public bool TryLoad(string path, string[] args, out string error)
+        /// <param name="path">The module file.</param>
+        /// <param name="args">Arguments passed to the module's OnLoad.</param>
+        /// <param name="error">The RESP error when the load fails.</param>
+        /// <param name="configs">Values for the module's configuration parameters, by full name.</param>
+        /// <param name="fromClient">The load was requested by a client (MODULE LOAD / LOADEX) rather than by the server's own configuration.</param>
+        /// <param name="requestedBy">Who asked for the load, for the audit log.</param>
+        public bool TryLoad(string path, string[] args, out string error, IReadOnlyList<(string Name, string Value)> configs = null, bool fromClient = false, string requestedBy = null)
         {
             error = null;
             args ??= [];
 
-            string fullPath;
-            try
-            {
-                fullPath = Path.GetFullPath(path);
-            }
-            catch (Exception ex)
-            {
-                error = $"ERR Error loading the extension: {ex.Message}";
-                return false;
-            }
-
-            if (!File.Exists(fullPath))
+            // Every trust decision is made before any code of the module runs
+            if (!loadPolicy.TryVerify(path, fromClient, out var fullPath, out var audit, out var refusal))
             {
                 error = "ERR Error loading the extension. Please check the server logs.";
-                Logger?.LogError("Native module file {path} does not exist", fullPath);
+                Logger?.LogError("Native module {path} was not loaded: {reason} (requested by {requester})", path, refusal, requestedBy ?? "the server configuration");
                 return false;
             }
 
@@ -359,6 +528,13 @@ namespace Garnet.server.Module.Native
                 context = module.RentContext();
                 context.IsLoadContext = true;
                 context.SetArguments(args);
+
+                // Values given for the module's configuration parameters (MODULE LOADEX ... CONFIG name value)
+                if (configs != null)
+                {
+                    foreach (var (configName, configValue) in configs)
+                        AddPendingConfig(configName, configValue);
+                }
 
                 // The module's affinity group, and with it the owner thread that is the module's "main thread", exists
                 // before OnLoad: OnLoad runs on that thread, like everything else the host calls in the module, so a
@@ -420,6 +596,28 @@ namespace Garnet.server.Module.Native
                     return false;
                 }
 
+                // As in Valkey: a module that registers configuration parameters must load them, and every value
+                // given for one of its parameters must have been used.
+                if (module.Configs.Count > 0 && !module.ConfigsLoaded)
+                {
+                    error = "ERR Error loading the extension. Please check the server logs.";
+                    Logger?.LogError("Native module {name}: configuration parameters were registered but not loaded (a LoadConfigs call is missing)", module.Name);
+                    return false;
+                }
+
+                if (configs != null)
+                {
+                    foreach (var (configName, _) in configs)
+                    {
+                        if (TryTakePendingConfig(configName, out _))
+                        {
+                            error = "ERR Error loading the extension. Please check the server logs.";
+                            Logger?.LogError("Native module {name}: configuration parameter '{config}' given at load is not one the module registered", module.Name, configName);
+                            return false;
+                        }
+                    }
+                }
+
                 lock (sync)
                 {
                     if (modules.Any(m => string.Equals(m.Name, module.Name, StringComparison.OrdinalIgnoreCase)))
@@ -442,8 +640,8 @@ namespace Garnet.server.Module.Native
                 UpdateHooks();
                 FlushPendingPosts(module);
                 FireModuleChange(module, loaded: true);
-                Logger?.LogWarning("Native module '{name}' version {version} loaded from {path} ({commands} commands, {types} data types)",
-                    module.Name, module.Version, fullPath, module.Commands.Count, module.Types.Count);
+                Logger?.LogWarning("Native module '{name}' version {version} loaded ({commands} commands, {types} data types); {audit}; requested by {requester}",
+                    module.Name, module.Version, module.Commands.Count, module.Types.Count, audit, requestedBy ?? "the server configuration");
                 return true;
             }
             catch (Exception ex)
@@ -456,6 +654,12 @@ namespace Garnet.server.Module.Native
             {
                 if (context != null)
                     module.ReturnContext(context);
+
+                if (configs != null)
+                {
+                    foreach (var (configName, _) in configs)
+                        _ = TryTakePendingConfig(configName, out _);
+                }
 
                 if (!published)
                 {
@@ -561,7 +765,9 @@ namespace Garnet.server.Module.Native
                     AllowAfterStart = true,
                 };
                 var captured = command;
-                _ = manager.Register(command.Name, () => new NativeCommandProcedure(captured), options, command.ToCommandInfo(), command.ToCommandDocs());
+                var id = manager.Register(command.Name, () => new NativeCommandProcedure(captured), options, command.ToCommandInfo(), command.ToCommandDocs());
+                if (registry.TryGetById(id, out var descriptor))
+                    module.Descriptors.Add(descriptor);
             }
 
             module.Loaded = true;
@@ -796,6 +1002,17 @@ namespace Garnet.server.Module.Native
         /// </summary>
         public void LoadStartupModules(IEnumerable<string> specs)
         {
+            // Values for the modules' configuration parameters: "module.parameter=value" (or "module.parameter value")
+            foreach (var config in storeWrapper.serverOptions.ModuleConfig ?? [])
+            {
+                if (string.IsNullOrWhiteSpace(config))
+                    continue;
+                var separator = config.IndexOfAny(['=', ' ']);
+                if (separator <= 0)
+                    throw new GarnetException($"Invalid module configuration '{config}': expected 'module.parameter=value'");
+                AddPendingConfig(config[..separator].Trim(), config[(separator + 1)..].Trim());
+            }
+
             if (specs == null)
                 return;
 
@@ -826,6 +1043,8 @@ namespace Garnet.server.Module.Native
 
             try { hostSession?.Dispose(); } catch { }
             hostSession = null;
+            roleTimer?.Dispose();
+            roleTimer = null;
 
             // Owner threads have stopped by now (the registry shuts down before the host is disposed), so no module
             // code runs; pending frees are dropped with the images.

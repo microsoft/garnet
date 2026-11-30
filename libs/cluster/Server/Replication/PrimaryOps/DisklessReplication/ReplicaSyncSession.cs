@@ -238,7 +238,8 @@ namespace Garnet.cluster
                     currentAofBeginAddress: currentAofBeginAddress,
                     currentAofTailAddress: currentAofTailAddress,
                     currentReplicationOffset: clusterProvider.replicationManager.ReplicationOffset,
-                    checkpointEntry: null);
+                    checkpointEntry: null,
+                    groupState: fullSync ? clusterProvider.replicationManager.StreamedGroupState : null);
 
                 var result = await aofSyncDriver.ExecuteAttachSyncAsync(recoverSyncMetadata).ConfigureAwait(false);
                 var syncFromAddress = AofAddress.FromString(result);

@@ -301,6 +301,29 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Re-run a logged invocation that is part of a transaction group being replayed on this session (on a
+        /// replica, where the group's keys are locked and its operations applied inside one transaction): the
+        /// invocation joins that transaction. Its recorded lock set was added to the transaction before it started.
+        /// </summary>
+        internal bool InvokeReplayJoined(DynamicProcedureDescriptor descriptor, ref SessionParseState args, DynamicOutcome[] outcomes)
+        {
+            ResetResult();
+            if (active)
+                return false;
+
+            try
+            {
+                RunJoined(descriptor, ref args, replay: true, outcomes);
+            }
+            finally
+            {
+                replaying = false;
+                replayTrace = null;
+            }
+            return true;
+        }
+
+        /// <summary>
         /// Run an internal procedure (one that is not in the registry: a module's OnLoad or timer callback) as a
         /// top-level invocation on this session, so that it has the keyspace access of a command.
         /// </summary>
@@ -547,18 +570,28 @@ namespace Garnet.server
         /// Run a dynamic command inside a running EXEC or transactional script: it joins that transaction's lock set,
         /// version and AOF frame. No re-run: a conflict raises busy, which uncaught becomes this command's error reply.
         /// </summary>
-        void RunJoined(DynamicProcedureDescriptor descriptor, ref SessionParseState args)
+        void RunJoined(DynamicProcedureDescriptor descriptor, ref SessionParseState args, bool replay = false, DynamicOutcome[] outcomes = null)
         {
             var txn = session.txnManager;
 
-            if (descriptor.Propagation == DynamicPropagation.Verbatim && descriptor.Group != null && descriptor.Group.Stateful)
+            // A procedure that propagates explicitly (a native module command) logs the commands it asks for inside
+            // the enclosing transaction's frame, while its own records are suppressed.
+            var explicitPropagation = descriptor.ExplicitPropagation;
+
+            if (!explicitPropagation && descriptor.Propagation == DynamicPropagation.Verbatim && descriptor.Group != null && descriptor.Group.Stateful)
             {
                 // Its state changes would reach no log: the enclosing transaction logs effects.
                 SetError($"ERR dynamic procedure '{descriptor.Name}' is a verbatim procedure of a stateful group and cannot run inside MULTI/EXEC or a transactional script");
                 return;
             }
 
-            if (clusterEnabled && !txn.DynamicIsReplaying && storeWrapper.clusterProvider.IsReplica() && !descriptor.ReadOnly)
+            if (explicitPropagation && descriptor.Group != null && descriptor.Group.Stateful && session.activeDbId != 0)
+            {
+                SetError($"ERR dynamic procedure '{descriptor.Name}' belongs to a stateful group and runs only in database 0");
+                return;
+            }
+
+            if (clusterEnabled && !replay && !txn.DynamicIsReplaying && storeWrapper.clusterProvider.IsReplica() && !descriptor.ReadOnly)
             {
                 _ = Interlocked.Increment(ref descriptor.ReplicaRefusals);
                 ErrorReply = CmdStrings.RESP_ERR_FLUSHALL_READONLY_REPLICA.ToArray();
@@ -573,11 +606,12 @@ namespace Garnet.server
             active = true;
             joined = true;
             posted = false;
-            replaying = false;
-            replayTrace = null;
+            replaying = replay;
+            replayTrace = outcomes;
+            replayTracePos = 0;
             replayLockSet = null;
             root = descriptor;
-            verbatim = false;
+            verbatim = explicitPropagation;
             dirty = false;
             aborted = false;
             clusterSlotFailed = false;
@@ -587,10 +621,14 @@ namespace Garnet.server
             ordinal = 0;
             depth = 0;
             var failed = false;
+            var suppressedBefore = txn.DynamicSuppressRecords;
+            propagated?.Clear();
 
             try
             {
                 EnsureJoinedLedger(txn);
+                if (explicitPropagation)
+                    txn.DynamicSuppressRecords = true;
 
                 // Declared keys: inside EXEC they are in the EXEC's batch already; inside a script they are taken
                 // here with bounded waits.
@@ -630,6 +668,27 @@ namespace Garnet.server
             }
             finally
             {
+                if (explicitPropagation)
+                {
+                    txn.DynamicSuppressRecords = suppressedBefore;
+                    try
+                    {
+                        // What the body propagated is logged in the enclosing transaction's frame (started here if this
+                        // is its first write), whatever the body's outcome: its effects stand.
+                        if (propagated != null && propagated.Count > 0 && !replaying &&
+                            !(clusterEnabled && storeWrapper.clusterProvider.IsReplica()))
+                        {
+                            txn.DynamicMarkWrite();
+                            AppendPropagated(txn, framed: false);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogError(ex, "Failed to log the commands propagated by {name}", descriptor.Name);
+                    }
+                    propagated?.Clear();
+                }
+
                 // Locks and run locks stay with the enclosing transaction; they are released when it ends.
                 if (failed)
                     DropPosts();
@@ -638,6 +697,7 @@ namespace Garnet.server
                 trace.Clear();
                 active = false;
                 joined = false;
+                replaying = false;
                 root = null;
                 frame = null;
             }
@@ -683,7 +743,17 @@ namespace Garnet.server
             keySet.Clear();
             joinedLedgerSeeded = false;
             ReleaseHeldGroups(keepRoot: false);
+            if (ReferenceEquals(ThreadRunLockHolder, this))
+                ThreadRunLockHolder = null;
         }
+
+        /// <summary>
+        /// The runtime, if any, for which the calling thread holds run locks across an EXEC. While it does, the
+        /// owner threads of those groups run nothing but this holder's hops, so work the thread must wait for on such
+        /// an owner has to be sent as a hop.
+        /// </summary>
+        [ThreadStatic]
+        internal static DynamicInvocation ThreadRunLockHolder;
 
         /// <summary>
         /// EXEC planning: take the run locks of the groups its queued dynamic commands recorded, in ascending group
@@ -703,6 +773,9 @@ namespace Garnet.server
                 group.Owner.Acquire(this);
                 heldGroups.Add(group);
             }
+
+            if (heldGroups.Count > 0)
+                ThreadRunLockHolder = this;
         }
 
         #endregion

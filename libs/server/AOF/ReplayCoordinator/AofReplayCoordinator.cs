@@ -583,6 +583,15 @@ namespace Garnet.server
                             fixed (byte* entryPtr = op.Record)
                             {
                                 var curr = AofHeader.SkipHeader(entryPtr);
+
+                                // A re-run invocation has no key of its own: it locks what its original run recorded
+                                if ((*(AofHeader*)entryPtr).opType == AofEntryType.DynamicProcedure)
+                                {
+                                    foreach (var (hash, mode) in DynamicProcedureAofEntry.DecodeLockSet(curr, (int)(entryPtr + op.Record.Length - curr)))
+                                        txnManager.DynamicAddDeclaredKeyHash(hash, mode);
+                                    continue;
+                                }
+
                                 var key = PinnedSpanByte.FromLengthPrefixedPinnedPointer(curr);
                                 txnManager.SaveKeyEntryToLock(key, LockType.Exclusive);
                             }

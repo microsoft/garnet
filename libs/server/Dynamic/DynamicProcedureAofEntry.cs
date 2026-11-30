@@ -170,6 +170,38 @@ namespace Garnet.server
             }
         }
 
+        /// <summary>The lock set of an entry (hash and mode of every key its invocation locked or used), without its arguments.</summary>
+        public static (long Hash, LockType Mode)[] DecodeLockSet(byte* payload, int length)
+        {
+            var curr = payload;
+            var end = payload + length;
+
+            var nameLength = ReadInt(ref curr, end);
+            Check(curr, nameLength, end);
+            curr += nameLength;
+
+            var argc = ReadInt(ref curr, end);
+            if (argc < 0)
+                throw new GarnetException("Corrupt DynamicProcedure AOF entry");
+            for (var i = 0; i < argc; i++)
+            {
+                var argLength = ReadInt(ref curr, end);
+                Check(curr, argLength, end);
+                curr += argLength;
+            }
+
+            var lockCount = ReadInt(ref curr, end);
+            Check(curr, (long)lockCount * (sizeof(long) + 1), end);
+            var lockSet = new (long, LockType)[lockCount];
+            for (var i = 0; i < lockCount; i++)
+            {
+                var hash = *(long*)curr;
+                curr += sizeof(long);
+                lockSet[i] = (hash, (LockType)(*curr++));
+            }
+            return lockSet;
+        }
+
         static int ReadInt(ref byte* curr, byte* end)
         {
             Check(curr, sizeof(int), end);

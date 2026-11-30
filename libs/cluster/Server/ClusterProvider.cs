@@ -386,6 +386,32 @@ namespace Garnet.cluster
         public ValueTask ClusterPublishAsync(RespCommand cmd, Span<byte> channel, Span<byte> message)
             => clusterManager.TryClusterPublishAsync(cmd, channel, message);
 
+        /// <inheritdoc />
+        public List<ClusterNodeDescription> GetClusterNodes()
+        {
+            var config = clusterManager.CurrentConfig;
+            var nodes = new List<ClusterNodeDescription>();
+
+            void Add(string nodeId, bool myself)
+            {
+                if (string.IsNullOrEmpty(nodeId))
+                    return;
+                var worker = config.GetWorkerFromNodeId(nodeId);
+                nodes.Add(new ClusterNodeDescription(worker.Nodeid, worker.Address, worker.Port, worker.Role == NodeRole.PRIMARY,
+                    worker.Role == NodeRole.REPLICA ? worker.ReplicaOfNodeId : null, myself));
+            }
+
+            Add(config.LocalNodeId, myself: true);
+            config.GetAllNodeIds(out var others);
+            foreach (var (nodeId, _) in others)
+                Add(nodeId, myself: false);
+            return nodes;
+        }
+
+        /// <inheritdoc />
+        public bool TrySendModuleMessage(string targetNodeId, ReadOnlySpan<byte> message)
+            => clusterManager.TrySendModuleMessage(targetNodeId, message.ToArray());
+
         internal GarnetClusterCheckpointManager ReplicationLogCheckpointManager
         {
             get

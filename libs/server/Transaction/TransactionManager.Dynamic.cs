@@ -131,16 +131,24 @@ namespace Garnet.server
         /// </summary>
         internal void DynamicMarkWrite()
         {
-            if (PerformWrites || externalKeyEntries != null)
+            // While records are suppressed (a verbatim frame) nothing follows that a frame would have to enclose
+            if (PerformWrites || externalKeyEntries != null || functionsState.StoredProcMode)
                 return;
 
             PerformWrites = true;
-            if (appendOnlyFile != null && !functionsState.StoredProcMode)
+            if (appendOnlyFile != null)
             {
                 ComputeSublogAccessVector(out var physicalSublogAccessVector, out var virtualSublogAccessVector, out var virtualSublogParticipantCount);
                 appendOnlyFile.Log.EnqueueTxn(AofEntryType.TxnStart, txnVersion, stringBasicContext.Session.ID, physicalSublogAccessVector, virtualSublogAccessVector, virtualSublogParticipantCount);
             }
         }
+
+        /// <summary>
+        /// Append a frame marker for a group of entries a dynamic invocation propagates as one unit while its own
+        /// records are suppressed. Dynamic procedures require a single log, so the marker carries no access vectors.
+        /// </summary>
+        internal void DynamicAppendMarker(AofEntryType marker)
+            => appendOnlyFile?.Log.EnqueueTxn(marker, DynamicTxnVersion, stringBasicContext.Session.ID, 0, null, 0);
 
         /// <summary>
         /// End a top-level dynamic invocation: append TxnCommit if a frame was started, unlock every held bucket and end

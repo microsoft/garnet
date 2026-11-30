@@ -508,6 +508,15 @@ namespace Garnet.server.Module.Native
         /// <summary>The internal procedure a thread-safe context's locked section runs as.</summary>
         public DynamicProcedureDescriptor ManualDescriptor;
 
+        /// <summary>The dynamic procedures the module's commands were published as.</summary>
+        public readonly List<DynamicProcedureDescriptor> Descriptors = [];
+
+        /// <summary>Names of the shared APIs the module exported.</summary>
+        public readonly List<string> SharedApis = [];
+
+        /// <summary>Modules that resolved a shared API of this one.</summary>
+        public readonly HashSet<NativeModule> UsedBy = [];
+
         /// <summary>
         /// Held while the module's native code runs (a command, a timer, a type callback), and released around host
         /// calls that enter the store. A thread that needs to call a type callback off the owner thread (a flush

@@ -311,11 +311,14 @@ namespace Garnet.server.Module.Native
             lock (sync)
             {
                 finished = true;
-                freeNow = unblocked;
+
+                // A client blocked on keys is released by the server when its wait ends; any other handle is the
+                // module's to release with UnblockClient, which it may already have done.
+                freeNow = unblocked || Keys != null;
+                unblocked |= Keys != null;
             }
             host.RemoveKeyWaiter(this);
 
-            // If the module already unblocked the client its private data is freed now; otherwise when it does.
             if (freeNow)
                 FreePrivateDataAndRelease();
 
@@ -404,8 +407,9 @@ namespace Garnet.server.Module.Native
 
             var session = invocation.Session;
 
-            // A command reached through another procedure's Call, or re-run from the log, has no client to block.
-            if (invocation.Depth > 1 || invocation.IsReplaying)
+            // A command reached through another procedure's Call, or re-run from the log, has no client to block;
+            // nor does a server that is shutting down block anyone.
+            if (invocation.Depth > 1 || invocation.IsReplaying || context.Module.Host.IsDisposed)
             {
                 NativeModuleHost.SetErrno(Vm.EINVAL);
                 return 0;
@@ -845,10 +849,12 @@ namespace Garnet.server.Module.Native
                 NativeBlockedClient[] blockedClients;
                 lock (module.BlockedClients)
                     blockedClients = [.. module.BlockedClients];
+
+                // Handles of earlier blocks of the same client may still be around (the module has yet to release them)
                 foreach (var blocked in blockedClients)
                 {
-                    if ((long)blocked.ClientId == clientId && blocked.Session != null)
-                        return blocked.ForceTimeout(error);
+                    if ((long)blocked.ClientId == clientId && blocked.Session != null && blocked.ForceTimeout(error))
+                        return true;
                 }
             }
             return false;

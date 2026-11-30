@@ -372,6 +372,20 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// Create the state machine of a streaming snapshot checkpoint without running it, for a caller that drives
+        /// the state machine itself (to do work of its own around the version change).
+        /// </summary>
+        /// <param name="streamingSnapshotIteratorFunctions">Iterator for streaming snapshot records</param>
+        /// <param name="token">Checkpoint token</param>
+        public IStateMachine CreateStreamingSnapshotCheckpoint(IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions, out Guid token)
+        {
+            if (streamingSnapshotIteratorFunctions is null)
+                throw new TsavoriteException("StreamingSnapshot checkpoint requires a streaming snapshot iterator");
+            this.streamingSnapshotIteratorFunctions = streamingSnapshotIteratorFunctions;
+            return Checkpoint.Streaming(this, out token);
+        }
+
+        /// <summary>
         /// Take full (index + log) checkpoint
         /// </summary>
         /// <param name="checkpointType">Checkpoint type</param>

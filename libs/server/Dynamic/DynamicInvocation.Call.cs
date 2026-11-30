@@ -397,19 +397,35 @@ namespace Garnet.server
 
             if (descriptor.ExplicitPropagation)
             {
-                // Native module propagation: exactly the commands the body asked for, in the order it asked.
-                if (propagated == null)
-                    return;
-                foreach (var (name, args) in propagated)
-                {
-                    var explicitEntry = new DynamicProcedureAofEntry(name, args, keySet, trace);
-                    aof.Log.EnqueueDynamicProcedure(txn.DynamicTxnVersion, txn.DynamicSessionId, ref explicitEntry);
-                }
+                AppendPropagated(txn, framed: true);
                 return;
             }
 
             var entry = new DynamicProcedureAofEntry(descriptor.NameBytes, ref rootArgs, keySet, trace);
             aof.Log.EnqueueDynamicProcedure(txn.DynamicTxnVersion, txn.DynamicSessionId, ref entry);
+        }
+
+        /// <summary>
+        /// Native module propagation: exactly the commands the body asked for, in the order it asked. With
+        /// <paramref name="framed"/>, several commands are enclosed in a transaction frame of their own, so that they are
+        /// applied (and, on a replica, become visible) as one unit; a caller that is already inside a frame passes false.
+        /// </summary>
+        void AppendPropagated(TransactionManager txn, bool framed)
+        {
+            var aof = txn.DynamicAppendOnlyFile;
+            if (aof == null || propagated == null || propagated.Count == 0)
+                return;
+
+            var frame = framed && propagated.Count > 1;
+            if (frame)
+                txn.DynamicAppendMarker(AofEntryType.TxnStart);
+            foreach (var (name, args) in propagated)
+            {
+                var entry = new DynamicProcedureAofEntry(name, args, keySet, trace);
+                aof.Log.EnqueueDynamicProcedure(txn.DynamicTxnVersion, txn.DynamicSessionId, ref entry);
+            }
+            if (frame)
+                txn.DynamicAppendMarker(AofEntryType.TxnCommit);
         }
 
         /// <summary>

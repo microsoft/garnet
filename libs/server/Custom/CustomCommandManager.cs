@@ -233,6 +233,21 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Remove dynamic procedures (the commands of a native module that is being unloaded): their names no longer
+        /// resolve and their metadata is dropped.
+        /// </summary>
+        internal void UnregisterDynamic(IReadOnlyList<DynamicProcedureDescriptor> descriptors)
+        {
+            Dynamic.Unregister(descriptors);
+            foreach (var descriptor in descriptors)
+            {
+                _ = customCommandNames.TryRemove(descriptor.Name, out _);
+                _ = customCommandsInfo.TryRemove(descriptor.Name, out _);
+                _ = customCommandsDocs.TryRemove(descriptor.Name, out _);
+            }
+        }
+
+        /// <summary>
         /// Register the state object of a dynamic affinity group; it is saved with every checkpoint and loaded at recovery.
         /// </summary>
         internal void RegisterGroupState(string group, IDynamicGroupState state) => Dynamic.RegisterGroupState(group, state);

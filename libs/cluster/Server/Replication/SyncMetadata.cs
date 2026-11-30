@@ -107,7 +107,8 @@ namespace Garnet.cluster
         AofAddress currentAofBeginAddress,
         AofAddress currentAofTailAddress,
         AofAddress currentReplicationOffset,
-        CheckpointEntry checkpointEntry)
+        CheckpointEntry checkpointEntry,
+        byte[] groupState = null)
     {
         public readonly bool fullSync = fullSync;
         public readonly NodeRole originNodeRole = originNodeRole;
@@ -118,6 +119,12 @@ namespace Garnet.cluster
         public readonly AofAddress currentAofTailAddress = currentAofTailAddress;
         public readonly AofAddress currentReplicationOffset = currentReplicationOffset;
         public readonly CheckpointEntry checkpointEntry = checkpointEntry;
+
+        /// <summary>
+        /// State of the primary's stateful dynamic groups (native modules among them), captured with the streaming
+        /// snapshot of a diskless full sync; null otherwise.
+        /// </summary>
+        public readonly byte[] groupState = groupState;
 
         public byte[] ToByteArray()
         {
@@ -146,6 +153,10 @@ namespace Garnet.cluster
                 writer.Write(0);
             }
 
+            writer.Write(groupState?.Length ?? 0);
+            if (groupState != null)
+                writer.Write(groupState);
+
             return ms.ToArray();
         }
 
@@ -153,19 +164,27 @@ namespace Garnet.cluster
         {
             using var ms = new MemoryStream(serialized);
             using var reader = new BinaryReader(ms);
-            var syncMetadata = new SyncMetadata
-            (
-                fullSync: reader.ReadBoolean(),
-                originNodeRole: (NodeRole)reader.ReadByte(),
-                originNodeId: reader.ReadString(),
-                currentPrimaryReplId: reader.ReadString(),
-                currentStoreVersion: reader.ReadInt64(),
-                currentAofBeginAddress: AofAddress.Deserialize(reader),
-                currentAofTailAddress: AofAddress.Deserialize(reader),
-                currentReplicationOffset: AofAddress.Deserialize(reader),
-                checkpointEntry: CheckpointEntry.FromByteArray(reader.ReadBytes(reader.ReadInt32()))
-            );
-            return syncMetadata;
+            var fullSync = reader.ReadBoolean();
+            var originNodeRole = (NodeRole)reader.ReadByte();
+            var originNodeId = reader.ReadString();
+            var currentPrimaryReplId = reader.ReadString();
+            var currentStoreVersion = reader.ReadInt64();
+            var currentAofBeginAddress = AofAddress.Deserialize(reader);
+            var currentAofTailAddress = AofAddress.Deserialize(reader);
+            var currentReplicationOffset = AofAddress.Deserialize(reader);
+            var checkpointEntry = CheckpointEntry.FromByteArray(reader.ReadBytes(reader.ReadInt32()));
+
+            // Written by nodes that know about dynamic group state; absent otherwise
+            byte[] groupState = null;
+            if (ms.Position + sizeof(int) <= ms.Length)
+            {
+                var length = reader.ReadInt32();
+                if (length > 0)
+                    groupState = reader.ReadBytes(length);
+            }
+
+            return new SyncMetadata(fullSync, originNodeRole, originNodeId, currentPrimaryReplId, currentStoreVersion,
+                currentAofBeginAddress, currentAofTailAddress, currentReplicationOffset, checkpointEntry, groupState);
         }
     }
 }

@@ -540,6 +540,13 @@ namespace Garnet.cluster
                 return true;
             }
 
+            // A message between the instances of a native module on two nodes, not a pub/sub message
+            if (parseState.GetArgSliceByRef(0).ReadOnlySpan.SequenceEqual(ClusterModuleMessaging.Channel))
+            {
+                clusterProvider.storeWrapper.DeliverModuleClusterMessage(parseState.GetArgSliceByRef(1).ReadOnlySpan);
+                return true;
+            }
+
             if (clusterProvider.storeWrapper.subscribeBroker == null)
             {
                 logger?.LogError("Cluster publish was rejected because pub/sub is disabled; enable it with --pubsub");

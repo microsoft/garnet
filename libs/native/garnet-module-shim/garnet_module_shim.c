@@ -28,6 +28,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #define GMS_EXPORT __attribute__((visibility("default")))
 
@@ -516,6 +518,37 @@ GMS_EXPORT const char *gms_image_of(const void *address) {
     if (address == NULL || dladdr(address, &info) == 0) return NULL;
     return info.dli_fname;
 }
+
+/* Canonical path of 'path' (symbolic links resolved) written to 'out' (capacity 'cap', NUL-terminated).
+ * Returns 0, or -1 with errno. */
+GMS_EXPORT int gms_realpath(const char *path, char *out, size_t cap) {
+    char *resolved = realpath(path, NULL);
+    if (resolved == NULL) return -1;
+    size_t len = strlen(resolved);
+    if (len + 1 > cap) {
+        free(resolved);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    memcpy(out, resolved, len + 1);
+    free(resolved);
+    return 0;
+}
+
+/* Owner, permission bits and kind of 'path' (links not followed). kind: 1 regular file, 2 directory, 3 symbolic
+ * link, 0 other. Returns 0, or -1 with errno. */
+GMS_EXPORT int gms_stat(const char *path, uint32_t *uid, uint32_t *mode, int32_t *kind, uint64_t *device, uint64_t *inode) {
+    struct stat st;
+    if (lstat(path, &st) != 0) return -1;
+    *uid = (uint32_t)st.st_uid;
+    *mode = (uint32_t)(st.st_mode & 07777);
+    *kind = S_ISREG(st.st_mode) ? 1 : S_ISDIR(st.st_mode) ? 2 : S_ISLNK(st.st_mode) ? 3 : 0;
+    *device = (uint64_t)st.st_dev;
+    *inode = (uint64_t)st.st_ino;
+    return 0;
+}
+
+GMS_EXPORT uint32_t gms_geteuid(void) { return (uint32_t)geteuid(); }
 
 /* ABI version of this shim, checked by the managed host at load. */
 GMS_EXPORT int gms_abi_version(void) { return 3; }

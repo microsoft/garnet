@@ -755,7 +755,11 @@ namespace Garnet.server
                 // First, parse the command, making sure we have the entire command available
                 // We use endReadHead to track the end of the current command
                 // On success, readHead is left at the start of the command payload for legacy operators
-                var cmd = ParseCommand(writeErrorOnFailure: true, out var commandReceived);
+                // Command filters of native modules see, and may rewrite, the command before anything else looks at
+                // it: with filters registered, an unknown command is reported only after they have had their say.
+                var commandStart = readHead;
+                var filterHost = storeWrapper.nativeModuleHost is { HasFilters: true } moduleFilterHost ? moduleFilterHost : null;
+                var cmd = ParseCommand(writeErrorOnFailure: filterHost == null, out var commandReceived);
 
                 // If the command was not fully received, reset addresses and break out
                 if (!commandReceived)
@@ -763,6 +767,9 @@ namespace Garnet.server
                     endReadHead = readHead = _origReadHead;
                     break;
                 }
+
+                if (filterHost != null)
+                    cmd = ApplyCommandFilters(filterHost, cmd, commandStart);
 
                 // Check ACL permissions for the command
                 if (cmd != RespCommand.INVALID)

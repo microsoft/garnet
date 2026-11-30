@@ -21,6 +21,9 @@
     <None Update="NativeModules\gtmodule.c">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <None Update="NativeModules\gtxmodule.c">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
     <None Update="NativeModules\include\valkeymodule.h">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>

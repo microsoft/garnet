@@ -597,6 +597,10 @@ namespace Garnet
                 for (var i = 0; i < servers.Length; i++)
                     servers[i]?.Close();
 
+                // Clients that native modules keep blocked are released (their handlers would never drain otherwise),
+                // and modules that asked hear that the server is shutting down.
+                storeWrapper?.BeginModuleShutdown();
+
                 // Phase 2: Drain active handlers and clean up remaining resources.
                 for (var i = 0; i < servers.Length; i++)
                     servers[i]?.Dispose();

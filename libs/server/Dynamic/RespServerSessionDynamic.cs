@@ -154,6 +154,89 @@ namespace Garnet.server
             return true;
         }
 
+        byte[] filterBuffer;
+
+        /// <summary>
+        /// Run the command filters of native modules over the command just parsed (the bytes from
+        /// <paramref name="commandStart"/> to the end of the command in the receive buffer). If a filter rewrites the
+        /// command, the rewritten form is parsed in its place: its arguments then live in a buffer of the session's
+        /// own, valid until the next command. Returns the command to execute.
+        /// </summary>
+        RespCommand ApplyCommandFilters(Garnet.server.Module.Native.NativeModuleHost host, RespCommand cmd, int commandStart)
+        {
+            var rewritten = FilterReceivedCommand(host, commandStart);
+            if (rewritten == null || rewritten.Count == 0)
+            {
+                // Not rewritten. The command was parsed without reporting failure (a filter might have turned an
+                // unknown command into a known one): parse it again to report it.
+                if (cmd == RespCommand.INVALID)
+                {
+                    readHead = commandStart;
+                    cmd = ParseCommand(writeErrorOnFailure: true, out _);
+                }
+                return cmd;
+            }
+
+            // Serialize the rewritten command into a pinned buffer and parse it in place of the original
+            var size = 16;
+            foreach (var argument in rewritten)
+                size += argument.Length + 16;
+            if (filterBuffer == null || filterBuffer.Length < size)
+                filterBuffer = System.GC.AllocateUninitializedArray<byte>(System.Math.Max(size, 1024), pinned: true);
+
+            var buffer = (byte*)System.Runtime.CompilerServices.Unsafe.AsPointer(ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(filterBuffer));
+            var curr = buffer;
+            var bufferEnd = buffer + filterBuffer.Length;
+            _ = RespWriteUtils.TryWriteArrayLength(rewritten.Count, ref curr, bufferEnd);
+            foreach (var argument in rewritten)
+                _ = RespWriteUtils.TryWriteBulkString(argument, ref curr, bufferEnd);
+
+            var savedBuffer = recvBufferPtr;
+            var savedBytesRead = bytesRead;
+            var savedReadHead = readHead;
+            var savedEndReadHead = endReadHead;
+            recvBufferPtr = buffer;
+            bytesRead = (int)(curr - buffer);
+            readHead = 0;
+            endReadHead = 0;
+            try
+            {
+                var filtered = ParseCommand(writeErrorOnFailure: true, out var parsed);
+                return parsed ? filtered : RespCommand.INVALID;
+            }
+            finally
+            {
+                recvBufferPtr = savedBuffer;
+                bytesRead = savedBytesRead;
+                readHead = savedReadHead;
+                endReadHead = savedEndReadHead;
+            }
+        }
+
+        /// <summary>The command in the receive buffer, as rewritten by the command filters; null if they left it alone.</summary>
+        List<byte[]> FilterReceivedCommand(Garnet.server.Module.Native.NativeModuleHost host, int commandStart)
+        {
+            var start = recvBufferPtr + commandStart;
+            var end = recvBufferPtr + endReadHead;
+            if (start >= end || *start != (byte)'*')
+                return null;
+
+            // The command as received: the name and every argument
+            var ptr = start;
+            if (!RespReadUtils.TryReadUnsignedArrayLength(out var count, ref ptr, end) || count <= 0)
+                return null;
+
+            var arguments = new List<byte[]>(count);
+            for (var i = 0; i < count; i++)
+            {
+                if (!RespReadUtils.TryReadByteArrayWithLengthHeader(out var argument, ref ptr, end))
+                    return null;
+                arguments.Add(argument);
+            }
+
+            return host.RunFilters(Id, arguments);
+        }
+
         /// <summary>The session is being disposed (its connection closed).</summary>
         internal bool IsDisposing => disposing;
 
@@ -313,9 +396,15 @@ namespace Garnet.server
         {
             DynamicProcedureAofEntry.Decode(payload, length, out var name, ref dynamicScratchArgs, out var lockSet, out var outcomes);
 
+            // Part of a transaction group replayed inside one transaction (a replica): the invocation joins it
+            var inTransaction = txnManager.state == TxnState.Running;
+
             if (storeWrapper.customCommandManager.Dynamic.TryGet(name, out var descriptor))
             {
-                if (!DynamicRuntime.InvokeReplay(descriptor, ref dynamicScratchArgs, lockSet, outcomes))
+                var replayed = inTransaction
+                    ? DynamicRuntime.InvokeReplayJoined(descriptor, ref dynamicScratchArgs, outcomes)
+                    : DynamicRuntime.InvokeReplay(descriptor, ref dynamicScratchArgs, lockSet, outcomes);
+                if (!replayed)
                     throw new GarnetException($"Dynamic procedure '{descriptor.Name}' could not be replayed");
             }
             else if (IsBuiltInCommandName(name))
@@ -327,7 +416,10 @@ namespace Garnet.server
                     dynamicReplayArgs.SetArgument(0, PinnedSpanByte.FromPinnedPointer(namePtr, name.Length));
                     for (var i = 0; i < dynamicScratchArgs.Count; i++)
                         dynamicReplayArgs.SetArgument(i + 1, dynamicScratchArgs.GetArgSliceByRef(i));
-                    if (!DynamicRuntime.InvokeReplayBuiltIn(ref dynamicReplayArgs, lockSet))
+                    var replayed = inTransaction
+                        ? DynamicRuntime.InvokeReplayJoined(ReplayBuiltInProcedure.Descriptor, ref dynamicReplayArgs, null)
+                        : DynamicRuntime.InvokeReplayBuiltIn(ref dynamicReplayArgs, lockSet);
+                    if (!replayed)
                         throw new GarnetException($"Command '{System.Text.Encoding.ASCII.GetString(name)}' could not be replayed");
                 }
 

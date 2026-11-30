@@ -38,7 +38,12 @@ namespace Garnet.server
         /// Run the checkpoint state machine with every stateful group quiesced across the version shift, and their
         /// state saved for the cookie. Runs on a task of its own that holds nothing.
         /// </summary>
-        public static async Task<bool> RunCheckpointAsync(DynamicRegistry registry, StateMachineDriver driver, IStateMachine stateMachine, ILogger logger)
+        /// <param name="registry">The registry whose stateful groups are quiesced and saved.</param>
+        /// <param name="driver">The state machine driver of the database.</param>
+        /// <param name="stateMachine">The checkpoint state machine to run.</param>
+        /// <param name="logger">Logger.</param>
+        /// <param name="onSaved">Called with the saved state (for a checkpoint that has no cookie to carry it: a streaming snapshot).</param>
+        public static async Task<bool> RunCheckpointAsync(DynamicRegistry registry, StateMachineDriver driver, IStateMachine stateMachine, ILogger logger, Action<byte[]> onSaved = null)
         {
             var groups = registry.StatefulGroups;
             var holder = new object();
@@ -75,7 +80,9 @@ namespace Garnet.server
                 // The store is in v+1 and no frame of a stateful group runs: save each group's state on its owner thread.
                 try
                 {
-                    _ = pending.TrySetResult(Save(held, holder));
+                    var saved = Save(held, holder);
+                    onSaved?.Invoke(saved);
+                    _ = pending.TrySetResult(saved);
                 }
                 catch (Exception ex)
                 {
@@ -193,8 +200,13 @@ namespace Garnet.server
         {
             if (!TryReadTrailer(cookie, out var state))
                 return;
+            LoadState(registry, state.ToArray(), logger);
+        }
 
-            using var ms = new MemoryStream(state.ToArray());
+        /// <summary>Load saved group state (as <see cref="RunCheckpointAsync"/> saved it) into the registered groups, on their owner threads.</summary>
+        public static void LoadState(DynamicRegistry registry, byte[] state, ILogger logger)
+        {
+            using var ms = new MemoryStream(state);
             using var reader = new BinaryReader(ms, Encoding.UTF8);
             var count = reader.ReadInt32();
             var holder = new object();

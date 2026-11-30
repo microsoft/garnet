@@ -159,6 +159,28 @@ namespace Garnet.server
         /// Host of native (Valkey API) modules; null unless native modules are enabled.
         /// </summary>
         internal Garnet.server.Module.Native.NativeModuleHost nativeModuleHost;
+
+        /// <summary>
+        /// First step of shutting down, before client connections are drained: native modules that subscribed to the
+        /// shutdown event run their handler while they still can run code, and the clients modules keep blocked are
+        /// released. Safe to call more than once.
+        /// </summary>
+        public void BeginModuleShutdown()
+        {
+            try
+            {
+                nativeModuleHost?.BeginShutdown();
+            }
+            catch (Exception ex)
+            {
+                logger?.LogWarning(ex, "Error beginning the shutdown of native modules");
+            }
+        }
+
+        /// <summary>
+        /// A message a native module on another node sent to its instance on this node arrived over the cluster.
+        /// </summary>
+        public void DeliverModuleClusterMessage(ReadOnlySpan<byte> message) => nativeModuleHost?.OnClusterMessage(message);
         internal readonly GarnetServerMonitor monitor;
         internal readonly IClusterProvider clusterProvider;
         internal readonly SlowLogContainer slowLogContainer;
@@ -424,32 +446,48 @@ namespace Garnet.server
             // be registered before recovery, which re-runs them.
             customCommandManager.Dynamic.MarkStarted();
 
-            if (serverOptions.EnableCluster)
-            {
-                if (serverOptions.Recover)
-                {
-                    await clusterProvider.RecoverAsync().ConfigureAwait(false);
-                }
+            // Native modules that subscribed to the loading event hear about recovery (1: start, 3: ended, 4: failed)
+            if (serverOptions.Recover)
+                nativeModuleHost?.FireLoading(1);
 
-                databaseManager.RecoverVectorSets();
-            }
-            else
+            try
             {
-                if (serverOptions.Recover)
+                if (serverOptions.EnableCluster)
                 {
-                    await RecoverCheckpointAsync().ConfigureAwait(false);
+                    if (serverOptions.Recover)
+                    {
+                        await clusterProvider.RecoverAsync().ConfigureAwait(false);
+                    }
 
                     databaseManager.RecoverVectorSets();
-
-                    await RecoverAOFAsync().ConfigureAwait(false);
-                    databaseManager.VerifyRecoveryIsComplete();
-                    _ = ReplayAOF(AofAddress.Create(length: serverOptions.AofPhysicalSublogCount, value: -1));
                 }
                 else
                 {
-                    databaseManager.RecoverVectorSets();
+                    if (serverOptions.Recover)
+                    {
+                        await RecoverCheckpointAsync().ConfigureAwait(false);
+
+                        databaseManager.RecoverVectorSets();
+
+                        await RecoverAOFAsync().ConfigureAwait(false);
+                        databaseManager.VerifyRecoveryIsComplete();
+                        _ = ReplayAOF(AofAddress.Create(length: serverOptions.AofPhysicalSublogCount, value: -1));
+                    }
+                    else
+                    {
+                        databaseManager.RecoverVectorSets();
+                    }
                 }
             }
+            catch
+            {
+                if (serverOptions.Recover)
+                    nativeModuleHost?.FireLoading(4);
+                throw;
+            }
+
+            if (serverOptions.Recover)
+                nativeModuleHost?.FireLoading(3);
         }
 
         /// <summary>
@@ -645,7 +683,42 @@ namespace Garnet.server
             if (dbId != 0 && !CheckMultiDatabaseCompatibility())
                 throw new GarnetException($"Unable to call {nameof(databaseManager.Reset)} with DB ID: {dbId}");
 
+            // Native modules that subscribed to the flush event hear that the database is being emptied
+            nativeModuleHost?.FireFlushDb(start: true, dbId);
             databaseManager.Reset(dbId);
+            nativeModuleHost?.FireFlushDb(start: false, dbId);
+        }
+
+        /// <summary>
+        /// Take a streaming snapshot checkpoint of the default database. With stateful dynamic groups registered
+        /// (native modules among them) the groups are quiesced across the version change and their state is returned,
+        /// consistent with the streamed records, for the receiver to load.
+        /// </summary>
+        public async Task<(bool Success, Guid Token, byte[] GroupState)> TakeStreamingCheckpointAsync(IStreamingSnapshotIteratorFunctions iteratorFunctions, CancellationToken cancellationToken = default)
+        {
+            var registry = customCommandManager.Dynamic;
+            if (!registry.AnyStatefulGroup)
+            {
+                var (success, token) = await store.TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, cancellationToken: cancellationToken,
+                    streamingSnapshotIteratorFunctions: iteratorFunctions).ConfigureAwait(false);
+                return (success, token, null);
+            }
+
+            byte[] state = null;
+            var stateMachine = store.CreateStreamingSnapshotCheckpoint(iteratorFunctions, out var checkpointToken);
+            var driver = DefaultDatabase.StateMachineDriver;
+            var ok = await Task.Run(() => DynamicGroupStateCheckpoint.RunCheckpointAsync(registry, driver, stateMachine, logger, saved => state = saved), cancellationToken).ConfigureAwait(false);
+            return (ok, checkpointToken, state);
+        }
+
+        /// <summary>
+        /// Load the state of stateful dynamic groups that a primary captured with its streaming snapshot.
+        /// </summary>
+        public void LoadDynamicGroupState(byte[] state)
+        {
+            if (state == null || state.Length == 0)
+                return;
+            DynamicGroupStateCheckpoint.LoadState(customCommandManager.Dynamic, state, logger);
         }
 
         /// <summary>
@@ -838,6 +911,8 @@ namespace Garnet.server
             if (disposed)
                 return;
             disposed = true;
+
+            BeginModuleShutdown();
 
             // Refuse new dynamic invocations and posts; owner threads keep running until checkpoint work has finished
             if (ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
