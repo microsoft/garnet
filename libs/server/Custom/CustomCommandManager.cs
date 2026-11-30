@@ -29,6 +29,13 @@ namespace Garnet.server
         private static readonly int CustomObjectTypeMinId = (byte)GarnetObjectTypeExtensions.LastReservedBuiltinType + 1;
         private static readonly int CustomObjectTypeMaxId = (byte)GarnetObjectTypeExtensions.FirstSpecialObjectType - 1;
 
+        /// <summary>
+        /// Object type id reserved for values of native (Valkey API) module data types. It is the last id of the custom
+        /// range and is never handed out by registration order, so the persisted id does not depend on which other
+        /// custom types are registered.
+        /// </summary>
+        internal static readonly byte NativeModuleObjectTypeId = (byte)CustomObjectTypeMaxId;
+
         // Maps holding different types of custom commands
         private ExpandableMap<CustomRawStringCommand> rawStringCommandMap;
         private ExpandableMap<CustomObjectCommandWrapper> objectCommandMap;
@@ -135,7 +142,7 @@ namespace Garnet.server
         /// <exception cref="Exception"></exception>
         internal int RegisterType(CustomObjectFactory factory)
         {
-            if (objectCommandMap.TryGetFirstId(c => c.factory == factory, out var dupRegistrationId))
+            if (objectCommandMap.TryGetFirstId(c => c != null && c.factory == factory, out var dupRegistrationId))
                 throw new Exception($"Type already registered with ID {dupRegistrationId}");
 
             var typeId = RegisterNewType(factory);
@@ -155,7 +162,7 @@ namespace Garnet.server
         /// <exception cref="Exception"></exception>
         internal (int objectTypeId, int subCommand) Register(string name, CommandType commandType, CustomObjectFactory factory, RespCommandsInfo commandInfo, RespCommandDocs commandDocs, CustomObjectFunctions customObjectFunctions = null)
         {
-            if (!objectCommandMap.TryGetFirstId(c => c.factory == factory, out var typeId))
+            if (!objectCommandMap.TryGetFirstId(c => c != null && c.factory == factory, out var typeId))
             {
                 typeId = RegisterNewType(factory);
             }
@@ -439,9 +446,26 @@ namespace Garnet.server
         internal GarnetObjectType GetCustomGarnetObjectType(int id)
             => (GarnetObjectType)(CustomObjectTypeMinId + id);
 
+        /// <summary>
+        /// Register the object type that hosts values of native module data types, at its reserved type id, with the
+        /// internal object command used to obtain a value for writing.
+        /// </summary>
+        internal void RegisterNativeModuleObjectType(CustomObjectFactory factory, CustomObjectFunctions touchFunctions)
+        {
+            if (objectCommandMap.TryGetValue(NativeModuleObjectTypeId, out var existing) && existing != null)
+                return;
+
+            var extId = (byte)(NativeModuleObjectTypeId - CustomObjectTypeMinId);
+            var wrapper = new CustomObjectCommandWrapper(extId, factory);
+            var touch = new CustomObjectCommand("__NATIVEMODULE.TOUCH", extId, 0, CommandType.ReadModifyWrite, 0, factory, touchFunctions);
+            _ = wrapper.commandMap.TrySetValue(0, touch);
+            if (!objectCommandMap.TrySetValue(NativeModuleObjectTypeId, wrapper))
+                throw new Exception("Unable to register the native module object type");
+        }
+
         private int RegisterNewType(CustomObjectFactory factory)
         {
-            if (!objectCommandMap.TryGetNextId(out var typeId))
+            if (!objectCommandMap.TryGetNextId(out var typeId) || typeId == NativeModuleObjectTypeId)
                 throw new Exception("Out of registration space");
             Debug.Assert(typeId <= byte.MaxValue);
 

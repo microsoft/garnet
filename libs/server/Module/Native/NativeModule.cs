@@ -1,0 +1,568 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Garnet.common;
+using Microsoft.Extensions.Logging;
+
+namespace Garnet.server.Module.Native
+{
+    /// <summary>
+    /// A command (or subcommand) registered by a native module with <c>ValkeyModule_CreateCommand</c>.
+    /// </summary>
+    internal sealed class NativeModuleCommand
+    {
+        public readonly NativeModule Module;
+        public readonly string Name;
+        public readonly byte[] NameBytes;
+        public readonly nint Function;
+        public readonly string Flags;
+        public readonly int FirstKey;
+        public readonly int LastKey;
+        public readonly int KeyStep;
+        public readonly bool ReadOnly;
+        public readonly bool IsWrite;
+        public readonly NativeModuleCommand Parent;
+        public Dictionary<string, NativeModuleCommand> SubCommands;
+        public long Calls;
+
+        readonly GCHandle handle;
+
+        public NativeModuleCommand(NativeModule module, string name, nint function, string flags, int firstKey, int lastKey, int keyStep, NativeModuleCommand parent = null)
+        {
+            Module = module;
+            Name = name;
+            NameBytes = Encoding.ASCII.GetBytes(name);
+            Function = function;
+            Flags = flags ?? string.Empty;
+            FirstKey = firstKey;
+            LastKey = lastKey;
+            KeyStep = keyStep;
+            Parent = parent;
+            foreach (var flag in Flags.Split(' ', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (flag.Equals("readonly", StringComparison.OrdinalIgnoreCase))
+                    ReadOnly = true;
+                else if (flag.Equals("write", StringComparison.OrdinalIgnoreCase))
+                    IsWrite = true;
+            }
+            handle = GCHandle.Alloc(this);
+        }
+
+        /// <summary>The <c>ValkeyModuleCommand*</c> handed to the module.</summary>
+        public nint Pointer => GCHandle.ToIntPtr(handle);
+
+        public static NativeModuleCommand FromPointer(nint pointer)
+            => pointer == 0 ? null : GCHandle.FromIntPtr(pointer).Target as NativeModuleCommand;
+
+        /// <summary>Command info for the dynamic procedure registry: arity unknown (the module checks it), keys from first/last/step.</summary>
+        public RespCommandsInfo ToCommandInfo()
+        {
+            RespCommandKeySpecification[] keySpecs = null;
+            if (FirstKey > 0)
+            {
+                // (first, last, step) as in Valkey: last is absolute, or negative to count from the end.
+                var lastRelative = LastKey < 0 ? LastKey : Math.Max(0, LastKey - FirstKey);
+                keySpecs =
+                [
+                    new RespCommandKeySpecification
+                    {
+                        BeginSearch = new BeginSearchIndex(FirstKey),
+                        FindKeys = new FindKeysRange(lastRelative, Math.Max(1, KeyStep), 0),
+                        Flags = ReadOnly ? KeySpecificationFlags.RO | KeySpecificationFlags.Access : KeySpecificationFlags.RW | KeySpecificationFlags.Update,
+                    }
+                ];
+            }
+
+            var flags = RespCommandFlags.Module;
+            if (ReadOnly)
+                flags |= RespCommandFlags.ReadOnly;
+            if (IsWrite)
+                flags |= RespCommandFlags.Write;
+
+            return new RespCommandsInfo
+            {
+                Name = Name,
+                Arity = 0,
+                Flags = flags,
+                AclCategories = RespAclCategories.Custom | (ReadOnly ? RespAclCategories.Read : RespAclCategories.Write),
+                KeySpecifications = keySpecs,
+            };
+        }
+    }
+
+    /// <summary>
+    /// A data type registered by a native module with <c>ValkeyModule_CreateDataType</c>.
+    /// </summary>
+    internal sealed unsafe class NativeModuleType
+    {
+        public readonly NativeModule Module;
+        public readonly string Name;
+        public readonly int Encver;
+        public readonly NativeTypeMethods Methods;
+
+        readonly GCHandle handle;
+
+        public NativeModuleType(NativeModule module, string name, int encver, NativeTypeMethods methods)
+        {
+            Module = module;
+            Name = name;
+            Encver = encver;
+            Methods = methods;
+            handle = GCHandle.Alloc(this);
+        }
+
+        /// <summary>The <c>ValkeyModuleType*</c> handed to the module.</summary>
+        public nint Pointer => GCHandle.ToIntPtr(handle);
+
+        public static NativeModuleType FromPointer(nint pointer)
+            => pointer == 0 ? null : GCHandle.FromIntPtr(pointer).Target as NativeModuleType;
+
+        /// <summary>Serialize a value with the type's rdb_save callback. The caller holds the module's execution lock.</summary>
+        public byte[] Save(nint value)
+        {
+            if (Methods.RdbSave == 0)
+                return [];
+            var io = new NativeModuleIO(this, null);
+            try
+            {
+                ((delegate* unmanaged[Cdecl]<nint, nint, void>)Methods.RdbSave)(io.Pointer, value);
+                return io.ToArray();
+            }
+            finally
+            {
+                io.Dispose();
+            }
+        }
+
+        /// <summary>Deserialize a value with the type's rdb_load callback; returns 0 on failure.</summary>
+        public nint Load(byte[] bytes, int encver)
+        {
+            if (Methods.RdbLoad == 0)
+                return 0;
+            var io = new NativeModuleIO(this, bytes);
+            try
+            {
+                var value = ((delegate* unmanaged[Cdecl]<nint, int, nint>)Methods.RdbLoad)(io.Pointer, encver);
+                return io.Error ? 0 : value;
+            }
+            finally
+            {
+                io.Dispose();
+            }
+        }
+
+        public void Free(nint value)
+        {
+            if (value != 0 && Methods.Free != 0)
+                ((delegate* unmanaged[Cdecl]<nint, void>)Methods.Free)(value);
+        }
+
+        public long MemUsage(nint value)
+        {
+            if (value == 0 || Methods.MemUsage == 0)
+                return 0;
+            return (long)((delegate* unmanaged[Cdecl]<nint, nuint>)Methods.MemUsage)(value);
+        }
+    }
+
+    /// <summary>
+    /// The <c>ValkeyModuleIO</c> a type's rdb_save / rdb_load / aux callbacks write to and read from. Each field is
+    /// tagged so that a load that does not mirror the save is reported as an IO error rather than misread.
+    /// </summary>
+    internal sealed unsafe class NativeModuleIO : IDisposable
+    {
+        const byte TagUnsigned = (byte)'U';
+        const byte TagSigned = (byte)'S';
+        const byte TagDouble = (byte)'D';
+        const byte TagFloat = (byte)'F';
+        const byte TagBuffer = (byte)'B';
+
+        public readonly NativeModuleType Type;
+        public NativeModuleContext Context;
+        public NativeString* KeyName;
+        public bool Error;
+        public long BytesWritten => writer?.Length ?? 0;
+
+        readonly MemoryStream writer;
+        readonly byte[] input;
+        int position;
+        GCHandle handle;
+
+        public NativeModuleIO(NativeModuleType type, byte[] input)
+        {
+            Type = type;
+            this.input = input;
+            if (input == null)
+                writer = new MemoryStream();
+            handle = GCHandle.Alloc(this);
+        }
+
+        public nint Pointer => GCHandle.ToIntPtr(handle);
+
+        public static NativeModuleIO FromPointer(nint pointer)
+            => pointer == 0 ? null : GCHandle.FromIntPtr(pointer).Target as NativeModuleIO;
+
+        public byte[] ToArray() => writer.ToArray();
+
+        public void SaveUnsigned(ulong value)
+        {
+            if (writer == null) { Error = true; return; }
+            writer.WriteByte(TagUnsigned);
+            Span<byte> buffer = stackalloc byte[8];
+            BitConverter.TryWriteBytes(buffer, value);
+            writer.Write(buffer);
+        }
+
+        public void SaveSigned(long value)
+        {
+            if (writer == null) { Error = true; return; }
+            writer.WriteByte(TagSigned);
+            Span<byte> buffer = stackalloc byte[8];
+            BitConverter.TryWriteBytes(buffer, value);
+            writer.Write(buffer);
+        }
+
+        public void SaveDouble(double value)
+        {
+            if (writer == null) { Error = true; return; }
+            writer.WriteByte(TagDouble);
+            Span<byte> buffer = stackalloc byte[8];
+            BitConverter.TryWriteBytes(buffer, value);
+            writer.Write(buffer);
+        }
+
+        public void SaveFloat(float value)
+        {
+            if (writer == null) { Error = true; return; }
+            writer.WriteByte(TagFloat);
+            Span<byte> buffer = stackalloc byte[4];
+            BitConverter.TryWriteBytes(buffer, value);
+            writer.Write(buffer);
+        }
+
+        public void SaveBuffer(ReadOnlySpan<byte> data)
+        {
+            if (writer == null) { Error = true; return; }
+            writer.WriteByte(TagBuffer);
+            Span<byte> buffer = stackalloc byte[4];
+            BitConverter.TryWriteBytes(buffer, data.Length);
+            writer.Write(buffer);
+            writer.Write(data);
+        }
+
+        bool Expect(byte tag, int size)
+        {
+            if (Error || input == null || position + 1 + size > input.Length || input[position] != tag)
+            {
+                Error = true;
+                return false;
+            }
+            position++;
+            return true;
+        }
+
+        public ulong LoadUnsigned()
+        {
+            if (!Expect(TagUnsigned, 8)) return 0;
+            var value = BitConverter.ToUInt64(input, position);
+            position += 8;
+            return value;
+        }
+
+        public long LoadSigned()
+        {
+            if (!Expect(TagSigned, 8)) return 0;
+            var value = BitConverter.ToInt64(input, position);
+            position += 8;
+            return value;
+        }
+
+        public double LoadDouble()
+        {
+            if (!Expect(TagDouble, 8)) return 0;
+            var value = BitConverter.ToDouble(input, position);
+            position += 8;
+            return value;
+        }
+
+        public float LoadFloat()
+        {
+            if (!Expect(TagFloat, 4)) return 0;
+            var value = BitConverter.ToSingle(input, position);
+            position += 4;
+            return value;
+        }
+
+        public bool TryLoadBuffer(out ReadOnlySpan<byte> data)
+        {
+            data = default;
+            if (!Expect(TagBuffer, 4)) return false;
+            var length = BitConverter.ToInt32(input, position);
+            position += 4;
+            if (length < 0 || position + length > input.Length)
+            {
+                Error = true;
+                return false;
+            }
+            data = input.AsSpan(position, length);
+            position += length;
+            return true;
+        }
+
+        public void Dispose()
+        {
+            if (handle.IsAllocated)
+                handle.Free();
+            writer?.Dispose();
+        }
+    }
+
+    /// <summary>
+    /// A loaded native module: its commands, data types and the affinity group whose owner thread plays the role of
+    /// the server main thread for it.
+    /// </summary>
+    internal sealed unsafe class NativeModule
+    {
+        public readonly NativeModuleHost Host;
+        public readonly string Path;
+        public readonly string[] Args;
+        public nint LibraryHandle;
+        public string Name;
+        public int Version;
+        public int ApiVersion;
+        public int Options;
+        public bool Loaded;
+        public volatile bool Unloaded;
+        public DynamicGroup Group;
+
+        public readonly List<NativeModuleCommand> Commands = [];
+        public readonly List<NativeModuleType> Types = [];
+        public readonly List<NativeModuleConfig> Configs = [];
+        public readonly Dictionary<long, NativeModuleTimer> Timers = [];
+        public nint InfoCallback;
+        public long NextTimerId;
+
+        /// <summary>
+        /// Held while the module's native code runs (a command, a timer, a type callback), and released around host
+        /// calls that enter the store. A thread that needs to call a type callback off the owner thread (a flush
+        /// serializing a value) takes it, so it never runs concurrently with the module's own code.
+        /// </summary>
+        public readonly object ExecutionLock = new();
+
+        // Contexts are reused; nesting (a command of this module called from within another) takes a fresh one.
+        readonly Stack<NativeModuleContext> contextPool = new();
+
+        public NativeModule(NativeModuleHost host, string path, string[] args)
+        {
+            Host = host;
+            Path = path;
+            Args = args;
+        }
+
+        public string GroupName => "module:" + Name;
+
+        public NativeModuleContext RentContext()
+        {
+            lock (contextPool)
+            {
+                if (contextPool.Count > 0)
+                    return contextPool.Pop();
+            }
+            return new NativeModuleContext(this);
+        }
+
+        public void ReturnContext(NativeModuleContext context)
+        {
+            context.Reset();
+            lock (contextPool)
+                contextPool.Push(context);
+        }
+
+        public NativeModuleCommand FindCommand(string name)
+        {
+            foreach (var command in Commands)
+            {
+                if (string.Equals(command.Name, name, StringComparison.OrdinalIgnoreCase))
+                    return command;
+            }
+            return null;
+        }
+
+        public NativeModuleType FindType(string name)
+        {
+            foreach (var type in Types)
+            {
+                if (type.Name == name)
+                    return type;
+            }
+            return null;
+        }
+
+        /// <summary>
+        /// Run a free callback on the module's owner thread (frees come from the garbage collector's finalizer thread).
+        /// </summary>
+        public void EnqueueFree(NativeModuleType type, nint value, long pressure)
+        {
+            if (Unloaded || Group == null)
+                return;
+
+            var item = new DynamicWorkItem();
+            item.Reset(_ =>
+            {
+                if (Unloaded)
+                    return;
+                lock (ExecutionLock)
+                    type.Free(value);
+                if (pressure > 0)
+                    GC.RemoveMemoryPressure(pressure);
+            }, null, item);
+            item.Detached = true;
+            _ = Group.Owner.Enqueue(item);
+        }
+    }
+
+    /// <summary>A configuration parameter registered by a module (RegisterBoolConfig and friends).</summary>
+    internal sealed class NativeModuleConfig
+    {
+        public string Name;
+        public char Kind;            // 'b', 'n', 's', 'e'
+        public long DefaultNumber;
+        public string DefaultString;
+        public nint GetFn;
+        public nint SetFn;
+        public nint ApplyFn;
+        public nint PrivData;
+        public string[] EnumNames;
+        public int[] EnumValues;
+    }
+
+    /// <summary>A timer created with <c>ValkeyModule_CreateTimer</c>.</summary>
+    internal sealed class NativeModuleTimer
+    {
+        public long Id;
+        public nint Callback;
+        public nint Data;
+        public long DueTicks;
+        public Timer Timer;
+        public bool Stopped;
+    }
+
+    /// <summary>
+    /// The state of a native module that is saved with every checkpoint: the output of its data types' aux_save
+    /// callbacks. Registered as the state of the module's affinity group, so it is saved on the module's owner thread
+    /// while no command of the module runs, at exactly the checkpoint's version.
+    /// </summary>
+    internal sealed unsafe class NativeModuleGroupState : IDynamicGroupState
+    {
+        readonly NativeModule module;
+
+        public NativeModuleGroupState(NativeModule module)
+        {
+            this.module = module;
+        }
+
+        public void Save(Stream stream)
+        {
+            using var writer = new BinaryWriter(stream, Encoding.UTF8, leaveOpen: true);
+            var records = new List<(string Name, int Encver, int When, byte[] Bytes)>();
+
+            lock (module.ExecutionLock)
+            {
+                foreach (var type in module.Types)
+                {
+                    var save = type.Methods.AuxSave2 != 0 ? type.Methods.AuxSave2 : type.Methods.AuxSave;
+                    if (save == 0)
+                        continue;
+
+                    foreach (var when in (ReadOnlySpan<int>)[Vm.AuxBeforeRdb, Vm.AuxAfterRdb])
+                    {
+                        if ((type.Methods.AuxSaveTriggers & when) == 0)
+                            continue;
+
+                        var io = new NativeModuleIO(type, null);
+                        try
+                        {
+                            ((delegate* unmanaged[Cdecl]<nint, int, void>)save)(io.Pointer, when);
+
+                            // aux_save2 saves nothing when the callback wrote nothing
+                            if (type.Methods.AuxSave2 != 0 && io.BytesWritten == 0)
+                                continue;
+                            records.Add((type.Name, type.Encver, when, io.ToArray()));
+                        }
+                        finally
+                        {
+                            io.Dispose();
+                        }
+                    }
+                }
+            }
+
+            writer.Write(records.Count);
+            foreach (var (name, encver, when, bytes) in records)
+            {
+                writer.Write(name);
+                writer.Write(encver);
+                writer.Write(when);
+                writer.Write(bytes.Length);
+                writer.Write(bytes);
+            }
+        }
+
+        public void Load(Stream stream)
+        {
+            using var reader = new BinaryReader(stream, Encoding.UTF8, leaveOpen: true);
+            var count = reader.ReadInt32();
+            for (var i = 0; i < count; i++)
+            {
+                var name = reader.ReadString();
+                var encver = reader.ReadInt32();
+                var when = reader.ReadInt32();
+                var bytes = reader.ReadBytes(reader.ReadInt32());
+
+                var type = module.FindType(name);
+                if (type == null || type.Methods.AuxLoad == 0)
+                {
+                    module.Host.Logger?.LogWarning("Discarding aux data of module type {type}: not registered by module {module}", name, module.Name);
+                    continue;
+                }
+
+                var io = new NativeModuleIO(type, bytes);
+                try
+                {
+                    int result;
+                    lock (module.ExecutionLock)
+                        result = ((delegate* unmanaged[Cdecl]<nint, int, int, int>)type.Methods.AuxLoad)(io.Pointer, encver, when);
+                    if (result != Vm.OK || io.Error)
+                        throw new GarnetException($"Module {module.Name} failed to load aux data of type {name}");
+                }
+                finally
+                {
+                    io.Dispose();
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// The dynamic procedure behind every native module command: an affine procedure of the module's group whose body
+    /// is the module's native command function.
+    /// </summary>
+    internal sealed class NativeCommandProcedure : CustomDynamicProcedure
+    {
+        readonly NativeModuleCommand command;
+
+        public NativeCommandProcedure(NativeModuleCommand command)
+        {
+            this.command = command;
+        }
+
+        public override bool Execute<TGarnetApi>(TGarnetApi api, DynamicProcedureContext ctx, ref CustomProcedureInput input, ref MemoryResult<byte> output)
+            => command.Module.Host.ExecuteCommand(command, ctx.Invocation, ref input, ref output);
+    }
+}

@@ -17,6 +17,13 @@
     <None Update="GarnetJSON\JSONPath\RegressionSuite.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <!-- Sources of the native test module (compiled by the tests with the system C compiler) -->
+    <None Update="NativeModules\gtmodule.c">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+    <None Update="NativeModules\include\valkeymodule.h">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
   </ItemGroup>
 
   <ItemGroup>

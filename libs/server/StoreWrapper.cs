@@ -154,6 +154,11 @@ namespace Garnet.server
 
         internal readonly CollectionItemBroker itemBroker;
         internal readonly CustomCommandManager customCommandManager;
+
+        /// <summary>
+        /// Host of native (Valkey API) modules; null unless native modules are enabled.
+        /// </summary>
+        internal Garnet.server.Module.Native.NativeModuleHost nativeModuleHost;
         internal readonly GarnetServerMonitor monitor;
         internal readonly IClusterProvider clusterProvider;
         internal readonly SlowLogContainer slowLogContainer;
@@ -287,6 +292,10 @@ namespace Garnet.server
                 clusterProvider = clusterFactory.CreateClusterProvider(this, rangeIndexManager);
             ctsCommit = new();
 
+            // Native modules are opt-in: without the option nothing of the host exists
+            if (serverOptions.EnableNativeModules && ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
+                nativeModuleHost = Garnet.server.Module.Native.NativeModuleHost.Create(this, loggerFactory?.CreateLogger("NativeModules"));
+
             // The checkpoint cookie carries the state of dynamic affinity groups, when any group has state
             if (StoreCheckpointManager != null && ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
             {
@@ -387,6 +396,26 @@ namespace Garnet.server
                 }
             }
             return localEndPoint;
+        }
+
+        /// <summary>
+        /// Load the native modules listed at startup (--loadmodule). Must run before recovery, which replays their
+        /// commands and loads their data. Throws if native modules are not enabled or a module fails to load.
+        /// </summary>
+        public void LoadNativeModules(IEnumerable<string> specs)
+        {
+            if (specs == null)
+                return;
+
+            var any = false;
+            foreach (var spec in specs)
+                any |= !string.IsNullOrWhiteSpace(spec);
+            if (!any)
+                return;
+
+            if (nativeModuleHost == null)
+                throw new GarnetException("--loadmodule requires --enable-native-modules");
+            nativeModuleHost.LoadStartupModules(specs);
         }
 
         internal async ValueTask RecoverAsync()
@@ -827,6 +856,9 @@ namespace Garnet.server
             // Checkpoint work (which needs owner threads to save group state) is done: stop them
             if (ReferenceEquals(customCommandManager.Dynamic.StoreWrapper, this))
                 customCommandManager.Dynamic.Shutdown();
+
+            // No module code runs any more: unmap the module images
+            nativeModuleHost?.Dispose();
 
             ctsCommit?.Dispose();
         }

@@ -1,0 +1,550 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using Garnet.common;
+using Microsoft.Extensions.Logging;
+
+namespace Garnet.server.Module.Native
+{
+    /// <summary>
+    /// Hosts native modules written against the Valkey module API (<c>valkeymodule.h</c>).
+    /// </summary>
+    /// <remarks>
+    /// <para>A module command is a dynamic procedure with a native body: an affine procedure of the module's own
+    /// affinity group, so everything the module runs executes on one owner thread, one command at a time, as on
+    /// Valkey's main thread. Keys are locked through the invocation's ledger: the keys a command declares
+    /// (first/last/step) before its body runs, and any other key when the module opens it.</para>
+    /// <para>The API itself is implemented in managed code (<see cref="NativeModuleApi"/>); a small native shim
+    /// supplies the variadic entry points, the allocator and stubs for API names that Garnet does not implement.</para>
+    /// </remarks>
+    internal sealed unsafe class NativeModuleHost : IDisposable
+    {
+        /// <summary>How long a thread serializing a module value waits for a command frame that holds it for writing.</summary>
+        internal const int SerializeWaitTimeoutMs = 5000;
+
+        const string ShimFileName = "libgarnet_module_shim.so";
+        const int ShimAbiVersion = 1;
+
+        // Process-wide state: the shim and the API table are stateless and shared by every host in the process.
+        static readonly object processLock = new();
+        static nint shimHandle;
+        static delegate* unmanaged[Cdecl]<byte*, nint> shimApi;
+        static delegate* unmanaged[Cdecl]<int, nint> shimStub;
+        static delegate* unmanaged[Cdecl]<int, void> shimSetErrno;
+        static Dictionary<string, nint> apiTable;
+        static readonly HashSet<string> loadedImages = new(StringComparer.Ordinal);
+
+        /// <summary>The GetApi function every module context starts with.</summary>
+        internal static nint GetApiPointer;
+
+        /// <summary>The host whose module is running OnLoad on this thread (for API calls that carry no context).</summary>
+        [ThreadStatic]
+        internal static NativeModuleHost LoadingHost;
+
+        [ThreadStatic]
+        internal static NativeModule LoadingModule;
+
+        readonly StoreWrapper storeWrapper;
+        readonly List<NativeModule> modules = [];
+        readonly Dictionary<string, NativeModuleType> types = new(StringComparer.Ordinal);
+        readonly Dictionary<string, nint> sharedApis = new(StringComparer.Ordinal);
+        readonly object sync = new();
+        bool disposed;
+
+        internal ILogger Logger { get; }
+
+        internal StoreWrapper StoreWrapper => storeWrapper;
+
+        NativeModuleHost(StoreWrapper storeWrapper, ILogger logger)
+        {
+            this.storeWrapper = storeWrapper;
+            Logger = logger;
+        }
+
+        /// <summary>
+        /// Create the host: load the shim, build the API table and register the object type that holds module values.
+        /// </summary>
+        public static NativeModuleHost Create(StoreWrapper storeWrapper, ILogger logger)
+        {
+            if (!RuntimeInformation.IsOSPlatform(OSPlatform.Linux))
+                throw new GarnetException("Native modules are supported on Linux only");
+            if (storeWrapper.serverOptions.AofPhysicalSublogCount > 1 || storeWrapper.serverOptions.AofReplayTaskCount > 1)
+                throw new GarnetException("Native modules require a single AOF sublog and a single replay task");
+
+            EnsureShim(storeWrapper.serverOptions.NativeModuleShimPath, logger);
+
+            var host = new NativeModuleHost(storeWrapper, logger);
+            storeWrapper.customCommandManager.RegisterNativeModuleObjectType(new NativeModuleValueFactory(host), new NativeModuleTouchFunctions());
+            return host;
+        }
+
+        static void EnsureShim(string configuredPath, ILogger logger)
+        {
+            lock (processLock)
+            {
+                if (shimHandle != 0)
+                    return;
+
+                var candidates = new List<string>();
+                if (!string.IsNullOrEmpty(configuredPath))
+                    candidates.Add(configuredPath);
+                candidates.Add(Path.Combine(AppContext.BaseDirectory, ShimFileName));
+                var assemblyDirectory = Path.GetDirectoryName(typeof(NativeModuleHost).Assembly.Location);
+                if (!string.IsNullOrEmpty(assemblyDirectory))
+                    candidates.Add(Path.Combine(assemblyDirectory, ShimFileName));
+
+                var path = candidates.FirstOrDefault(File.Exists)
+                    ?? throw new GarnetException($"Native module shim '{ShimFileName}' not found (looked in: {string.Join(", ", candidates)}). Build libs/native/garnet-module-shim or set --native-module-shim-path.");
+
+                var handle = NativeLibrary.Load(path);
+                var abi = (delegate* unmanaged[Cdecl]<int>)NativeLibrary.GetExport(handle, "gms_abi_version");
+                if (abi() != ShimAbiVersion)
+                {
+                    NativeLibrary.Free(handle);
+                    throw new GarnetException($"Native module shim '{path}' has ABI version {abi()}, expected {ShimAbiVersion}");
+                }
+
+                shimApi = (delegate* unmanaged[Cdecl]<byte*, nint>)NativeLibrary.GetExport(handle, "gms_api");
+                shimStub = (delegate* unmanaged[Cdecl]<int, nint>)NativeLibrary.GetExport(handle, "gms_stub");
+                shimSetErrno = (delegate* unmanaged[Cdecl]<int, void>)NativeLibrary.GetExport(handle, "gms_set_errno");
+
+                var hostCallbacks = NativeModuleApi.GetShimCallbacks();
+                fixed (nint* callbacks = hostCallbacks)
+                    ((delegate* unmanaged[Cdecl]<nint*, void>)NativeLibrary.GetExport(handle, "gms_init"))(callbacks);
+
+                // API table: a stub for every name of the registry, overridden by the managed implementations and
+                // then by the shim's own (allocator, variadic and long double entry points).
+                var table = new Dictionary<string, nint>(StringComparer.Ordinal);
+                foreach (var (name, stubKind) in NativeModuleApiRegistry.Names)
+                    table[name] = shimStub(stubKind);
+
+                var implemented = 0;
+                foreach (var (name, function) in NativeModuleApi.GetImplementations())
+                {
+                    table[name] = function;
+                    implemented++;
+                }
+
+                Span<byte> nameBuffer = stackalloc byte[128];
+                foreach (var name in table.Keys.ToArray())
+                {
+                    var length = Encoding.ASCII.GetBytes(name, nameBuffer);
+                    nameBuffer[length] = 0;
+                    fixed (byte* namePtr = nameBuffer)
+                    {
+                        var function = shimApi(namePtr);
+                        if (function != 0)
+                        {
+                            table[name] = function;
+                            implemented++;
+                        }
+                    }
+                }
+
+                // ReplyWithCustomErrorFormat is declared by the header but not part of every registry version
+                fixed (byte* namePtr = "ReplyWithCustomErrorFormat\0"u8)
+                {
+                    var function = shimApi(namePtr);
+                    if (function != 0)
+                        table["ReplyWithCustomErrorFormat"] = function;
+                }
+
+                apiTable = table;
+                GetApiPointer = (nint)(delegate* unmanaged[Cdecl]<byte*, nint*, int>)&GetApi;
+                shimHandle = handle;
+                logger?.LogInformation("Native module shim loaded from {path}; {implemented} of {total} module API names implemented", path, implemented, table.Count);
+            }
+        }
+
+        /// <summary>Number of API names that resolve, and how many of them have an implementation (for diagnostics and tests).</summary>
+        internal static (int Total, int Stubs) ApiCoverage()
+        {
+            var stubs = new HashSet<nint>();
+            for (var kind = 0; kind <= 4; kind++)
+                stubs.Add(shimStub(kind));
+            return (apiTable.Count, apiTable.Values.Count(stubs.Contains));
+        }
+
+        internal static void SetErrno(int value)
+        {
+            if (shimSetErrno != null)
+                shimSetErrno(value);
+        }
+
+        /// <summary>
+        /// <c>int GetApi(const char *name, void *target)</c>: resolves both the <c>ValkeyModule_</c> and the legacy
+        /// <c>RedisModule_</c> prefix to the same functions. Names outside the registry fail, as in Valkey.
+        /// </summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        static int GetApi(byte* name, nint* target)
+        {
+            var span = MemoryMarshal.CreateReadOnlySpanFromNullTerminated(name);
+            if (span.StartsWith("ValkeyModule_"u8))
+                span = span["ValkeyModule_".Length..];
+            else if (span.StartsWith("RedisModule_"u8))
+                span = span["RedisModule_".Length..];
+            else
+                return Vm.ERR;
+
+            Span<char> chars = stackalloc char[128];
+            if (span.Length > chars.Length)
+                return Vm.ERR;
+            var length = Encoding.ASCII.GetChars(span, chars);
+
+            if (!apiTable.GetAlternateLookup<ReadOnlySpan<char>>().TryGetValue(chars[..length], out var function))
+                return Vm.ERR;
+
+            *target = function;
+            return Vm.OK;
+        }
+
+        internal IReadOnlyList<NativeModule> Modules
+        {
+            get
+            {
+                lock (sync)
+                    return [.. modules];
+            }
+        }
+
+        internal NativeModuleType FindType(string name)
+        {
+            lock (sync)
+                return types.TryGetValue(name, out var type) ? type : null;
+        }
+
+        internal bool IsModuleNameBusy(string name)
+        {
+            lock (sync)
+                return modules.Any(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        internal bool TryExportSharedApi(string name, nint function)
+        {
+            lock (sync)
+                return sharedApis.TryAdd(name, function);
+        }
+
+        internal nint GetSharedApi(string name)
+        {
+            lock (sync)
+                return sharedApis.TryGetValue(name, out var function) ? function : 0;
+        }
+
+        internal bool TryRegisterType(NativeModuleType type)
+        {
+            lock (sync)
+                return types.TryAdd(type.Name, type);
+        }
+
+        /// <summary>
+        /// Load a module: map the image, run its OnLoad (which registers commands and types) and, if that succeeds,
+        /// publish its commands as dynamic procedures of the module's affinity group.
+        /// </summary>
+        public bool TryLoad(string path, string[] args, out string error)
+        {
+            error = null;
+            args ??= [];
+
+            string fullPath;
+            try
+            {
+                fullPath = Path.GetFullPath(path);
+            }
+            catch (Exception ex)
+            {
+                error = $"ERR Error loading the extension: {ex.Message}";
+                return false;
+            }
+
+            if (!File.Exists(fullPath))
+            {
+                error = "ERR Error loading the extension. Please check the server logs.";
+                Logger?.LogError("Native module file {path} does not exist", fullPath);
+                return false;
+            }
+
+            // A mapped image has one set of globals: it is loaded at most once per process.
+            lock (processLock)
+            {
+                if (!loadedImages.Add(fullPath))
+                {
+                    error = "ERR Error loading the extension: the module image is already loaded in this process";
+                    return false;
+                }
+            }
+
+            var module = new NativeModule(this, fullPath, args);
+            NativeModuleContext context = null;
+            var published = false;
+            try
+            {
+                module.LibraryHandle = NativeLibrary.Load(fullPath);
+
+                if (!NativeLibrary.TryGetExport(module.LibraryHandle, "ValkeyModule_OnLoad", out var onLoad) &&
+                    !NativeLibrary.TryGetExport(module.LibraryHandle, "RedisModule_OnLoad", out onLoad))
+                {
+                    error = "ERR Error loading the extension: the module exports neither ValkeyModule_OnLoad nor RedisModule_OnLoad";
+                    return false;
+                }
+
+                context = module.RentContext();
+                context.IsLoadContext = true;
+                context.SetArguments(args);
+
+                int result;
+                LoadingHost = this;
+                LoadingModule = module;
+                Monitor.Enter(module.ExecutionLock);
+                try
+                {
+                    result = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)onLoad)(context.Pointer, context.Argv, context.Argc);
+                }
+                finally
+                {
+                    Monitor.Exit(module.ExecutionLock);
+                    LoadingHost = null;
+                    LoadingModule = null;
+                }
+
+                if (result != Vm.OK || string.IsNullOrEmpty(module.Name))
+                {
+                    error = "ERR Error loading the extension. Please check the server logs.";
+                    Logger?.LogError("Native module {path} failed to initialize (OnLoad returned {result})", fullPath, result);
+                    return false;
+                }
+
+                if (!TryPublish(module, out error))
+                    return false;
+
+                published = true;
+                Logger?.LogWarning("Native module '{name}' version {version} loaded from {path} ({commands} commands, {types} data types)",
+                    module.Name, module.Version, fullPath, module.Commands.Count, module.Types.Count);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Logger?.LogError(ex, "Error loading native module {path}", fullPath);
+                error = $"ERR Error loading the extension: {ex.Message}";
+                return false;
+            }
+            finally
+            {
+                if (context != null)
+                    module.ReturnContext(context);
+
+                if (!published)
+                {
+                    lock (sync)
+                    {
+                        foreach (var type in module.Types)
+                            _ = types.Remove(type.Name);
+                    }
+
+                    module.Unloaded = true;
+                    if (module.LibraryHandle != 0)
+                        NativeLibrary.Free(module.LibraryHandle);
+                    lock (processLock)
+                        _ = loadedImages.Remove(fullPath);
+                }
+            }
+        }
+
+        bool TryPublish(NativeModule module, out string error)
+        {
+            error = null;
+            var manager = storeWrapper.customCommandManager;
+            var registry = manager.Dynamic;
+
+            lock (sync)
+            {
+                if (modules.Any(m => string.Equals(m.Name, module.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    error = $"ERR Error loading the extension: a module named '{module.Name}' is already loaded";
+                    return false;
+                }
+            }
+
+            // Names are validated before anything is registered: there is no unregister.
+            _ = RespCommandsInfo.TryGetRespCommandNames(out var builtInNames);
+            foreach (var command in module.Commands)
+            {
+                if (registry.TryGet(command.Name, out _) || manager.IsCustomCommandRegistered(command.Name) ||
+                    (builtInNames != null && builtInNames.Contains(command.Name.ToUpperInvariant())))
+                {
+                    error = $"ERR Error loading the extension: command '{command.Name}' is already registered";
+                    return false;
+                }
+            }
+
+            // The module's group is stateful: the aux data of its types is saved with every checkpoint, and the group is
+            // quiesced across a checkpoint's version shift, so no command of the module straddles one.
+            var groupName = module.GroupName;
+            registry.RegisterGroupState(groupName, new NativeModuleGroupState(module), allowAfterStart: true);
+            if (!registry.TryGetGroup(groupName, out module.Group))
+                throw new GarnetException("Module group was not created");
+
+            foreach (var command in module.Commands)
+            {
+                var options = new DynamicProcedureOptions
+                {
+                    Mode = DynamicMode.Affine,
+                    AffinityGroup = groupName,
+                    ReRunnable = false,
+                    Propagation = DynamicPropagation.Verbatim,
+                    ExplicitPropagation = true,
+                    AllowAfterStart = true,
+                };
+                var captured = command;
+                _ = manager.Register(command.Name, () => new NativeCommandProcedure(captured), options, command.ToCommandInfo());
+            }
+
+            module.Loaded = true;
+            lock (sync)
+                modules.Add(module);
+            return true;
+        }
+
+        /// <summary>
+        /// Run a module command's native function as the body of a dynamic procedure frame, on the module's owner thread.
+        /// </summary>
+        public bool ExecuteCommand(NativeModuleCommand command, DynamicInvocation invocation, ref CustomProcedureInput input, ref MemoryResult<byte> output)
+        {
+            var module = command.Module;
+            if (module.Unloaded)
+                throw new GarnetException($"module '{module.Name}' is unloaded");
+
+            var context = module.RentContext();
+            try
+            {
+                context.Invocation = invocation;
+                context.Command = command;
+                context.RespVersion = invocation.Session.respProtocolVersion;
+                context.SetArguments(command.NameBytes, ref input.parseState);
+                _ = Interlocked.Increment(ref command.Calls);
+
+                var function = command.Function;
+                if (command.SubCommands != null)
+                {
+                    NativeModuleCommand sub = null;
+                    if (context.Argc >= 2)
+                        _ = command.SubCommands.TryGetValue(Encoding.ASCII.GetString(context.Argv[1]->Span).ToUpperInvariant(), out sub);
+                    if (sub == null)
+                    {
+                        if (function == 0)
+                        {
+                            var name = context.Argc >= 2 ? Encoding.ASCII.GetString(context.Argv[1]->Span) : string.Empty;
+                            context.WriteError(Encoding.ASCII.GetBytes($"ERR unknown subcommand '{name}'. Try {command.Name} HELP."));
+                            CopyReply(context, ref output);
+                            return true;
+                        }
+                    }
+                    else
+                    {
+                        function = sub.Function;
+                    }
+                }
+
+                Monitor.Enter(module.ExecutionLock);
+                try
+                {
+                    _ = ((delegate* unmanaged[Cdecl]<nint, NativeString**, int, int>)function)(context.Pointer, context.Argv, context.Argc);
+
+                    // The frame is over: the values it held for writing are consistent again. Release them, then make
+                    // sure each one's record is (still) the mutable one, so that an image flushed mid-frame is superseded.
+                    NativeModuleApi.FinishWrites(context, context.ReleaseWriteHeld());
+                }
+                finally
+                {
+                    _ = context.ReleaseWriteHeld();
+                    Monitor.Exit(module.ExecutionLock);
+                }
+
+                // A failure the module could not be told about faithfully replaces its reply
+                if (context.Failure != null)
+                    throw context.Failure;
+
+                CopyReply(context, ref output);
+                return true;
+            }
+            finally
+            {
+                module.ReturnContext(context);
+            }
+        }
+
+        static void CopyReply(NativeModuleContext context, ref MemoryResult<byte> output)
+        {
+            if (!context.HasReply)
+                return;
+            var reply = context.Reply;
+            output.MemoryOwner = System.Buffers.MemoryPool<byte>.Shared.Rent(reply.Length);
+            reply.CopyTo(output.MemoryOwner.Memory.Span);
+            output.Length = reply.Length;
+        }
+
+        /// <summary>
+        /// Load the modules listed by <c>--loadmodule</c>. A failure is fatal: a checkpoint or the AOF may hold the
+        /// module's data.
+        /// </summary>
+        public void LoadStartupModules(IEnumerable<string> specs)
+        {
+            if (specs == null)
+                return;
+
+            foreach (var spec in specs)
+            {
+                if (string.IsNullOrWhiteSpace(spec))
+                    continue;
+                if (!ModuleUtils.TryParseModuleSpec(spec, out var path, out var args))
+                    throw new GarnetException($"Invalid native module specification: {spec}");
+                if (!TryLoad(path, args, out var error))
+                    throw new GarnetException($"Failed to load native module '{path}': {error}");
+            }
+        }
+
+        public void Dispose()
+        {
+            NativeModule[] toUnload;
+            lock (sync)
+            {
+                if (disposed)
+                    return;
+                disposed = true;
+                toUnload = [.. modules];
+                modules.Clear();
+                types.Clear();
+                sharedApis.Clear();
+            }
+
+            // Owner threads have stopped by now (the registry shuts down before the host is disposed), so no module
+            // code runs; pending frees are dropped with the images.
+            foreach (var module in toUnload)
+            {
+                module.Unloaded = true;
+                foreach (var timer in module.Timers.Values)
+                    timer.Timer?.Dispose();
+                try
+                {
+                    if (module.LibraryHandle != 0)
+                        NativeLibrary.Free(module.LibraryHandle);
+                }
+                catch (Exception ex)
+                {
+                    Logger?.LogWarning(ex, "Error unloading native module {name}", module.Name);
+                }
+
+                lock (processLock)
+                    _ = loadedImages.Remove(module.Path);
+            }
+        }
+    }
+}

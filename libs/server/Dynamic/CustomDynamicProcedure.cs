@@ -89,7 +89,7 @@ namespace Garnet.server
         public bool TryGetString(out PinnedSpanByte value)
         {
             value = default;
-            if (length == 0)
+            if (length == 0 || IsNull)
                 return false;
 
             if (*ptr == (byte)'+')

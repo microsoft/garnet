@@ -85,6 +85,18 @@ namespace Garnet.server
 
         /// <summary>How writes are logged; only the option of the outermost procedure of an invocation counts.</summary>
         public DynamicPropagation Propagation { get; init; }
+
+        /// <summary>
+        /// With <see cref="DynamicPropagation.Verbatim"/>: nothing is logged unless the body asks for it, command by
+        /// command (the propagation model of native modules: Replicate, ReplicateVerbatim and Call with '!').
+        /// </summary>
+        internal bool ExplicitPropagation { get; init; }
+
+        /// <summary>
+        /// Allow registering a verbatim procedure after the server started (native modules loaded at runtime). Replay
+        /// still needs the procedure registered before recovery, which is then the operator's concern (--loadmodule).
+        /// </summary>
+        internal bool AllowAfterStart { get; init; }
     }
 
     /// <summary>

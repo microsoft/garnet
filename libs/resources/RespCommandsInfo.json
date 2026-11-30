@@ -3467,10 +3467,31 @@
     "AclCategories": "Admin, Dangerous, Slow",
     "SubCommands": [
       {
+        "Command": "MODULE_LIST",
+        "Name": "MODULE|LIST",
+        "Arity": 2,
+        "Flags": "Admin, NoScript",
+        "AclCategories": "Admin, Dangerous, Slow"
+      },
+      {
+        "Command": "MODULE_LOAD",
+        "Name": "MODULE|LOAD",
+        "Arity": -3,
+        "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript",
+        "AclCategories": "Admin, Dangerous, Slow"
+      },
+      {
         "Command": "MODULE_LOADCS",
         "Name": "MODULE|LOADCS",
         "Arity": -3,
         "Flags": "Admin, NoAsyncLoading, NoScript",
+        "AclCategories": "Admin, Dangerous, Slow"
+      },
+      {
+        "Command": "MODULE_UNLOAD",
+        "Name": "MODULE|UNLOAD",
+        "Arity": 3,
+        "Flags": "Admin, NoMulti, NoScript",
         "AclCategories": "Admin, Dangerous, Slow"
       }
     ]

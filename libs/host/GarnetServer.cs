@@ -349,6 +349,9 @@ namespace Garnet
 
             LoadModules(customCommandManager);
 
+            // Native (Valkey API) modules; a failure is fatal, since a checkpoint or the AOF may hold the module's data
+            storeWrapper.LoadNativeModules(opts.LoadModule);
+
             // ACL rules are parsed before modules load, so per-name custom-command entries land
             // on users unresolved. Sweep them now against the registered modules.
             ValidateCustomCommandACLs(customCommandManager);

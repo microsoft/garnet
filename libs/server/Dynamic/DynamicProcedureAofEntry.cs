@@ -25,8 +25,22 @@ namespace Garnet.server
     {
         readonly byte[] name;
         SessionParseState args;
+        readonly byte[][] managedArgs;
         readonly Dictionary<long, LockType> lockSet;
         readonly List<DynamicOutcome> outcomes;
+
+        public DynamicProcedureAofEntry(byte[] name, byte[][] args, Dictionary<long, LockType> lockSet, List<DynamicOutcome> outcomes)
+        {
+            this.name = name;
+            this.args = default;
+            managedArgs = args ?? [];
+            this.lockSet = lockSet;
+            this.outcomes = outcomes;
+        }
+
+        readonly int ArgCount => managedArgs != null ? managedArgs.Length : args.Count;
+
+        readonly ReadOnlySpan<byte> Arg(int i) => managedArgs != null ? managedArgs[i] : args.GetArgSliceByRef(i).ReadOnlySpan;
 
         public DynamicProcedureAofEntry(byte[] name, ref SessionParseState args, Dictionary<long, LockType> lockSet, List<DynamicOutcome> outcomes)
         {
@@ -42,8 +56,8 @@ namespace Garnet.server
             get
             {
                 var length = sizeof(int) + name.Length + sizeof(int);
-                for (var i = 0; i < args.Count; i++)
-                    length += sizeof(int) + args.GetArgSliceByRef(i).Length;
+                for (var i = 0; i < ArgCount; i++)
+                    length += sizeof(int) + Arg(i).Length;
                 length += sizeof(int) + lockSet.Count * (sizeof(long) + 1);
                 length += sizeof(int);
                 foreach (var outcome in outcomes)
@@ -62,11 +76,11 @@ namespace Garnet.server
             name.CopyTo(new Span<byte>(curr, name.Length));
             curr += name.Length;
 
-            *(int*)curr = args.Count;
+            *(int*)curr = ArgCount;
             curr += sizeof(int);
-            for (var i = 0; i < args.Count; i++)
+            for (var i = 0; i < ArgCount; i++)
             {
-                var arg = args.GetArgSliceByRef(i).ReadOnlySpan;
+                var arg = Arg(i);
                 *(int*)curr = arg.Length;
                 curr += sizeof(int);
                 arg.CopyTo(new Span<byte>(curr, arg.Length));

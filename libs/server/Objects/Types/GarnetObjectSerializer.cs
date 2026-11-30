@@ -97,7 +97,13 @@ namespace Garnet.server
             if (type < CustomCommandManager.CustomTypeIdStartOffset)
                 throw new GarnetException($"Unsupported object type id 0x{type:X2}; the data may have been written by an incompatible Garnet version (e.g. legacy custom objects that used a different type-id range).");
 
-            if (!customCommandManager.TryGetCustomObjectCommand(type, out var cmd)) return null;
+            if (!customCommandManager.TryGetCustomObjectCommand(type, out var cmd) || cmd == null)
+            {
+                // Dropping a native module value silently would lose data: say what is missing instead.
+                if (type == CustomCommandManager.NativeModuleObjectTypeId)
+                    throw new GarnetException("The data contains values of native module data types; start the server with --enable-native-modules and load the modules with --loadmodule.");
+                return null;
+            }
             return cmd.factory.Deserialize(type, binaryReader);
         }
 

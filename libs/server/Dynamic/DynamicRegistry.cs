@@ -33,6 +33,9 @@ namespace Garnet.server
         /// <summary>Registered after the server started: refused when a verbatim invocation calls it.</summary>
         public readonly bool RegisteredAfterStart;
 
+        /// <summary>Nothing is logged for an invocation unless its body asks for it (native module propagation).</summary>
+        public readonly bool ExplicitPropagation;
+
         // Counters (INFO / diagnostics)
         public long Calls;
         public long ReRuns;
@@ -44,8 +47,9 @@ namespace Garnet.server
         public long PostsDropped;
 
         public DynamicProcedureDescriptor(int id, string name, Func<CustomDynamicProcedure> factory, DynamicMode mode, DynamicGroup group,
-            bool reRunnable, DynamicPropagation propagation, RespCommandsInfo commandInfo, bool registeredAfterStart)
+            bool reRunnable, DynamicPropagation propagation, RespCommandsInfo commandInfo, bool registeredAfterStart, bool explicitPropagation = false)
         {
+            ExplicitPropagation = explicitPropagation;
             Id = id;
             Name = name;
             NameBytes = Encoding.ASCII.GetBytes(name);
@@ -295,7 +299,7 @@ namespace Garnet.server
                 if (storeWrapper?.customCommandManager.IsCustomCommandRegistered(upperName) == true)
                     throw new GarnetException($"A custom command named '{upperName}' is already registered");
 
-                var afterStart = started;
+                var afterStart = started && !options.AllowAfterStart;
                 if (afterStart && options.Propagation == DynamicPropagation.Verbatim)
                     throw new GarnetException($"Dynamic procedure '{upperName}': a Verbatim procedure must be registered before the server starts (replay re-runs it)");
 
@@ -309,7 +313,7 @@ namespace Garnet.server
                 }
 
                 var descriptor = new DynamicProcedureDescriptor(current.byId.Length, upperName, factory, options.Mode, group,
-                    reRunnable, options.Propagation, commandInfo, afterStart);
+                    reRunnable, options.Propagation, commandInfo, afterStart, options.ExplicitPropagation);
 
                 // Publish: the descriptor, its group's run lock and owner thread exist before the name resolves.
                 table = new Table([.. current.byId, descriptor]);
@@ -320,7 +324,7 @@ namespace Garnet.server
         /// <summary>
         /// Register the state object of an affinity group; it is saved with every checkpoint and loaded at recovery.
         /// </summary>
-        internal void RegisterGroupState(string groupName, IDynamicGroupState state)
+        internal void RegisterGroupState(string groupName, IDynamicGroupState state, bool allowAfterStart = false)
         {
             if (string.IsNullOrWhiteSpace(groupName))
                 throw new GarnetException("Affinity group name is null or empty");
@@ -336,7 +340,7 @@ namespace Garnet.server
 
             lock (registrationLock)
             {
-                if (started)
+                if (started && !allowAfterStart)
                     throw new GarnetException($"Affinity group '{groupName}': group state must be registered before the server starts");
 
                 var group = GetOrCreateGroupLocked(groupName);

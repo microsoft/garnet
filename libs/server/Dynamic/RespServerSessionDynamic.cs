@@ -34,6 +34,13 @@ namespace Garnet.server
         GarnetDatabaseSession activeDatabaseSession;
 
         SessionParseState dynamicScratchArgs;
+        SessionParseState dynamicReplayArgs;
+
+        static bool IsBuiltInCommandName(System.ReadOnlySpan<byte> name)
+        {
+            fixed (byte* namePtr = name)
+                return RespCommandHashLookup.Lookup(namePtr, name.Length, out _, out _) != RespCommand.NONE;
+        }
 
         internal DynamicInvocation DynamicRuntime => dynamicRuntime ??= new DynamicInvocation(this, storeWrapper);
 
@@ -256,11 +263,32 @@ namespace Garnet.server
         {
             DynamicProcedureAofEntry.Decode(payload, length, out var name, ref dynamicScratchArgs, out var lockSet, out var outcomes);
 
-            if (!storeWrapper.customCommandManager.Dynamic.TryGet(name, out var descriptor))
-                throw new GarnetException($"Dynamic procedure '{System.Text.Encoding.ASCII.GetString(name)}' in the append-only file is not registered; register it before the server starts");
+            if (storeWrapper.customCommandManager.Dynamic.TryGet(name, out var descriptor))
+            {
+                if (!DynamicRuntime.InvokeReplay(descriptor, ref dynamicScratchArgs, lockSet, outcomes))
+                    throw new GarnetException($"Dynamic procedure '{descriptor.Name}' could not be replayed");
+            }
+            else if (IsBuiltInCommandName(name))
+            {
+                // A built-in command propagated explicitly by an invocation (a native module's Replicate or Call '!')
+                dynamicReplayArgs.Initialize(dynamicScratchArgs.Count + 1);
+                fixed (byte* namePtr = name)
+                {
+                    dynamicReplayArgs.SetArgument(0, PinnedSpanByte.FromPinnedPointer(namePtr, name.Length));
+                    for (var i = 0; i < dynamicScratchArgs.Count; i++)
+                        dynamicReplayArgs.SetArgument(i + 1, dynamicScratchArgs.GetArgSliceByRef(i));
+                    if (!DynamicRuntime.InvokeReplayBuiltIn(ref dynamicReplayArgs, lockSet))
+                        throw new GarnetException($"Command '{System.Text.Encoding.ASCII.GetString(name)}' could not be replayed");
+                }
 
-            if (!DynamicRuntime.InvokeReplay(descriptor, ref dynamicScratchArgs, lockSet, outcomes))
-                throw new GarnetException($"Dynamic procedure '{descriptor.Name}' could not be replayed");
+                var runtime = DynamicRuntime;
+                if (runtime.ErrorReply != null)
+                    throw new GarnetException($"Replay of propagated command '{System.Text.Encoding.ASCII.GetString(name)}' failed: {System.Text.Encoding.ASCII.GetString(runtime.ErrorReply)}");
+            }
+            else
+            {
+                throw new GarnetException($"Dynamic procedure '{System.Text.Encoding.ASCII.GetString(name)}' in the append-only file is not registered; register it (or load its module) before the server starts");
+            }
 
             scratchBufferBuilder.Reset();
             scratchBufferAllocator.Reset();

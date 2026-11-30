@@ -104,6 +104,9 @@ namespace Garnet.server
         int replayTracePos;
         (long Hash, LockType Mode)[] replayLockSet;
 
+        // Commands the body asked to propagate (roots with explicit propagation: native modules)
+        List<(byte[] Name, byte[][] Args)> propagated;
+
         // Arguments of the root frame, stable for the whole invocation
         SessionParseState rootArgs;
         SessionParseState ownedArgs;
@@ -297,6 +300,13 @@ namespace Garnet.server
             return true;
         }
 
+        /// <summary>
+        /// Replay a built-in command that an invocation propagated explicitly (a native module's Replicate, or its
+        /// Call with '!'): the command runs through Call inside a transaction of its own on the replay session.
+        /// </summary>
+        internal bool InvokeReplayBuiltIn(ref SessionParseState nameAndArgs, (long Hash, LockType Mode)[] lockSet)
+            => InvokeReplay(ReplayBuiltInProcedure.Descriptor, ref nameAndArgs, lockSet, null);
+
         void RunRoot(DynamicProcedureDescriptor descriptor)
         {
             root = descriptor;
@@ -435,6 +445,7 @@ namespace Garnet.server
                 keySet.Clear();
                 learnedKeys.Clear();
                 trace.Clear();
+                propagated?.Clear();
                 ReleaseHeldGroups(keepRoot: false);
                 if (failed)
                     DropPosts();
@@ -454,6 +465,7 @@ namespace Garnet.server
             keySet.Clear();
             ledger.Clear();
             trace.Clear();
+            propagated?.Clear();
             ordinal = 0;
             replayTracePos = 0;
             aborted = false;
@@ -679,8 +691,14 @@ namespace Garnet.server
 
         #region Frames
 
+        CustomDynamicProcedure replayBuiltInInstance;
+
         CustomDynamicProcedure GetInstance(DynamicProcedureDescriptor descriptor)
         {
+            // Internal procedures are not in the registry and have no id
+            if (descriptor.Id < 0)
+                return replayBuiltInInstance ??= descriptor.Factory();
+
             if (descriptor.Id >= instances.Length)
                 Array.Resize(ref instances, Math.Max(descriptor.Id + 1, instances.Length * 2));
             var instance = instances[descriptor.Id];

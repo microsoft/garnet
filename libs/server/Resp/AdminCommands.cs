@@ -73,6 +73,9 @@ namespace Garnet.server
                 RespCommand.DEBUG => NetworkDebug(),
                 RespCommand.REGISTERCS => NetworkRegisterCs(storeWrapper.customCommandManager),
                 RespCommand.MODULE_LOADCS => NetworkModuleLoad(storeWrapper.customCommandManager),
+                RespCommand.MODULE_LOAD => NetworkNativeModuleLoad(),
+                RespCommand.MODULE_LIST => NetworkNativeModuleList(),
+                RespCommand.MODULE_UNLOAD => NetworkNativeModuleUnload(),
                 _ => cmdFound = false
             };
 
@@ -583,6 +586,82 @@ namespace Garnet.server
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// MODULE LOAD path [arg ...] - load a native module written against the Valkey module API
+        /// </summary>
+        private bool NetworkNativeModuleLoad()
+        {
+            if (parseState.Count < 1)
+                return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|LOAD");
+            if (!CanRunModule())
+                return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.MODULE, "enable-module-command");
+
+            var host = storeWrapper.nativeModuleHost;
+            if (host == null)
+                return AbortWithErrorMessage("ERR native modules are disabled (start the server with --enable-native-modules)"u8);
+            if (txnManager.state != TxnState.None)
+                return AbortWithErrorMessage("ERR MODULE LOAD is not allowed inside a transaction"u8);
+
+            var path = parseState.GetArgSliceByRef(0).ToString();
+            var args = new string[parseState.Count - 1];
+            for (var i = 0; i < args.Length; i++)
+                args[i] = parseState.GetArgSliceByRef(i + 1).ToString();
+
+            if (!host.TryLoad(path, args, out var error))
+            {
+                WriteError(Encoding.UTF8.GetBytes(error ?? "ERR Error loading the extension. Please check the server logs."));
+                return true;
+            }
+
+            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+                SendAndReset();
+            return true;
+        }
+
+        /// <summary>
+        /// MODULE LIST - the loaded native modules, as Valkey reports them
+        /// </summary>
+        private bool NetworkNativeModuleList()
+        {
+            if (parseState.Count != 0)
+                return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|LIST");
+
+            var modules = storeWrapper.nativeModuleHost?.Modules ?? [];
+            while (!RespWriteUtils.TryWriteArrayLength(modules.Count, ref dcurr, dend))
+                SendAndReset();
+
+            foreach (var module in modules)
+            {
+                // name <name> ver <version> path <path> args [<arg> ...]
+                while (!RespWriteUtils.TryWriteArrayLength(8, ref dcurr, dend))
+                    SendAndReset();
+                WriteDirectLargeRespString("name"u8);
+                WriteDirectLargeRespString(Encoding.UTF8.GetBytes(module.Name));
+                WriteDirectLargeRespString("ver"u8);
+                while (!RespWriteUtils.TryWriteInt32(module.Version, ref dcurr, dend))
+                    SendAndReset();
+                WriteDirectLargeRespString("path"u8);
+                WriteDirectLargeRespString(Encoding.UTF8.GetBytes(module.Path));
+                WriteDirectLargeRespString("args"u8);
+                while (!RespWriteUtils.TryWriteArrayLength(module.Args.Length, ref dcurr, dend))
+                    SendAndReset();
+                foreach (var arg in module.Args)
+                    WriteDirectLargeRespString(Encoding.UTF8.GetBytes(arg));
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// MODULE UNLOAD name - not supported: a native module's commands and data types stay registered
+        /// </summary>
+        private bool NetworkNativeModuleUnload()
+        {
+            if (parseState.Count != 1)
+                return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|UNLOAD");
+            return AbortWithErrorMessage("ERR Error unloading module: unloading native modules is not supported, restart the server without it"u8);
         }
 
         private bool NetworkModuleLoad(CustomCommandManager customCommandManager)

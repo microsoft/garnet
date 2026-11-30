@@ -18,6 +18,8 @@ namespace Garnet.server
             this.invocation = invocation;
         }
 
+        internal DynamicInvocation Invocation => invocation;
+
         /// <summary>
         /// Run a dynamic procedure, or an allowed built-in command, inside this invocation: the callee shares the
         /// invocation's locks, store version and AOF frame. The reply is valid until the next <c>Call</c> or the end

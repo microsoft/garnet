@@ -5664,6 +5664,50 @@
     "Complexity": "Depends on subcommand.",
     "SubCommands": [
       {
+        "Command": "MODULE_LIST",
+        "Name": "MODULE|LIST",
+        "Summary": "Returns all loaded native modules.",
+        "Group": "Server",
+        "Complexity": "O(N) where N is the number of loaded modules."
+      },
+      {
+        "Command": "MODULE_LOAD",
+        "Name": "MODULE|LOAD",
+        "Summary": "Loads a native module written against the Valkey module API.",
+        "Group": "Server",
+        "Complexity": "O(1)",
+        "Arguments": [
+          {
+            "TypeDiscriminator": "RespCommandBasicArgument",
+            "Name": "PATH",
+            "DisplayText": "path",
+            "Type": "String"
+          },
+          {
+            "TypeDiscriminator": "RespCommandBasicArgument",
+            "Name": "ARG",
+            "DisplayText": "arg",
+            "Type": "String",
+            "ArgumentFlags": "Optional, Multiple"
+          }
+        ]
+      },
+      {
+        "Command": "MODULE_UNLOAD",
+        "Name": "MODULE|UNLOAD",
+        "Summary": "Unloads a native module (not supported: native modules stay loaded until the server stops).",
+        "Group": "Server",
+        "Complexity": "O(1)",
+        "Arguments": [
+          {
+            "TypeDiscriminator": "RespCommandBasicArgument",
+            "Name": "NAME",
+            "DisplayText": "name",
+            "Type": "String"
+          }
+        ]
+      },
+      {
         "Command": "MODULE_LOADCS",
         "Name": "MODULE|LOADCS",
         "Summary": "Load a C# module in Garnet.",

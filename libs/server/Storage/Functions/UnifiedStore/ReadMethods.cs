@@ -144,6 +144,10 @@ namespace Garnet.server
                     case HashObject:
                         writer.WriteSimpleString(CmdStrings.hash);
                         break;
+                    case Garnet.server.Module.Native.NativeModuleValueObject moduleValue:
+                        // A value of a native module data type reports its type name, as Valkey does
+                        writer.WriteSimpleString(System.Text.Encoding.ASCII.GetBytes(moduleValue.Value.TypeName));
+                        break;
                 }
             }
             else

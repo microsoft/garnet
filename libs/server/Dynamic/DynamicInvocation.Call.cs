@@ -386,8 +386,32 @@ namespace Garnet.server
             if (clusterEnabled && storeWrapper.clusterProvider.IsReplica())
                 return;
 
+            if (descriptor.ExplicitPropagation)
+            {
+                // Native module propagation: exactly the commands the body asked for, in the order it asked.
+                if (propagated == null)
+                    return;
+                foreach (var (name, args) in propagated)
+                {
+                    var explicitEntry = new DynamicProcedureAofEntry(name, args, keySet, trace);
+                    aof.Log.EnqueueDynamicProcedure(txn.DynamicTxnVersion, txn.DynamicSessionId, ref explicitEntry);
+                }
+                return;
+            }
+
             var entry = new DynamicProcedureAofEntry(descriptor.NameBytes, ref rootArgs, keySet, trace);
             aof.Log.EnqueueDynamicProcedure(txn.DynamicTxnVersion, txn.DynamicSessionId, ref entry);
+        }
+
+        /// <summary>
+        /// Record a command the body wants propagated (to the append-only file and replicas) when the invocation ends.
+        /// Only roots with explicit propagation honour it; under any other root the root's own option governs.
+        /// </summary>
+        internal void PropagateCommand(ReadOnlySpan<byte> name, byte[][] args)
+        {
+            if (replaying || root == null || !root.ExplicitPropagation)
+                return;
+            (propagated ??= []).Add((name.ToArray(), args));
         }
 
         #endregion

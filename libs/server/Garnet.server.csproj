@@ -32,6 +32,32 @@
 		<DefineConstants>$(DefineConstants);SERVER_PROJECT</DefineConstants>
 	</PropertyGroup>
 
+	<!-- Native module shim (libs/native/garnet-module-shim): the small C library behind the host for modules written
+	     against the Valkey module API. Built on Linux when a C compiler is available; without it native module
+	     support is unavailable at run time (the host reports the missing shim), and nothing else is affected. -->
+	<PropertyGroup>
+		<GarnetModuleShimDir>$(MSBuildThisFileDirectory)../native/garnet-module-shim/</GarnetModuleShimDir>
+		<GarnetModuleShimOutDir>$(GarnetModuleShimDir)bin/</GarnetModuleShimOutDir>
+		<GarnetModuleShimBinary>$(GarnetModuleShimOutDir)libgarnet_module_shim.so</GarnetModuleShimBinary>
+	</PropertyGroup>
+
+	<Target Name="BuildGarnetModuleShim"
+	        BeforeTargets="AssignTargetPaths"
+	        Condition="$([MSBuild]::IsOSPlatform('Linux'))"
+	        Inputs="$(GarnetModuleShimDir)garnet_module_shim.c;$(GarnetModuleShimDir)build.sh"
+	        Outputs="$(GarnetModuleShimBinary)">
+		<Exec Command="sh &quot;$(GarnetModuleShimDir)build.sh&quot; &quot;$(GarnetModuleShimOutDir)&quot;" StandardOutputImportance="low" />
+	</Target>
+
+	<Target Name="IncludeGarnetModuleShim"
+	        BeforeTargets="AssignTargetPaths"
+	        DependsOnTargets="BuildGarnetModuleShim"
+	        Condition="$([MSBuild]::IsOSPlatform('Linux'))">
+		<ItemGroup Condition="Exists('$(GarnetModuleShimBinary)')">
+			<Content Include="$(GarnetModuleShimBinary)" Link="libgarnet_module_shim.so" CopyToOutputDirectory="PreserveNewest" Visible="false" />
+		</ItemGroup>
+	</Target>
+
 	<!-- Include shared global usings file for server projects -->
 	<ItemGroup>
 		<Compile Include="$(MSBuildThisFileDirectory)../GlobalUsings.cs" Link="GlobalUsings.cs" />
