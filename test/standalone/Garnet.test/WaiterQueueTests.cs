@@ -228,7 +228,11 @@ namespace Garnet.test
         {
             const int waiterCount = 160;
             var throttle = new ResourceThrottle(1) { Blocked = true };
-            using var queue = new WaiterQueue<ResourceThrottle, ResourceRequest>(throttle, ringPageCount: 8, spinCount: 0);
+
+            // Every request must enter the queue for this test to mean anything. A request gives up on its slot after
+            // a bounded number of lost races for the tail, and with as many cores as waiters the default bound is lost
+            // more often than not: give the reservation all the retries it needs (the ring is never full here).
+            using var queue = new WaiterQueue<ResourceThrottle, ResourceRequest>(throttle, ringPageCount: 8, spinCount: 0, maxEnqueueSpinCount: int.MaxValue);
             var request = new ResourceRequest(1);
             var waiters = new Task[waiterCount];
 
