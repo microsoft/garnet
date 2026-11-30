@@ -509,7 +509,7 @@ Integer reply: the number of keys that were unlinked.
     WAIT numreplicas timeout
 ```
 
-Blocks the current client until all of its previous write commands have reached at least `numreplicas` replicas, or until `timeout` milliseconds have passed. A timeout of 0 blocks until the replicas are reached.
+Blocks the current client until all of its previous write commands have reached at least `numreplicas` replicas, or until `timeout` milliseconds have passed. A timeout of 0 blocks until the replicas are reached, and the largest timeout accepted is 2147483647 milliseconds (about 24.8 days).
 
 The command returns the number of replicas reached, whether the requested number was met or the timeout expired, so a timeout is not an error.
 

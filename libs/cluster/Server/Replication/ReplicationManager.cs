@@ -602,8 +602,7 @@ namespace Garnet.cluster
         /// <returns>Number of connected replicas at or past the address when the wait ends</returns>
         public async Task<int> WaitForSyncedReplicasAsync(AofAddress address, long numReplicas, long timeout, CancellationToken token)
         {
-            var now = Environment.TickCount64;
-            var deadline = timeout == 0 || timeout > long.MaxValue - now ? long.MaxValue : now + timeout;
+            var deadline = timeout == 0 ? long.MaxValue : Environment.TickCount64 + timeout;
 
             // Replicas that are caught up are seen within the CPU-local spin; a lagging replica is polled on a capped
             // backoff, which bounds the added latency while keeping a long wait off the CPU

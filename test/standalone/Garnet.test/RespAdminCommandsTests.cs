@@ -729,6 +729,9 @@ namespace Garnet.test
 
             ex = Assert.Throws<RedisServerException>(() => db.Execute("WAIT", "1", "-5"));
             ClassicAssert.AreEqual("ERR timeout is negative", ex.Message);
+
+            ex = Assert.Throws<RedisServerException>(() => db.Execute("WAIT", "1", "2147483648"));
+            ClassicAssert.AreEqual("ERR timeout is out of range", ex.Message);
         }
 
         [Test]
@@ -744,6 +747,19 @@ namespace Garnet.test
 
             ClassicAssert.IsTrue(await exec.WaitAsync(TimeSpan.FromSeconds(10)));
             ClassicAssert.AreEqual(0, (long)await wait);
+        }
+
+        [Test]
+        public void SeWaitInScriptTest()
+        {
+            server.Dispose();
+            server = CreateGarnetServer(MethodTestDir, enableLua: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            ClassicAssert.AreEqual(0, (long)db.ScriptEvaluate("return redis.call('WAIT', 1, 0)"));
         }
 
         [Test]

@@ -688,6 +688,10 @@ namespace Garnet.server
             if (timeout < 0)
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_TIMEOUT_IS_NEGATIVE);
 
+            // .NET wait APIs do not support a timeout higher than int.MaxValue milliseconds
+            if (timeout > int.MaxValue)
+                return AbortWithErrorMessage(CmdStrings.RESP_ERR_TIMEOUT_IS_OUT_OF_RANGE);
+
             var clusterEnabled = storeWrapper.serverOptions.EnableCluster;
 
             // The AOF tail covers every write this session issued before WAIT
@@ -707,7 +711,7 @@ namespace Garnet.server
                     if (clusterEnabled)
                         replicas = AsyncUtils.BlockingWait(storeWrapper.clusterProvider.WaitForSyncedReplicasAsync(target, numReplicas, timeout, waitCts.Token));
                     else
-                        WaitForTimeout(timeout, waitCts.Token);
+                        _ = waitCts.Token.WaitHandle.WaitOne(timeout == 0 ? Timeout.Infinite : (int)timeout);
                 }
                 finally
                 {
@@ -736,25 +740,6 @@ namespace Garnet.server
 
             waitCts.Cancel();
             return true;
-        }
-
-        private static void WaitForTimeout(long timeout, CancellationToken token)
-        {
-            if (timeout == 0)
-            {
-                _ = token.WaitHandle.WaitOne();
-                return;
-            }
-
-            var now = Environment.TickCount64;
-            var deadline = timeout > long.MaxValue - now ? long.MaxValue : now + timeout;
-            while (!token.IsCancellationRequested)
-            {
-                var remaining = deadline - Environment.TickCount64;
-                if (remaining <= 0)
-                    return;
-                _ = token.WaitHandle.WaitOne((int)Math.Min(remaining, int.MaxValue));
-            }
         }
 
         private bool NetworkHCOLLECT<TGarnetApi>(ref TGarnetApi storageApi)
