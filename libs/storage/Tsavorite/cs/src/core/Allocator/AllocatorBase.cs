@@ -530,6 +530,10 @@ namespace Tsavorite.core
                 for (int i = 0; i < BufferSize; i++)
                     PendingFlush[i]?.list?.Clear();
             }
+
+            // The recorded failed writes belong to the discarded log. The new log reuses their addresses, so one could otherwise match the new
+            // FlushedUntilAddress, and then be reported to the flush callback and fault durability waiters as a failure of the new log.
+            errorList.ClearError();
         }
 
         /// <summary>
@@ -1846,7 +1850,8 @@ namespace Tsavorite.core
 
         /// <summary>Used by applications to make the current state of the database immutable quickly</summary>
         /// <param name="tailAddress">The sampled tail address to make immutable and durable.</param>
-        /// <param name="notifyDone">A durability task, or null if the sampled tail is already flushed. May be pending even when this method returns false.</param>
+        /// <param name="notifyDone">A durability task, or null if the sampled tail is already flushed. May be pending even when this method returns
+        /// false. Faults with a <see cref="TsavoriteIOException"/> if a failed write keeps the log from becoming durable through the sampled tail.</param>
         /// <returns>Whether this call advanced the read-only address.</returns>
         /// <remarks>This registers a durability waiter whenever the sampled tail is not yet flushed. A caller that will not wait for
         /// <paramref name="notifyDone"/> should call <see cref="ShiftReadOnlyToTail()"/>, which registers none.</remarks>
@@ -1868,7 +1873,7 @@ namespace Tsavorite.core
                         flushWaiters.Add((localTailAddress, completion));
                 }
 
-                // A flush may have completed before the registration became visible to its callback.
+                // A flush may have completed or failed before the registration became visible to its callback.
                 CompleteFlushWaiters();
             }
             if (moved)
@@ -2338,6 +2343,9 @@ namespace Tsavorite.core
                 {
                     // All requests before error range has finished successfully -- this is the earliest error and we can invoke callback on it.
                     FlushCallback?.Invoke(info);
+
+                    // The failed write is not retried, so FlushedUntilAddress stays at its start: fault the waiters beyond it.
+                    CompleteFlushWaiters();
                 }
                 // Otherwise, do nothing and wait for the next invocation.
             }
@@ -2359,6 +2367,8 @@ namespace Tsavorite.core
         /// <item>A target and its completion are added and removed together under the lock, so <see cref="CompleteFlushWaiters"/> never
         /// pairs one waiter's completion with another's target.</item>
         /// </list>
+        /// A failed write is never retried, so FlushedUntilAddress never passes its start. The waiters beyond it are faulted with its error
+        /// rather than left pending, which would hold a FoldOver checkpoint in WAIT_FLUSH until the store is disposed.
         /// Only ShiftReadOnlyToTail(out long, out Task) registers waiters, and its callers wait rarely: a FoldOver checkpoint registers one per
         /// checkpoint, and <see cref="TsavoriteLog"/> commits use the overload that registers none. So the list is normally empty.
         /// </remarks>
@@ -2375,31 +2385,51 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Complete and remove every waiter whose target <see cref="FlushedUntilAddress"/> has reached. <see cref="ShiftFlushedUntilAddress"/>
-        /// calls this after each advance of <see cref="FlushedUntilAddress"/>, and registration calls it in case a flush completed before
-        /// the new waiter became visible to that callback.
+        /// Complete and remove every waiter whose target <see cref="FlushedUntilAddress"/> has reached. When the earliest failed write starts
+        /// at FlushedUntilAddress, also fault and remove every other waiter, with a <see cref="TsavoriteIOException"/> that carries that write's
+        /// error. <see cref="ShiftFlushedUntilAddress"/> calls this after each advance of <see cref="FlushedUntilAddress"/> and when it finds the
+        /// earliest failed write at FlushedUntilAddress, and registration calls it in case a flush completed or failed before the new waiter
+        /// became visible to that callback.
         /// </summary>
         private void CompleteFlushWaiters()
         {
-            // Return without the lock when no waiter is registered, the usual case. A waiter registered concurrently is still completed:
-            // registration adds its waiter and then calls this, which acquires the lock before reading FlushedUntilAddress, while a flush
-            // callback advances FlushedUntilAddress with a CAS before reading the count here. Acquiring the lock and the CAS are both full
-            // fences, so at least one of the two threads sees the other's write: the callback finds the waiter, or the registering thread
-            // finds the new address and completes its own waiter. If the count reads zero on the registering thread, its waiter has
-            // already been completed or cancelled.
+            // Return without the lock when no waiter is registered, the usual case. A waiter registered concurrently is still completed or
+            // faulted: registration adds its waiter and then calls this, which acquires the lock before reading FlushedUntilAddress and the
+            // failed writes. A flush callback first advances FlushedUntilAddress with a CAS, or records its failed write and then takes the
+            // error list's lock to find the earliest one, and only then reads the count here. Acquiring a lock and the CAS are full fences, so
+            // at least one of the two threads sees the other's write: the callback finds the waiter, or the registering thread finds the new
+            // address or the failure and settles its own waiter. If the count reads zero on the registering thread, its waiter has already
+            // been completed, faulted, or cancelled.
             if (flushWaiters.Count == 0)
                 return;
 
             lock (flushWaiters)
             {
                 var flushedUntilAddress = Volatile.Read(ref FlushedUntilAddress);
+
+                // A failed write's callback leaves FlushedUntilAddress at the start of its range, and nothing rewrites the range. Once the
+                // earliest failed write starts at FlushedUntilAddress, every earlier write has completed, so a waiter whose target lies beyond
+                // it can never complete.
+                var failed = false;
+                CommitInfo failure = default;
+                if (!errorList.Empty)
+                {
+                    failure = errorList.GetEarliestError();
+                    failed = failure.FromAddress == flushedUntilAddress;
+                }
+
                 for (var index = flushWaiters.Count - 1; index >= 0; --index)
                 {
                     var (untilAddress, completion) = flushWaiters[index];
-                    if (untilAddress > flushedUntilAddress)
+                    if (untilAddress <= flushedUntilAddress)
+                        completion.TrySetResult(true);
+                    else if (failed)
+                        completion.TrySetException(new TsavoriteIOException(
+                            $"The log cannot become durable through address {untilAddress}: the write of [{failure.FromAddress}, {failure.UntilAddress}) failed with error code {failure.ErrorCode}",
+                            failure.Exception));
+                    else
                         continue;
                     flushWaiters.RemoveAt(index);
-                    completion.TrySetResult(true);
                 }
             }
         }

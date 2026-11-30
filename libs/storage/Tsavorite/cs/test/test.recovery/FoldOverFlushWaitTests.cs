@@ -18,8 +18,9 @@ namespace Tsavorite.test.recovery
     /// <summary>
     /// Tests the durability wait that <c>ShiftReadOnlyToTail</c> returns, which a FoldOver checkpoint awaits before writing its metadata. The
     /// wait must complete only once the log is flushed through the tail the call sampled, even when the read-only address was already at that
-    /// tail, and each caller's wait must keep its own target. <see cref="SignalingGatedDevice"/> holds each write until the test releases it,
-    /// so the tests decide when each flush completes.
+    /// tail, and each caller's wait must keep its own target. A failed write is never retried, so a wait whose target it keeps from becoming
+    /// durable must fault with the write's error rather than stay pending. <see cref="SignalingGatedDevice"/> holds each write until the test
+    /// releases it, with or without an error, so the tests decide when and how each flush completes.
     /// </summary>
     [TestFixture]
     public class FoldOverFlushWaitTests : TestBase
@@ -117,6 +118,20 @@ namespace Tsavorite.test.recovery
             var completed = store.hlogBase.flushEvent.WaitAsync();
             device.Release(index);
             await completed.WaitAsync(Timeout);
+        }
+
+        /// <summary>
+        /// Asserts that <paramref name="wait"/> has already faulted with a <see cref="TsavoriteIOException"/> that names its target, the failed
+        /// write's error code, which the tests set to 5, and carries <paramref name="writeError"/>, the exception the device reported with it.
+        /// </summary>
+        private static void AssertFaultedByWriteError(Task wait, long target, Exception writeError)
+        {
+            Assert.That(wait, Is.Not.Null, "A target that is not yet durable needs a wait");
+            Assert.That(wait.IsFaulted, Is.True, "A wait must fault as soon as a failed write keeps its target from becoming durable");
+            var exception = wait.Exception.InnerException;
+            Assert.That(exception, Is.TypeOf<TsavoriteIOException>());
+            Assert.That(exception.Message, Does.Contain($"address {target}").And.Contain("error code 5"));
+            Assert.That(exception.InnerException, Is.SameAs(writeError));
         }
 
         /// <summary>
@@ -303,28 +318,145 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// A failed flush must be reported to the flush callback with its error, must not advance FlushedUntilAddress, and must not complete
-        /// the wait. Disposal then cancels the wait.
+        /// A failed flush must be reported to the flush callback with its error and must not advance FlushedUntilAddress. A failed write is
+        /// never retried, so the log can never become durable through the wait's target: the wait must fault with the write's error rather
+        /// than stay pending until the store is disposed, and a wait registered afterward must fault as it registers.
         /// </summary>
         [Test]
-        public void FlushErrorsRemainReportedAndDoNotSatisfyDurability()
+        public void FailedWriteFaultsWaitsBeyondIt()
         {
-            // The flush callback records the failure; the device completes the held write with error code 5.
+            // The flush callback records the failure; the device fails the held write with error code 5 and its own exception.
             using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
+            var writeError = new IOException("Simulated write failure");
             CommitInfo failure = default;
-            Task durability;
-            using (var store = CreateStore(device, info => failure = info))
-            {
-                Upsert(store, 1);
-                var shifted = ShiftToTail(store);
-                durability = shifted.task;
-                device.Release(0, errorCode: 5);
-                Assert.That(failure.ErrorCode, Is.EqualTo(5));
-                Assert.That(failure.UntilAddress, Is.EqualTo(shifted.tail));
-                Assert.That(store.Log.FlushedUntilAddress, Is.LessThan(shifted.tail));
-                Assert.That(durability.IsCompleted, Is.False);
-            }
-            Assert.That(durability.IsCanceled, Is.True);
+            using var store = CreateStore(device, info => failure = info);
+            Upsert(store, 1);
+            var shifted = ShiftToTail(store);
+            Assert.That(shifted.task.IsCompleted, Is.False);
+            device.Release(0, errorCode: 5, writeError);
+            Assert.That(failure.ErrorCode, Is.EqualTo(5));
+            Assert.That(failure.UntilAddress, Is.EqualTo(shifted.tail));
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(failure.FromAddress));
+            AssertFaultedByWriteError(shifted.task, shifted.tail, writeError);
+
+            // FlushedUntilAddress stays at the failed write, so a later target can never become durable either.
+            Upsert(store, 2);
+            var later = ShiftToTail(store);
+            AssertFaultedByWriteError(later.task, later.tail, writeError);
+            Assert.That(store.hlogBase.FlushWaiterCount, Is.Zero);
+        }
+
+        /// <summary>
+        /// A write can fail while an earlier one is still in flight. A wait whose target precedes the failed write must still complete when
+        /// the earlier write does, and a wait beyond it must fault once FlushedUntilAddress reaches the failed write, as the flush callback
+        /// reports the failure then.
+        /// </summary>
+        [Test]
+        public async Task FailedWriteFaultsWaitsBeyondItOnceEarlierWritesComplete()
+        {
+            using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
+            var writeError = new IOException("Simulated write failure");
+            using var store = CreateStore(device);
+            var pageOne = store.hlogBase.GetLogicalAddressOfStartOfPage(1);
+
+            // Write 0 flushes record 1, at the start of page 0. More records then fill page 0 and start page 1, and the second shift writes
+            // page 1 as write 1. Page 0's remainder waits for write 0, because a partial page is written only after the part before it.
+            Upsert(store, 1);
+            var first = ShiftToTail(store);
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "Write 0 did not reach the device");
+            for (var key = 2L; store.Log.TailAddress <= pageOne; ++key)
+                Upsert(store, key);
+            var second = ShiftToTail(store);
+            Assert.That(first.tail, Is.LessThan(pageOne));
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "Write 1 did not reach the device");
+
+            // Page 1's write fails first. The first wait's target precedes it and can still become durable, and FlushedUntilAddress has not
+            // reached the failure, so neither wait may complete yet.
+            device.Release(1, errorCode: 5, writeError);
+            Assert.That(first.task.IsCompleted, Is.False);
+            Assert.That(second.task.IsCompleted, Is.False);
+
+            // Write 0 completes the first wait, and its completion issues page 0's remainder as write 2. FlushedUntilAddress has still not
+            // reached the failed write, so the second wait stays pending.
+            device.Release(0);
+            await first.task.WaitAsync(Timeout);
+            Assert.That(second.task.IsCompleted, Is.False, "A wait must not fault before FlushedUntilAddress reaches the failed write");
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "Write 2 did not reach the device");
+
+            // Once page 0 is durable, FlushedUntilAddress is at the failed write, so the second wait faults with its error.
+            device.Release(2);
+            var exception = Assert.ThrowsAsync<TsavoriteIOException>(async () => await second.task.WaitAsync(Timeout));
+            Assert.That(exception.InnerException, Is.SameAs(writeError));
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(pageOne));
+            Assert.That(store.hlogBase.FlushWaiterCount, Is.Zero);
+        }
+
+        /// <summary>
+        /// A FoldOver checkpoint whose flush fails must fail promptly with the write's error, without publishing metadata, rather than wait in
+        /// WAIT_FLUSH until the store is disposed. The failed range is never rewritten, so a later FoldOver checkpoint must fail at once, with
+        /// the same error. Each failure must abort its state machine back to REST and leave no waiter behind.
+        /// </summary>
+        [Test]
+        public async Task FoldOverCheckpointsFailPromptlyWhenTheirFlushFails()
+        {
+            using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
+            var writeError = new IOException("Simulated write failure");
+            using var store = CreateStore(device);
+
+            // The checkpoint's flush reaches the device, which fails it.
+            Upsert(store, 1);
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.FoldOver), Is.True);
+            var checkpoint = store.CompleteCheckpointAsync().AsTask();
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "The checkpoint's flush did not reach the device");
+            Assert.That(checkpoint.IsCompleted, Is.False);
+            device.Release(0, errorCode: 5, writeError);
+
+            var exception = Assert.ThrowsAsync<TsavoriteIOException>(async () => await checkpoint.WaitAsync(Timeout));
+            Assert.That(exception.InnerException, Is.SameAs(writeError));
+            Assert.That(store.SystemState.Phase, Is.EqualTo(Phase.REST));
+            Assert.Throws<FileNotFoundException>(() => store.CheckpointManager.ReadLogCheckpointMetadata(token));
+
+            // The later checkpoint runs as Garnet runs one: a full checkpoint, awaited through the driver. It issues no write of its own, since
+            // FlushedUntilAddress is stuck below its range, and fails on the recorded error.
+            Upsert(store, 2);
+            var fullCheckpoint = Checkpoint.Full(store, CheckpointType.FoldOver, out var fullToken);
+            exception = Assert.ThrowsAsync<TsavoriteIOException>(async () => await store.stateMachineDriver.RunAsync(fullCheckpoint).WaitAsync(Timeout));
+            Assert.That(exception.InnerException, Is.SameAs(writeError));
+            Assert.That(store.SystemState.Phase, Is.EqualTo(Phase.REST));
+            Assert.Throws<FileNotFoundException>(() => store.CheckpointManager.ReadLogCheckpointMetadata(fullToken));
+            Assert.That(device.PendingCount, Is.EqualTo(1));
+            Assert.That(store.hlogBase.FlushWaiterCount, Is.Zero);
+        }
+
+        /// <summary>
+        /// Reset discards the log, including a range whose write failed, and FlushedUntilAddress restarts at the log's first address. When the
+        /// failed write started there too, a wait on the new log must not be taken to have failed: it must complete when its own flush does.
+        /// </summary>
+        [Test]
+        public async Task ResetForgetsTheDiscardedLogsFailedWrites()
+        {
+            using var device = new SignalingGatedDevice(Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "log"))) { Gate = true };
+            var writeError = new IOException("Simulated write failure");
+            using var store = CreateStore(device);
+
+            // The log's first write fails, so FlushedUntilAddress stays at the log's first address.
+            Upsert(store, 1);
+            var failed = ShiftToTail(store);
+            Assert.That(await device.Writes.WaitAsync(Timeout), Is.True, "The first write did not reach the device");
+            device.Release(0, errorCode: 5, writeError);
+            AssertFaultedByWriteError(failed.task, failed.tail, writeError);
+            var firstAddress = store.Log.FlushedUntilAddress;
+
+            // After the reset, the new log's first flush starts where the failed write did.
+            store.Reset();
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(firstAddress));
+            Upsert(store, 2);
+            var shifted = ShiftToTail(store);
+            Assert.That(shifted.task, Is.Not.Null);
+            Assert.That(shifted.task.IsCompleted, Is.False, "A failed write of the discarded log must not fault a wait on the new log");
+            await ReleaseFlush(device, 1, store);
+            await shifted.task.WaitAsync(Timeout);
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(shifted.tail));
         }
 
         /// <summary>

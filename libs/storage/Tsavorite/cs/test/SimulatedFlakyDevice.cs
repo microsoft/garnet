@@ -976,9 +976,9 @@ namespace Tsavorite.test
 
         /// <summary>
         /// Issues the captured operation and lets its callback run. A non-zero <paramref name="errorCode"/> completes it
-        /// with that error instead, without touching the underlying device.
+        /// with that error and <paramref name="ioException"/> instead, without touching the underlying device.
         /// </summary>
-        public void Release(int index, uint errorCode = 0)
+        public void Release(int index, uint errorCode = 0, Exception ioException = null)
         {
             PendingIo io;
             lock (gateLock)
@@ -986,7 +986,7 @@ namespace Tsavorite.test
 
             if (errorCode != 0)
             {
-                Complete(io, errorCode, 0, null);
+                Complete(io, errorCode, 0, ioException);
                 return;
             }
 

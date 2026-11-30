@@ -126,6 +126,15 @@ sampled tail, even if an earlier operation already moved `ReadOnlyAddress`
 there. Making records read-only does not mean their device writes have
 completed. Each outstanding flush notification retains its own target address.
 
+A failed device write is not retried, so `FlushedUntilAddress` never passes
+the start of its range. Once every earlier write has completed, each flush
+notification whose target lies beyond that start faults with a
+`TsavoriteIOException` that carries the write's error code and device
+exception. The FoldOver checkpoint then fails through the abort path described
+in [Completion, cancellation, and failure](#completion-cancellation-and-failure),
+and each later FoldOver checkpoint fails as soon as it registers its
+notification. `Reset` discards the recorded failures along with the log.
+
 Pending RMW retries can cross a version transition. Each attempt refreshes
 `RMWInfo.Version`, so the final logging callback uses the version of the
 record that was actually written rather than the version of an earlier attempt.
