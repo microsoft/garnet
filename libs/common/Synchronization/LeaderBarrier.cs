@@ -23,7 +23,7 @@ namespace Garnet.common
         /// token.
         /// </summary>
         /// <param name="exception">When this method returns, contains the exception that occurred during the operation, or null if no exception
-        /// was thrown.</param>
+        /// was thrown. A timed-out wait reports a <see cref="TimeoutException"/>.</param>
         /// <param name="timeout">The maximum time to wait for other participants. Zero, including the default value, means infinite.</param>
         /// <param name="cancellationToken">A cancellation token to observe while waiting.</param>
         /// <returns>true if the caller is the first participant to arrive; otherwise, false.</returns>
@@ -41,8 +41,8 @@ namespace Garnet.common
                 if (newValue == participantCount - 1)
                 {
                     // Wait only if there are more participants to arrive
-                    if (newValue > 0)
-                        _ = releaseFirst.Wait(timeout, cancellationToken);
+                    if (newValue > 0 && !releaseFirst.Wait(timeout, cancellationToken))
+                        ExceptionUtils.ThrowException(new TimeoutException("Timed out waiting for all barrier participants to arrive."));
                     return true;
                 }
 
@@ -53,7 +53,8 @@ namespace Garnet.common
                 // All non-first participants wait for release
                 if (newValue >= 0)
                 {
-                    _ = releaseAll.Wait(timeout, cancellationToken);
+                    if (!releaseAll.Wait(timeout, cancellationToken))
+                        ExceptionUtils.ThrowException(new TimeoutException("Timed out waiting for the barrier leader to release participants."));
                     return false;
                 }
 
