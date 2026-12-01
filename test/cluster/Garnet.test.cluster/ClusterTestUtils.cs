@@ -2674,6 +2674,21 @@ namespace Garnet.test.cluster
             }
             catch (Exception e)
             {
+                if (e.Message.StartsWith("Command cannot be issued to a replica: "))
+                {
+                    var keySlot = server.Multiplexer.HashSlot(key);
+
+                    foreach (var otherServer in server.Multiplexer.GetServers())
+                    {
+                        if (otherServer.ClusterConfiguration.Nodes.Single(n => n.IsMyself).Slots.Any(s => keySlot >= s.From && keySlot <= s.To))
+                        {
+                            actualEndpoint = (IPEndPoint)otherServer.EndPoint;
+                            slot = keySlot;
+                            return ResponseState.MOVED;
+                        }
+                    }
+                }
+
                 var tokens = e.Message.Split(' ');
                 if (tokens.Length > 10 && tokens[2].Equals("MOVED"))
                 {
