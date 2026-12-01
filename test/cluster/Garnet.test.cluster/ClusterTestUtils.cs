@@ -657,6 +657,10 @@ namespace Garnet.test.cluster
                 }
             }
             await WaitForSyncAsync(clusterConfig).ConfigureAwait(false);
+
+            // Reinit SE.Redis now that the cluster is setup - transition from Standalone to Cluster mode isn't very graceful
+            await ReconnectAsync().ConfigureAwait(false);
+
             return (shards, slots);
         }
 
@@ -882,6 +886,9 @@ namespace Garnet.test.cluster
             }
             return nodeIds;
         }
+
+        public void Reconnect(List<int> nodes = null, TextWriter textWriter = null, ILogger logger = null, bool cluster = true)
+        => AsyncUtils.BlockingWait(ReconnectAsync(nodes, textWriter, logger, cluster));
 
         public async Task ReconnectAsync(List<int> nodes = null, TextWriter textWriter = null, ILogger logger = null, bool cluster = true)
         {
