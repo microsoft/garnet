@@ -942,6 +942,12 @@ namespace Garnet.server
                     return false;
                 }
 
+                if (size < 0 || size > slice.Length)
+                {
+                    constStrErrId = self.constStrs.BadArgUnpack;
+                    return false;
+                }
+
                 var str = slice[..size];
 
                 if (!self.state.TryPushBuffer(str))
