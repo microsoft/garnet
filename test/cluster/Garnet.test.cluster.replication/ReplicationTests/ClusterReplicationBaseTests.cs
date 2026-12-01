@@ -1784,8 +1784,10 @@ namespace Garnet.test.cluster
 
             // Kill primary
             context.nodes[primaryNodeIndex].Dispose(false);
+            context.nodes[primaryNodeIndex] = null;
             // Kill replica
             context.nodes[replicaNodeIndex].Dispose(false);
+            context.nodes[replicaNodeIndex] = null;
 
             // Restart primary and do not recover
             context.nodes[primaryNodeIndex] = context.CreateInstance(
