@@ -66,7 +66,7 @@ namespace Garnet.test
                     var cacheField = typeof(RespServerSession).GetField("sessionScriptCache", BindingFlags.Instance | BindingFlags.NonPublic);
                     ClassicAssert.IsNotNull(cacheField, "RespServerSession should still hold its per-session script cache in a 'sessionScriptCache' field");
 
-                    if (cacheField.GetValue(resp) is SessionScriptCache cache)
+                    if (cacheField.GetValue(resp) is SessionScriptCache cache && cache.CachedScriptCount > 0)
                         caches.Add(cache);
                 }
             }
