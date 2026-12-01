@@ -450,8 +450,9 @@ namespace Garnet.server
         {
             if (scratchBuffer == null || newLength > scratchBuffer.Length - scratchBufferOffset)
             {
+                // Check for overflow
                 var targetLenth = scratchBufferOffset + newLength;
-                if (targetLenth < scratchBufferOffset)
+                if (CapacityFor(targetLenth) < scratchBufferOffset)
                 {
                     return false;
                 }
