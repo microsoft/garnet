@@ -912,8 +912,14 @@ namespace Garnet.test.cluster
 
         private async Task EnableReplicaReadsAsync(EndPointCollection endPoints, ILogger logger)
         {
-            foreach (var endPoint in endPoints)
+            for (var nodeIx = 0; nodeIx < context.nodes.Length; nodeIx++)
             {
+                if (context.nodes[nodeIx] == null)
+                {
+                    continue;
+                }
+
+                var endPoint = context.endpoints[nodeIx];
                 logger?.LogInformation("({endpoint}) > READONLY", endPoint);
                 var result = await redis.GetServer(endPoint).ExecuteAsync("READONLY", Array.Empty<object>(), CommandFlags.NoRedirect).ConfigureAwait(false);
                 ClassicAssert.AreEqual("OK", (string)result);
