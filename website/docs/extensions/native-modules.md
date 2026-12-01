@@ -214,7 +214,10 @@ Without the variables the tests are reported as ignored.
   node listens on the node's port plus 20294, which must be free and reachable from the other nodes.
 - **Index definitions after a restart, with the coordinator.** They are restored from the checkpoint (they are part
   of the module's AUX data). A definition created since the last checkpoint is in the AOF as valkey-search's
-  `FT.INTERNAL_UPDATE`, which the module, when it is replayed at start-up on a primary, records without creating the
-  index. Take a checkpoint (`SAVE`, or `--checkpoint-freq`) after creating or dropping indexes. Without the
-  coordinator, and on replicas, index definitions are replayed from the AOF as well.
+  `FT.INTERNAL_UPDATE` (with the coordinator, `FT.CREATE` itself is not logged), which the module, when it is
+  replayed at start-up on a primary, records without creating the index. This is the module's behaviour since its
+  commit `c333fb3` (June 2026), not Garnet's: Valkey 9.2.1 loses the same indexes when it restarts from an AOF whose
+  base file predates them, and keeps them after `BGREWRITEAOF`. Take a checkpoint (`SAVE`, or `--checkpoint-freq`)
+  after creating or dropping indexes. Without the coordinator, and on replicas, index definitions are replayed from
+  the AOF as well.
 - **Keys that expire.** Enable the expired key deletion scan (see *Keyspace notifications*).
