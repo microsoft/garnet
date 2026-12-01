@@ -57,6 +57,15 @@ namespace Tsavorite.test.spanbyte
             DeleteDirectory(MethodTestDir);
         }
 
+        /// <summary>
+        /// Number of OS pages of a main-store page past its first chunk, the part the page turns populate. The first chunk is left to the thread
+        /// that writes the page header, which faults in all of it only when a transparent huge page backs it.
+        /// </summary>
+        static long PagesPastFirstChunk => (PageSize - ChunkSize) / OsPageSize;
+
+        /// <summary>Number of OS pages of the main-store page at <paramref name="page"/>, past its first chunk, that are resident.</summary>
+        static int ResidentPagesPastFirstChunk(long page) => ResidentPages(page + ChunkSize, PageSize - ChunkSize);
+
         /// <summary>Number of OS pages in [<paramref name="address"/>, +<paramref name="length"/>) that are resident.</summary>
         static int ResidentPages(long address, long length)
         {
@@ -189,18 +198,18 @@ namespace Tsavorite.test.spanbyte
 
             // Page 1 was allocated ahead of the tail with the store, and only its header has been written.
             var page1 = hlog.GetPhysicalAddress(hlog.GetLogicalAddressOfStartOfPage(1));
-            ClassicAssert.LessOrEqual(ResidentPages(page1, PageSize), ChunkPages);
+            ClassicAssert.AreEqual(0, ResidentPagesPastFirstChunk(page1));
 
             var i = 0;
             while (hlog.GetPage(hlog.GetTailAddress()) < 1)
                 Upsert(bContext, i++);
 
             // The tail has just turned onto page 1: it must be populated in full even though appenders have written only its first record.
-            ClassicAssert.AreEqual(PageSize / OsPageSize, ResidentPages(page1, PageSize), "The page the tail turns onto must be populated");
+            ClassicAssert.AreEqual(PagesPastFirstChunk, ResidentPagesPastFirstChunk(page1), "The page the tail turns onto must be populated");
 
             // Page 2 was allocated ahead of the tail at the turn, and the thread that turned the tail populated it.
             var page2 = hlog.GetPhysicalAddress(hlog.GetLogicalAddressOfStartOfPage(2));
-            ClassicAssert.AreEqual(PageSize / OsPageSize, ResidentPages(page2, PageSize), "The page turn must populate the next page");
+            ClassicAssert.AreEqual(PagesPastFirstChunk, ResidentPagesPastFirstChunk(page2), "The page turn must populate the next page");
         }
 
         /// <summary>
@@ -230,7 +239,7 @@ namespace Tsavorite.test.spanbyte
             try
             {
                 var sw = Stopwatch.StartNew();
-                while (ResidentPages(page1, PageSize) < PageSize / OsPageSize)
+                while (ResidentPagesPastFirstChunk(page1) < PagesPastFirstChunk)
                 {
                     ClassicAssert.Less(sw.Elapsed, TimeSpan.FromSeconds(30), "The waiting allocation did not populate the page ahead of the tail");
                     Thread.Sleep(1);
