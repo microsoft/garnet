@@ -554,6 +554,95 @@ namespace Garnet.test.cluster
                 Validate(nOffsets[primary], nOffsets[replica], disableObjects);
         }
 
+        [Test]
+        [Category("REPLICATION")]
+        public void ClusterDisklessSyncTakeoverRebuildsStoreAddresses()
+        {
+            const int primaryIndex = 0;
+            const int replicaIndex = 1;
+            const int newReplicaIndex = 2;
+            const int oldKeyCount = 64;
+            const int liveKeyCount = 16;
+            var oldValue = new string('a', 512);
+            var liveValue = new string('b', 64);
+            context.CreateInstances(3, enableAOF: true, useTLS: useTLS, enableDisklessSync: true,
+                timeout: timeout, sublogCount: sublogCount, asyncReplay: asyncReplay);
+            context.CreateConnection(useTLS: useTLS);
+            context.clusterTestUtils.MeetAndAssignSlots(primaryIndex, [replicaIndex], context.logger);
+            context.clusterTestUtils.AttachReplicaToPrimary(replicaIndex, primaryIndex, logger: context.logger);
+            var primary = context.clusterTestUtils.GetServer(primaryIndex);
+            var initialHead = StoreAddress(newReplicaIndex, "HeadAddress");
+            var initialTail = StoreAddress(newReplicaIndex, "TailAddress");
+            Assert.That(initialHead, Is.EqualTo(64), "A fresh replica must start at the first valid store address.");
+
+            for (var i = 0; i < oldKeyCount; i++)
+                _ = primary.Execute(0, "SET", [$"old:{i}", oldValue], CommandFlags.NoRedirect);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+            ValidateKeys(replicaIndex, "old", oldKeyCount, oldValue);
+
+            var tailBeforeFlush = StoreAddress(primaryIndex, "TailAddress");
+            Assert.That(tailBeforeFlush, Is.GreaterThan(16384));
+            Assert.That(StoreAddress(primaryIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            Assert.That((string)primary.Execute(0, "FLUSHDB", ["SYNC"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            var headAfterFlush = StoreAddress(primaryIndex, "HeadAddress");
+            Assert.That(headAfterFlush, Is.EqualTo(tailBeforeFlush));
+            Assert.That(headAfterFlush, Is.GreaterThan(16384), "FLUSHDB must advance the original primary's store head.");
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+            ValidateKeys(primaryIndex, "old", oldKeyCount, null);
+            ValidateKeys(replicaIndex, "old", oldKeyCount, null);
+
+            for (var i = 0; i < liveKeyCount; i++)
+                _ = primary.Execute(0, "SET", [$"live:{i}", liveValue], CommandFlags.NoRedirect);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+            ValidateKeys(replicaIndex, "live", liveKeyCount, liveValue);
+
+            // Keep the new node empty and unjoined until the primary has advanced its address space.
+            context.clusterTestUtils.SetConfigEpoch(newReplicaIndex, newReplicaIndex + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, newReplicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(primaryIndex, newReplicaIndex, logger: context.logger);
+            context.clusterTestUtils.AttachReplicaToPrimary(newReplicaIndex, primaryIndex, logger: context.logger);
+            ValidateKeys(newReplicaIndex, "old", oldKeyCount, null);
+            ValidateKeys(newReplicaIndex, "live", liveKeyCount, liveValue);
+            Assert.That(StoreAddress(newReplicaIndex, "BeginAddress"), Is.EqualTo(initialHead));
+            Assert.That(StoreAddress(newReplicaIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            var rebuiltTail = StoreAddress(newReplicaIndex, "TailAddress");
+            Assert.That(rebuiltTail, Is.GreaterThan(initialTail).And.LessThan(headAfterFlush),
+                "Diskless sync must allocate live records in the fresh replica's local address space.");
+
+            Failover(newReplicaIndex, "TAKEOVER");
+            var newPrimaryId = context.clusterTestUtils.GetNodeIdFromNode(newReplicaIndex, context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(newReplicaIndex, newPrimaryId, [0, 16383], context.logger);
+            context.ShutdownNode(primaryIndex);
+
+            Assert.That(StoreAddress(newReplicaIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            Assert.That(StoreAddress(newReplicaIndex, "TailAddress"), Is.EqualTo(rebuiltTail), "Takeover must preserve the rebuilt store addresses.");
+            ValidateKeys(newReplicaIndex, "old", oldKeyCount, null);
+            ValidateKeys(newReplicaIndex, "live", liveKeyCount, liveValue);
+            var newPrimary = context.clusterTestUtils.GetServer(newReplicaIndex);
+            Assert.That((string)newPrimary.Execute(0, "SET", ["after-takeover:0", "new-value"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            Assert.That(StoreAddress(newReplicaIndex, "TailAddress"), Is.GreaterThan(rebuiltTail).And.LessThan(headAfterFlush));
+            context.clusterTestUtils.WaitForSlotOwnership(replicaIndex, newPrimaryId, [0, 16383], context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(newReplicaIndex, replicaIndex, logger: context.logger);
+            ValidateKeys(newReplicaIndex, "after-takeover", 1, "new-value");
+            ValidateKeys(replicaIndex, "after-takeover", 1, "new-value");
+            ValidateKeys(replicaIndex, "old", oldKeyCount, null);
+            ValidateKeys(replicaIndex, "live", liveKeyCount, liveValue);
+
+            long StoreAddress(int nodeIndex, string address)
+                => long.Parse(context.clusterTestUtils.GetInfo(nodeIndex, "STORE", $"Log.{address}", context.logger));
+
+            void ValidateKeys(int nodeIndex, string prefix, int count, string expectedValue)
+            {
+                var server = context.clusterTestUtils.GetServer(nodeIndex);
+                for (var i = 0; i < count; i++)
+                {
+                    var key = $"{prefix}:{i}";
+                    Assert.That((string)server.Execute(0, "GET", [key], CommandFlags.NoRedirect), Is.EqualTo(expectedValue),
+                        $"Unexpected value for {key} on node {nodeIndex}.");
+                }
+            }
+        }
+
         /// <summary>
         /// A replica keeps its AOF files until a sync moves its AOF tail, and diskless sync does not recover them first. The
         /// sync must then remove or empty the AOF segment files above the new tail's segment, which a history it replaces can
