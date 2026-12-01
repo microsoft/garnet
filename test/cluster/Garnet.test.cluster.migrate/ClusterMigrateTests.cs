@@ -2102,6 +2102,193 @@ namespace Garnet.test.cluster
             }
         }
 
+        [Test]
+        [Category("CLUSTER")]
+        public void ClusterMigrateAllSlotsRebuildsStoreAddresses()
+        {
+            const int sourceIndex = 0;
+            const int targetIndex = 1;
+            const int oldKeyCount = 64;
+            const int liveKeyCount = 16;
+            var oldValue = new string('a', 512);
+            var liveValue = new string('b', 64);
+            context.CreateInstances(2, useTLS: UseTLS, enableAOF: true);
+            context.CreateConnection(useTLS: UseTLS);
+            context.clusterTestUtils.MeetAndAssignSlots(sourceIndex, 2, context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(targetIndex, sourceIndex, logger: context.logger);
+            var source = context.clusterTestUtils.GetServer(sourceIndex);
+            var target = context.clusterTestUtils.GetServer(targetIndex);
+            var initialHead = StoreAddress(targetIndex, "HeadAddress");
+            var initialTail = StoreAddress(targetIndex, "TailAddress");
+            Assert.That(initialHead, Is.EqualTo(64), "A fresh destination must start at the first valid store address.");
+
+            for (var i = 0; i < oldKeyCount; i++)
+                Assert.That((string)source.Execute(0, "SET", [$"old:{i}", oldValue], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            ValidateKeys(sourceIndex, "old", oldKeyCount, oldValue);
+
+            var tailBeforeFlush = StoreAddress(sourceIndex, "TailAddress");
+            Assert.That(tailBeforeFlush, Is.GreaterThan(16384));
+            Assert.That(StoreAddress(sourceIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            Assert.That((string)source.Execute(0, "FLUSHDB", ["SYNC"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            var headAfterFlush = StoreAddress(sourceIndex, "HeadAddress");
+            Assert.That(headAfterFlush, Is.EqualTo(tailBeforeFlush));
+            Assert.That(headAfterFlush, Is.GreaterThan(16384), "FLUSHDB must advance the source store's head.");
+            ValidateKeys(sourceIndex, "old", oldKeyCount, null);
+
+            for (var i = 0; i < liveKeyCount; i++)
+                Assert.That((string)source.Execute(0, "SET", [$"live:{i}", liveValue], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            ValidateKeys(sourceIndex, "live", liveKeyCount, liveValue);
+            Assert.That(context.clusterTestUtils.DBSize(targetIndex, context.logger), Is.Zero);
+            Assert.That(StoreAddress(targetIndex, "TailAddress"), Is.EqualTo(initialTail));
+
+            context.clusterTestUtils.MigrateSlotsIndex(sourceIndex, targetIndex, [0, 16383], range: true, logger: context.logger);
+            context.clusterTestUtils.WaitForMigrationCleanup(sourceIndex, logger: context.logger);
+            var targetId = context.clusterTestUtils.GetNodeIdFromNode(targetIndex, context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(sourceIndex, targetId, [0, 16383], context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(targetIndex, targetId, [0, 16383], context.logger);
+            Assert.That(context.clusterTestUtils.DBSize(sourceIndex, context.logger), Is.Zero);
+            Assert.That(context.clusterTestUtils.DBSize(targetIndex, context.logger), Is.EqualTo(liveKeyCount));
+            Assert.That(StoreAddress(sourceIndex, "HeadAddress"), Is.GreaterThanOrEqualTo(headAfterFlush),
+                "Migration replaces the source; it does not rewind the source's store.");
+            Assert.That(StoreAddress(targetIndex, "BeginAddress"), Is.EqualTo(initialHead));
+            Assert.That(StoreAddress(targetIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            var rebuiltTail = StoreAddress(targetIndex, "TailAddress");
+            Assert.That(rebuiltTail, Is.GreaterThan(initialTail).And.LessThan(headAfterFlush),
+                "Migration must allocate live records in the fresh destination's local address space.");
+            ValidateKeys(targetIndex, "old", oldKeyCount, null);
+            ValidateKeys(targetIndex, "live", liveKeyCount, liveValue);
+
+            context.ShutdownNode(sourceIndex);
+            Assert.That(StoreAddress(targetIndex, "HeadAddress"), Is.EqualTo(initialHead));
+            Assert.That(StoreAddress(targetIndex, "TailAddress"), Is.EqualTo(rebuiltTail));
+            ValidateKeys(targetIndex, "old", oldKeyCount, null);
+            ValidateKeys(targetIndex, "live", liveKeyCount, liveValue);
+            Assert.That((string)target.Execute(0, "SET", ["after-migration:0", "new-value"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            Assert.That(StoreAddress(targetIndex, "TailAddress"), Is.GreaterThan(rebuiltTail).And.LessThan(headAfterFlush));
+            ValidateKeys(targetIndex, "after-migration", 1, "new-value");
+        }
+
+        [Test]
+        [Category("CLUSTER")]
+        public void ClusterMigrateAllSlotsRebuildsPrimaryAndReplicaStoreAddresses()
+        {
+            const int sourceIndex = 0;
+            const int sourceReplicaIndex = 1;
+            const int targetIndex = 2;
+            const int targetReplicaIndex = 3;
+            const int oldKeyCount = 64;
+            const int liveKeyCount = 16;
+            int[] sourcePair = [sourceIndex, sourceReplicaIndex];
+            int[] targetPair = [targetIndex, targetReplicaIndex];
+            var oldValue = new string('a', 512);
+            var liveValue = new string('b', 64);
+            context.CreateInstances(4, useTLS: UseTLS, enableAOF: true, enableDisklessSync: true);
+            context.CreateConnection(useTLS: UseTLS);
+            context.clusterTestUtils.MeetAndAssignSlots(sourceIndex, [sourceReplicaIndex], context.logger);
+            context.clusterTestUtils.AttachReplicaToPrimary(sourceReplicaIndex, sourceIndex, logger: context.logger);
+            var source = context.clusterTestUtils.GetServer(sourceIndex);
+
+            for (var i = 0; i < oldKeyCount; i++)
+                Assert.That((string)source.Execute(0, "SET", [$"old:{i}", oldValue], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaAofSync(sourceIndex, sourceReplicaIndex, logger: context.logger);
+            var tailsBeforeFlush = sourcePair.Select(node => StoreAddress(node, "TailAddress")).ToArray();
+            foreach (var node in sourcePair)
+            {
+                ValidateKeys(node, "old", oldKeyCount, oldValue);
+                Assert.That(StoreAddress(node, "HeadAddress"), Is.EqualTo(64));
+            }
+
+            Assert.That((string)source.Execute(0, "FLUSHDB", ["SYNC"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaAofSync(sourceIndex, sourceReplicaIndex, logger: context.logger);
+            for (var i = 0; i < sourcePair.Length; i++)
+            {
+                var head = StoreAddress(sourcePair[i], "HeadAddress");
+                Assert.That(head, Is.EqualTo(tailsBeforeFlush[i]).And.GreaterThan(16384),
+                    $"FLUSHDB must advance the store head of source node {sourcePair[i]}.");
+                ValidateKeys(sourcePair[i], "old", oldKeyCount, null);
+            }
+            var minSourceHead = sourcePair.Min(node => StoreAddress(node, "HeadAddress"));
+
+            for (var i = 0; i < liveKeyCount; i++)
+                Assert.That((string)source.Execute(0, "SET", [$"live:{i}", liveValue], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaAofSync(sourceIndex, sourceReplicaIndex, logger: context.logger);
+            foreach (var node in sourcePair)
+                ValidateKeys(node, "live", liveKeyCount, liveValue);
+
+            // Form the fresh pair separately, then join the topologies for slot migration.
+            foreach (var node in targetPair)
+                context.clusterTestUtils.SetConfigEpoch(node, node + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(targetIndex, targetReplicaIndex, logger: context.logger);
+            context.clusterTestUtils.AttachReplicaToPrimary(targetReplicaIndex, targetIndex, logger: context.logger);
+            foreach (var node in targetPair)
+            {
+                Assert.That(context.clusterTestUtils.DBSize(node, context.logger), Is.Zero);
+                Assert.That(StoreAddress(node, "BeginAddress"), Is.EqualTo(64));
+                Assert.That(StoreAddress(node, "HeadAddress"), Is.EqualTo(64));
+                Assert.That(StoreAddress(node, "TailAddress"), Is.EqualTo(64));
+            }
+            context.clusterTestUtils.Meet(sourceIndex, targetIndex, logger: context.logger);
+            for (var node = 0; node < 4; node++)
+                for (var other = 0; other < 4; other++)
+                    if (node != other)
+                        context.clusterTestUtils.WaitUntilNodeIsKnown(node, other, logger: context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(targetIndex,
+                context.clusterTestUtils.GetNodeIdFromNode(sourceIndex, context.logger), [0, 16383], context.logger);
+
+            context.clusterTestUtils.MigrateSlotsIndex(sourceIndex, targetIndex, [0, 16383], range: true, logger: context.logger);
+            context.clusterTestUtils.WaitForMigrationCleanup(sourceIndex, logger: context.logger);
+            var targetId = context.clusterTestUtils.GetNodeIdFromNode(targetIndex, context.logger);
+            foreach (var node in targetPair)
+                context.clusterTestUtils.WaitForSlotOwnership(node, targetId, [0, 16383], context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(targetIndex, targetReplicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(sourceIndex, sourceReplicaIndex, logger: context.logger);
+            foreach (var node in sourcePair)
+            {
+                Assert.That(context.clusterTestUtils.DBSize(node, context.logger), Is.Zero);
+                Assert.That(StoreAddress(node, "HeadAddress"), Is.GreaterThanOrEqualTo(minSourceHead));
+            }
+            var rebuiltTails = targetPair.Select(node => StoreAddress(node, "TailAddress")).ToArray();
+            for (var i = 0; i < targetPair.Length; i++)
+            {
+                Assert.That(context.clusterTestUtils.DBSize(targetPair[i], context.logger), Is.EqualTo(liveKeyCount));
+                Assert.That(StoreAddress(targetPair[i], "BeginAddress"), Is.EqualTo(64));
+                Assert.That(StoreAddress(targetPair[i], "HeadAddress"), Is.EqualTo(64));
+                Assert.That(rebuiltTails[i], Is.GreaterThan(64).And.LessThan(minSourceHead));
+                ValidateKeys(targetPair[i], "old", oldKeyCount, null);
+                ValidateKeys(targetPair[i], "live", liveKeyCount, liveValue);
+            }
+
+            context.ShutdownNode(sourceReplicaIndex);
+            context.ShutdownNode(sourceIndex);
+            for (var i = 0; i < targetPair.Length; i++)
+                Assert.That(StoreAddress(targetPair[i], "TailAddress"), Is.EqualTo(rebuiltTails[i]));
+            Assert.That((string)context.clusterTestUtils.GetServer(targetIndex).Execute(
+                0, "SET", ["after-migration:0", "new-value"], CommandFlags.NoRedirect), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaAofSync(targetIndex, targetReplicaIndex, logger: context.logger);
+            for (var i = 0; i < targetPair.Length; i++)
+            {
+                Assert.That(StoreAddress(targetPair[i], "HeadAddress"), Is.EqualTo(64));
+                Assert.That(StoreAddress(targetPair[i], "TailAddress"), Is.GreaterThan(rebuiltTails[i]).And.LessThan(minSourceHead));
+                ValidateKeys(targetPair[i], "old", oldKeyCount, null);
+                ValidateKeys(targetPair[i], "live", liveKeyCount, liveValue);
+                ValidateKeys(targetPair[i], "after-migration", 1, "new-value");
+            }
+        }
+
+        long StoreAddress(int nodeIndex, string address)
+            => long.Parse(context.clusterTestUtils.GetInfo(nodeIndex, "STORE", $"Log.{address}", context.logger));
+
+        void ValidateKeys(int nodeIndex, string prefix, int count, string expectedValue)
+        {
+            var server = context.clusterTestUtils.GetServer(nodeIndex);
+            for (var i = 0; i < count; i++)
+            {
+                var key = $"{prefix}:{i}";
+                Assert.That((string)server.Execute(0, "GET", [key], CommandFlags.NoRedirect), Is.EqualTo(expectedValue),
+                    $"Unexpected value for {key} on node {nodeIndex}.");
+            }
+        }
+
         [Test, Order(17)]
         [Category("CLUSTER")]
         public void ClusterMigrateDataSlotsRange()
