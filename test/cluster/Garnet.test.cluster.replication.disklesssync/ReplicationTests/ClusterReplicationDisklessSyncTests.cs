@@ -56,7 +56,7 @@ namespace Garnet.test.cluster
             if (!performRMW)
                 context.PopulatePrimary(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: primaryIndex);
             else
-                context.PopulatePrimaryRMW(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: 0, addCount);
+                context.PopulatePrimaryRMW(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: primaryIndex, addCount);
 
             if (!disableObjects)
                 context.PopulatePrimaryWithObjects(ref context.kvPairsObj, keyLength, kvpairCount, primaryIndex: primaryIndex);
@@ -517,6 +517,8 @@ namespace Garnet.test.cluster
             context.clusterTestUtils.WaitUntilNodeIsKnown(nOffsets[replicaOne], nOffsets[replicaTwo], logger: context.logger);
             context.clusterTestUtils.WaitUntilNodeIsKnown(nOffsets[replicaTwo], nOffsets[primary], logger: context.logger);
 
+            context.clusterTestUtils.Reconnect();
+
             // Populate Primary
             for (var i = 0; i < populateIter; i++)
                 PopulatePrimary(nOffsets[primary], disableObjects, performRMW);
@@ -540,6 +542,8 @@ namespace Garnet.test.cluster
             // Wait for replica to catch up
             for (var replica = 1; replica < nodes_count; replica++)
                 context.clusterTestUtils.WaitForReplicaAofSync(nOffsets[primary], nOffsets[replica], logger: context.logger);
+
+            context.clusterTestUtils.Reconnect();
 
             // Populate Primary
             for (var i = 0; i < populateIter; i++)
