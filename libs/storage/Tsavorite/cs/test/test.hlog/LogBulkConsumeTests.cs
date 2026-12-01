@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -64,7 +65,7 @@ namespace Tsavorite.test
             await FinishScanAsync(scan, cancellation.Token).ConfigureAwait(false);
 
             Assert.That(consumer.Finished, Is.True);
-            Assert.That(consumer.Data, Is.EqualTo(startsWithCommit ? new[] { 2, 3 } : new[] { 1, 2, 3 }));
+            Assert.That(consumer.Data, Is.EqualTo(startsWithCommit ? new[] { 2, 3 } : [1, 2, 3]));
             Assert.That(consumer.MidChunkCommit, Is.EqualTo(!stopAtCommitRecord));
             Assert.That(consumer.Chunks.Count, Is.EqualTo(stopAtCommitRecord ? 3 : 1));
             if (stopAtCommitRecord)
@@ -99,12 +100,12 @@ namespace Tsavorite.test
                     await scan.ConfigureAwait(false);
 
                 Assert.That(consumer.MidChunkCommit, Is.False);
-                Assert.That(consumer.Data, Is.EqualTo(new[] { 1 }));
+                Assert.That(consumer.Data, Is.EqualTo([1]));
                 Assert.That(consumer.Chunks[0].IsProtected, Is.True);
 
                 await log.WaitForCommitAsync(commitAddress, commitNum: 1, token: cancellationToken).ConfigureAwait(false);
                 Assert.That(log.CommittedUntilAddress, Is.GreaterThanOrEqualTo(commitAddress));
-                Assert.That(consumer.Data, Is.EqualTo(new[] { 1 }), "Persistence must not wait for later replay.");
+                Assert.That(consumer.Data, Is.EqualTo([1]), "Persistence must not wait for later replay.");
 
                 var padding = new byte[4096];
                 for (var i = 0; i < 128; i++)
@@ -117,7 +118,7 @@ namespace Tsavorite.test
                 consumer.Release();
                 await FinishScanAsync(scan, cancellation.Token).ConfigureAwait(false);
                 Assert.That(consumer.Finished, Is.True);
-                Assert.That(consumer.Data, Is.EqualTo(new[] { 1, 2, 3 }));
+                Assert.That(consumer.Data, Is.EqualTo([1, 2, 3]));
                 Assert.That(consumer.Chunks[1].IsProtected, Is.False, "Evicted input must be reloaded into the disk frame.");
             }
             finally
@@ -141,10 +142,11 @@ namespace Tsavorite.test
 
             // Flush the first page while keeping it resident, then leave a mutable suffix so the commit shifts the read-only address
             const long secondPage = 1L << 15;
+            var allocator = GetAllocator(log);
             var padding = new byte[4096];
             while (log.TailAddress < secondPage)
                 _ = log.Enqueue(padding);
-            log.AllocatorShiftAddressesWithWait(log.TailAddress, log.AllocatorHeadAddress, waitForEviction: false);
+            allocator.ShiftAddressesWithWait(log.TailAddress, allocator.HeadAddress, waitForEviction: false);
             _ = log.Enqueue(padding);
 
             long headBeforeCommit = 0, closedBeforeCommit = 0, closedAfterCommit = 0;
@@ -153,11 +155,11 @@ namespace Tsavorite.test
                 beforeCommit: () =>
                 {
                     // Another thread requests eviction of the page this replay thread still protects
-                    Task.Run(() => log.AllocatorShiftAddressesWithWait(secondPage, secondPage, waitForEviction: false)).Wait(cancellationToken);
-                    headBeforeCommit = log.AllocatorHeadAddress;
-                    closedBeforeCommit = log.AllocatorClosedUntilAddress;
+                    Task.Run(() => allocator.ShiftAddressesWithWait(secondPage, secondPage, waitForEviction: false)).Wait(cancellationToken);
+                    headBeforeCommit = allocator.HeadAddress;
+                    closedBeforeCommit = allocator.ClosedUntilAddress;
                 },
-                afterCommit: () => closedAfterCommit = log.AllocatorClosedUntilAddress);
+                afterCommit: () => closedAfterCommit = allocator.ClosedUntilAddress);
             using var iterator = log.ScanSingle(log.BeginAddress, untilAddress, scanUncommitted: true);
             var scan = Task.Run(() => iterator.BulkConsumeAllAsync(consumer, true, token: cancellation.Token));
             await FinishScanAsync(scan, cancellation.Token).ConfigureAwait(false);
@@ -165,9 +167,13 @@ namespace Tsavorite.test
             Assert.That(headBeforeCommit, Is.EqualTo(secondPage));
             Assert.That(closedBeforeCommit, Is.LessThan(secondPage), "Replay protection must defer closing the borrowed page.");
             Assert.That(closedAfterCommit, Is.GreaterThanOrEqualTo(secondPage), "The commit must let the borrowed page close.");
-            Assert.That(consumer.Data, Is.EqualTo(new[] { 1, 2 }), "Records after the commit must survive the page close.");
+            Assert.That(consumer.Data, Is.EqualTo([1, 2]), "Records after the commit must survive the page close.");
             Assert.That(consumer.Chunks[^1].IsProtected, Is.False, "Records after the commit must be reloaded from disk.");
         }
+
+        // The allocator field is private on TsavoriteLog; the address fields and shifts used through it are public
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "allocator")]
+        static extern ref TsavoriteLogAllocatorImpl GetAllocator(TsavoriteLog log);
 
         static void AppendData(List<byte> records, int value)
         {

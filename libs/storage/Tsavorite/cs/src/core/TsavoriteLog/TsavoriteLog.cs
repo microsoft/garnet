@@ -78,21 +78,6 @@ namespace Tsavorite.core
         /// </summary>
         internal long AllocatorCalculateReadOnlyAddress(long tailAddress, long headAddress) => allocator.CalculateReadOnlyAddress(tailAddress, headAddress);
 
-        /// <summary>
-        /// HeadAddress as per allocator, used in tests
-        /// </summary>
-        internal long AllocatorHeadAddress => allocator.HeadAddress;
-
-        /// <summary>
-        /// ClosedUntilAddress as per allocator, used in tests
-        /// </summary>
-        internal long AllocatorClosedUntilAddress => allocator.ClosedUntilAddress;
-
-        /// <summary>
-        /// Forwards to the allocator's read-only and head address shifts; used in tests to flush and evict pages deterministically.
-        /// </summary>
-        internal void AllocatorShiftAddressesWithWait(long readOnlyAddress, long headAddress, bool waitForEviction) => allocator.ShiftAddressesWithWait(readOnlyAddress, headAddress, waitForEviction);
-
         // Here's a soft begin address that is observed by all access at the TsavoriteLog level but not actually on the
         // allocator. This is to make sure that any potential physical deletes only happen after commit.
         long beginAddress;
