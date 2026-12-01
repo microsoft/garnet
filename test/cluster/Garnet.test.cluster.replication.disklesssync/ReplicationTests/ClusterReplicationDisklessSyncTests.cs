@@ -700,6 +700,10 @@ namespace Garnet.test.cluster
                     "the streaming iterator did not pause on its first record");
                 await Task.Delay(TimeSpan.FromSeconds(5), context.cts.Token);
 
+                ClassicAssert.IsFalse(
+                    replicate.IsCompleted,
+                    "the replication request returned before the canceled checkpoint finished cleanup");
+
                 ExceptionInjectionHelper.SuspendParking();
                 parkingSuspended = true;
                 ExceptionInjectionHelper.EnableException(SlowIteration);

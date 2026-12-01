@@ -332,15 +332,29 @@ namespace Garnet.cluster
                 // Store snapshot iterator manager
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
-                // Iterate through store
-                // Cancel the iterator, not the state-machine waiter. The waiter must remain
-                // alive until the aborted scan returns so the checkpoint reaches REST.
-                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.store.
-                    TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator);
+                // Cancellation reaches the registered state machine, but completion is awaited without that token so the
+                // caller cannot outrun checkpoint abort cleanup.
+                var store = ClusterProvider.storeWrapper.store;
+                if (!store.TryInitiateFullCheckpoint(
+                    out var checkpointToken,
+                    CheckpointType.StreamingSnapshot,
+                    streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator,
+                    cancellationToken: cts.Token))
+                {
+                    throw new GarnetException("Failed to initiate main store checkpoint stream!");
+                }
+
+                var mainStoreCheckpointTask = CompleteCheckpointAsync();
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)
                     throw new GarnetException("Main store checkpoint stream failed!");
+
+                async ValueTask<(bool success, Guid token)> CompleteCheckpointAsync()
+                {
+                    await store.CompleteCheckpointAsync().ConfigureAwait(false);
+                    return (true, checkpointToken);
+                }
 
                 // Note: We do not truncate the AOF here as this was just a "virtual" checkpoint
                 // WaitOrDie is needed here to check if streaming checkpoint is making progress.
@@ -395,6 +409,10 @@ namespace Garnet.cluster
                     try
                     {
                         _ = await checkpointTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        // State-machine cancellation reaches the completion task only after abort cleanup finishes.
                     }
                     finally
                     {
