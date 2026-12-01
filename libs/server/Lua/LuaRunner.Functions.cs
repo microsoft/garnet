@@ -1175,7 +1175,12 @@ namespace Garnet.server
 
                 var data = self.state.ToBoolean(self.state.StackTop) ? "true"u8 : "false"u8;
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(data.Length).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, data.Length).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 data.CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(data.Length);
 
@@ -1189,7 +1194,12 @@ namespace Garnet.server
             {
                 Debug.Assert(self.state.Type(self.state.StackTop) == LuaType.Nil, "Expected nil on top of stack");
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(4).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 4).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 "null"u8.CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(4);
 
@@ -1212,7 +1222,12 @@ namespace Garnet.server
                     return self.LuaWrappedError(1, self.constStrs.UnableToFormatNumber);
                 }
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(written).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, written).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 space[..written].CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(written);
 
@@ -1228,13 +1243,24 @@ namespace Garnet.server
 
                 self.state.KnownStringToBuffer(self.state.StackTop, out var buff);
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'"';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'"';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 var escapeIx = buff.IndexOfAny((byte)'"', (byte)'\\');
                 while (escapeIx != -1)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(escapeIx + 2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, escapeIx + 2).Span;
+                    if (!allocSuccess)
+                    {
+                        return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                    }
+
                     buff[..escapeIx].CopyTo(into);
 
                     into[escapeIx] = (byte)'\\';
@@ -1255,7 +1281,12 @@ namespace Garnet.server
                     escapeIx = buff.IndexOfAny((byte)'"', (byte)'\\');
                 }
 
-                var tailInto = self.scratchBufferBuilder.ViewRemainingArgSlice(buff.Length + 1).Span;
+                var tailInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, buff.Length + 1).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 buff.CopyTo(tailInto);
                 tailInto[buff.Length] = (byte)'"';
                 self.scratchBufferBuilder.MoveOffset(buff.Length + 1);
@@ -1338,14 +1369,26 @@ namespace Garnet.server
 
                 var tableIndex = self.state.StackTop;
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'[';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'[';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 for (var ix = 1; ix <= length; ix++)
                 {
                     if (ix != 1)
                     {
-                        self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)',';
+                        var sepInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                        if (!allocSuccess)
+                        {
+                            return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                        }
+
+                        sepInto.Span[0] = (byte)',';
                         self.scratchBufferBuilder.MoveOffset(1);
                     }
 
@@ -1357,7 +1400,13 @@ namespace Garnet.server
                     }
                 }
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)']';
+                var closeInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                closeInto.Span[0] = (byte)']';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 // Remove table
@@ -1381,7 +1430,13 @@ namespace Garnet.server
 
                 var tableIndex = self.state.StackTop;
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'{';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'{';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 var firstValue = true;
@@ -1402,7 +1457,13 @@ namespace Garnet.server
 
                     if (!firstValue)
                     {
-                        self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)',';
+                        var sepInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                        if (!allocSuccess)
+                        {
+                            return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                        }
+
+                        sepInto.Span[0] = (byte)',';
                         self.scratchBufferBuilder.MoveOffset(1);
                     }
 
@@ -1429,7 +1490,13 @@ namespace Garnet.server
                         return r1;
                     }
 
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)':';
+                    var colonInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                    }
+
+                    colonInto.Span[0] = (byte)':';
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     // Encode value
@@ -1442,7 +1509,13 @@ namespace Garnet.server
                     firstValue = false;
                 }
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'}';
+                var stopInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                stopInto.Span[0] = (byte)'}';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 // Remove table
@@ -1703,7 +1776,14 @@ namespace Garnet.server
                             // Redis treats a too deeply nested table as a null
                             //
                             // This is weird, but we match it
-                            self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = 0xC0;
+                            var nullInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
+
+                            nullInto.Span[0] = 0xC0;
                             self.scratchBufferBuilder.MoveOffset(1);
 
                             self.state.Remove(stackIndex);
@@ -1730,7 +1810,14 @@ namespace Garnet.server
             {
                 Debug.Assert(self.state.Type(stackIndex) is not (LuaType.Boolean or LuaType.Number or LuaType.String or LuaType.Table), "Expected null-ish type");
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = 0xC0;
+                var nullInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
+                nullInto.Span[0] = 0xC0;
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 self.state.Remove(stackIndex);
@@ -1746,7 +1833,14 @@ namespace Garnet.server
 
                 var value = (byte)(self.state.ToBoolean(stackIndex) ? 0xC3 : 0xC2);
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = value;
+                var boolInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
+                boolInto.Span[0] = value;
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 self.state.Remove(stackIndex);
@@ -1783,7 +1877,14 @@ namespace Garnet.server
                 // positive 7-bit fixint
                 if ((byte)(value & 0b0111_1111) == value)
                 {
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)value;
+                    var intInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
+                    intInto.Span[0] = (byte)value;
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     constStrRegisteryIndex = -1;
@@ -1793,7 +1894,14 @@ namespace Garnet.server
                 // negative 5-bit fixint
                 if ((sbyte)(value | 0b1110_0000) == value)
                 {
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)value;
+                    var intInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
+                    intInto.Span[0] = (byte)value;
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     constStrRegisteryIndex = -1;
@@ -1803,7 +1911,12 @@ namespace Garnet.server
                 // 8-bit int
                 if (value is >= sbyte.MinValue and <= sbyte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD0;
                     into[1] = (byte)value;
@@ -1816,7 +1929,12 @@ namespace Garnet.server
                 // 8-bit uint
                 if (value is >= byte.MinValue and <= byte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCC;
                     into[1] = (byte)value;
@@ -1829,7 +1947,12 @@ namespace Garnet.server
                 // 16-bit int
                 if (value is >= short.MinValue and <= short.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD1;
                     BinaryPrimitives.WriteInt16BigEndian(into[1..], (short)value);
@@ -1842,7 +1965,12 @@ namespace Garnet.server
                 // 16-bit uint
                 if (value is >= ushort.MinValue and <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCD;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)value);
@@ -1855,7 +1983,12 @@ namespace Garnet.server
                 // 32-bit int
                 if (value is >= int.MinValue and <= int.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD2;
                     BinaryPrimitives.WriteInt32BigEndian(into[1..], (int)value);
@@ -1868,7 +2001,12 @@ namespace Garnet.server
                 // 32-bit uint
                 if (value is >= uint.MinValue and <= uint.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCE;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)value);
@@ -1881,7 +2019,12 @@ namespace Garnet.server
                 // 64-bit uint
                 if (value > uint.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCF;
                     BinaryPrimitives.WriteUInt64BigEndian(into[1..], (ulong)value);
@@ -1893,7 +2036,12 @@ namespace Garnet.server
 
                 // 64-bit int
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD3;
                     BinaryPrimitives.WriteInt64BigEndian(into[1..], value);
@@ -1910,7 +2058,12 @@ namespace Garnet.server
                 // While Redis has code that attempts to pack doubles into floats
                 // it doesn't appear to do anything, so we just always write a double
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
 
                 into[0] = 0xCB;
                 BinaryPrimitives.WriteDoubleBigEndian(into[1..], value);
@@ -1929,7 +2082,12 @@ namespace Garnet.server
 
                 if (data.Length < 32)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = (byte)(0xA0 | data.Length);
                     data.CopyTo(into[1..]);
@@ -1937,7 +2095,12 @@ namespace Garnet.server
                 }
                 else if (data.Length <= byte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD9;
                     into[1] = (byte)data.Length;
@@ -1946,7 +2109,12 @@ namespace Garnet.server
                 }
                 else if (data.Length <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDA;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)data.Length);
@@ -1955,7 +2123,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDB;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)data.Length);
@@ -2046,13 +2219,24 @@ namespace Garnet.server
                 // Encode length
                 if (count <= 15)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
                     into[0] = (byte)(0b1001_0000 | count);
                     self.scratchBufferBuilder.MoveOffset(1);
                 }
                 else if (count <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDC;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)count);
@@ -2060,7 +2244,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDD;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)count);
@@ -2106,14 +2295,24 @@ namespace Garnet.server
                 // Encode length
                 if (count <= 15)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = (byte)(0b1000_0000 | count);
                     self.scratchBufferBuilder.MoveOffset(1);
                 }
                 else if (count <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDE;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)count);
@@ -2121,7 +2320,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDF;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)count);
