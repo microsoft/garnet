@@ -4,6 +4,7 @@
 using System;
 using Garnet.common;
 using Garnet.networking;
+using Garnet.server;
 
 namespace Garnet.cluster
 {
@@ -36,6 +37,9 @@ namespace Garnet.cluster
         {
             ReplicaReplayDriverStore?.Dispose();
             AsyncUtils.BlockingWait(clusterProvider.storeWrapper.SuspendReplicaOnlyTasksAsync());
+            // A new replay generation cannot inherit failed barriers or buffered transactions.
+            aofProcessor.Dispose();
+            aofProcessor = new AofProcessor(storeWrapper, recordToAof: false, clusterProvider: clusterProvider, logger: logger);
             if (clusterProvider.IsReplica())
                 clusterProvider.storeWrapper.StartReplicaTasks();
             ReplicaReplayDriverStore = new ReplicaReplayDriverStore(clusterProvider, logger);
