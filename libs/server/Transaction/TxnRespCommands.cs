@@ -338,8 +338,11 @@ namespace Garnet.server
             }
             else
             {
-                // Have to do ACL check here, as this is the earliest point at which we have the command name
-                if (!_userHandle.User.CanAccessCustomCommand(RespCommand.RUNTXP, commandName))
+                // Have to do ACL check here, as this is the earliest point at which we have the command name.
+                //
+                // RUNTXP has perms have already been checked, so this is just checking the custom command itself.
+                // Mirrors the check performed for CustomTxn
+                if (!_userHandle.User.CanAccessCustomCommand(RespCommand.CustomTxn, commandName))
                 {
                     while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NOPERM, ref dcurr, dend))
                         SendAndReset();
