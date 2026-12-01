@@ -122,21 +122,20 @@ namespace Garnet.cluster
         /// </summary>
         /// <param name="role">Role of caller</param>
         /// <param name="truncateUntil">TruncateUntil address</param>
-        public void SafeTruncateAof(NodeRole role, in AofAddress truncateUntil)
+        /// <param name="truncatedUntil">Published logical truncation frontier, captured before releasing the writer lock.
+        /// Physical log reclamation may lag behind this frontier.</param>
+        public void SafeTruncateAof(NodeRole role, in AofAddress truncateUntil, out AofAddress truncatedUntil)
         {
             Debug.Assert(role == NodeRole.PRIMARY, $"{nameof(SafeTruncateAof)} should be called only by a PRIMARY node!");
             _lock.WriteLock();
-
-            if (_disposed)
-            {
-                _lock.WriteUnlock();
-                return;
-            }
 
             // Calculate min address of all iterators
             var TruncatedUntil = truncateUntil;
             try
             {
+                if (_disposed)
+                    ExceptionUtils.ThrowException(new ObjectDisposedException(nameof(AofSyncDriverStore)));
+
                 for (var i = 0; i < numDrivers; i++)
                 {
                     Debug.Assert(syncDrivers[i] != null, $"syncDriver cannot be null {nameof(SafeTruncateAof)}");
@@ -151,6 +150,7 @@ namespace Garnet.cluster
                 // NOTE: Do not need truncation based on replicationOffset because caller should always be a PRIMARY.
                 // Inform that we have logically truncatedUntil
                 this.TruncatedUntil.MonotonicUpdate(ref TruncatedUntil);
+                truncatedUntil = this.TruncatedUntil;
             }
             finally
             {
