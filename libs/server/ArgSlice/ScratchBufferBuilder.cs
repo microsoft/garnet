@@ -327,7 +327,7 @@ namespace Garnet.server
 
             if (!success)
             {
-                throw new GarnetException("Failed to grow scratch buffer due");
+                throw new GarnetException("Failed to grow scratch buffer");
             }
 
             return ret;
