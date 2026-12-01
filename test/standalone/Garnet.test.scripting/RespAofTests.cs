@@ -77,6 +77,36 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task AofShardedRecoverWritesBetweenCommitsTestAsync()
+        {
+            // Recovery replays the resident tail page under epoch protection, so each commit between writes must end its chunk
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < 8; i++)
+                {
+                    db.StringSet($"key{i}", $"value{i}");
+                    _ = await server.Store.CommitAOFAsync(default);
+                }
+            }
+
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, enableAOF: true, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < 8; i++)
+                    ClassicAssert.AreEqual($"value{i}", (string)db.StringGet($"key{i}"));
+            }
+        }
+
+        [Test]
         public async Task AofUpsertStoreAutoCommitRecoverTestAsync()
         {
             using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))

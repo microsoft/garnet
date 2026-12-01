@@ -16,10 +16,11 @@ namespace Tsavorite.test
     internal class LogBulkConsumeTests : TsavoriteLogTestBase
     {
         [SetUp]
-        public void Setup()
+        public void Setup() => BaseSetup(false);
+
+        void CreateLog(bool useNullDevice)
         {
-            BaseSetup(false);
-            device = Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "bulk.log"),
+            device = useNullDevice ? new NullDevice() : Devices.CreateLogDevice(Path.Join(TestUtils.MethodTestDir, "bulk.log"),
                 deleteOnClose: true, deviceType: DeviceType.FileStream);
             log = new TsavoriteLog(new TsavoriteLogSettings
             {
@@ -41,8 +42,9 @@ namespace Tsavorite.test
 
         [Test, CancelAfter(30_000)]
         public async Task BulkConsumptionCommitBoundaries([Values] bool startsWithCommit,
-            [Values] bool stopAtCommitRecord, CancellationToken cancellationToken)
+            [Values] bool stopAtCommitRecord, [Values] bool useNullDevice, CancellationToken cancellationToken)
         {
+            CreateLog(useNullDevice);
             var records = new List<byte>();
             if (!startsWithCommit)
                 AppendData(records, 1);
@@ -77,6 +79,7 @@ namespace Tsavorite.test
         [Test, CancelAfter(30_000)]
         public async Task CommitBoundaryPersistsBeforeLaterReplayAndResumesFromDisk(CancellationToken cancellationToken)
         {
+            CreateLog(false);
             var records = new List<byte>();
             AppendData(records, 1);
             var commitAddress = AppendCommit(records, 1);
@@ -125,6 +128,47 @@ namespace Tsavorite.test
             }
         }
 
+        [Test, CancelAfter(30_000)]
+        public async Task CommitDoesNotReleaseUnreadResidentInput(CancellationToken cancellationToken)
+        {
+            CreateLog(false);
+            var records = new List<byte>();
+            AppendData(records, 1);
+            _ = AppendCommit(records, 1);
+            AppendData(records, 2);
+            _ = log.UnsafeEnqueueRaw(records.ToArray(), noCommit: true);
+            var untilAddress = log.TailAddress;
+
+            // Flush the first page while keeping it resident, then leave a mutable suffix so the commit shifts the read-only address
+            const long secondPage = 1L << 15;
+            var padding = new byte[4096];
+            while (log.TailAddress < secondPage)
+                _ = log.Enqueue(padding);
+            log.AllocatorShiftAddressesWithWait(log.TailAddress, log.AllocatorHeadAddress, waitForEviction: false);
+            _ = log.Enqueue(padding);
+
+            long headBeforeCommit = 0, closedBeforeCommit = 0, closedAfterCommit = 0;
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            using var consumer = new ReplayConsumer(log, untilAddress, cancellation,
+                beforeCommit: () =>
+                {
+                    // Another thread requests eviction of the page this replay thread still protects
+                    Task.Run(() => log.AllocatorShiftAddressesWithWait(secondPage, secondPage, waitForEviction: false)).Wait(cancellationToken);
+                    headBeforeCommit = log.AllocatorHeadAddress;
+                    closedBeforeCommit = log.AllocatorClosedUntilAddress;
+                },
+                afterCommit: () => closedAfterCommit = log.AllocatorClosedUntilAddress);
+            using var iterator = log.ScanSingle(log.BeginAddress, untilAddress, scanUncommitted: true);
+            var scan = Task.Run(() => iterator.BulkConsumeAllAsync(consumer, true, token: cancellation.Token));
+            await FinishScanAsync(scan, cancellation.Token).ConfigureAwait(false);
+
+            Assert.That(headBeforeCommit, Is.EqualTo(secondPage));
+            Assert.That(closedBeforeCommit, Is.LessThan(secondPage), "Replay protection must defer closing the borrowed page.");
+            Assert.That(closedAfterCommit, Is.GreaterThanOrEqualTo(secondPage), "The commit must let the borrowed page close.");
+            Assert.That(consumer.Data, Is.EqualTo(new[] { 1, 2 }), "Records after the commit must survive the page close.");
+            Assert.That(consumer.Chunks[^1].IsProtected, Is.False, "Records after the commit must be reloaded from disk.");
+        }
+
         static void AppendData(List<byte> records, int value)
         {
             records.AddRange(BitConverter.GetBytes(sizeof(int)));
@@ -156,8 +200,8 @@ namespace Tsavorite.test
             }
         }
 
-        sealed class ReplayConsumer(TsavoriteLog log, long untilAddress,
-            CancellationTokenSource cancellation, bool pauseAfterFirst = false) : IBulkLogEntryConsumer, IDisposable
+        sealed class ReplayConsumer(TsavoriteLog log, long untilAddress, CancellationTokenSource cancellation,
+            bool pauseAfterFirst = false, Action beforeCommit = null, Action afterCommit = null) : IBulkLogEntryConsumer, IDisposable
         {
             readonly TaskCompletionSource<bool> paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
             readonly ManualResetEventSlim resume = new();
@@ -183,7 +227,9 @@ namespace Tsavorite.test
                         MidChunkCommit |= ptr + size < record + recordLength;
                         TsavoriteLogRecoveryInfo info = new();
                         info.Initialize(new ReadOnlySpan<byte>(ptr + log.HeaderSize, -length));
+                        beforeCommit?.Invoke();
                         log.UnsafeCommitMetadataOnly(info, isProtected);
+                        afterCommit?.Invoke();
                     }
                     else if (length > 0)
                     {

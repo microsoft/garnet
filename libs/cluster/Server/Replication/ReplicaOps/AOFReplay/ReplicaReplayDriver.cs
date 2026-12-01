@@ -188,6 +188,8 @@ namespace Garnet.cluster
                     }
                     else if (payloadLength < 0)
                     {
+                        // Committing metadata can release a protected chunk, so the commit must end it
+                        GarnetAsserts.Assert(!isProtected || ptr + entryLength + TsavoriteLog.UnsafeAlign(-payloadLength) == record + recordLength, "Commit metadata must end an epoch-protected replay chunk");
                         TsavoriteLogRecoveryInfo info = new();
                         info.Initialize(new ReadOnlySpan<byte>(ptr + entryLength, -payloadLength));
                         physicalSublog.UnsafeCommitMetadataOnly(info, isProtected);
@@ -309,10 +311,9 @@ namespace Garnet.cluster
                     if (!readLock)
                         throw new GarnetException("Failed to acquire replayLock");
 
-                    // Evicted null-device input cannot be reloaded between chunks.
                     await replayIterator.BulkConsumeAllAsync(
                         this,
-                        stopAtCommitRecord: !serverOptions.UseAofNullDevice,
+                        stopAtCommitRecord: true,
                         throttleMs: runtimeConfig.GetInt(ServerConfigType.REPLICA_SYNC_DELAY),
                         maxChunkSize: 1 << 20,
                         token: cts.Token).ConfigureAwait(false);
