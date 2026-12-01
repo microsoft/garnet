@@ -24,11 +24,14 @@ namespace Garnet.common
         /// </summary>
         /// <param name="exception">When this method returns, contains the exception that occurred during the operation, or null if no exception
         /// was thrown.</param>
-        /// <param name="timeout">The maximum time to wait for other participants. The default value is infinite.</param>
+        /// <param name="timeout">The maximum time to wait for other participants. Zero, including the default value, means infinite.</param>
         /// <param name="cancellationToken">A cancellation token to observe while waiting.</param>
         /// <returns>true if the caller is the first participant to arrive; otherwise, false.</returns>
         public bool TrySignalOrWait(out Exception exception, TimeSpan timeout = default, CancellationToken cancellationToken = default)
         {
+            if (timeout == default)
+                timeout = Timeout.InfiniteTimeSpan;
+
             exception = null;
             var newValue = Interlocked.Decrement(ref arrivedCount);
 
