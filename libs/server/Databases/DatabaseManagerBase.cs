@@ -406,6 +406,30 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Replay a database flush without recording another marker or selecting a new AOF boundary.
+        /// </summary>
+        /// <param name="db">Database to clear.</param>
+        /// <param name="unsafeTruncateLog">Physically truncate the store log.</param>
+        /// <param name="truncatedUntil">Recorded AOF boundary, or an empty vector for a legacy flush.</param>
+        internal static void ReplayFlushDatabase(GarnetDatabase db, bool unsafeTruncateLog, in AofAddress truncatedUntil)
+        {
+            if (truncatedUntil.Length != 0)
+            {
+                if (db.AppendOnlyFile == null || truncatedUntil.Length != db.AppendOnlyFile.Log.Size)
+                    ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary does not match the database AOF."));
+                for (var i = 0; i < truncatedUntil.Length; i++)
+                {
+                    if (truncatedUntil[i] < 0 || truncatedUntil[i] > db.AppendOnlyFile.Log.GetTailAddress(i))
+                        ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary is outside the database AOF."));
+                }
+            }
+
+            FlushDatabase(db, unsafeTruncateLog, truncateAof: false);
+            if (truncatedUntil.Length != 0)
+                db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
+        }
+
+        /// <summary>
         /// Grow store indexes for specified database, if necessary
         /// </summary>
         /// <param name="db">Database to grow store indexes for</param>
