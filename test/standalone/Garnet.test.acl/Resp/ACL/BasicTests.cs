@@ -260,6 +260,36 @@ namespace Garnet.test.Resp.ACL
             ClassicAssert.IsFalse(clientList.Contains("\r"), $"CLIENT LIST must stay line-clean, got: {clientList}");
         }
 
+        [Test]
+        public async Task TransactionACLDenyDoesntDesyncAsync()
+        {
+            const string Key = nameof(TransactionACLDenyDoesntDesyncAsync);
+            const string Value = nameof(Value);
+
+            {
+                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                var db = redis.GetDatabase();
+
+                ClassicAssert.IsTrue(await db.StringSetAsync(Key, Value).ConfigureAwait(false));
+            }
+
+            await CreateLimitedUserAsync("+@all", "-SET").ConfigureAwait(false);
+
+            await using var limitted = await ConnectionMultiplexer.ConnectAsync(GetLimitedUserConfig()).ConfigureAwait(false);
+            var limittedDb = limitted.GetDatabase();
+
+            var tran = limittedDb.CreateTransaction();
+            var setRes = tran.StringSetAsync("foo", "bar");
+
+            var exc0 = ClassicAssert.ThrowsAsync<RedisServerException>(() => tran.ExecuteAsync());
+            var exc1 = ClassicAssert.ThrowsAsync<RedisServerException>(() => setRes);
+
+            ClassicAssert.AreEqual(Value, await limittedDb.StringGetAsync(Key).ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("EXECABORT Transaction discarded because of previous errors.", exc0.Message);
+            ClassicAssert.AreEqual("EXECABORT Transaction discarded because of previous errors.", exc1.Message);
+        }
+
         private static ConfigurationOptions GetLimitedUserConfig()
             => TestUtils.GetConfig(disablePubSub: true, authUsername: TestUserA, authPassword: DummyPassword);
 
