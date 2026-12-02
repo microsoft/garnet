@@ -68,8 +68,7 @@ namespace Tsavorite.core
                 {
                     // A scan run inside a transaction that holds this bucket exclusively needs no latch: nothing else can
                     // elide or revivify a record of the chain while the transaction holds it.
-                    var policy = ScanLockPolicy.Current;
-                    if (policy == null || !policy.IsHeld(LockTable.GetBucketIndex(stackCtx.hei.hash)))
+                    if (!ScanLockPolicy.CurrentHolds(LockTable.GetBucketIndex(stackCtx.hei.hash)))
                         return needIO = false;
                     internalStatus = OperationStatus.SUCCESS;
                     stackCtx.SetRecordSourceToHashEntry(hlogBase);

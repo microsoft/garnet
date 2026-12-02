@@ -739,9 +739,25 @@ namespace Garnet.server
         /// </summary>
         internal bool CanBlock => txnManager.state != TxnState.Running && noScriptBitmap == null;
 
+        /// <summary>
+        /// Process the commands in the receive buffer. A server without native modules runs a loop compiled with no
+        /// module code in it (see <see cref="IModuleHooksMode"/>).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ProcessMessages<TBasicApi, TTxnApi>(ref TBasicApi basicApi, ref TTxnApi transactionalApi)
             where TBasicApi : IGarnetApi
             where TTxnApi : IGarnetApi
+        {
+            if (storeWrapper.nativeModuleHost == null)
+                ProcessMessages<TBasicApi, TTxnApi, NoModuleHooks>(ref basicApi, ref transactionalApi);
+            else
+                ProcessMessages<TBasicApi, TTxnApi, ModuleHooks>(ref basicApi, ref transactionalApi);
+        }
+
+        private void ProcessMessages<TBasicApi, TTxnApi, TModuleHooks>(ref TBasicApi basicApi, ref TTxnApi transactionalApi)
+            where TBasicApi : IGarnetApi
+            where TTxnApi : IGarnetApi
+            where TModuleHooks : struct, IModuleHooksMode
         {
             // #if DEBUG
             // logger?.LogTrace("RECV: [{recv}]", Encoding.UTF8.GetString(new Span<byte>(recvBufferPtr, bytesRead)).Replace("\n", "|").Replace("\r", ""));
@@ -749,6 +765,10 @@ namespace Garnet.server
             // #endif
 
             var _origReadHead = readHead;
+
+            // The native module host is created with the server and never replaced: read it once per batch. Every use
+            // below is guarded by TModuleHooks, so without modules none of them is compiled.
+            var moduleHost = default(TModuleHooks).Enabled ? storeWrapper.nativeModuleHost : null;
 
             while (bytesRead - readHead >= 4)
             {
@@ -758,8 +778,8 @@ namespace Garnet.server
                 // Command filters of native modules see, and may rewrite, the command before anything else looks at
                 // it: with filters registered, an unknown command is reported only after they have had their say.
                 var commandStart = readHead;
-                var filterHost = storeWrapper.nativeModuleHost is { HasFilters: true } moduleFilterHost ? moduleFilterHost : null;
-                var cmd = ParseCommand(writeErrorOnFailure: filterHost == null, out var commandReceived);
+                var filterHost = default(TModuleHooks).Enabled && moduleHost.HasFilters ? moduleHost : null;
+                var cmd = ParseCommand(writeErrorOnFailure: !default(TModuleHooks).Enabled || filterHost == null, out var commandReceived);
 
                 // If the command was not fully received, reset addresses and break out
                 if (!commandReceived)
@@ -768,7 +788,7 @@ namespace Garnet.server
                     break;
                 }
 
-                if (filterHost != null)
+                if (default(TModuleHooks).Enabled && filterHost != null)
                     cmd = ApplyCommandFilters(filterHost, cmd, commandStart);
 
                 // Check ACL permissions for the command
@@ -791,7 +811,7 @@ namespace Garnet.server
                             if (txnManager.state == TxnState.Running)
                             {
                                 _ = ProcessBasicCommands(cmd, ref transactionalApi);
-                                if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost)
+                                if (default(TModuleHooks).Enabled && moduleHost.NotifiesKeyspace)
                                     moduleHost.OnCommandExecuted(cmd, ref parseState);
                             }
                             else _ = cmd switch
@@ -810,7 +830,7 @@ namespace Garnet.server
                                 _ = ProcessBasicCommands(cmd, ref basicApi);
 
                                 // Native modules that subscribed to keyspace events hear about the keys a command wrote
-                                if (storeWrapper.nativeModuleHost is { NotifiesKeyspace: true } moduleHost)
+                                if (default(TModuleHooks).Enabled && moduleHost.NotifiesKeyspace)
                                     moduleHost.OnCommandExecuted(cmd, ref parseState);
                             }
                         }

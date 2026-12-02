@@ -41,7 +41,7 @@ namespace Tsavorite.core
                         // We cannot avoid spinning on hash table growth: operations (and transactions) in (v) have to drain
                         // out before we grow the hash table because the lock table is co-located with the hash table.
                         // A session created by a scan that runs inside a transaction is admitted with that transaction.
-                        if (!sessionFunctions.Ctx.isAcquiredTransactional && !(ScanLockPolicy.Current?.InheritsAdmission ?? false))
+                        if (!sessionFunctions.Ctx.isAcquiredTransactional && !ScanLockPolicy.CurrentInheritsAdmission())
                         {
                             epoch.ProtectAndDrain();
                             _ = Thread.Yield();

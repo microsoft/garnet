@@ -316,7 +316,7 @@ namespace Tsavorite.core
                     return Status.CreateFound();
 
                 // A scan lock policy that gives up waiting (for the traceback latch) stops the scan before this record.
-                if (OperationStatusUtils.IsRetry(internalStatus) && ScanLockPolicy.Current is { } policy && policy.GiveUp())
+                if (OperationStatusUtils.IsRetry(internalStatus) && ScanLockPolicy.CurrentGivesUp())
                 {
                     scanCursorState.stop = true;
                     return Status.CreateFound();

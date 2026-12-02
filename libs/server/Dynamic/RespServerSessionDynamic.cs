@@ -9,6 +9,28 @@ using Tsavorite.core;
 namespace Garnet.server
 {
     /// <summary>
+    /// Whether the command loop of a session runs the hooks of native modules (command filters, keyspace events).
+    /// The loop is instantiated for each mode, so that with no modules (<see cref="NoModuleHooks"/>) it is compiled
+    /// with no trace of them: hooks there, though never taken, cost every command.
+    /// </summary>
+    internal interface IModuleHooksMode
+    {
+        bool Enabled { get; }
+    }
+
+    /// <summary>The server has no native module host.</summary>
+    internal readonly struct NoModuleHooks : IModuleHooksMode
+    {
+        public bool Enabled => false;
+    }
+
+    /// <summary>The server has a native module host, whose modules may filter commands or follow the keyspace.</summary>
+    internal readonly struct ModuleHooks : IModuleHooksMode
+    {
+        public bool Enabled => true;
+    }
+
+    /// <summary>
     /// Server session for RESP protocol - dynamic procedures are in this file
     /// </summary>
     internal sealed unsafe partial class RespServerSession : ServerSessionBase

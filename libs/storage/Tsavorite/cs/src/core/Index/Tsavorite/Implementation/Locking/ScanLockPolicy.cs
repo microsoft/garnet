@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Runtime.CompilerServices;
 
 namespace Tsavorite.core
 {
@@ -44,5 +45,21 @@ namespace Tsavorite.core
         /// wait for that transaction's version to drain, e.g. while the hash index prepares to grow).
         /// </summary>
         public virtual bool InheritsAdmission => true;
+
+        // The checks below are made from methods inlined into every operation (or every step of a scan). They are
+        // never inlined themselves: a thread-static read and a virtual call inlined there, though only on a rarely
+        // taken branch, change how the operation as a whole is compiled and measurably slow it down.
+
+        /// <summary>Whether the calling thread's scan policy gives up waiting (see <see cref="GiveUp"/>); false without a policy.</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static bool CurrentGivesUp() => current is { } policy && policy.GiveUp();
+
+        /// <summary>Whether the calling thread's scan policy holds the lock of <paramref name="bucketIndex"/> (see <see cref="IsHeld"/>).</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static bool CurrentHolds(long bucketIndex) => current is { } policy && policy.IsHeld(bucketIndex);
+
+        /// <summary>Whether a session created by the calling thread's scan is admitted with its transaction (see <see cref="InheritsAdmission"/>).</summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal static bool CurrentInheritsAdmission() => current is { } policy && policy.InheritsAdmission;
     }
 }
