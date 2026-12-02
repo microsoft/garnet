@@ -29,6 +29,7 @@ namespace Tsavorite.test
         /// <summary>Record triggers that report deletions to a <see cref="DeleteTracker"/>.</summary>
         internal struct DeleteTrackingTriggers : IRecordTriggers
         {
+            /// <summary>Counts the delete triggers that run, and those that run on a thread that is completing held writes.</summary>
             internal readonly DeleteTracker tracker;
             public DeleteTrackingTriggers(DeleteTracker tracker) => this.tracker = tracker;
             public readonly bool CallOnEvict => false;
