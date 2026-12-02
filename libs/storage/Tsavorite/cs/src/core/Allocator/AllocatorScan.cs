@@ -5,6 +5,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using Microsoft.Extensions.Logging;
 
 namespace Tsavorite.core
 {
@@ -167,14 +168,25 @@ namespace Tsavorite.core
 
             completionEvent.Prepare(key, logicalAddress, bufferPool);
             AsyncGetFromDisk(logicalAddress, IStreamBuffer.DefaultInitialIORecordSize, completionEvent.request);
-            completionEvent.Wait();
 
             ref var request = ref completionEvent.request;
             try
             {
-                if (completionEvent.exception is not null)
+                // The read's completion only wakes this thread (AsyncGetFromDiskCallback), which verifies the record: that reads an object
+                // record's out-of-line components from the object log. An incomplete record, or another key's, issues the next read of the
+                // walk on this request; each read wakes this thread once.
+                try
                 {
-                    scanFunctions.OnException(completionEvent.exception, numRecords);
+                    do
+                        completionEvent.Wait();
+                    while (!TryVerifyOrReissuePendingRead(ref request));
+                }
+                catch (Exception ex)
+                {
+                    // No read of this request is in flight: an exception ends verification before a re-read is issued, or comes from its
+                    // submission. The finally below disposes the record.
+                    logger?.LogError(ex, "{method} failed to verify the record read at {address}", nameof(GetFromDiskAndPushToReader), request.logicalAddress);
+                    scanFunctions.OnException(ex, numRecords);
                     return false;
                 }
 

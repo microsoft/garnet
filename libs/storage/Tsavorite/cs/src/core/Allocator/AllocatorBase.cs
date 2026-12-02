@@ -3720,8 +3720,10 @@ namespace Tsavorite.core
         /// Verify a pending read's record and, on an incomplete record or key mismatch, re-issue the next disk
         /// read on the SAME op (walking the disk hash chain). Returns true if the op is resolved and ready for
         /// completion (full record with a key match, or walked below the resolvable range); false if a new IO was
-        /// issued and the op is therefore still pending. Shared by the synchronous iterator/scan path (called on
-        /// the device completion thread) and the asynchronous run-thread drain (<see cref="TsavoriteKV{TStoreFunctions,TAllocator}.InternalCompletePendingRequest{TInput,TOutput,TContext,TSessionFunctionsWrapper}"/>).
+        /// issued and the op is therefore still pending. Called on the thread that waits for the read, never on its
+        /// completion thread: verifying an object record reads its out-of-line components from the object log, and the
+        /// walk submits reads. Shared by the synchronous iterator/scan path (<c>GetFromDiskAndPushToReader</c>)
+        /// and the asynchronous run-thread drain (<see cref="TsavoriteKV{TStoreFunctions,TAllocator}.InternalCompletePendingRequest{TInput,TOutput,TContext,TSessionFunctionsWrapper}"/>).
         /// </summary>
         internal bool TryVerifyOrReissuePendingRead(ref AsyncIOContext ctx)
         {
@@ -3752,58 +3754,58 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void AsyncGetFromDiskCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
-            if (errorCode != 0)
-            {
-                if (ioException is null)
-                    logger?.LogError("AsyncGetFromDiskCallback error: {errorCode}", errorCode);
-                else
-                    logger?.LogError("AsyncGetFromDiskCallback error: {exception}", Utility.GetCallbackExceptionDetail(ioException));
-            }
-
-            // The AsyncIOContext is the object-context handed to the device; it comes back here directly.
-            var ctx = (AsyncIOContext)context;
-
-            // available_bytes is the count of valid bytes starting at GetValidPointer() (= aligned_pointer + valid_offset),
-            // so subtract valid_offset from the device's reported transfer count (total bytes written from aligned_pointer).
-            Debug.Assert(numBytes <= (uint)(ctx.record.available_bytes + ctx.record.valid_offset),
-                $"Expected numBytes ({numBytes}) <= (available_bytes ({ctx.record.available_bytes}) + valid_offset ({ctx.record.valid_offset})), per {nameof(GetAndPopulateReadBuffer)}()");
-            Debug.Assert(numBytes >= (uint)ctx.record.valid_offset,
-                $"Short read: {numBytes} bytes were read, which is below the valid_offset ({ctx.record.valid_offset}); the record start was not delivered by the device");
-            ctx.record.available_bytes = (int)numBytes - ctx.record.valid_offset;
-
-            if (ctx.record.available_bytes >= RecordInfo.Size)
-            {
-                // A chain reaches an invalid record only when an exception after the record's insertion invalidated it (HandleNewRecordOnException),
-                // which leaves it unsealed; the read then follows its PreviousAddress. An elided or freed record is sealed as well as invalid, and no
-                // chain reaches it.
-                var recordInfo = *(RecordInfo*)ctx.record.GetValidPointer();
-                Debug.Assert(!recordInfo.Invalid || !recordInfo.IsSealed,
-                    $"Elided records should not be in the hash chain for pending IO; address {ctx.logicalAddress}, recordInfo {recordInfo}");
-            }
-
-            if (ctx.completionEvent is null)
-            {
-                // Asynchronous path: keep the completion thread minimal — record the device result and hand the op
-                // to the run thread via the per-session ready queue. The run-thread drain verifies the record,
-                // walks the disk chain, and runs ContinuePending*; it returns the op to the per-session pool.
-                ctx.callbackQueue.Enqueue(ctx);
-                return;
-            }
-
-            // Synchronous iterator/scan path: verify and walk the disk chain here, then signal the waiter, which
-            // reads ctx.diskLogRecord directly after Wait().
+            // A read completion only records the device's result and wakes the thread that waits for it, as a flush completion only
+            // publishes, wakes and queues; see FlushCompletionScope.
+            FlushCompletionScope.Enter();
             try
             {
-                if (!TryVerifyOrReissuePendingRead(ref ctx))
-                    return;   // re-issued; the next completion will signal the waiter
+                if (errorCode != 0)
+                {
+                    if (ioException is null)
+                        logger?.LogError("AsyncGetFromDiskCallback error: {errorCode}", errorCode);
+                    else
+                        logger?.LogError("AsyncGetFromDiskCallback error: {exception}", Utility.GetCallbackExceptionDetail(ioException));
+                }
+
+                // The AsyncIOContext is the object-context handed to the device; it comes back here directly.
+                var ctx = (AsyncIOContext)context;
+
+                // available_bytes is the count of valid bytes starting at GetValidPointer() (= aligned_pointer + valid_offset),
+                // so subtract valid_offset from the device's reported transfer count (total bytes written from aligned_pointer).
+                Debug.Assert(numBytes <= (uint)(ctx.record.available_bytes + ctx.record.valid_offset),
+                    $"Expected numBytes ({numBytes}) <= (available_bytes ({ctx.record.available_bytes}) + valid_offset ({ctx.record.valid_offset})), per {nameof(GetAndPopulateReadBuffer)}()");
+                Debug.Assert(numBytes >= (uint)ctx.record.valid_offset,
+                    $"Short read: {numBytes} bytes were read, which is below the valid_offset ({ctx.record.valid_offset}); the record start was not delivered by the device");
+                ctx.record.available_bytes = (int)numBytes - ctx.record.valid_offset;
+
+                if (ctx.record.available_bytes >= RecordInfo.Size)
+                {
+                    // A chain reaches an invalid record only when an exception after the record's insertion invalidated it (HandleNewRecordOnException),
+                    // which leaves it unsealed; the read then follows its PreviousAddress. An elided or freed record is sealed as well as invalid, and no
+                    // chain reaches it.
+                    var recordInfo = *(RecordInfo*)ctx.record.GetValidPointer();
+                    Debug.Assert(!recordInfo.Invalid || !recordInfo.IsSealed,
+                        $"Elided records should not be in the hash chain for pending IO; address {ctx.logicalAddress}, recordInfo {recordInfo}");
+                }
+
+                if (ctx.completionEvent is null)
+                {
+                    // Asynchronous path: keep the completion thread minimal — record the device result and hand the op
+                    // to the run thread via the per-session ready queue. The run-thread drain verifies the record,
+                    // walks the disk chain, and runs ContinuePending*; it returns the op to the per-session pool.
+                    ctx.callbackQueue.Enqueue(ctx);
+                    return;
+                }
+
+                // Synchronous iterator/scan path: wake the waiting scan thread, which verifies the record and walks the disk chain itself
+                // (GetFromDiskAndPushToReader). Neither may run here. Verifying an object record waits for object-log reads, and the walk
+                // submits reads to this device: on the Linux native device this thread is a drainer, normally the only thread that reaps its
+                // rings' completions, so a wait here stops all of them, and a submission can wait for this thread itself.
                 ctx.completionEvent.Set(ctx);
             }
-            catch (Exception e)
+            finally
             {
-                logger?.LogError(e, "AsyncGetFromDiskCallback error");
-                _wrapper.OnDisposeDiskRecord(ref ctx.diskLogRecord, DisposeReason.DeserializedFromDisk);
-                ctx.DisposeRecord();
-                ctx.completionEvent.SetException(e);
+                FlushCompletionScope.Exit();
             }
         }
 

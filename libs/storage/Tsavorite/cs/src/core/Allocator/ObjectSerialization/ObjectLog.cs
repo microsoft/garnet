@@ -427,6 +427,8 @@ namespace Tsavorite.core
 
             try
             {
+                // The wait is for another completion, so a completion must never get here; see AsyncGetFromDiskCallback.
+                FlushCompletionScope.AssertNotInCompletion("An object-log read's wait for the device");
                 context.Completed.Wait();
                 CompleteDeviceRead(logicalAddress, numBytes, context, memory, validOffset, destination);
             }
@@ -589,6 +591,7 @@ namespace Tsavorite.core
                 {
                     if (succeeded is null)
                     {
+                        FlushCompletionScope.AssertNotInCompletion("An object-log range read's wait for the device");
                         context.Completed.Wait();
                         succeeded = context.ErrorCode == 0 && context.BytesTransferred >= (uint)(validOffset + EndAddress - StartAddress);
                     }

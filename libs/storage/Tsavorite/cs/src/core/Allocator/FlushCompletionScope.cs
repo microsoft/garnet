@@ -8,12 +8,14 @@ namespace Tsavorite.core
     /// <summary>
     /// Debug-only check of the flush-completion contract: a flush completion callback only publishes state, wakes waiters and queues work.
     /// It never takes the store epoch and never waits, because what it waited for could be a completion that its own thread, or work queued
-    /// behind it, must deliver.
+    /// behind it, must deliver. A record read's completion (<c>AllocatorBase.AsyncGetFromDiskCallback</c>) is held to the same contract and
+    /// checked the same way.
     /// </summary>
     /// <remarks>
-    /// <para>Each flush completion callback runs inside a scope (<see cref="Enter"/> and <see cref="Exit"/>). Scopes nest, because one
-    /// completion can run another inline: an object-log flush completes a main-log page's join, which runs that page's callback. Each place
-    /// that takes the store epoch or waits asserts that its thread is in no scope (<see cref="AssertNotInCompletion"/>).</para>
+    /// <para>Each flush completion callback, and each record read's, runs inside a scope (<see cref="Enter"/> and <see cref="Exit"/>). Scopes
+    /// nest, because one completion can run another inline: an object-log flush completes a main-log page's join, which runs that page's
+    /// callback. Each place that takes the store epoch or waits, including a wait for an object-log device read, asserts that its thread is in
+    /// no scope (<see cref="AssertNotInCompletion"/>).</para>
     /// <para>The depth is per thread, so only work on the completion's own thread is checked. Work a completion hands to another thread,
     /// such as the deferred-disposal drain worker, runs outside any scope. Every member is compiled out of Release builds, and the check is
     /// kept out of <see cref="LightEpoch"/>, which Garnet.client also compiles.</para>

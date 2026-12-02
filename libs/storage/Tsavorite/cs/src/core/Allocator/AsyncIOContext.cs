@@ -103,11 +103,14 @@ namespace Tsavorite.core
             => $"id {id}, key {requestKey}, LogAddr {AddressString(logicalAddress)}, MinAddr {minAddress}, LogRec [{diskLogRecord}]";
     }
 
-    // Wrapper class so we can communicate back the context.record even if it has to retry due to incomplete records.
+    /// <summary>
+    /// The disk read of a synchronous scan (<c>AllocatorBase.GetFromDiskAndPushToReader</c>): its
+    /// <see cref="request"/> is the read's context, and each completion of a read on it releases <see cref="semaphore"/> once. The scan's
+    /// thread waits, verifies the record, and issues the walk's next read on the same request when the record is incomplete or another key's.
+    /// </summary>
     internal sealed class AsyncIOContextCompletionEvent : IDisposable
     {
         internal SemaphoreSlim semaphore;
-        internal Exception exception;
         internal AsyncIOContext request;
 
         internal AsyncIOContextCompletionEvent()
@@ -145,18 +148,6 @@ namespace Tsavorite.core
                 request.DisposeRecord();
                 request = ctx;
             }
-            exception = null;
-            _ = semaphore.Release(1);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetException(Exception ex)
-        {
-            request.DisposeRecord();
-            request.requestKey.Dispose();
-
-            request.Reset();
-            exception = ex;
             _ = semaphore.Release(1);
         }
 

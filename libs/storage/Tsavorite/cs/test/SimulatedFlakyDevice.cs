@@ -875,6 +875,9 @@ namespace Tsavorite.test
             public object Context;
             public int CompletionStamp;
 
+            /// <summary>Managed id of the thread that submitted the operation.</summary>
+            public readonly int SubmitterThreadId = Environment.CurrentManagedThreadId;
+
             /// <summary>Whether a test has released the operation; it is issued at most once.</summary>
             public bool Released;
 
@@ -948,6 +951,13 @@ namespace Tsavorite.test
                 lock (gateLock)
                     return pending.Count;
             }
+        }
+
+        /// <summary>Managed id of the thread that submitted the captured operation at <paramref name="index"/>.</summary>
+        public int SubmitterThreadId(int index)
+        {
+            lock (gateLock)
+                return pending[index].SubmitterThreadId;
         }
 
         /// <summary>Blocks until the gate has captured <paramref name="count"/> operations.</summary>
