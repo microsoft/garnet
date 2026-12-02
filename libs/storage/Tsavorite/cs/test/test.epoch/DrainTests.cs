@@ -304,8 +304,8 @@ namespace Tsavorite.test.epoch
         /// <summary>
         /// When the drain list is full of actions that only this thread's epoch holds back, only a refresh would free a slot.
         /// <see cref="LightEpoch.BumpCurrentEpochWithoutRefresh"/> must not wait for one: it joins its action to a queued one, and
-        /// every action still runs exactly once. Each call joins the newest slot, so the actions that joined it must run after the
-        /// action it held, in the order they joined; ten joins are more than the slot's first array of joined actions holds.
+        /// every action still runs exactly once. Each call joins the slot of the oldest action, so the actions that joined it must run
+        /// after that action, in the order they joined; ten joins are more than that slot's queue of joined actions first holds.
         /// </summary>
         [Test]
         public void BumpWithoutRefreshJoinsAQueuedActionWhenTheDrainListIsFull()
@@ -342,12 +342,14 @@ namespace Tsavorite.test.epoch
             Assert.That(ranWhileProtected, Is.Zero, "actions ran while the registering thread's epoch still held them back");
             Assert.That(counts, Is.All.EqualTo(1), $"every action must run exactly once; got [{string.Join(",", counts)}]");
 
-            // The registrar was the last thread to suspend, so it drained the slots in order, the newest one holding the joined actions.
+            // The registrar was the last thread to suspend, so it drained the slots in order, then, one drain at a time, the actions joined
+            // to the oldest.
             Assert.That(runOrder, Is.EqualTo(Enumerable.Range(0, counts.Length)), "joined actions must run after the action they joined, in the order they joined");
         }
 
         /// <summary>
-        /// An action that throws must not keep the actions joined to it from running.
+        /// An action that throws must not keep the actions joined to it from running: they stay queued in its slot, and later drains run
+        /// them.
         /// </summary>
         [Test]
         public void ActionsJoinedToAThrowingActionStillRun()
@@ -358,8 +360,8 @@ namespace Tsavorite.test.epoch
             using var registered = new ManualResetEventSlim();
             using var drainerProtected = new ManualResetEventSlim();
 
-            // The registrar's own epoch holds back every action it queues. The last one that fits in the drain list throws, and as the
-            // newest it is the one the remaining two join.
+            // The registrar's own epoch holds back every action it queues. The first one throws, and as the oldest it is the one the last
+            // two join.
             var registrar = new Thread(() =>
             {
                 epoch.Resume();
@@ -367,7 +369,7 @@ namespace Tsavorite.test.epoch
                 {
                     var index = i;
                     Action action = () => Interlocked.Increment(ref counts[index]);
-                    if (index == capacity - 1)
+                    if (index == 0)
                         action = () => { _ = Interlocked.Increment(ref counts[index]); throw poison; };
                     epoch.BumpCurrentEpochWithoutRefresh(action);
                 }
@@ -382,21 +384,165 @@ namespace Tsavorite.test.epoch
             registered.Wait();
 
             epoch.Resume();
+            var protectedHere = true;
             try
             {
                 drainerProtected.Set();
                 registrar.Join();
                 Assert.That(counts, Is.All.Zero, "actions ran while the registering thread was protected");
 
-                // Refreshing makes every queued action safe to run, and runs them here.
+                // Refreshing makes every queued action safe to run. The drain runs the throwing action first, from slot 0, and the
+                // exception ends that drain.
                 var thrown = Assert.Throws<InvalidOperationException>(epoch.ProtectAndDrain);
                 Assert.That(thrown, Is.SameAs(poison));
+
+                // This is now the only protected thread, so suspending drains every action still queued, the joined ones included.
+                protectedHere = false;
+                epoch.Suspend();
                 Assert.That(counts, Is.All.EqualTo(1), $"every action must run exactly once; got [{string.Join(",", counts)}]");
             }
             finally
             {
-                epoch.Suspend();
+                if (protectedHere)
+                    epoch.Suspend();
             }
+        }
+
+        /// <summary>
+        /// Joining an action to a queued one must not delay the queued one: it runs as soon as its own epoch is safe to reclaim, while the
+        /// action that joined it waits for its own, later epoch, which the joining thread still holds.
+        /// </summary>
+        [Test]
+        public void JoiningDelaysNoQueuedAction()
+        {
+            var capacity = LightEpoch.TestHookDrainListCapacity;
+            var counts = new int[capacity];
+            var joinedRuns = 0;
+            using var joined = new ManualResetEventSlim();
+            using var releaseJoiner = new ManualResetEventSlim();
+
+            // The reader holds back the actions that fill the drain list.
+            var reader = new ParkedReaderThread(epoch);
+            using (epoch.ProtectedScope())
+            {
+                for (var i = 0; i < capacity; i++)
+                {
+                    var index = i;
+                    epoch.BumpCurrentEpoch(() => Interlocked.Increment(ref counts[index]));
+                }
+            }
+
+            // The joiner announces an epoch later than every queued action's, finds the drain list full, joins its action to a queued one,
+            // and stays protected, holding back its own action.
+            var joiner = new Thread(() =>
+            {
+                epoch.Resume();
+                epoch.BumpCurrentEpochWithoutRefresh(() => Interlocked.Increment(ref joinedRuns));
+                joined.Set();
+                releaseJoiner.Wait();
+                epoch.Suspend();
+            })
+            { IsBackground = true };
+            joiner.Start();
+
+            try
+            {
+                Assert.That(joined.Wait(TimeSpan.FromSeconds(30)), Is.True, "setup: the joiner did not queue its action");
+
+                // Once the reader leaves, every queued action's epoch is safe to reclaim, and only the joined action's is not. The joiner is
+                // still protected, so the reader's exit drains nothing; resuming here does.
+                reader.LeaveAndJoin();
+                epoch.Resume();
+                epoch.Suspend();
+
+                Assert.That(counts, Is.All.EqualTo(1), $"a queued action waited for the epoch of the action that joined it; got [{string.Join(",", counts)}]");
+                Assert.That(Volatile.Read(ref joinedRuns), Is.Zero, "the joined action ran while the joining thread still held its epoch");
+            }
+            finally
+            {
+                releaseJoiner.Set();
+                joiner.Join();
+                reader.Dispose();
+            }
+
+            // The joiner was the last thread to suspend, so it ran its action.
+            Assert.That(joinedRuns, Is.EqualTo(1), "the joined action must run once its epoch is safe to reclaim");
+        }
+
+        /// <summary>
+        /// <see cref="LightEpoch.BumpCurrentEpoch(Action)"/> reuses the slot of an action that is safe to run. It must not reuse a slot that
+        /// has joined actions: its own action would go ahead of them, and they would wait for its later epoch instead of their own.
+        /// </summary>
+        [Test]
+        public void ReusingASafeSlotLeavesJoinedActionsInPlace()
+        {
+            var capacity = LightEpoch.TestHookDrainListCapacity;
+            var counts = new int[capacity];
+            var joinedRuns = new int[4];
+            var lateRuns = 0;
+
+            // The first reader holds back the actions that fill the drain list.
+            var firstReader = new ParkedReaderThread(epoch);
+            ParkedReaderThread secondReader = null;
+            try
+            {
+                using (epoch.ProtectedScope())
+                {
+                    for (var i = 0; i < capacity; i++)
+                    {
+                        var index = i;
+                        epoch.BumpCurrentEpoch(() => Interlocked.Increment(ref counts[index]));
+                    }
+                }
+
+                // The drain list is full, so each of the joiner's actions joins the slot of the oldest queued action, slot 0.
+                var joiner = new Thread(() =>
+                {
+                    using (epoch.ProtectedScope())
+                    {
+                        for (var i = 0; i < joinedRuns.Length; i++)
+                        {
+                            var index = i;
+                            epoch.BumpCurrentEpochWithoutRefresh(() => Interlocked.Increment(ref joinedRuns[index]));
+                        }
+                    }
+                })
+                { IsBackground = true };
+                joiner.Start();
+                joiner.Join();
+
+                // The second reader announces an epoch later than every queued action's. Once the first reader leaves, every queued action
+                // is safe to run, and only actions queued from now on are held back.
+                secondReader = new ParkedReaderThread(epoch);
+                firstReader.LeaveAndJoin();
+
+                using (epoch.ProtectedScope())
+                {
+                    // Resuming runs slot 0's action and passes the slot to the first joined action, which the bump's own drain then runs.
+                    // So the bump finds slot 0 holding the second joined action, safe to run, with two more behind it, and the other slots
+                    // empty. It must leave slot 0 to its joined actions and take another.
+                    epoch.BumpCurrentEpoch(() => Interlocked.Increment(ref lateRuns));
+
+                    // Each drain runs the action that holds slot 0, and passes the slot to the next.
+                    epoch.ProtectAndDrain();
+                    epoch.ProtectAndDrain();
+                }
+
+                Assert.Multiple(() =>
+                {
+                    Assert.That(counts, Is.All.EqualTo(1), $"every queued action must run once its epoch is safe; got [{string.Join(",", counts)}]");
+                    Assert.That(joinedRuns, Is.All.EqualTo(1), $"a joined action waited for an action queued after it; got [{string.Join(",", joinedRuns)}]");
+                    Assert.That(Volatile.Read(ref lateRuns), Is.Zero, "the late action ran while the second reader held its epoch");
+                });
+            }
+            finally
+            {
+                firstReader.Dispose();
+                secondReader?.Dispose();
+            }
+
+            // The second reader was the last thread to suspend, so it ran the late action.
+            Assert.That(lateRuns, Is.EqualTo(1), "the late action must run once its epoch is safe to reclaim");
         }
 
         /// <summary>

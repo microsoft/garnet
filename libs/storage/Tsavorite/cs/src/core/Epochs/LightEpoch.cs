@@ -7,7 +7,6 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Numerics;
 using System.Runtime.CompilerServices;
-using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Threading;
 #if GARNET_CLIENT_EPOCH
@@ -170,6 +169,20 @@ namespace Tsavorite.core
         /// </summary>
         volatile int drainCount = 0;
         readonly EpochActionPair[] drainList = new EpochActionPair[kDrainListSize];
+
+        /// <summary>
+        /// For each slot of <see cref="drainList"/>, the actions that <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> joined to it
+        /// because the list was full, in the order they joined, each with the epoch it must wait for; null when none is waiting.
+        /// </summary>
+        /// <remarks>
+        /// <para>The slot itself always holds one action and that action's own epoch. When a thread takes the slot's action to run, it
+        /// passes the slot to the first joined action, with that action's own epoch (<see cref="PassSlotToNextJoinedAction"/>), and the
+        /// slot empties only when none is left. So joining delays no queued action, and no joined action runs before its own epoch is safe
+        /// to reclaim. A joined action can run later than that, if an action ahead of it in the slot has a later epoch.</para>
+        /// <para>Only a thread that has claimed a slot reads or changes the slot's entry here, so the claim protects it as it protects the
+        /// slot's action; see <see cref="EpochActionPair"/>.</para>
+        /// </remarks>
+        readonly Queue<EpochActionPair>[] joinedActions = new Queue<EpochActionPair>[kDrainListSize];
 
         /// <summary>
         /// Global current epoch value
@@ -447,9 +460,10 @@ namespace Tsavorite.core
         /// can suspend the thread that runs it, as the object allocator's page flush does, and that ends this thread's protection just as
         /// a refresh would. So this neither drains nor reuses the slot of a safe action; those actions run at the next drain, which is a
         /// refresh or Resume on any thread, or the last thread's Suspend.</para>
-        /// <para>If the drain list is full, <paramref name="onDrain"/> joins the queued action with the newest epoch, to run after it,
-        /// instead of waiting for a free slot: the queued actions may be waiting for this thread's own epoch, which only a refresh
-        /// would release.</para>
+        /// <para>If the drain list is full, <paramref name="onDrain"/> joins the slot of the queued action with the oldest epoch, to run
+        /// after that action, instead of waiting for a free slot: the queued actions may be waiting for this thread's own epoch, which only
+        /// a refresh would release. Joining changes neither action's epoch: the queued action still runs as soon as its own epoch is safe,
+        /// and <paramref name="onDrain"/> then waits in that slot for its own.</para>
         /// </remarks>
         public void BumpCurrentEpochWithoutRefresh(Action onDrain)
         {
@@ -463,7 +477,7 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Finish <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> when it found no empty slot: join <paramref name="onDrain"/> to
-        /// the queued action with the newest epoch or, if that fails, place it in a slot that has emptied since.
+        /// the slot of the queued action with the oldest epoch or, if that fails, place it in a slot that has emptied since.
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
@@ -476,7 +490,7 @@ namespace Tsavorite.core
             // change takes a few instructions. There is nothing to block on, so yield progressively for as long as that lasts, without
             // Sleep(1). This uses SpinWait directly because ConfiguredSpinWait is in Garnet.common, which Tsavorite does not reference.
             var spinner = new SpinWait();
-            while (!TryJoinNewestDrainAction(onDrain, priorEpoch))
+            while (!TryJoinOldestDrainAction(onDrain, priorEpoch))
             {
                 spinner.SpinOnce(sleep1Threshold: -1);
                 if (TryAddDrainAction(onDrain, priorEpoch, reuseSafeSlots: false))
@@ -486,7 +500,8 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Try once to place <paramref name="onDrain"/> in the drain list against <paramref name="priorEpoch"/>, in a slot that is
-        /// empty or, if <paramref name="reuseSafeSlots"/> is set, whose action is safe to run; that action then runs here.
+        /// empty or, if <paramref name="reuseSafeSlots"/> is set, whose action is safe to run and has no joined actions; that action then
+        /// runs here.
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
@@ -517,6 +532,14 @@ namespace Tsavorite.core
                     // then execute the trigger it held.
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, triggerEpoch) == triggerEpoch)
                     {
+                        if (joinedActions[i] is not null)
+                        {
+                            // Actions joined this slot's action, so onDrain would go ahead of them and they would wait for its later
+                            // epoch. Release the slot unchanged; Drain runs its action and passes the slot on to them.
+                            Volatile.Write(ref drainList[i].epoch, triggerEpoch);
+                            continue;
+                        }
+
                         var triggerAction = drainList[i].action;
                         drainList[i].action = onDrain;
                         Volatile.Write(ref drainList[i].epoch, priorEpoch);
@@ -529,127 +552,60 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Join <paramref name="onDrain"/> to the queued action with the newest epoch, so that both run once the later of their
-        /// epochs is safe to reclaim.
+        /// Join <paramref name="onDrain"/> to the slot of the queued action with the oldest epoch, to run after that action, and after any
+        /// that joined it earlier, once its own epoch is safe to reclaim.
         /// </summary>
         /// <param name="onDrain">Trigger action</param>
         /// <param name="priorEpoch">The epoch that must be safe to reclaim before <paramref name="onDrain"/> runs</param>
         /// <returns>True if <paramref name="onDrain"/> was joined; false if no slot held an action, or the chosen slot changed before
         /// this thread could claim it</returns>
-        bool TryJoinNewestDrainAction(Action onDrain, long priorEpoch)
+        bool TryJoinOldestDrainAction(Action onDrain, long priorEpoch)
         {
-            // The newest action is the one that joining delays least. Empty slots (long.MaxValue) and slots another thread has
-            // claimed (long.MaxValue - 1) hold no action to join.
-            var newest = -1;
-            var newestEpoch = long.MinValue;
+            // Joining delays no queued action, so for them any slot would do. onDrain, though, runs only after the slot's action and the
+            // actions that joined it earlier, and one of those may have an epoch later than its own; the oldest action is the least likely
+            // to. Empty slots (long.MaxValue) and slots another thread has claimed (long.MaxValue - 1) hold no action to join.
+            var oldest = -1;
+            var oldestEpoch = long.MaxValue - 1;
             for (var i = 0; i < kDrainListSize; i++)
             {
                 var triggerEpoch = drainList[i].epoch;
-                if (triggerEpoch < long.MaxValue - 1 && triggerEpoch > newestEpoch)
+                if (triggerEpoch < oldestEpoch)
                 {
-                    newest = i;
-                    newestEpoch = triggerEpoch;
+                    oldest = i;
+                    oldestEpoch = triggerEpoch;
                 }
             }
 
-            if (newest < 0 || Interlocked.CompareExchange(ref drainList[newest].epoch, long.MaxValue - 1, newestEpoch) != newestEpoch)
+            if (oldest < 0 || Interlocked.CompareExchange(ref drainList[oldest].epoch, long.MaxValue - 1, oldestEpoch) != oldestEpoch)
                 return false;
 
-            // Claiming the slot gives this thread sole access to it and to the joined actions it may hold: Drain and the other
-            // claimers must claim it first. The slot stays counted in drainCount, because it still holds one action.
-            // Nothing here may throw while the claim is held: a slot left claimed never drains, so drainCount never reaches zero
-            // and the last thread to suspend would loop in SuspendDrain. A null action, which only a caller error can queue, is
-            // therefore joined rather than dereferenced; it throws when the slot drains, as it would have without the join.
-            var triggerAction = drainList[newest].action;
-            if (!JoinedDrainActions.TryAppend(triggerAction, onDrain))
-                drainList[newest].action = JoinedDrainActions.Create(triggerAction, onDrain);
-            Volatile.Write(ref drainList[newest].epoch, Math.Max(newestEpoch, priorEpoch));
+            // Claiming the slot gives this thread sole access to it and to its joined actions: Drain and the other claimers must claim it
+            // first. The slot keeps its action and its epoch, and stays counted in drainCount. Nothing here may throw while the claim is
+            // held, other than by running out of memory: a slot left claimed never drains, so drainCount never reaches zero and the last
+            // thread to suspend would loop in SuspendDrain.
+            (joinedActions[oldest] ??= new()).Enqueue(new EpochActionPair { epoch = priorEpoch, action = onDrain });
+            Volatile.Write(ref drainList[oldest].epoch, oldestEpoch);
             return true;
         }
 
         /// <summary>
-        /// Actions that <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> joined into one drain-list slot because the list was full.
-        /// The slot holds the delegate that <see cref="Create"/> returns, which runs them.
+        /// End this thread's claim on drain-list slot <paramref name="slot"/>, whose action it has taken to run, by passing the slot to the
+        /// first action joined to it, against that action's own epoch. The slot stays counted in <see cref="drainCount"/>.
         /// </summary>
-        /// <remarks>
-        /// <para>The slot still holds an <see cref="Action"/>, so <see cref="Drain"/>, and <see cref="BumpCurrentEpoch(Action)"/> when it
-        /// reuses a safe slot, run a joined slot as they run any other, without testing what it holds. A join therefore allocates that
-        /// delegate and this object, its target. This object keeps the first two actions in fields, so the first join to a slot
-        /// allocates nothing else; an array is added when a third action joins, and doubled when it fills.</para>
-        /// <para>Only a thread that has claimed the slot holding this changes it, so it needs no synchronization. Collecting the actions
-        /// here, rather than having each join wrap the previous delegate, keeps <see cref="Run"/> from recursing once per action: while
-        /// a long-held epoch keeps the drain list full, any number of actions can join.</para>
-        /// </remarks>
-        sealed class JoinedDrainActions
+        /// <param name="slot">A slot this thread has claimed, and whose entry in <see cref="joinedActions"/> is not null</param>
+        /// <remarks>The caller runs the taken action only after this returns, so that this claim, like every other, ends before any action
+        /// runs: <see cref="JoinOrAddDrainAction"/> retries on a claimed slot, expecting the claim to end within a few instructions. The
+        /// next action can therefore start on another thread while the taken one still runs, as actions in different slots always
+        /// could.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void PassSlotToNextJoinedAction(int slot)
         {
-            /// <summary>The action the slot held before the first join.</summary>
-            readonly Action first;
-
-            /// <summary>The action that joined first.</summary>
-            readonly Action second;
-
-            /// <summary>The actions that joined after <see cref="second"/>, in the order they joined; null until the first of them.</summary>
-            Action[] later;
-
-            /// <summary>The number of actions in <see cref="later"/>.</summary>
-            int laterCount;
-
-            JoinedDrainActions(Action first, Action second)
-            {
-                this.first = first;
-                this.second = second;
-            }
-
-            /// <summary>Join <paramref name="second"/> to <paramref name="first"/>, to run after it.</summary>
-            /// <returns>The delegate for the slot to hold in place of <paramref name="first"/></returns>
-            internal static Action Create(Action first, Action second) => new JoinedDrainActions(first, second).Run;
-
-            /// <summary>If <paramref name="slotAction"/> runs joined actions, add <paramref name="action"/> to run after them.</summary>
-            /// <returns>True if <paramref name="action"/> was added; false if <paramref name="slotAction"/> is not a delegate that
-            /// <see cref="Create"/> returned</returns>
-            internal static bool TryAppend(Action slotAction, Action action)
-            {
-                // Only Create makes a delegate whose target is this private class, so the test cannot match a caller's delegate.
-                if (slotAction?.Target is not JoinedDrainActions joined)
-                    return false;
-
-                if (joined.later is null)
-                    joined.later = new Action[4];
-                else if (joined.laterCount == joined.later.Length)
-                    Array.Resize(ref joined.later, joined.later.Length * 2);
-                joined.later[joined.laterCount++] = action;
-                return true;
-            }
-
-            /// <summary>Run every action, in the order they joined, even after one throws, so that none is lost; then rethrow what
-            /// they threw.</summary>
-            void Run()
-            {
-                List<Exception> exceptions = null;
-                RunOne(first, ref exceptions);
-                RunOne(second, ref exceptions);
-                for (var i = 0; i < laterCount; i++)
-                    RunOne(later[i], ref exceptions);
-
-                if (exceptions is null)
-                    return;
-                if (exceptions.Count == 1)
-                    ExceptionDispatchInfo.Throw(exceptions[0]);
-                throw new AggregateException(exceptions);
-            }
-
-            /// <summary>Run <paramref name="action"/>, adding what it throws to <paramref name="exceptions"/>.</summary>
-            static void RunOne(Action action, ref List<Exception> exceptions)
-            {
-                try
-                {
-                    action();
-                }
-                catch (Exception ex)
-                {
-                    (exceptions ??= []).Add(ex);
-                }
-            }
+            var joined = joinedActions[slot];
+            var next = joined.Dequeue();
+            if (joined.Count == 0)
+                joinedActions[slot] = null;
+            drainList[slot].action = next.action;
+            Volatile.Write(ref drainList[slot].epoch, next.epoch);
         }
 
         /// <summary>
@@ -715,11 +671,17 @@ namespace Tsavorite.core
                 {
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, trigger_epoch) == trigger_epoch)
                     {
-                        // Store off the trigger action, then set epoch to long.MaxValue to mark this slot as "available for use".
+                        // Store off the trigger action, then set epoch to long.MaxValue to mark this slot as "available for use", or, if
+                        // actions joined it, pass the slot to the first of them.
                         var trigger_action = drainList[i].action;
-                        drainList[i].action = null;
-                        Volatile.Write(ref drainList[i].epoch, long.MaxValue);
-                        _ = Interlocked.Decrement(ref drainCount);
+                        if (joinedActions[i] is null)
+                        {
+                            drainList[i].action = null;
+                            Volatile.Write(ref drainList[i].epoch, long.MaxValue);
+                            _ = Interlocked.Decrement(ref drainCount);
+                        }
+                        else
+                            PassSlotToNextJoinedAction(i);
 
                         // Execute the action
                         trigger_action();
@@ -985,6 +947,10 @@ namespace Tsavorite.core
                 {
                     if (!first) sb.Append(", ");
                     sb.Append($"epoch={d.epoch} action={(d.action is null ? "null" : d.action.Method.Name)}");
+
+                    // Read without claiming the slot, as the fields above are, so the count may be stale.
+                    if (Volatile.Read(ref joinedActions[i]) is { } joined)
+                        sb.Append($" joined={joined.Count}");
                     first = false;
                 }
             }
@@ -1152,14 +1118,16 @@ namespace Tsavorite.core
         /// Pair of epoch and action to be executed
         /// </summary>
         /// <remarks>
-        /// <para><see cref="epoch"/> also holds the slot's state: long.MaxValue when the slot is empty, long.MaxValue - 1 while a thread
-        /// has claimed it, and otherwise the epoch that must be safe to reclaim before <see cref="action"/> runs. A thread claims a slot
-        /// with a CAS on <see cref="epoch"/>, which gives it sole use of <see cref="action"/>, and ends its claim by storing a new
-        /// <see cref="epoch"/>.</para>
-        /// <para>That store must be a release store (<c>Volatile.Write</c>), after the thread's last read or write of <see cref="action"/>
-        /// and of whatever the action refers to. With an ordinary store, a weakly ordered processor such as ARM64 may make the new epoch
-        /// visible first; the next claimer could then run a stale or null action, or have its own action overwritten by the late store.
-        /// The claiming CAS is a full fence, so the claimer sees everything the previous owner wrote before its release store.</para>
+        /// <para>In a <see cref="drainList"/> slot, <see cref="epoch"/> also holds the slot's state: long.MaxValue when the slot is empty,
+        /// long.MaxValue - 1 while a thread has claimed it, and otherwise the epoch that must be safe to reclaim before
+        /// <see cref="action"/> runs. A thread claims a slot with a CAS on <see cref="epoch"/>, which gives it sole use of
+        /// <see cref="action"/> and of the slot's entry in <see cref="joinedActions"/>, and ends its claim by storing a new
+        /// <see cref="epoch"/>. In <see cref="joinedActions"/>, a pair is only a joined action and its epoch.</para>
+        /// <para>That store must be a release store (<c>Volatile.Write</c>), after the thread's last read or write of <see cref="action"/>,
+        /// of the slot's joined actions, and of whatever the action refers to. With an ordinary store, a weakly ordered processor such as
+        /// ARM64 may make the new epoch visible first; the next claimer could then run a stale or null action, or have its own action
+        /// overwritten by the late store. The claiming CAS is a full fence, so the claimer sees everything the previous owner wrote before
+        /// its release store.</para>
         /// </remarks>
         struct EpochActionPair
         {
