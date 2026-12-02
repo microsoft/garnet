@@ -32,19 +32,21 @@
   },
   "resolutions": {
     "//serialize-javascript": "CVE-2024-11831 (RCE) and CVE-2025-27789 (DoS) – deps request ^6.x, force 7.x",
-    "serialize-javascript": "7.0.5",
+    "serialize-javascript": "7.1.4",
     "//webpackbar": "webpackbar 6.x passes invalid options to webpack >=5.106 ProgressPlugin",
     "webpackbar": "7.0.0",
     "//lodash-es": "CVE-2025-23083 (Code Injection) and CVE-2025-24964 (Prototype Pollution)",
     "lodash-es": "4.18.1",
-    "//minimatch": "CVE-2024-21538, CVE-2023-36326, CVE-2023-34104 (ReDoS)",
-    "minimatch": "3.1.5",
     "//dompurify": "CVE-2025-26791, CVE-2026-0540, CVE-2026-41238, CVE-2026-41239, CVE-2026-41240, CVE-2026-49458, CVE-2026-49459, CVE-2026-49978 (XSS / prototype pollution / config poisoning), GHSA-c2j3-45gr-mqc4 (afterSanitizeElements bypass), GHSA-55q2-fjhq-7xh7 (IN_PLACE detached subtree XSS)",
-    "dompurify": "3.4.13",
-    "//qs": "CVE-2026-8723 (DoS: qs.stringify TypeError on null/undefined comma-format array entries) – dep pins ~6.14.0, force 6.15.2",
-    "qs": "6.15.2",
+    "dompurify": "3.5.0",
+    "//qs": "CVE-2026-8723 (DoS: qs.stringify TypeError on null/undefined comma-format array entries) - deps pin older 6.x, force 6.17.1",
+    "qs": "6.17.1",
+    "//tinypool": "CVE-2026-104848 and CVE-2026-104849 - Docusaurus requests ^1.0.2, force patched 2.x",
+    "tinypool": "2.2.0",
     "//uuid": "GHSA uuid: Missing buffer bounds check in v3/v5/v6 when buf is provided",
-    "uuid": "14.0.0"
+    "uuid": "14.0.3",
+    "//websocket-driver": "Fix critical and high-severity WebSocket denial-of-service vulnerabilities in webpack-dev-server dependencies",
+    "websocket-driver": "0.8.3"
   },
   "browserslist": {
     "production": [
