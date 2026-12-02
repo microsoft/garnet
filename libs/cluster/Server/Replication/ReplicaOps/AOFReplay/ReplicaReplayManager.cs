@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Threading;
 using Garnet.common;
 using Garnet.networking;
 
@@ -19,15 +20,20 @@ namespace Garnet.cluster
         /// </summary>
         /// <param name="physicalSublogIdx"></param>
         /// <param name="networkSender"></param>
-        /// <returns>True if re</returns>
-        public bool InitializeReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender)
+        /// <param name="replayDriverStore">Replay group owned by the initializing session.</param>
+        /// <returns>Whether the stream was initialized.</returns>
+        public bool InitializeReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender, out ReplicaReplayDriverStore replayDriverStore)
         {
-            if (ReplicaReplayDriverStore.GetReplayDriver(physicalSublogIdx) != null)
-                return false;
-
-            ReplicaReplayDriverStore.AddReplicaReplayDriver(physicalSublogIdx, networkSender);
-            return true;
+            replayDriverStore = Volatile.Read(ref ReplicaReplayDriverStore);
+            return replayDriverStore != null && replayDriverStore.AddReplicaReplayDriver(physicalSublogIdx, networkSender);
         }
+
+        /// <summary>
+        /// Whether the configured primary has an initialized, active AOF stream group.
+        /// </summary>
+        /// <param name="config">Configuration snapshot used for reporting.</param>
+        internal bool IsPrimaryStreamConnected(ClusterConfig config)
+            => config.IsReplica && Volatile.Read(ref ReplicaReplayDriverStore)?.IsConnectedTo(config.LocalNodePrimaryId) == true;
 
         /// <summary>
         /// Resets the state of the replica replay driver store
@@ -38,7 +44,7 @@ namespace Garnet.cluster
             AsyncUtils.BlockingWait(clusterProvider.storeWrapper.SuspendReplicaOnlyTasksAsync());
             if (clusterProvider.IsReplica())
                 clusterProvider.storeWrapper.StartReplicaTasks();
-            ReplicaReplayDriverStore = new ReplicaReplayDriverStore(clusterProvider, logger);
+            Volatile.Write(ref ReplicaReplayDriverStore, new ReplicaReplayDriverStore(clusterProvider, logger));
         }
     }
 }
