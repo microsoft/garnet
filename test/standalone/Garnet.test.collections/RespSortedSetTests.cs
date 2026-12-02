@@ -584,6 +584,33 @@ namespace Garnet.test
         }
 
         [Test]
+        public void ExclusiveInfiniteScoreBoundsExcludeInfiniteScores()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "SortedSet_ExclusiveInf";
+
+            var added = db.Execute("ZADD", key, "-inf", "a", "1", "b", "+inf", "c");
+            ClassicAssert.AreEqual(3, (int)added);
+
+            var count = db.Execute("ZCOUNT", key, "(-inf", "(+inf");
+            ClassicAssert.AreEqual(1, (int)count);
+
+            count = db.Execute("ZCOUNT", key, "(inf", "+inf");
+            ClassicAssert.AreEqual(0, (int)count);
+
+            var members = (RedisValue[])db.Execute("ZRANGEBYSCORE", key, "(-inf", "+inf");
+            ClassicAssert.AreEqual(new RedisValue[] { "b", "c" }, members);
+
+            members = (RedisValue[])db.Execute("ZRANGE", key, "(+inf", "-inf", "BYSCORE", "REV");
+            ClassicAssert.AreEqual(new RedisValue[] { "b", "a" }, members);
+
+            var removed = db.Execute("ZREMRANGEBYSCORE", key, "-inf", "(-inf");
+            ClassicAssert.AreEqual(0, (int)removed);
+            ClassicAssert.AreEqual(3, db.SortedSetLength(key));
+        }
+
+        [Test]
         public void ZCountAndZCardWithExpiredAndExpiringItems()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
@@ -1139,6 +1166,28 @@ namespace Garnet.test
             members = db.SortedSetScan(key, new RedisValue("key*"), (Int32)ssLen);
             ClassicAssert.IsTrue(((IScanningCursor)members).Cursor == 0);
             ClassicAssert.IsEmpty(members);
+        }
+
+        [Test]
+        public void CanUseZScanWithInfiniteScores()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "ssInfScores";
+
+            var added = db.Execute("ZADD", key, "-inf", "a", "1.5", "b", "+inf", "c");
+            ClassicAssert.AreEqual(3, (int)added);
+
+            var result = db.Execute("ZSCAN", key, "0");
+            var fields = (RedisValue[])result[1];
+            var scores = new Dictionary<string, string>();
+            for (var i = 0; i < fields.Length; i += 2)
+                scores[fields[i]] = fields[i + 1];
+
+            ClassicAssert.AreEqual(3, scores.Count);
+            ClassicAssert.AreEqual("-inf", scores["a"]);
+            ClassicAssert.AreEqual("1.5", scores["b"]);
+            ClassicAssert.AreEqual("inf", scores["c"]);
         }
 
         [Test]
