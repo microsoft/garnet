@@ -70,6 +70,64 @@ namespace Garnet.test.cluster
             Assert.That(Provider(index).storeWrapper.TaskManager.IsRunning(TaskType.IndexAutoGrowTask), Is.True);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(120_000)]
+        public async Task DefaultFailoverLearnsCompletedMigrationFromPrimary(bool sourceWithdrawalArrives)
+        {
+            const ushort Slot = 8943;
+            const string Key = "{t1}k1";
+            context.CreateInstances(4, enableAOF: true);
+            context.CreateConnection();
+            context.clusterTestUtils.SimpleSetupCluster(primary_count: 2, replica_count: 1, logger: context.logger);
+            var primary = Provider(0);
+            var source = Provider(1);
+            var candidate = Provider(2);
+            var primaryId = primary.clusterManager.CurrentConfig.LocalNodeId;
+            var replicaId = candidate.clusterManager.CurrentConfig.LocalNodeId;
+            Assert.That(context.clusterTestUtils.GetDatabase().StringSet(Key, "value"), Is.True);
+            context.clusterTestUtils.WaitForSlotOwnership(2, source.clusterManager.CurrentConfig.LocalNodeId,
+                [Slot, Slot], context.logger);
+
+            // Stop only periodic gossip; migration and failover still use their explicit exchanges.
+            for (var i = 0; i < 4; i++)
+                Provider(i).clusterManager.ctsGossip.Cancel();
+            for (var i = 0; i < 4; i++)
+                Assert.That(() => Provider(i).clusterManager.clusterConnectionStore.Count, Is.Zero.After(5_000, 10));
+
+            context.clusterTestUtils.MigrateSlotsIndex(1, 0, [Slot], logger: context.logger);
+            context.clusterTestUtils.WaitForMigrationCleanup(logger: context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(0, primaryId, [Slot, Slot], context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(1, primaryId, [Slot, Slot], context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(0, 2, context.logger);
+            Assert.That(primary.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.EqualTo(primaryId));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.Not.EqualTo(primaryId),
+                "The candidate must not learn the completed migration through periodic gossip.");
+
+            if (sourceWithdrawalArrives)
+            {
+                using var client = TestUtils.GetGarnetClient(context.endpoints[2]);
+                client.Connect();
+                using var response = await client.GossipAsync(source.clusterManager.CurrentConfig.ToByteArray(), context.cts.Token);
+                Assert.That(candidate.clusterManager.CurrentConfig.GetState(Slot), Is.EqualTo(SlotState.OFFLINE));
+            }
+
+            Assert.That(context.clusterTestUtils.ClusterFailover(2, logger: context.logger), Is.EqualTo("OK"));
+            Assert.That(() => candidate.failoverManager.lastFailoverStatus,
+                Is.EqualTo(FailoverStatus.FAILOVER_COMPLETED).After(15_000, 10));
+            Assert.That(candidate.clusterManager.CurrentConfig.LocalNodeRole, Is.EqualTo(ClusterNodeRole.PRIMARY));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.EqualTo(replicaId));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetState(Slot), Is.EqualTo(SlotState.STABLE));
+
+            using var connection = new TcpClient();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await connection.ConnectAsync((IPEndPoint)context.clusterTestUtils.GetEndPoint(2), deadline.Token);
+            await connection.GetStream().WriteAsync(
+                "*2\r\n$3\r\nGET\r\n$6\r\n{t1}k1\r\n"u8.ToArray(), deadline.Token);
+            Assert.That(await ReadFixedResponseAsync(connection, "$5\r\nvalue\r\n".Length, deadline.Token),
+                Is.EqualTo("$5\r\nvalue\r\n"));
+        }
+
         [Test, CancelAfter(120_000)]
         public async Task CancelingFailoverPreservesIndexGrowth([Values] bool timeout)
         {
