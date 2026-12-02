@@ -43,7 +43,7 @@ namespace Garnet.common
         /// </summary>
         internal DirectVmBlock Map(int size)
         {
-            if (!pool.TryAcquireNative(size))
+            if (!pool.TryAcquireNativeAccounting(size))
                 throw new ObjectDisposedException(nameof(LimitedFixedBufferPool));
             try
             {
@@ -51,7 +51,7 @@ namespace Garnet.common
             }
             catch
             {
-                pool.ReleaseNative(size);
+                pool.ReleaseNativeAccounting(size);
                 throw;
             }
         }
@@ -90,7 +90,7 @@ namespace Garnet.common
             {
                 if (accounted)
                 {
-                    pool.ReleaseNative(length);
+                    pool.ReleaseNativeAccounting(length);
                     accounted = false;
                 }
 
@@ -106,7 +106,7 @@ namespace Garnet.common
         void UnmapInstalled()
         {
             if (accounted)
-                pool.ReleaseNative(length);
+                pool.ReleaseNativeAccounting(length);
             DirectVirtualMemory.Free(block);
             if (reportedToGC != 0)
                 GC.RemoveMemoryPressure(reportedToGC);

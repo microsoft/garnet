@@ -263,10 +263,7 @@ namespace Garnet.common
 
         unsafe void AllocateNetworkReceiveBuffer()
         {
-            networkReceiveBufferEntry = networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.NetworkReceiveBuffer);
-            networkReceiveBuffer = networkReceiveBufferEntry.entry;
-            networkReceiveBufferPtr = networkReceiveBufferEntry.entryPtr;
-            networkReceiveBufferLength = networkReceiveBuffer.Length;
+            networkReceiveBuffer.Set(networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.NetworkReceiveBuffer));
         }
 
         /// <summary>
@@ -275,10 +272,10 @@ namespace Garnet.common
         /// </summary>
         void SetReceiveBuffer(SocketAsyncEventArgs e)
         {
-            if (networkReceiveBuffer != null)
-                e.SetBuffer(networkReceiveBuffer, networkBytesRead, networkReceiveBufferLength - networkBytesRead);
+            if (networkReceiveBuffer.array != null)
+                e.SetBuffer(networkReceiveBuffer.array, networkReceiveBuffer.bytesRead, networkReceiveBuffer.length - networkReceiveBuffer.bytesRead);
             else
-                e.SetBuffer(networkReceiveNative.Memory[networkBytesRead..]);
+                e.SetBuffer(networkReceiveBuffer.Memory[networkReceiveBuffer.bytesRead..]);
         }
     }
 }

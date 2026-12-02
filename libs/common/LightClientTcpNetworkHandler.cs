@@ -18,7 +18,7 @@ namespace Garnet.server
         /// <summary>
         /// The receive buffer, which <see cref="LightClient.ResponseBuffer"/> exposes as an array.
         /// </summary>
-        public byte[] RawTransportBuffer => transportReceiveBuffer;
+        public byte[] RawTransportBuffer => transportReceiveBuffer.array;
 
         /// <inheritdoc />
         protected override bool UseNativeOversizedReceiveBuffers => false;

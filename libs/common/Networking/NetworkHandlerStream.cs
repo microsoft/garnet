@@ -124,11 +124,11 @@ namespace Garnet.networking
                 while (true)
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    copiedBytes = Math.Min(garnetNetworkHandler.networkBytesRead - garnetNetworkHandler.networkReadHead, buffer.Length);
+                    copiedBytes = Math.Min(garnetNetworkHandler.networkReceiveBuffer.bytesRead - garnetNetworkHandler.networkReceiveBuffer.readHead, buffer.Length);
 
                     // SslStream may perform zero-byte reads, so handle that case by
                     // breaking if there is new data, but we were given a zero-byte buffer
-                    if (copiedBytes > 0 || garnetNetworkHandler.networkBytesRead - garnetNetworkHandler.networkReadHead > 0)
+                    if (copiedBytes > 0 || garnetNetworkHandler.networkReceiveBuffer.bytesRead - garnetNetworkHandler.networkReceiveBuffer.readHead > 0)
                         break;
 
                     // Set readerStatus to indicate we are waiting for the semaphore
@@ -142,9 +142,9 @@ namespace Garnet.networking
                 if (copiedBytes > 0)
                 {
                     garnetNetworkHandler.CopyFromNetworkReceiveBuffer(buffer.Span[..copiedBytes]);
-                    garnetNetworkHandler.networkReadHead += copiedBytes;
+                    garnetNetworkHandler.networkReceiveBuffer.readHead += copiedBytes;
                 }
-                // Debug.WriteLine($"Network read head: {garnetNetworkHandler.networkReadHead}");
+                // Debug.WriteLine($"Network read head: {garnetNetworkHandler.networkReceiveBuffer.readHead}");
                 return copiedBytes;
             }
         }

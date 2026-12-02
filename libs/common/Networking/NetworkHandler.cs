@@ -83,37 +83,10 @@ namespace Garnet.networking
         protected readonly LimitedFixedBufferPool networkPool;
 
         /// <summary>
-        /// Pool entry for <see cref="networkReceiveBuffer"/>; null while the buffer is native
-        /// </summary>
-        protected PoolEntry networkReceiveBufferEntry;
-
-        /// <summary>
-        /// Native memory behind the network receive buffer while it is larger than the pool's largest size class; created the first time it is,
-        /// and reused
-        /// </summary>
-        private protected NativeReceiveBuffer networkReceiveNative;
-
-        /// <summary>
-        /// Buffer that receives data directly from network; null while the buffer is native (see <see cref="networkReceiveNative"/>)
+        /// Buffer that receives data directly from network
         /// This is allocated and populated by derived classes
         /// </summary>
-        protected byte[] networkReceiveBuffer;
-
-        /// <summary>
-        /// Pointer to buffer that receives data directly from network
-        /// This is allocated and populated by derived classes
-        /// </summary>
-        protected unsafe byte* networkReceiveBufferPtr;
-
-        /// <summary>
-        /// Length of the network receive buffer
-        /// </summary>
-        protected int networkReceiveBufferLength;
-
-        /// <summary>
-        /// Bytes read and read head for network buffer
-        /// </summary>
-        protected int networkBytesRead, networkReadHead;
+        protected ReceiveBuffer networkReceiveBuffer;
 
         /// <summary>
         /// Number of consecutive receives that must fit in a smaller buffer before a grown receive buffer is
@@ -132,25 +105,10 @@ namespace Garnet.networking
         /// </summary>
         const int PressureShrinkHysteresis = 8;
 
-        int networkShrinkCountdown = ShrinkHysteresis;
-        int transportShrinkCountdown = ShrinkHysteresis;
-
         /// <summary>
-        /// Buffer that application reads data from
+        /// Buffer that application reads data from; without TLS, it refers to the memory of <see cref="networkReceiveBuffer"/>
         /// </summary>
-        PoolEntry transportReceiveBufferEntry;
-        NativeReceiveBuffer transportReceiveNative;
-        /// <summary>
-        /// Transport receive buffer; null while the buffer is native (see <see cref="transportReceiveNative"/>)
-        /// </summary>
-        protected byte[] transportReceiveBuffer;
-        unsafe byte* transportReceiveBufferPtr;
-        int transportReceiveBufferLength;
-
-        /// <summary>
-        /// Bytes read by application from transport buffer
-        /// </summary>
-        int transportBytesRead, transportReadHead;
+        protected ReceiveBuffer transportReceiveBuffer;
 
         /* Buffer that application writes data to */
         readonly PoolEntry transportSendBufferEntry;
@@ -212,12 +170,13 @@ namespace Garnet.networking
             this.budget = networkPool.Budget;
             this.configuredReceiveBufferSize = networkBufferSettings.initialReceiveBufferSize;
             this.configuredSendBufferSize = networkBufferSettings.sendBufferSize;
+            networkReceiveBuffer.shrinkCountdown = ShrinkHysteresis;
+            transportReceiveBuffer.shrinkCountdown = ShrinkHysteresis;
 
             if (!useTLS)
             {
                 sslStream = null;
-                transportReceiveBuffer = networkReceiveBuffer;
-                transportReceiveBufferPtr = networkReceiveBufferPtr;
+                transportReceiveBuffer.Alias(in networkReceiveBuffer);
             }
             else
             {
@@ -231,10 +190,7 @@ namespace Garnet.networking
                 cancellationTokenSource = new();
                 connectionCancellationToken = cancellationTokenSource.Token;
 
-                transportReceiveBufferEntry = this.networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.TransportReceiveBuffer);
-                transportReceiveBuffer = transportReceiveBufferEntry.entry;
-                transportReceiveBufferPtr = transportReceiveBufferEntry.entryPtr;
-                transportReceiveBufferLength = transportReceiveBuffer.Length;
+                transportReceiveBuffer.Set(this.networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.TransportReceiveBuffer));
 
                 transportSendBufferEntry = this.networkPool.Get(BaseSendBufferSize, PoolEntryBufferType.TransportSendBuffer);
                 transportSendBuffer = transportSendBufferEntry.entry;
@@ -299,7 +255,7 @@ namespace Garnet.networking
                     LogSecurityInfo(sslStream, remoteEndpointName, logger);
 
                 // There may be extra bytes left over after auth, we need to process them (non-blocking) before returning
-                var result = sslStream.ReadAsync(TransportReceiveMemory[transportBytesRead..], cancellationTokenSource.Token);
+                var result = sslStream.ReadAsync(transportReceiveBuffer.Memory[transportReceiveBuffer.bytesRead..], cancellationTokenSource.Token);
                 _ = SslReaderAsync(result.AsTask(), cancellationTokenSource.Token);
             }
             catch (Exception ex)
@@ -371,7 +327,7 @@ namespace Garnet.networking
                     LogSecurityInfo(sslStream, remoteEndpointName, logger);
 
                 // There may be extra bytes left over after auth, we need to process them (non-blocking) before returning
-                var result = sslStream.ReadAsync(TransportReceiveMemory[transportBytesRead..], cancellationTokenSource.Token);
+                var result = sslStream.ReadAsync(transportReceiveBuffer.Memory[transportReceiveBuffer.bytesRead..], cancellationTokenSource.Token);
                 _ = SslReaderAsync(result.AsTask(), cancellationTokenSource.Token);
             }
             catch (Exception ex)
@@ -386,15 +342,13 @@ namespace Garnet.networking
 
         public unsafe void OnNetworkReceiveWithoutTLS(int bytesTransferred)
         {
-            networkBytesRead += bytesTransferred;
-            transportReceiveBuffer = networkReceiveBuffer;
-            transportReceiveBufferPtr = networkReceiveBufferPtr;
-            transportReceiveBufferLength = networkReceiveBufferLength;
-            transportBytesRead = networkBytesRead;
+            networkReceiveBuffer.bytesRead += bytesTransferred;
+            transportReceiveBuffer.Alias(in networkReceiveBuffer);
+            transportReceiveBuffer.bytesRead = networkReceiveBuffer.bytesRead;
 
             // Occupancy before processing is the capacity this pass needed. Process consumes and compacts the
             // buffer in place, so sampling afterwards reads a fully consumed request as a zero-byte one.
-            var demand = networkBytesRead;
+            var demand = networkReceiveBuffer.bytesRead;
 
             // Process non-TLS code on the synchronous thread
             Process();
@@ -414,10 +368,10 @@ namespace Garnet.networking
                 await expectingData.WaitAsync(cancellationTokenSource.Token).ConfigureAwait(false);
 
             // Increment network bytes read
-            networkBytesRead += bytesTransferred;
+            networkReceiveBuffer.bytesRead += bytesTransferred;
 
             // Occupancy before the reader consumes ciphertext is the capacity this pass needed.
-            var demand = networkBytesRead;
+            var demand = networkReceiveBuffer.bytesRead;
 
             switch (readerStatus)
             {
@@ -450,23 +404,22 @@ namespace Garnet.networking
         /// Bytes the receive buffer held for this pass, sampled before any of them were consumed. This is the
         /// capacity the traffic needed; the unconsumed remainder left afterwards is not.
         /// </param>
-        void UpdateNetworkBuffers(int demand)
+        unsafe void UpdateNetworkBuffers(int demand)
         {
             // Shift network buffer after processing is done
-            if (networkReadHead > 0)
-                ShiftNetworkReceiveBuffer();
+            if (networkReceiveBuffer.readHead > 0)
+                networkReceiveBuffer.Shift();
 
             // Double network buffer if out of space after processing is complete
-            if (networkBytesRead == networkReceiveBufferLength)
+            if (networkReceiveBuffer.bytesRead == networkReceiveBuffer.length)
             {
-                DoubleNetworkReceiveBuffer();
-                networkShrinkCountdown = ShrinkHysteresis;
+                GrowReceiveBuffer(ref networkReceiveBuffer, NetworkPlaintext, PoolEntryBufferType.DoubleNetworkReceiveBuffer);
             }
-            else if (networkReceiveBufferLength > BaseReceiveBufferSize)
+            else if (networkReceiveBuffer.length > BaseReceiveBufferSize)
             {
                 // Guarded here rather than inside the callee so a buffer still at its base size -- every pass
                 // on a connection that has never grown -- costs one comparison and makes no call.
-                TryShrinkNetworkReceiveBuffer(demand);
+                TryShrinkReceiveBuffer(ref networkReceiveBuffer, NetworkPlaintext, demand, PoolEntryBufferType.ShrinkNetworkReceiveBuffer);
             }
         }
 
@@ -576,22 +529,30 @@ namespace Garnet.networking
         }
 
         /// <summary>
-        /// Releases a grown network receive buffer once the connection's traffic no longer needs it, so that a
-        /// single large payload does not permanently inflate the per-connection footprint. See
-        /// <see cref="TryPlanReceiveBufferShrink"/> for the policy.
+        /// Releases a grown receive buffer once the connection's traffic no longer needs it, so that a single
+        /// large payload does not permanently inflate the per-connection footprint. See
+        /// <see cref="TryPlanReceiveBufferShrink"/> for the policy. Only called while no receive is outstanding
+        /// against the buffer.
         /// </summary>
+        /// <param name="buffer">The receive buffer.</param>
+        /// <param name="plaintext">The unparsed bytes at the head of the buffer, or null when the buffer holds ciphertext.</param>
         /// <param name="demand">
         /// Bytes the buffer held for this pass, sampled before consumed bytes were shifted away. This is the
         /// capacity the traffic needed; the residual left after processing is not.
         /// </param>
+        /// <param name="bufferType">Identifies the replacement buffer for leak diagnosis.</param>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        unsafe void TryShrinkNetworkReceiveBuffer(int demand)
+        unsafe void TryShrinkReceiveBuffer(ref ReceiveBuffer buffer, byte* plaintext, int demand, PoolEntryBufferType bufferType)
         {
-            // Without TLS the network buffer holds the plaintext the session parses; with TLS it holds ciphertext.
-            var plaintext = sslStream == null ? networkReceiveBufferPtr : null;
-            if (TryPlanReceiveBufferShrink(networkReceiveBufferLength, plaintext, networkBytesRead, demand, ref networkShrinkCountdown, out var target))
-                ShrinkNetworkReceiveBuffer(target);
+            if (TryPlanReceiveBufferShrink(buffer.length, plaintext, buffer.bytesRead, demand, ref buffer.shrinkCountdown, out var target))
+                ReplaceReceiveBuffer(ref buffer, target, bufferType);
         }
+
+        /// <summary>
+        /// The unparsed bytes at the head of the network receive buffer: plaintext the session parses without TLS, and null with TLS, where the
+        /// buffer holds ciphertext.
+        /// </summary>
+        unsafe byte* NetworkPlaintext => sslStream == null ? networkReceiveBuffer.ptr : null;
 
         /// <summary>
         /// Smallest power-of-two size, at least <paramref name="minSize"/> and at most <paramref name="currentSize"/>,
@@ -612,9 +573,9 @@ namespace Garnet.networking
 
         unsafe void Process()
         {
-            if (transportBytesRead > 0)
+            if (transportReceiveBuffer.bytesRead > 0)
             {
-                if (session != null || serverHook.TryCreateMessageConsumer(new Span<byte>(transportReceiveBufferPtr, transportBytesRead), GetNetworkSender(), out session))
+                if (session != null || serverHook.TryCreateMessageConsumer(new Span<byte>(transportReceiveBuffer.ptr, transportReceiveBuffer.bytesRead), GetNetworkSender(), out session))
                     TryProcessRequest();
             }
         }
@@ -640,10 +601,10 @@ namespace Garnet.networking
         void Read()
         {
             bool retry = false;
-            while (networkBytesRead > networkReadHead || transportBytesRead > 0 || retry)
+            while (networkReceiveBuffer.bytesRead > networkReceiveBuffer.readHead || transportReceiveBuffer.bytesRead > 0 || retry)
             {
                 retry = false;
-                var result = sslStream.ReadAsync(TransportReceiveMemory[transportBytesRead..], cancellationTokenSource.Token);
+                var result = sslStream.ReadAsync(transportReceiveBuffer.Memory[transportReceiveBuffer.bytesRead..], cancellationTokenSource.Token);
                 if (result.IsCompletedSuccessfully)
                 {
                     // blocking is unavoidable here, but safe since we've checked IsCompletedSuccessfully
@@ -657,17 +618,17 @@ namespace Garnet.networking
                         Dispose();
                         return;
                     }
-                    transportBytesRead += count;
+                    transportReceiveBuffer.bytesRead += count;
 
                     // Occupancy before processing is the capacity this pass needed; the residual after it is not.
-                    var transportDemand = transportBytesRead;
+                    var transportDemand = transportReceiveBuffer.bytesRead;
 
                     // Read task has control, process the decrypted transport bytes
                     Process();
 
                     // Shift bytes in transport buffer
-                    if (transportReadHead > 0)
-                        ShiftTransportReceiveBuffer();
+                    if (transportReceiveBuffer.readHead > 0)
+                        transportReceiveBuffer.Shift();
 
                     retry = AdjustTransportReceiveBufferAfterProcess(transportDemand);
                 }
@@ -700,25 +661,25 @@ namespace Garnet.networking
                     return;
                 }
 
-                transportBytesRead += count;
+                transportReceiveBuffer.bytesRead += count;
 
                 // Occupancy before processing is the capacity this pass needed; the residual after it is not.
-                var transportDemand = transportBytesRead;
+                var transportDemand = transportReceiveBuffer.bytesRead;
 
                 // Read task has control, process the decrypted transport bytes
                 Process();
 
                 // Shift bytes in transport buffer, Process would not have shifted
                 // as we are in active state
-                if (transportReadHead > 0)
-                    ShiftTransportReceiveBuffer();
+                if (transportReceiveBuffer.readHead > 0)
+                    transportReceiveBuffer.Shift();
 
                 retry = AdjustTransportReceiveBufferAfterProcess(transportDemand);
 
                 // Continue while a reply remains partially parsed even when all ciphertext has been consumed;
                 // SslStream may still hold its remaining plaintext internally. Also propagate retry after a read
                 // that filled the transport buffer so SslStream is drained before returning to the network receive loop.
-                if (networkBytesRead > networkReadHead || transportBytesRead > 0 || retry)
+                if (networkReceiveBuffer.bytesRead > networkReceiveBuffer.readHead || transportReceiveBuffer.bytesRead > 0 || retry)
                 {
                     _ = SslReaderLoopAsync(retry, token);
                 }
@@ -744,7 +705,7 @@ namespace Garnet.networking
             try
             {
                 bool retry = initialRetry;
-                while (networkBytesRead > networkReadHead || transportBytesRead > 0 || retry)
+                while (networkReceiveBuffer.bytesRead > networkReceiveBuffer.readHead || transportReceiveBuffer.bytesRead > 0 || retry)
                 {
                     retry = false;
 #if DEBUG
@@ -752,11 +713,11 @@ namespace Garnet.networking
                     // the next read so a test can deliver a graceful close (close_notify/EOF) mid-frame and
                     // exercise the end-of-stream handling below. No-op unless the injection point is enabled;
                     // compiled out entirely in Release.
-                    if (transportBytesRead > 0)
+                    if (transportReceiveBuffer.bytesRead > 0)
                         await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Tls_Pause_With_Partial_Frame).ConfigureAwait(false);
 #endif
                     Debug.Assert(readerStatus == TlsReaderStatus.Active);
-                    int count = await sslStream.ReadAsync(TransportReceiveMemory[transportBytesRead..], token).ConfigureAwait(false);
+                    int count = await sslStream.ReadAsync(transportReceiveBuffer.Memory[transportReceiveBuffer.bytesRead..], token).ConfigureAwait(false);
                     Debug.Assert(readerStatus == TlsReaderStatus.Active);
 
                     if (count == 0)
@@ -768,18 +729,18 @@ namespace Garnet.networking
                         return;
                     }
 
-                    transportBytesRead += count;
+                    transportReceiveBuffer.bytesRead += count;
 
                     // Occupancy before processing is the capacity this pass needed; the residual after it is not.
-                    var transportDemand = transportBytesRead;
+                    var transportDemand = transportReceiveBuffer.bytesRead;
 
                     // Read task has control, process the decrypted transport bytes
                     Process();
 
                     // Shift bytes in transport buffer, Process would not have shifted
                     // as we are in active state
-                    if (transportReadHead > 0)
-                        ShiftTransportReceiveBuffer();
+                    if (transportReceiveBuffer.readHead > 0)
+                        transportReceiveBuffer.Shift();
 
                     retry = AdjustTransportReceiveBufferAfterProcess(transportDemand);
                 }
@@ -803,28 +764,34 @@ namespace Garnet.networking
             // With non-TLS logic, network buffer is set back to the transport buffer after processing
             if (sslStream == null)
             {
-                networkBytesRead = transportBytesRead;
+                networkReceiveBuffer.bytesRead = transportReceiveBuffer.bytesRead;
             }
         }
 
         unsafe bool TryProcessRequest()
         {
-            transportReadHead += session.TryConsumeMessages(transportReceiveBufferPtr + transportReadHead, transportBytesRead - transportReadHead);
+            transportReceiveBuffer.readHead += session.TryConsumeMessages(transportReceiveBuffer.ptr + transportReceiveBuffer.readHead, transportReceiveBuffer.bytesRead - transportReceiveBuffer.readHead);
 
             // We cannot shift or double transport buffer if a read may be waiting on
             // the old transport buffer and offset.
             if (readerStatus == TlsReaderStatus.Rest)
             {
-                ShiftTransportReceiveBuffer();
+                transportReceiveBuffer.Shift();
             }
             return true;
         }
 
-        unsafe void DoubleNetworkReceiveBuffer()
+        /// <summary>
+        /// Grow a full receive buffer (see <see cref="GrowReceiveBufferSize"/>). Only called while no receive is outstanding against the buffer.
+        /// </summary>
+        /// <param name="buffer">The receive buffer.</param>
+        /// <param name="plaintext">The unparsed bytes at the head of the buffer, or null when the buffer holds ciphertext.</param>
+        /// <param name="bufferType">Identifies the replacement buffer for leak diagnosis.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        unsafe void GrowReceiveBuffer(ref ReceiveBuffer buffer, byte* plaintext, PoolEntryBufferType bufferType)
         {
-            // Without TLS the network buffer holds the plaintext the session parses; with TLS it holds ciphertext.
-            var newSize = GrowReceiveBufferSize(networkReceiveBufferLength, sslStream == null ? networkReceiveBufferPtr : null, networkBytesRead);
-            ReplaceNetworkReceiveBuffer(newSize, PoolEntryBufferType.DoubleNetworkReceiveBuffer);
+            ReplaceReceiveBuffer(ref buffer, GrowReceiveBufferSize(buffer.length, plaintext, buffer.bytesRead), bufferType);
+            buffer.shrinkCountdown = ShrinkHysteresis;
         }
 
         /// <summary>
@@ -859,57 +826,46 @@ namespace Garnet.networking
         protected virtual bool UseNativeOversizedReceiveBuffers => true;
 
         /// <summary>
-        /// Replace the network receive buffer with one of <paramref name="newSize"/> bytes holding the buffered bytes. Only called while no
-        /// receive is outstanding against the buffer, so the old one is released at once.
-        /// </summary>
-        unsafe void ReplaceNetworkReceiveBuffer(int newSize, PoolEntryBufferType bufferType)
-        {
-            Debug.Assert(networkReadHead == 0, "Shouldn't call if remaining data not already moved to head of receive buffer");
-            ReplaceReceiveBuffer(ref networkReceiveBufferEntry, ref networkReceiveNative, ref networkReceiveBuffer, ref networkReceiveBufferPtr,
-                ref networkReceiveBufferLength, networkBytesRead, newSize, bufferType);
-            RefreshNonTlsTransportAlias();
-        }
-
-        /// <summary>
-        /// Replace a receive buffer with one of <paramref name="newSize"/> bytes holding its first <paramref name="buffered"/> bytes: a pinned
-        /// array from the pool within its size classes, and above them the buffer's <see cref="NativeReceiveBuffer"/>, unless
-        /// <see cref="UseNativeOversizedReceiveBuffers"/> is false. The caller guarantees no receive is outstanding against the buffer, so the
+        /// Replace <paramref name="buffer"/> with one of <paramref name="newSize"/> bytes holding the bytes it buffers: a pinned array from the
+        /// pool within its size classes, and above them the buffer's <see cref="NativeReceiveBuffer"/>, unless
+        /// <see cref="UseNativeOversizedReceiveBuffers"/> is false. Only called while no receive is outstanding against the buffer, so the
         /// region it replaces is released at once.
         /// </summary>
-        unsafe void ReplaceReceiveBuffer(ref PoolEntry entry, ref NativeReceiveBuffer native, ref byte[] array, ref byte* ptr, ref int length,
-            int buffered, int newSize, PoolEntryBufferType bufferType)
+        unsafe void ReplaceReceiveBuffer(ref ReceiveBuffer buffer, int newSize, PoolEntryBufferType bufferType)
         {
-            Debug.Assert(buffered <= newSize, "New buffer must hold the bytes already buffered");
+            Debug.Assert(buffer.readHead == 0, "Shouldn't call if remaining data not already moved to head of receive buffer");
+            Debug.Assert(buffer.bytesRead <= newSize, "New buffer must hold the bytes already buffered");
 
             if (newSize > networkPool.MaxAllocationSize && UseNativeOversizedReceiveBuffers)
             {
-                native ??= new NativeReceiveBuffer(networkPool);
-                var region = native.Map(newSize);
-                if (buffered > 0)
-                    Buffer.MemoryCopy(ptr, (void*)region.AlignedPtr, newSize, buffered);
+                buffer.native ??= new NativeReceiveBuffer(networkPool);
+                var region = buffer.native.Map(newSize);
+                if (buffer.bytesRead > 0)
+                    Buffer.MemoryCopy(buffer.ptr, (void*)region.AlignedPtr, newSize, buffer.bytesRead);
                 HoldBeforeReceiveBufferSwap();
 
                 // Unmaps the region it replaces, if the buffer was already native
-                native.Install(region, newSize);
-                array = null;
-                ptr = (byte*)region.AlignedPtr;
-                length = newSize;
-                Interlocked.Exchange(ref entry, null)?.Dispose();
+                buffer.native.Install(region, newSize);
+                buffer.array = null;
+                buffer.ptr = (byte*)region.AlignedPtr;
+                buffer.length = newSize;
+                Interlocked.Exchange(ref buffer.entry, null)?.Dispose();
             }
             else
             {
                 var pooled = networkPool.Get(newSize, bufferType);
-                if (buffered > 0)
-                    Buffer.MemoryCopy(ptr, pooled.entryPtr, newSize, buffered);
+                if (buffer.bytesRead > 0)
+                    Buffer.MemoryCopy(buffer.ptr, pooled.entryPtr, newSize, buffer.bytesRead);
                 HoldBeforeReceiveBufferSwap();
 
-                array = pooled.entry;
-                ptr = pooled.entryPtr;
-                length = newSize;
-                Interlocked.Exchange(ref entry, pooled)?.Dispose();
-                native?.Unmap();
+                buffer.array = pooled.entry;
+                buffer.ptr = pooled.entryPtr;
+                buffer.length = newSize;
+                Interlocked.Exchange(ref buffer.entry, pooled)?.Dispose();
+                buffer.native?.Unmap();
             }
             ReleaseReceiveBuffersIfDisposed();
+            RefreshNonTlsTransportAlias();
         }
 
         /// <summary>Test hook: holds a receive buffer replacement after the new buffer is filled and before it is installed.</summary>
@@ -934,17 +890,12 @@ namespace Garnet.networking
         }
 
         /// <summary>
-        /// Release the receive buffers on disposal. A pooled entry is taken by exchange, so that it is returned exactly once when a buffer
-        /// replacement races this; releasing a native buffer is idempotent.
+        /// Release the receive buffers on disposal (see <see cref="ReceiveBuffer.Release"/>).
         /// </summary>
         void ReleaseReceiveBuffers()
         {
-            Interlocked.Exchange(ref networkReceiveBufferEntry, null)?.Dispose();
-            Interlocked.Exchange(ref transportReceiveBufferEntry, null)?.Dispose();
-
-            // A native region stays mapped until the handler is unreachable: a reader or a socket receive on another thread may still be using it.
-            networkReceiveNative?.ReleaseDeferred();
-            transportReceiveNative?.ReleaseDeferred();
+            networkReceiveBuffer.Release();
+            transportReceiveBuffer.Release();
         }
 
         /// <summary>
@@ -953,54 +904,19 @@ namespace Garnet.networking
         /// which both keeps the old pinned array rooted until the next receive and leaves a stale pointer into
         /// memory another connection may already have been handed.
         /// </summary>
-        unsafe void RefreshNonTlsTransportAlias()
+        void RefreshNonTlsTransportAlias()
         {
             if (sslStream != null)
                 return;
 
-            transportReceiveBuffer = networkReceiveBuffer;
-            transportReceiveBufferPtr = networkReceiveBufferPtr;
-            transportReceiveBufferLength = networkReceiveBufferLength;
+            transportReceiveBuffer.Alias(in networkReceiveBuffer);
         }
-
-        // NoInlining as this should be a rare call if Garnet is properly configured
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        void ShrinkNetworkReceiveBuffer(int newSize)
-            => ReplaceNetworkReceiveBuffer(newSize, PoolEntryBufferType.ShrinkNetworkReceiveBuffer);
 
         /// <summary>
         /// Copy <paramref name="destination"/>.Length bytes from the head of the unread network bytes.
         /// </summary>
         unsafe void CopyFromNetworkReceiveBuffer(Span<byte> destination)
-            => new ReadOnlySpan<byte>(networkReceiveBufferPtr + networkReadHead, destination.Length).CopyTo(destination);
-
-        unsafe void ShiftNetworkReceiveBuffer()
-        {
-            var bytesLeft = networkBytesRead - networkReadHead;
-            if (bytesLeft != networkBytesRead)
-            {
-                // Shift them to the head of the array so we can reset the buffer to a consistent state                
-                if (bytesLeft > 0) Buffer.MemoryCopy(networkReceiveBufferPtr + networkReadHead, networkReceiveBufferPtr, bytesLeft, bytesLeft);
-                networkBytesRead = bytesLeft;
-                networkReadHead = 0;
-            }
-        }
-
-        unsafe void DoubleTransportReceiveBuffer()
-        {
-            if (sslStream != null)
-            {
-                var newSize = GrowReceiveBufferSize(transportReceiveBufferLength, transportReceiveBufferPtr, transportBytesRead);
-                ReplaceTransportReceiveBuffer(newSize, PoolEntryBufferType.DoubleTransportReceiveBuffer);
-                transportShrinkCountdown = ShrinkHysteresis;
-            }
-        }
-
-        /// <summary>
-        /// The transport receive buffer, for reads from <see cref="SslStream"/>.
-        /// </summary>
-        Memory<byte> TransportReceiveMemory
-            => transportReceiveBuffer != null ? transportReceiveBuffer.AsMemory(0, transportReceiveBufferLength) : transportReceiveNative.Memory;
+            => new ReadOnlySpan<byte>(networkReceiveBuffer.ptr + networkReceiveBuffer.readHead, destination.Length).CopyTo(destination);
 
         /// <summary>
         /// Resizes the transport buffer after a processed read and reports whether the reader must read again.
@@ -1008,68 +924,23 @@ namespace Garnet.networking
         /// plaintext inside <see cref="SslStream"/> with no further ciphertext to trigger another receive, so
         /// the reader re-reads even when processing consumed every byte. The buffer doubles only when unparsed
         /// bytes still fill it; otherwise the shrink policy applies first, so that the re-read, which may wait
-        /// indefinitely, does not hold a buffer the connection no longer needs.
+        /// indefinitely, does not hold a buffer the connection no longer needs. Only called by the TLS reader
+        /// while it owns the buffer and no <c>ReadAsync</c> is outstanding against it.
         /// </summary>
         /// <param name="transportDemand">Bytes the buffer held before processing.</param>
         /// <returns>True if the reader must issue another read before resting.</returns>
-        bool AdjustTransportReceiveBufferAfterProcess(int transportDemand)
+        unsafe bool AdjustTransportReceiveBufferAfterProcess(int transportDemand)
         {
-            if (transportBytesRead == transportReceiveBufferLength)
+            Debug.Assert(sslStream != null, "The transport buffer is only resized with TLS");
+            if (transportReceiveBuffer.bytesRead == transportReceiveBuffer.length)
             {
-                DoubleTransportReceiveBuffer();
+                GrowReceiveBuffer(ref transportReceiveBuffer, transportReceiveBuffer.ptr, PoolEntryBufferType.DoubleTransportReceiveBuffer);
                 return true;
             }
 
-            var filled = transportDemand == transportReceiveBufferLength;
-            TryShrinkTransportReceiveBuffer(transportDemand);
+            var filled = transportDemand == transportReceiveBuffer.length;
+            TryShrinkReceiveBuffer(ref transportReceiveBuffer, transportReceiveBuffer.ptr, transportDemand, PoolEntryBufferType.ShrinkTransportReceiveBuffer);
             return filled;
-        }
-
-        /// <summary>
-        /// Mirror of <see cref="TryShrinkNetworkReceiveBuffer"/> for the decrypted TLS transport buffer.
-        /// Only safe to call from the reader while it owns the buffer and no <c>ReadAsync</c> is outstanding
-        /// against it, which is exactly where <see cref="DoubleTransportReceiveBuffer"/> is called from.
-        /// </summary>
-        /// <param name="demand">
-        /// Bytes the buffer held for this pass, sampled before consumed bytes were shifted away. This is the
-        /// capacity the traffic needed; the residual left after processing is not.
-        /// </param>
-        unsafe void TryShrinkTransportReceiveBuffer(int demand)
-        {
-            if (sslStream == null)
-                return;
-
-            if (TryPlanReceiveBufferShrink(transportReceiveBufferLength, transportReceiveBufferPtr, transportBytesRead, demand, ref transportShrinkCountdown, out var target))
-                ShrinkTransportReceiveBuffer(target);
-        }
-
-        // NoInlining as this should be a rare call if Garnet is properly configured
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        void ShrinkTransportReceiveBuffer(int newSize)
-            => ReplaceTransportReceiveBuffer(newSize, PoolEntryBufferType.ShrinkTransportReceiveBuffer);
-
-        /// <summary>
-        /// Replace the TLS transport receive buffer with one of <paramref name="newSize"/> bytes holding the buffered bytes. Only called by the
-        /// reader while no <c>ReadAsync</c> is outstanding against the buffer, so the old one is released at once.
-        /// </summary>
-        unsafe void ReplaceTransportReceiveBuffer(int newSize, PoolEntryBufferType bufferType)
-        {
-            Debug.Assert(transportReadHead == 0, "Shouldn't call if remaining data not already moved to head of transport buffer");
-            ReplaceReceiveBuffer(ref transportReceiveBufferEntry, ref transportReceiveNative, ref transportReceiveBuffer, ref transportReceiveBufferPtr,
-                ref transportReceiveBufferLength, transportBytesRead, newSize, bufferType);
-        }
-
-        unsafe void ShiftTransportReceiveBuffer()
-        {
-            // The bytes left in the current buffer not consumed by previous operations
-            var bytesLeft = transportBytesRead - transportReadHead;
-            if (bytesLeft != transportBytesRead)
-            {
-                // Shift them to the head of the array so we can reset the buffer to a consistent state                
-                if (bytesLeft > 0) Buffer.MemoryCopy(transportReceiveBufferPtr + transportReadHead, transportReceiveBufferPtr, bytesLeft, bytesLeft);
-                transportBytesRead = bytesLeft;
-                transportReadHead = 0;
-            }
         }
 
         /// <inheritdoc />

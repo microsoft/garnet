@@ -101,7 +101,7 @@ namespace Garnet.common
         int totalOutOfBoundAllocations;
 
         /// <summary>
-        /// Total native buffers accounted by <see cref="TryAcquireNative"/>
+        /// Total native buffers accounted by <see cref="TryAcquireNativeAccounting"/>
         /// </summary>
         int totalNativeAllocations;
 
@@ -322,13 +322,13 @@ namespace Garnet.common
         /// </summary>
         /// <param name="size">Buffer size in bytes</param>
         /// <returns>False if the pool is disposed</returns>
-        internal bool TryAcquireNative(int size)
+        internal bool TryAcquireNativeAccounting(int size)
         {
             Debug.Assert(size > maxAllocationSize, "Sizes the pool can recycle should come from Get");
             if (Interlocked.Increment(ref totalReferences) < 0)
             {
                 Interlocked.Decrement(ref totalReferences);
-                logger?.LogError("Invalid TryAcquireNative on disposed pool");
+                logger?.LogError("Invalid TryAcquireNativeAccounting on disposed pool");
                 return false;
             }
 
@@ -340,9 +340,9 @@ namespace Garnet.common
         }
 
         /// <summary>
-        /// Account for a buffer from <see cref="TryAcquireNative"/> being released.
+        /// Account for a buffer from <see cref="TryAcquireNativeAccounting"/> being released.
         /// </summary>
-        internal void ReleaseNative(int size) => ReleaseAccounting(size);
+        internal void ReleaseNativeAccounting(int size) => ReleaseAccounting(size);
 
         /// <summary>
         /// Release the accounting for a buffer that does not go back to a size class: a native one, or one that failed to allocate.
