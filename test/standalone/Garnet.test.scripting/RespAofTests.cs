@@ -252,6 +252,30 @@ namespace Garnet.test
             Assert.That(db.StringGet("recovery-second"), Is.EqualTo((RedisValue)"two"));
         }
 
+        [Test, CancelAfter(60_000)]
+        public void ReplayReportsAddressReachedWhenRequestedAddressIsNotCommitted()
+        {
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, commitFrequencyMs: -1);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+            Assert.That(db.StringSet("committed", "one"), Is.True);
+            _ = db.Execute("COMMITAOF");
+            var storeWrapper = server.Provider.StoreWrapper;
+            var committed = storeWrapper.TailAddress;
+
+            // The replay cannot pass the committed prefix, so the address it reports must not be the requested one
+            Assert.That(db.StringSet("uncommitted", "two"), Is.True);
+            var requested = storeWrapper.TailAddress;
+            Assert.That(requested[0], Is.GreaterThan(committed[0]));
+
+            var replayedUntil = storeWrapper.ReplayAOF(requested);
+            Assert.That(replayedUntil[0], Is.LessThan(requested[0]));
+            Assert.That(replayedUntil[0], Is.GreaterThanOrEqualTo(committed[0]));
+        }
+
         [Test]
         public async Task AofSetConditionalOnNonStringKeysRecoverTestAsync()
         {

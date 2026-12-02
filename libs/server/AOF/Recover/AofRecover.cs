@@ -60,10 +60,17 @@ namespace Garnet.server
                     // Set the tail address for replay recovery to the tail address of the AOF if none specified
                     untilAddress.SetValueIf(appendOnlyFile.Log.TailAddress, -1);
 
-                    var recordsReplayed = storeWrapper.serverOptions.MultiLogEnabled ? MultiLogRecover(appendOnlyFile, db.Id, untilAddress) : SingleLogRecover(appendOnlyFile, db.Id, 0, untilAddress);
+                    var recoveredUntil = storeWrapper.serverOptions.MultiLogEnabled
+                        ? MultiLogRecover(appendOnlyFile, db.Id, untilAddress, out var recordsReplayed)
+                        : SingleLogRecover(appendOnlyFile, db.Id, 0, untilAddress, out recordsReplayed);
 
                     _ = Interlocked.Add(ref total_number_of_replayed_records, recordsReplayed);
-                    return untilAddress;
+
+                    // Report where the replay stopped, so a caller does not take a shorter replay for a complete one
+                    if (!recoveredUntil.EqualsAll(untilAddress))
+                        logger?.LogError("AOF replay stopped at address {recoveredUntil} before the requested address {untilAddress} (DB ID: {id})", recoveredUntil, untilAddress, db.Id);
+
+                    return recoveredUntil;
                 }
                 catch (Exception ex)
                 {
@@ -85,8 +92,9 @@ namespace Garnet.server
         /// <param name="dbId">The identifier of the database for which the sublog is being replayed.</param>
         /// <param name="physicalSublogIdx">The index of the physical sublog to process.</param>
         /// <param name="untilAddress">The address up to which records should be replayed in the sublog.</param>
-        /// <returns>A task representing the asynchronous operation, containing the number of records replayed.</returns>
-        private long SingleLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, int physicalSublogIdx, AofAddress untilAddress)
+        /// <param name="recordsReplayed">The number of records replayed.</param>
+        /// <returns>The address the replay reached in each sublog, which is below the requested address when the scan ended early.</returns>
+        private AofAddress SingleLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, int physicalSublogIdx, AofAddress untilAddress, out long recordsReplayed)
         {
             var count = 0L;
             var beginAddress = appendOnlyFile.Log.BeginAddress;
@@ -110,8 +118,12 @@ namespace Garnet.server
                 }
             }
 
+            // The scan position also covers commit records and end-of-page padding that GetNext skips
+            var recoveredUntil = untilAddress;
+            recoveredUntil[physicalSublogIdx] = Math.Min(scan.NextAddress, untilAddress[physicalSublogIdx]);
             logger?.LogInformation("Completed full AOF sublog {sublogIdx} replay of {count:N0} records (DB ID: {id})", physicalSublogIdx, count, dbId);
-            return count;
+            recordsReplayed = count;
+            return recoveredUntil;
         }
 
         /// <summary>
@@ -123,10 +135,11 @@ namespace Garnet.server
         /// valid database context.</param>
         /// <param name="untilAddress">An address indicating the point up to which log records should be recovered. This must be within the valid
         /// range of the log.</param>
-        /// <returns>The total number of log records that were successfully replayed during the recovery process.</returns>
-        private long MultiLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, AofAddress untilAddress)
+        /// <param name="recordsReplayed">The total number of log records that were successfully replayed during the recovery process.</param>
+        /// <returns>The address the recovery reached in each sublog. It replays up to a sequence number, so this is the requested address.</returns>
+        private AofAddress MultiLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, AofAddress untilAddress, out long recordsReplayed)
         {
-            var recordsReplayed = 0L;
+            recordsReplayed = 0L;
             if (appendOnlyFile.Log.RecoverLatestSequenceNumber(out var recoverUntilSequenceNumber))
             {
                 var beginAddress = appendOnlyFile.Log.BeginAddress;
@@ -161,7 +174,7 @@ namespace Garnet.server
                 }
             }
 
-            return recordsReplayed;
+            return untilAddress;
         }
     }
 }

@@ -38,12 +38,13 @@ namespace Garnet.test.cluster
         public void TearDown() => context.TearDown();
 
         [Test, CancelAfter(240_000)]
-        public void FailoverAttachKeepsOldPrimaryAofIdenticalToNewPrimary()
+        public void FailoverAttachKeepsOldPrimaryAofIdenticalToNewPrimary([Values] bool diskless)
         {
             // Configuration of the issue: AOF with commit wait, --recover, no periodic checkpoints, FileStream device
             context.CreateInstances(
                 2,
                 tryRecover: true,
+                enableDisklessSync: diskless,
                 enableAOF: true,
                 lowMemory: true,
                 memorySize: "64m",
@@ -87,7 +88,9 @@ namespace Garnet.test.cluster
 
             // A checkpoint on the primary gives both nodes the same checkpoint history and version. After the failover the
             // old primary then keeps its checkpoint, replays its own AOF and resumes it at the new primary's tail.
-            context.clusterTestUtils.Checkpoint(primary, context.logger);
+            // A diskless attach never replays the local AOF, so the checkpoint is only taken for the disk-based sync.
+            if (!diskless)
+                context.clusterTestUtils.Checkpoint(primary, context.logger);
             Record("restarted replica synced", primary, replica);
 
             // Promote the replica with a default CLUSTER FAILOVER; the old primary attaches to it as a replica
