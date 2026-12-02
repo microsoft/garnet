@@ -103,6 +103,10 @@ namespace Garnet.common
         /// </summary>
         Replication_Diskless_Sync_Reset_Cts,
         /// <summary>
+        /// Pause diskless snapshot iteration after reporting record progress.
+        /// </summary>
+        Replication_Diskless_Sync_Slow_Record_Iteration,
+        /// <summary>
         /// Fail TakeOverAsPrimary during failover by throwing before BeginRecovery is called.
         /// </summary>
         Failover_Fail_TakeOverAsPrimary,
