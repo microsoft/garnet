@@ -256,5 +256,9 @@ namespace Garnet.common
         /// SET over a non-string key: pause while holding the key's lock, before rechecking its type.
         /// </summary>
         Set_Pause_Before_NonString_Recheck,
+        /// <summary>
+        /// Pause a queued ASYNC flush before it executes.
+        /// </summary>
+        Flush_Pause_Before_Async_Execution,
     }
 }

@@ -5,13 +5,12 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.cluster;
-using Garnet.server;
-using NUnit.Framework;
-
 #if DEBUG
 using Garnet.common;
-using StackExchange.Redis;
 #endif
+using Garnet.server;
+using NUnit.Framework;
+using StackExchange.Redis;
 
 namespace Garnet.test.cluster
 {
@@ -126,6 +125,53 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(30_000)]
+        public unsafe void LiveFlushRecordsReaderClampedBoundary([Values] bool sharded, [Values] bool fastAofTruncate)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: sharded ? 2 : 1,
+                FastAofTruncate: fastAofTruncate, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            var db = client.GetDatabase();
+            for (var i = 0; i < 8; i++)
+                db.StringSet($"before:{{2}}:{i}", "value");
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var log = wrapper.appendOnlyFile.Log;
+            var boundary = log.TailAddress;
+            var start = boundary;
+            var remoteNodeId = context.clusterTestUtils.GetNodeIdFromNode(1, context.logger);
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(remoteNodeId, ref start, out _),
+                Is.True);
+            for (var i = 0; i < 8; i++)
+                db.StringSet($"later:{{2}}:{i}", "value");
+            var markerStart = log.TailAddress;
+            Assert.That(boundary.AnyLesser(markerStart), Is.True);
+
+            wrapper.FlushAllDatabases(unsafeTruncateLog: false);
+            log.Commit(spinWait: true);
+
+            Assert.That(log.BeginAddress.Equals(boundary), Is.True);
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary), Is.True);
+            for (var i = 0; i < log.Size; i++)
+            {
+                using var scan = log.Scan(i, markerStart[i], log.GetTailAddress(i));
+                Assert.That(scan.GetNext(out var record, out _, out _), Is.True);
+                fixed (byte* ptr = record)
+                {
+                    Assert.That(((AofHeader*)ptr)->aofHeaderVersion, Is.EqualTo(AofHeader.FlushTruncationAddressVersion));
+                    Assert.That(((AofHeader*)ptr)->opType, Is.EqualTo(AofEntryType.FlushAll));
+                    var payload = AofHeader.SkipHeader(ptr);
+                    Assert.That(*(int*)payload, Is.EqualTo(boundary.Length * sizeof(long)));
+                    var addresses = new ReadOnlySpan<long>(payload + sizeof(int), boundary.Length);
+                    for (var j = 0; j < addresses.Length; j++)
+                        Assert.That(addresses[j], Is.EqualTo(boundary[j]), "The marker must use the reader-clamped frontier, not the tail.");
+                }
+                Assert.That(log.GetSubLog(i).CommittedUntilAddress,
+                    Is.GreaterThanOrEqualTo(markerStart[i] + log.HeaderSize + record.Length));
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
         public void SafeTruncateWithFrontierRejectsReplica()
         {
             context.CreateInstances(2, enableAOF: true);
@@ -137,7 +183,228 @@ namespace Garnet.test.cluster
             Assert.Throws<InvalidOperationException>(() => provider.SafeTruncateAOF(requested, out _));
         }
 
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public void DirectReplicaFlushDoesNotChangeDataOrAof(bool enableAof, bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: enableAof, sublogCount: 2, CommitFrequencyMs: enableAof ? -1 : 0);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "keep:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var replica = client.GetServer(context.endpoints[1]);
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var storeBegin = wrapper.store.Log.BeginAddress;
+            var aofBegin = enableAof ? wrapper.appendOnlyFile.Log.BeginAddress : default;
+            var aofTail = enableAof ? wrapper.appendOnlyFile.Log.TailAddress : default;
+            provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+            Assert.That(provider.IsReplica(), Is.True);
+            Assert.That(context.nodes[1].Store.FlushDB(unsafeTruncateLog: true), Is.False);
+
+            Assert.Throws<InvalidOperationException>(() =>
+            {
+                if (flushAll)
+                    wrapper.FlushAllDatabases(unsafeTruncateLog: true);
+                else
+                    wrapper.FlushDatabase(unsafeTruncateLog: true);
+            });
+
+            Assert.That(wrapper.store.Log.BeginAddress, Is.EqualTo(storeBegin));
+            if (enableAof)
+            {
+                Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(aofBegin), Is.True);
+                Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(aofTail), Is.True);
+            }
+            replica.Execute("READONLY");
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            foreach (var mode in new[] { "SYNC", "ASYNC" })
+            {
+                var error = Assert.Throws<RedisServerException>(() =>
+                    replica.Execute(flushAll ? "FLUSHALL" : "FLUSHDB", [mode]));
+                Assert.That(error.Message, Is.EqualTo("ERR You can't write against a read only replica."));
+            }
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        public void FullSyncResetClearsReplicaWithoutAppendingMarker(int sublogCount)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: sublogCount, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "discard:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var replica = client.GetServer(context.endpoints[1]);
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var storeTail = wrapper.store.Log.TailAddress;
+            var aofTail = wrapper.appendOnlyFile.Log.TailAddress;
+            provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+            Assert.That(provider.IsReplica(), Is.True);
+
+            Assert.That(replica.Execute("CLUSTER", "FLUSHALL").ToString(), Is.EqualTo("OK"));
+
+            Assert.That(wrapper.store.Log.BeginAddress, Is.EqualTo(storeTail));
+            Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(aofTail), Is.True);
+            Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(aofTail), Is.True);
+            replica.Execute("READONLY");
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).IsNull, Is.True);
+            Assert.Throws<InvalidOperationException>(() => wrapper.FlushAllDatabases(unsafeTruncateLog: false));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task RecoveredFlushPublishesRetainedFrontier([Values] bool sharded)
+        {
+            context.CreateInstances(1, enableAOF: true, tryRecover: true, sublogCount: sharded ? 2 : 1, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(1);
+            AofAddress boundary;
+            using (var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]])))
+            {
+                var db = client.GetDatabase();
+                db.StringSet("before", "old");
+                var log = context.nodes[0].Provider.StoreWrapper.appendOnlyFile.Log;
+                boundary = log.TailAddress;
+                log.EnqueueSafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog: false, dbId: 0, boundary);
+                db.StringSet("after", "new");
+                _ = await context.nodes[0].Store.CommitAOFAsync(default);
+            }
+
+            context.RestartNode(0);
+
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary), Is.True,
+                "Replication must reject requests for the prefix discarded by flush replay.");
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            Assert.That(recovered.GetDatabase().KeyExists("before"), Is.False);
+            Assert.That(recovered.GetDatabase().StringGet("after").ToString(), Is.EqualTo("new"));
+        }
+
+        [TestCase(1, 1, false)]
+        [TestCase(1, 2, true)]
+        [TestCase(2, 1, true)]
+        [TestCase(2, 2, false)]
+        [TestCase(4, 1, true)]
+        public async Task LiveFlushReplicatesAndRecoversLaterWrites(int sublogCount, int replayTaskCount, bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: true, tryRecover: true, sublogCount: sublogCount,
+                replayTaskCount: replayTaskCount, CommitFrequencyMs: -1,
+                OnDemandCheckpoint: true, clusterReplicaResumeWithData: true);
+            foreach (var node in context.nodes)
+                node.Provider.StoreWrapper.serverOptions.FailOnRecoveryError = true;
+            context.CreateConnection();
+            _ = context.clusterTestUtils.SimpleSetupCluster(primary_count: 1, replica_count: 1, logger: context.logger);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            AofAddress boundary;
+            using (var client = ConnectionMultiplexer.Connect(
+                TestUtils.GetConfig([context.endpoints[0], context.endpoints[1]], allowAdmin: true)))
+            {
+                var db = client.GetDatabase();
+                for (var i = 0; i < 16; i++)
+                    db.StringSet($"before:{i}", "old");
+                db.HashSet("before:hash", "field", "old");
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                context.clusterTestUtils.Checkpoint(0);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+
+                Assert.That(db.Execute(flushAll ? "FLUSHALL" : "FLUSHDB", "SYNC").ToString(), Is.EqualTo("OK"));
+
+                var wrapper = context.nodes[0].Provider.StoreWrapper;
+                boundary = wrapper.appendOnlyFile.Log.BeginAddress;
+                Assert.That(((ClusterProvider)wrapper.clusterProvider).replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary),
+                    Is.True);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                var replica = client.GetServer(context.endpoints[1]);
+                replica.Execute("READONLY");
+                Assert.That(replica.Execute("GET", ["before:0"], CommandFlags.NoRedirect).IsNull, Is.True);
+                Assert.That(replica.Execute("HGET", ["before:hash", "field"], CommandFlags.NoRedirect).IsNull, Is.True);
+                Assert.That(context.nodes[1].Provider.StoreWrapper.appendOnlyFile.Log.TailAddress.Equals(wrapper.appendOnlyFile.Log.TailAddress),
+                    Is.True, "Applying the primary's marker must not append a replica-local flush marker.");
+
+                for (var i = 0; i < 16; i++)
+                    db.StringSet($"after:{i}", $"new:{i}");
+                db.HashSet("after:hash", "field", "new");
+                _ = await context.nodes[0].Store.CommitAOFAsync(timeout.Token);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                await context.nodes[1].Provider.StoreWrapper.appendOnlyFile.Log.CommitAsync(token: timeout.Token);
+            }
+
+            for (var restart = 0; restart < 2; restart++)
+            {
+                context.ShutdownNode(1);
+                context.ShutdownNode(0);
+                context.RestartNode(0);
+                context.RestartNode(1);
+                context.CreateConnection();
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                using var recovered = ConnectionMultiplexer.Connect(
+                    TestUtils.GetConfig([context.endpoints[0], context.endpoints[1]], allowAdmin: true));
+                for (var node = 0; node < 2; node++)
+                {
+                    var endpoint = recovered.GetServer(context.endpoints[node]);
+                    if (node == 1)
+                        endpoint.Execute("READONLY");
+                    for (var i = 0; i < 16; i++)
+                    {
+                        Assert.That(endpoint.Execute("GET", [$"before:{i}"], CommandFlags.NoRedirect).IsNull, Is.True);
+                        Assert.That(endpoint.Execute("GET", [$"after:{i}"], CommandFlags.NoRedirect).ToString(), Is.EqualTo($"new:{i}"));
+                    }
+                    Assert.That(endpoint.Execute("HGET", ["before:hash", "field"], CommandFlags.NoRedirect).IsNull, Is.True);
+                    Assert.That(endpoint.Execute("HGET", ["after:hash", "field"], CommandFlags.NoRedirect).ToString(), Is.EqualTo("new"));
+                    Assert.That(context.nodes[node].Provider.StoreWrapper.appendOnlyFile.Log.BeginAddress.AnyLesser(boundary), Is.False,
+                        "A checkpoint taken for reattachment may retire more AOF, but cannot restore the flushed prefix.");
+                }
+            }
+        }
+
 #if DEBUG
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AsyncFlushFailureAfterDemotionIsLogged(bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: 2, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            var capture = context.CaptureNodeLogs();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "keep:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var endpoint = client.GetServer(context.endpoints[1]);
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var begin = wrapper.appendOnlyFile.Log.BeginAddress;
+            var tail = wrapper.appendOnlyFile.Log.TailAddress;
+            var command = flushAll ? "FLUSHALL" : "FLUSHDB";
+            const ExceptionInjectionType pause = ExceptionInjectionType.Flush_Pause_Before_Async_Execution;
+            using (ExceptionInjectionHelper.EnabledScope(pause))
+            {
+                try
+                {
+                    Assert.That((await endpoint.ExecuteAsync(command, "ASYNC")).ToString(), Is.EqualTo("OK"));
+                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(TimeSpan.FromSeconds(10));
+                    provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+                    Assert.That(provider.IsReplica(), Is.True);
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.EnableException(pause);
+                }
+                Assert.That(() => capture.EntriesWithField("command", command).Count, Is.EqualTo(1).After(10_000, 10));
+            }
+
+            var error = capture.EntriesWithField("command", command)[0];
+            Assert.That(error.Level, Is.EqualTo(Microsoft.Extensions.Logging.LogLevel.Error));
+            Assert.That(error.Exception, Is.TypeOf<InvalidOperationException>());
+            Assert.That(error.Field("databaseId"), Is.EqualTo("0"));
+            Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(begin), Is.True);
+            Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(tail), Is.True);
+            endpoint.Execute("READONLY");
+            Assert.That(endpoint.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+        }
+
         [Test, CancelAfter(30_000)]
         public async Task RoleResponseKeepsItsReplicaSnapshotDuringPromotion([Values] bool sharded)
         {
