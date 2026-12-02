@@ -871,7 +871,15 @@ namespace Garnet.server
             if (!success)
                 throw new GarnetException($"Database with ID {dbId} was not found.");
 
-            FlushDatabase(db, unsafeTruncateLog);
+            db.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseCore(db, unsafeTruncateLog);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
@@ -884,7 +892,16 @@ namespace Garnet.server
             for (var i = 0; i < activeDbIdsMapSize; i++)
             {
                 var dbId = activeDbIdsMapSnapshot[i];
-                FlushDatabase(databaseMapSnapshot[dbId], unsafeTruncateLog);
+                var db = databaseMapSnapshot[dbId];
+                db.FlushLock.WriteLock();
+                try
+                {
+                    FlushDatabaseCore(db, unsafeTruncateLog);
+                }
+                finally
+                {
+                    db.FlushLock.WriteUnlock();
+                }
             }
         }
 

@@ -3,6 +3,7 @@
 
 using System;
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.common;
 using Tsavorite.core;
 
@@ -85,6 +86,8 @@ namespace Garnet.server
         /// </summary>
         public SingleWriterMultiReaderLock CheckpointingLock;
 
+        internal readonly common.ReaderWriterLock FlushLock = new();
+
         /// <summary>
         /// Per-DB VectorManager
         /// 
@@ -154,6 +157,7 @@ namespace Garnet.server
             StoreIndexMaxedOut = srcDb.StoreIndexMaxedOut;
             VectorManager = srcDb.VectorManager;
             RangeIndexManager = srcDb.RangeIndexManager;
+            FlushLock = srcDb.FlushLock;
 
             if (copyLastSaveData)
             {
@@ -171,6 +175,34 @@ namespace Garnet.server
 
             // Matches Redis, which reports rdb_last_bgsave_status as ok until a save actually fails.
             LastSaveSucceeded = true;
+        }
+
+        /// <summary>
+        /// Take a streaming checkpoint while excluding database flushes.
+        /// </summary>
+        /// <param name="iteratorFunctions">Streaming snapshot callbacks.</param>
+        /// <param name="cancellationToken">Cancellation token for lock acquisition and checkpoint execution.</param>
+        /// <returns>The checkpoint outcome and token.</returns>
+        public async ValueTask<(bool success, Guid token)> TakeStreamingCheckpointAsync(
+            IStreamingSnapshotIteratorFunctions iteratorFunctions, CancellationToken cancellationToken = default)
+        {
+            FlushLock.WriteLock(cancellationToken);
+            try
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var success = Store.TryInitiateFullCheckpoint(out var checkpointToken,
+                    CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken);
+                if (success)
+                {
+                    // Retain exclusion until execution finishes, even when checkpoint cancellation is requested.
+                    await Store.CompleteCheckpointAsync().ConfigureAwait(false);
+                }
+                return (success, checkpointToken);
+            }
+            finally
+            {
+                FlushLock.WriteUnlock();
+            }
         }
 
         /// <summary>
@@ -198,6 +230,7 @@ namespace Garnet.server
             KeyspaceScanStorageSession?.Dispose();
 
             SizeTracker?.Stop();
+            FlushLock.Dispose();
         }
     }
 }

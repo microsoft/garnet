@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
-using Tsavorite.core;
 
 namespace Garnet.cluster
 {
@@ -301,8 +300,8 @@ namespace Garnet.cluster
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
                 // Iterate through store
-                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.store.
-                    TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, cancellationToken: cts.Token, streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator);
+                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.DefaultDatabase.
+                    TakeStreamingCheckpointAsync(manager.StoreSnapshotIterator, cts.Token);
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)

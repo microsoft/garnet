@@ -254,8 +254,11 @@ namespace Garnet.server
         /// </remarks>
         protected async Task<CheckpointResult> TakeCheckpointAsync(GarnetDatabase db, ILogger logger = null, CancellationToken token = default)
         {
+            var flushLockAcquired = false;
             try
             {
+                db.FlushLock.WriteLock(token);
+                flushLockAcquired = true;
                 await DoCompactionAsync(db, isFromCheckpoint: true, logger).ConfigureAwait(false);
                 var lastSaveStoreTailAddress = db.Store.Log.TailAddress;
 
@@ -273,6 +276,11 @@ namespace Garnet.server
                 // The caller's logger is optional, so fall back to this manager's logger; otherwise a failed
                 // checkpoint leaves no trace at all.
                 (logger ?? Logger)?.LogError(ex, "Checkpointing threw exception, DB ID: {id}", db.Id);
+            }
+            finally
+            {
+                if (flushLockAcquired)
+                    db.FlushLock.WriteUnlock();
             }
 
             return CheckpointResult.Failed;
@@ -389,12 +397,12 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Flush a single database
+        /// Flush a single database while the caller holds its flush lock.
         /// </summary>
         /// <param name="db">Database to flush</param>
         /// <param name="unsafeTruncateLog">Truncate log</param>
         /// <param name="truncateAof">Truncate AOF log</param>
-        protected static void FlushDatabase(GarnetDatabase db, bool unsafeTruncateLog, bool truncateAof = true)
+        protected static void FlushDatabaseCore(GarnetDatabase db, bool unsafeTruncateLog, bool truncateAof = true)
         {
             using (db.VectorManager?.BeginFlush())
             {
@@ -413,20 +421,28 @@ namespace Garnet.server
         /// <param name="truncatedUntil">Recorded AOF boundary, or an empty vector for a legacy flush.</param>
         internal static void ReplayFlushDatabase(GarnetDatabase db, bool unsafeTruncateLog, in AofAddress truncatedUntil)
         {
-            if (truncatedUntil.Length != 0)
+            db.FlushLock.WriteLock();
+            try
             {
-                if (db.AppendOnlyFile == null || truncatedUntil.Length != db.AppendOnlyFile.Log.Size)
-                    ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary does not match the database AOF."));
-                for (var i = 0; i < truncatedUntil.Length; i++)
+                if (truncatedUntil.Length != 0)
                 {
-                    if (truncatedUntil[i] < 0 || truncatedUntil[i] > db.AppendOnlyFile.Log.GetTailAddress(i))
-                        ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary is outside the database AOF."));
+                    if (db.AppendOnlyFile == null || truncatedUntil.Length != db.AppendOnlyFile.Log.Size)
+                        ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary does not match the database AOF."));
+                    for (var i = 0; i < truncatedUntil.Length; i++)
+                    {
+                        if (truncatedUntil[i] < 0 || truncatedUntil[i] > db.AppendOnlyFile.Log.GetTailAddress(i))
+                            ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary is outside the database AOF."));
+                    }
                 }
-            }
 
-            FlushDatabase(db, unsafeTruncateLog, truncateAof: false);
-            if (truncatedUntil.Length != 0)
-                db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
+                FlushDatabaseCore(db, unsafeTruncateLog, truncateAof: false);
+                if (truncatedUntil.Length != 0)
+                    db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
         }
 
         /// <summary>

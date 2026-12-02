@@ -357,25 +357,41 @@ namespace Garnet.server
         {
             ArgumentOutOfRangeException.ThrowIfNotEqual(dbId, 0);
 
-            var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
+            defaultDatabase.FlushLock.WriteLock();
+            try
+            {
+                var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
 
-            FlushDatabase(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
+                FlushDatabaseCore(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
 
-            if (safeTruncateAof && StoreWrapper.serverOptions.EnableAOF)
-                SafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog);
+                if (safeTruncateAof && StoreWrapper.serverOptions.EnableAOF)
+                    SafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog);
+            }
+            finally
+            {
+                defaultDatabase.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
         public override void FlushAllDatabases(bool unsafeTruncateLog)
         {
-            var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
+            defaultDatabase.FlushLock.WriteLock();
+            try
+            {
+                var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
 
-            FlushDatabase(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
+                FlushDatabaseCore(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
 
-            // We truncate AOF safely only in the cluster case.
-            // For standalone FlushDatabase will take care of the AOF truncation
-            if (safeTruncateAof)
-                SafeFlushAOF(AofEntryType.FlushAll, unsafeTruncateLog);
+                // We truncate AOF safely only in the cluster case.
+                // For standalone FlushDatabaseCore will take care of the AOF truncation
+                if (safeTruncateAof)
+                    SafeFlushAOF(AofEntryType.FlushAll, unsafeTruncateLog);
+            }
+            finally
+            {
+                defaultDatabase.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
