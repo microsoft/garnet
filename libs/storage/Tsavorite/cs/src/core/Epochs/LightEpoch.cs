@@ -172,7 +172,9 @@ namespace Tsavorite.core
 
         /// <summary>
         /// For each slot of <see cref="drainList"/>, the actions that <see cref="BumpCurrentEpochWithoutRefresh(Action)"/> joined to it
-        /// because the list was full, in the order they joined, each with the epoch it must wait for; null when none is waiting.
+        /// because the list was full, in the order they joined, each with the epoch it must wait for. Null until the slot's first join;
+        /// after that the slot may keep an empty queue (<see cref="kMaxKeptJoinedQueueCapacity"/>), so test for joined actions with
+        /// <see cref="HasJoinedActions"/>.
         /// </summary>
         /// <remarks>
         /// <para>The slot itself always holds one action and that action's own epoch. When a thread takes the slot's action to run, it
@@ -183,6 +185,25 @@ namespace Tsavorite.core
         /// slot's action; see <see cref="EpochActionPair"/>.</para>
         /// </remarks>
         readonly Queue<EpochActionPair>[] joinedActions = new Queue<EpochActionPair>[kDrainListSize];
+
+        /// <summary>
+        /// The largest capacity at which a slot keeps its queue in <see cref="joinedActions"/> once the queue empties; a queue that grew
+        /// larger is dropped instead.
+        /// </summary>
+        /// <remarks>
+        /// <para>Keeping a slot's emptied queue trades a little memory for fewer allocations. Joins happen only while the drain list is
+        /// full, and a slot's queue fills and empties once per such episode: it fills while some thread holds its epoch, and empties as the
+        /// slot drains. If the emptied queue were dropped, every episode would allocate it again: on 64-bit .NET, 128 bytes for the queue
+        /// and its first array, and more as the array grows. A kept queue lets later episodes that fit its capacity allocate nothing.</para>
+        /// <para>The cost is the memory kept: at most one queue per slot, and only for slots that have had joins. The cap bounds it to
+        /// about 5 KB per <see cref="LightEpoch"/> on 64-bit .NET: 16 queues of at most 16 entries, 320 bytes each. Without the cap, a
+        /// single large burst of joins would keep its large array for the life of the instance. The price of the cap: an episode of more
+        /// than 16 joins to one slot allocates as its queue grows, and the slot then drops the queue, so its next episode allocates it
+        /// again.</para>
+        /// <para>A kept queue holds no reference to a drained action, or to what the action captured, such as a RangeIndex tree:
+        /// <see cref="Queue{T}.Dequeue"/> clears the entry it removes.</para>
+        /// </remarks>
+        const int kMaxKeptJoinedQueueCapacity = 16;
 
         /// <summary>
         /// Global current epoch value
@@ -532,7 +553,7 @@ namespace Tsavorite.core
                     // then execute the trigger it held.
                     if (Interlocked.CompareExchange(ref drainList[i].epoch, long.MaxValue - 1, triggerEpoch) == triggerEpoch)
                     {
-                        if (joinedActions[i] is not null)
+                        if (HasJoinedActions(i))
                         {
                             // Actions joined this slot's action, so onDrain would go ahead of them and they would wait for its later
                             // epoch. Release the slot unchanged; Drain runs its action and passes the slot on to them.
@@ -580,9 +601,10 @@ namespace Tsavorite.core
                 return false;
 
             // Claiming the slot gives this thread sole access to it and to its joined actions: Drain and the other claimers must claim it
-            // first. The slot keeps its action and its epoch, and stays counted in drainCount. Nothing here may throw while the claim is
-            // held, other than by running out of memory: a slot left claimed never drains, so drainCount never reaches zero and the last
-            // thread to suspend would loop in SuspendDrain.
+            // first. The slot keeps its action and its epoch, and stays counted in drainCount. Its queue is created at its first join, and
+            // then usually kept when it empties (kMaxKeptJoinedQueueCapacity). Nothing here may throw while the claim is held, other than
+            // by running out of memory: a slot left claimed never drains, so drainCount never reaches zero and the last thread to suspend
+            // would loop in SuspendDrain.
             (joinedActions[oldest] ??= new()).Enqueue(new EpochActionPair { epoch = priorEpoch, action = onDrain });
             Volatile.Write(ref drainList[oldest].epoch, oldestEpoch);
             return true;
@@ -592,7 +614,7 @@ namespace Tsavorite.core
         /// End this thread's claim on drain-list slot <paramref name="slot"/>, whose action it has taken to run, by passing the slot to the
         /// first action joined to it, against that action's own epoch. The slot stays counted in <see cref="drainCount"/>.
         /// </summary>
-        /// <param name="slot">A slot this thread has claimed, and whose entry in <see cref="joinedActions"/> is not null</param>
+        /// <param name="slot">A slot this thread has claimed, and which has joined actions (<see cref="HasJoinedActions"/>)</param>
         /// <remarks>The caller runs the taken action only after this returns, so that this claim, like every other, ends before any action
         /// runs: <see cref="JoinOrAddDrainAction"/> retries on a claimed slot, expecting the claim to end within a few instructions. The
         /// next action can therefore start on another thread while the taken one still runs, as actions in different slots always
@@ -602,11 +624,22 @@ namespace Tsavorite.core
         {
             var joined = joinedActions[slot];
             var next = joined.Dequeue();
-            if (joined.Count == 0)
+
+            // Keep the emptied queue for the slot's next join, unless it grew past the cap; see kMaxKeptJoinedQueueCapacity for the
+            // tradeoff.
+            if (joined.Count == 0 && joined.Capacity > kMaxKeptJoinedQueueCapacity)
                 joinedActions[slot] = null;
             drainList[slot].action = next.action;
             Volatile.Write(ref drainList[slot].epoch, next.epoch);
         }
+
+        /// <summary>
+        /// Whether actions are joined to drain-list slot <paramref name="slot"/>. The caller must hold the slot's claim.
+        /// </summary>
+        /// <remarks>This tests the queue's count, not only the reference, because a slot may keep an empty queue
+        /// (<see cref="kMaxKeptJoinedQueueCapacity"/>). For a slot that has never had a join, it is one load and a null test.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        bool HasJoinedActions(int slot) => joinedActions[slot] is { Count: > 0 };
 
         /// <summary>
         /// Looks at all threads and return the latest safe epoch
@@ -674,7 +707,7 @@ namespace Tsavorite.core
                         // Store off the trigger action, then set epoch to long.MaxValue to mark this slot as "available for use", or, if
                         // actions joined it, pass the slot to the first of them.
                         var trigger_action = drainList[i].action;
-                        if (joinedActions[i] is null)
+                        if (!HasJoinedActions(i))
                         {
                             drainList[i].action = null;
                             Volatile.Write(ref drainList[i].epoch, long.MaxValue);
@@ -949,7 +982,7 @@ namespace Tsavorite.core
                     sb.Append($"epoch={d.epoch} action={(d.action is null ? "null" : d.action.Method.Name)}");
 
                     // Read without claiming the slot, as the fields above are, so the count may be stale.
-                    if (Volatile.Read(ref joinedActions[i]) is { } joined)
+                    if (Volatile.Read(ref joinedActions[i]) is { Count: > 0 } joined)
                         sb.Append($" joined={joined.Count}");
                     first = false;
                 }

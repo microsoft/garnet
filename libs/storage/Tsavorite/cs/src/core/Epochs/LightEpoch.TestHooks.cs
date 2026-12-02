@@ -39,6 +39,11 @@ namespace Tsavorite.core
         internal static int TestHookDrainListCapacity => kDrainListSize;
 
         /// <summary>
+        /// The largest capacity at which a drain-list slot keeps its emptied queue of joined actions.
+        /// </summary>
+        internal static int TestHookMaxKeptJoinedQueueCapacity => kMaxKeptJoinedQueueCapacity;
+
+        /// <summary>
         /// Number of entries in the epoch table.
         /// </summary>
         internal static int TestHookTableSize => kTableSize;

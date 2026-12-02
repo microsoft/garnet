@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using NUnit.Framework;
 using Tsavorite.core;
@@ -543,6 +544,98 @@ namespace Tsavorite.test.epoch
 
             // The second reader was the last thread to suspend, so it ran the late action.
             Assert.That(lateRuns, Is.EqualTo(1), "the late action must run once its epoch is safe to reclaim");
+        }
+
+        /// <summary>
+        /// A slot keeps its queue of joined actions when the queue empties, so a later episode of joins to that slot allocates nothing. A
+        /// queue that grew past the cap is dropped instead, so the episode after it allocates a new one.
+        /// </summary>
+        [Test]
+        public void ASlotKeepsItsJoinedQueueUnlessItGrewPastTheCap()
+        {
+            var capacity = LightEpoch.TestHookDrainListCapacity;
+            var cap = LightEpoch.TestHookMaxKeptJoinedQueueCapacity;
+            var runs = 0;
+
+            // A single delegate for every action, so that only the drain list's own structures allocate during the joins.
+            Action action = () => Interlocked.Increment(ref runs);
+
+            // One episode: fill the drain list from this thread, which holds back every action, then join `joins` actions to the slot of
+            // the oldest, slot 0, and return what those joins allocated. Suspending as the only protected thread then runs every action,
+            // which empties the slot's queue.
+            long JoinEpisode(int joins)
+            {
+                epoch.Resume();
+                try
+                {
+                    for (var i = 0; i < capacity; i++)
+                        epoch.BumpCurrentEpochWithoutRefresh(action);
+                    var before = GC.GetAllocatedBytesForCurrentThread();
+                    for (var i = 0; i < joins; i++)
+                        epoch.BumpCurrentEpochWithoutRefresh(action);
+                    return GC.GetAllocatedBytesForCurrentThread() - before;
+                }
+                finally
+                {
+                    epoch.Suspend();
+                }
+            }
+
+            Assert.That(JoinEpisode(cap), Is.Positive, "setup: the first episode must create the slot's queue");
+            Assert.That(JoinEpisode(cap), Is.Zero, "an episode that fit the slot's emptied queue allocated: the slot did not keep its queue");
+            Assert.That(JoinEpisode(cap + 1), Is.Positive, "setup: an episode past the cap must grow the slot's queue");
+            Assert.That(JoinEpisode(1), Is.Positive, "a single join allocated nothing after an episode past the cap: the slot kept a queue that grew past the cap");
+            Assert.That(runs, Is.EqualTo(4 * capacity + 3 * cap + 2), "every action must run exactly once");
+        }
+
+        /// <summary>
+        /// A slot's kept queue must not keep a drained joined action alive, nor what the action captured. A RangeIndex action captures its
+        /// tree, for example.
+        /// </summary>
+        [Test]
+        public void AKeptJoinedQueueHoldsNoDrainedAction()
+        {
+            var capacity = LightEpoch.TestHookDrainListCapacity;
+            var runs = new int[1];
+            Action filler = () => Interlocked.Increment(ref runs[0]);
+
+            // This thread's epoch holds back the actions that fill the drain list, so the capturing action joins slot 0. Suspending as the
+            // only protected thread then runs every action, and the slot keeps its emptied queue.
+            WeakReference captured;
+            epoch.Resume();
+            try
+            {
+                for (var i = 0; i < capacity; i++)
+                    epoch.BumpCurrentEpochWithoutRefresh(filler);
+                captured = JoinActionCapturingAnObject(epoch, runs);
+            }
+            finally
+            {
+                epoch.Suspend();
+            }
+            Assert.That(runs[0], Is.EqualTo(capacity + 1), "setup: every action must have run");
+
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+            GC.Collect();
+            Assert.That(captured.IsAlive, Is.False, "the drain list still holds the drained joined action, which keeps what it captured alive");
+            GC.KeepAlive(epoch);
+        }
+
+        /// <summary>
+        /// Queue an action that captures a new object, and return a weak reference to that object. A separate method, so that no local of
+        /// the test keeps the object alive.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        static WeakReference JoinActionCapturingAnObject(LightEpoch epoch, int[] runs)
+        {
+            var payload = new object();
+            epoch.BumpCurrentEpochWithoutRefresh(() =>
+            {
+                GC.KeepAlive(payload);
+                _ = Interlocked.Increment(ref runs[0]);
+            });
+            return new WeakReference(payload);
         }
 
         /// <summary>
