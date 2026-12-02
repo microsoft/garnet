@@ -85,6 +85,16 @@ Inline draining (a submitter thread reaping its own ring's completions before wa
 always on and is the primary completion mechanism at the serving peak; the background
 drainers are a backstop for rings whose owning thread is idle.
 
+A drainer runs the callbacks of the completions it reaps, and a callback can submit to the
+same device: a hybrid log's flush completion submits the part of its page queued behind it,
+which the AOF and the object logs do. That submission must not wait for a completion slot or
+for room in a ring, which only the drainer's own reaping may free. So a drainer submits
+inline only while its shard has a free completion slot and the device has fewer than `D / 2`
+IOs in flight, which leaves its ring room (a libaio ring of depth `D` holds at least `2D`
+events; an io_uring ring takes `D` submissions and holds `2D` completions); otherwise it
+hands that one submission to a ThreadPool thread and returns to reaping. The common case
+stays on the drainer.
+
 ### `--device-io-contexts` (ring count `N`)
 
 The single most important knob for **io_uring**. It is the ring count, decoupled from the

@@ -778,6 +778,11 @@ record loses its object bytes. The first two main-log pages and an unstamped flo
   Debug builds assert the contract (`FlushCompletionScope`) wherever work takes the store epoch or waits. A completion
   path can catch the assertion's exception, as the object log's waiter notification and the Linux native device do, so
   each violation is also counted, and the Tsavorite and Garnet test teardowns fail a test that recorded one.
+- **A completion may submit, but never waits for capacity.** The queued partial-page object-log write above is submitted
+  by the completion of the write before it. On the Linux native device that completion runs on a drainer, the thread
+  that reaps its rings' completions, so the submission must not wait for a completion slot or ring room that only its
+  reaping frees: the device submits it inline only when it can proceed at once, and otherwise hands it to a ThreadPool
+  thread (see [Native storage device tuning](../device-tuning.md)). A record read's completion is notification-only too (section 9.2).
 
 ### 5.6 Live-page writes and partial sectors
 
@@ -1298,6 +1303,14 @@ are the addresses section 13.1 defines.
     - `finally`: `epoch.Resume()` if suspended; dispose the writer
 
 ### 9.2 Single-record pending read
+
+The read's completion (`AsyncGetFromDiskCallback`) only records the device's result and hands the read to the thread
+waiting for it: it queues an asynchronous read for its session's thread (`InternalCompletePendingRequest`), and wakes the
+scan's thread for a synchronous key-version scan (`GetFromDiskAndPushToReader`). That thread runs the sequence below,
+through `TryVerifyOrReissuePendingRead`, which re-issues the read on the same context for an incomplete record or a
+previous address, and waits again. Neither may run on the completion thread: the object reads wait for object-log
+device reads (`ObjectLog.Read` asserts this in Debug builds), and a re-issue submits to the device whose completion is
+running.
 
 - `ObjectAllocatorImpl.VerifyRecordFromDiskCallback(ref ctx, ...)`
   - `AllocatorBase.VerifyRecordFromDiskCallback` -> false for an incomplete record, an Invalid record, or a mismatched
