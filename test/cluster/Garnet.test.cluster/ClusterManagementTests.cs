@@ -1253,7 +1253,7 @@ namespace Garnet.test.cluster
         }
 
         [Test, Order(14)]
-        public async Task ClusterFlushAllAsync()
+        public void ClusterFlushAll()
         {
             var node_count = 2;
             var primaryIndex = 0;
