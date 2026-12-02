@@ -583,10 +583,15 @@ namespace Tsavorite.core
                 if (committedUntilAddress == 0)
                     committedUntilAddress = beginAddress;
 
+                // Load the tail's page up to the tail so the first flush rewrites the sector holding the tail with the bytes already below it
+                var headAddress = committedUntilAddress - allocator.GetOffsetOnPage(committedUntilAddress);
+                if (beginAddress > headAddress)
+                    headAddress = beginAddress;
+
                 try
                 {
                     allocator.Reset();
-                    allocator.RestoreHybridLog(beginAddress, committedUntilAddress, committedUntilAddress, committedUntilAddress);
+                    allocator.RestoreHybridLog(beginAddress, headAddress, committedUntilAddress, committedUntilAddress);
                 }
                 catch
                 {
