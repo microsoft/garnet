@@ -360,12 +360,7 @@ namespace Garnet.server
             defaultDatabase.FlushLock.WriteLock();
             try
             {
-                var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
-
-                FlushDatabaseCore(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
-
-                if (safeTruncateAof && StoreWrapper.serverOptions.EnableAOF)
-                    SafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog);
+                FlushDatabaseWithAof(defaultDatabase, unsafeTruncateLog, AofEntryType.FlushDb);
             }
             finally
             {
@@ -379,14 +374,7 @@ namespace Garnet.server
             defaultDatabase.FlushLock.WriteLock();
             try
             {
-                var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
-
-                FlushDatabaseCore(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
-
-                // We truncate AOF safely only in the cluster case.
-                // For standalone FlushDatabaseCore will take care of the AOF truncation
-                if (safeTruncateAof)
-                    SafeFlushAOF(AofEntryType.FlushAll, unsafeTruncateLog);
+                FlushDatabaseWithAof(defaultDatabase, unsafeTruncateLog, AofEntryType.FlushAll);
             }
             finally
             {
@@ -437,18 +425,6 @@ namespace Garnet.server
         }
 
         public override (HybridLogScanMetrics mainStore, HybridLogScanMetrics objectStore)[] CollectHybridLogStats() => [CollectHybridLogStatsForDb(defaultDatabase)];
-
-        private unsafe void SafeFlushAOF(AofEntryType entryType, bool unsafeTruncateLog)
-        {
-            // Safe truncate up to tail for botth primary and replica
-            StoreWrapper.clusterProvider.SafeTruncateAOF(AppendOnlyFile.Log.TailAddress);
-
-            // Only enqueue operation if this is a primary
-            if (StoreWrapper.clusterProvider.IsPrimary())
-            {
-                AppendOnlyFile.Log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog, defaultDatabase.Id);
-            }
-        }
 
         /// <inheritdoc/>
         public override void RecoverVectorSets()

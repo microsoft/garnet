@@ -874,7 +874,7 @@ namespace Garnet.server
             db.FlushLock.WriteLock();
             try
             {
-                FlushDatabaseCore(db, unsafeTruncateLog);
+                FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushDb);
             }
             finally
             {
@@ -896,7 +896,7 @@ namespace Garnet.server
                 db.FlushLock.WriteLock();
                 try
                 {
-                    FlushDatabaseCore(db, unsafeTruncateLog);
+                    FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushAll);
                 }
                 finally
                 {

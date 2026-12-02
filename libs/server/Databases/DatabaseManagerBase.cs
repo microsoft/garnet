@@ -401,16 +401,40 @@ namespace Garnet.server
         /// </summary>
         /// <param name="db">Database to flush</param>
         /// <param name="unsafeTruncateLog">Truncate log</param>
-        /// <param name="truncateAof">Truncate AOF log</param>
-        protected static void FlushDatabaseCore(GarnetDatabase db, bool unsafeTruncateLog, bool truncateAof = true)
+        internal static void FlushDatabaseCore(GarnetDatabase db, bool unsafeTruncateLog)
         {
             using (db.VectorManager?.BeginFlush())
             {
                 db.Store.Log.ShiftBeginAddress(db.Store.Log.TailAddress, truncateLog: unsafeTruncateLog);
-
-                if (truncateAof)
-                    db.AppendOnlyFile?.Log.TruncateUntil(db.AppendOnlyFile.Log.TailAddress);
             }
+        }
+
+        /// <summary>
+        /// Flush a database and record its selected AOF truncation boundary.
+        /// The caller holds the database flush lock.
+        /// </summary>
+        /// <param name="db">Database to flush.</param>
+        /// <param name="unsafeTruncateLog">Physically truncate the store log.</param>
+        /// <param name="entryType">Flush marker type.</param>
+        protected void FlushDatabaseWithAof(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+        {
+            var options = StoreWrapper.serverOptions;
+            if (options.EnableCluster && StoreWrapper.clusterProvider.IsReplica())
+                ExceptionUtils.ThrowException(new InvalidOperationException("Flush operations are not allowed on replicas."));
+
+            FlushDatabaseCore(db, unsafeTruncateLog);
+
+            // Replay copies can omit the AOF independently of the server options.
+            if (!options.EnableAOF || db.AppendOnlyFile == null)
+                return;
+
+            var log = db.AppendOnlyFile.Log;
+            var boundary = log.TailAddress;
+            if (options.EnableCluster)
+                StoreWrapper.clusterProvider.SafeTruncateAOF(boundary, out boundary);
+            else
+                log.TruncateUntil(boundary);
+            log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog, db.Id, boundary);
         }
 
         /// <summary>
@@ -435,7 +459,7 @@ namespace Garnet.server
                     }
                 }
 
-                FlushDatabaseCore(db, unsafeTruncateLog, truncateAof: false);
+                FlushDatabaseCore(db, unsafeTruncateLog);
                 if (truncatedUntil.Length != 0)
                     db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
             }
