@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -18,7 +19,7 @@ namespace Garnet.test
         public void Setup()
         {
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
-            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, disablePubSub: true);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, disablePubSub: true, useAcl: true);
             server.Start();
         }
 
@@ -362,6 +363,66 @@ namespace Garnet.test
         }
 
         [Test]
+        public void HashReadsDoNotRentAPooledBufferPerCall()
+        {
+            server.Register.NewTransactionProc("HASHRENTALS", () => new TestProcedureHashGetRentals(),
+                new RespCommandsInfo { Arity = 5 });
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.HashSet("myHash", "field1", "foo");
+
+            foreach (var op in new[] { "HGET", "HLEN", "HEXISTS", "HRANDFIELD" })
+            {
+                // Warm up, so that any one-time rental is not charged to the measured run.
+                _ = db.Execute("HASHRENTALS", op, "myHash", "field1", 1);
+
+                var rentals = (long)db.Execute("HASHRENTALS", op, "myHash", "field1", 100);
+
+                ClassicAssert.AreEqual(0, rentals,
+                    $"IGarnetApi {op} rented {rentals} pooled output buffers over 100 calls. It should write " +
+                    "the reply into a caller-supplied stack buffer that a typical reply fits in.");
+            }
+        }
+
+        [Test]
+        public void HashReadsStayIntactAcrossFurtherReads()
+        {
+            server.Register.NewTransactionProc("HASHRETAINED", () => new TestProcedureHashRetainedReads(),
+                new RespCommandsInfo { Arity = 6 });
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.HashSet("myHash", [new HashEntry("field1", "value1"), new HashEntry("field2", "value2")]);
+            db.HashSet("otherHash", "otherField", new string('z', 64));
+
+            var result = (string)db.Execute("HASHRETAINED", "myHash", "otherHash", "otherField", "field1", "field2");
+
+            ClassicAssert.AreEqual("OK", result);
+        }
+
+        [Test]
+        public void HashReadsStillReturnRepliesLargerThanTheStackBuffer()
+        {
+            server.Register.NewTransactionProc("HASHGETVALUE", () => new TestProcedureHashGetValue(),
+                new RespCommandsInfo { Arity = 3 });
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // Comfortably larger than the stack buffer HashGet supplies, so the reply has to spill
+            // over to a pooled buffer.
+            var large = new string('x', 4096);
+            db.HashSet("myHash", "field1", large);
+
+            var value = (string)db.Execute("HASHGETVALUE", "myHash", "field1");
+
+            ClassicAssert.AreEqual(large, value);
+        }
+
+        [Test]
         public void TransactionProcFinalizeTest()
         {
             server.Register.NewTransactionProc("GETTWOKEYSNOTXN", () => new GetTwoKeysNoTxn(), new RespCommandsInfo { Arity = 3 });
@@ -503,6 +564,46 @@ namespace Garnet.test
             // Verify that keys have the correct prefix
             for (int i = 0; i < expectedCount; i++)
                 ClassicAssert.AreEqual(prefix, result2[2 * i + 1].Substring(0, prefix.Length));
+        }
+
+        [Test]
+        public async Task ACLCanDenyRUNTXPRunByIdAsync()
+        {
+            const string ReadKey = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Read";
+            const string Write1Key = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Write1";
+            const string Write2Key = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Write2";
+            const string Value = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Value";
+
+            const string LimittedUser = nameof(LimittedUser);
+
+            // Register sample custom command (SETIFPM = "set if prefix match")
+            var numParams = 3;
+            var id = server.Register.NewTransactionProc("READWRITETX", () => new ReadWriteTxn(), new RespCommandsInfo { Arity = numParams + 1 });
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false);
+
+            var db = redis.GetDatabase();
+
+            ClassicAssert.IsTrue(await db.StringSetAsync(ReadKey, Value).ConfigureAwait(false));
+
+            // With permissions
+            {
+                var result = await db.ExecuteAsync("RUNTXP", id, ReadKey, Write1Key, Write2Key).ConfigureAwait(false);
+                ClassicAssert.AreEqual("SUCCESS", (string)result);
+            }
+
+            // New user without permissions
+            var aclRes = await db.ExecuteAsync("ACL", ["SETUSER", LimittedUser, "on", "nopass", "+@all", "-READWRITETX"]).ConfigureAwait(false);
+            ClassicAssert.AreEqual("OK", (string)aclRes);
+
+            // Without permissions
+            {
+                await using var limittedRedis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: LimittedUser)).ConfigureAwait(false);
+                var limittedDb = limittedRedis.GetDatabase();
+
+                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => limittedDb.ExecuteAsync("RUNTXP", id, ReadKey, Write1Key, Write2Key));
+                ClassicAssert.AreEqual("NOPERM this user has no permissions to run the command", exc.Message);
+            }
         }
     }
 }
