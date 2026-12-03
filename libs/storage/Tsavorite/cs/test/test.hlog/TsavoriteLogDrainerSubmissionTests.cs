@@ -154,7 +154,7 @@ namespace Tsavorite.test
                 using var blocker = new ThreadPoolBlocker();
                 harness.Report($"Blocked {blocker.BlockedWorkers} ThreadPool workers, with the pool capped at {blocker.Cap} workers; a work item " +
                     $"queued after them did not start within {SettleTime.TotalSeconds}s");
-                harness.ReleaseFirstFlushAndCheckSecondFlushSubmission("room in the kernel ring, with every ThreadPool worker blocked", expectDeferral: true);
+                harness.ReleaseFirstFlushAndCheckSecondFlushSubmission("room in the kernel ring", expectDeferral: true);
             }
             finally
             {
