@@ -85,6 +85,16 @@ Inline draining (a submitter thread reaping its own ring's completions before wa
 always on and is the primary completion mechanism at the serving peak; the background
 drainers are a backstop for rings whose owning thread is idle.
 
+A drainer runs the callbacks of the completions it reaps, and a callback can submit to the
+same device: a log flush completion submits its page's next queued flush fragment, which the
+AOF does on most of its flushes. Normally no other thread reaps the drainer's rings, so such a
+submission never waits for a completion slot or for ring room. It takes its slot from a shard of
+the drainer's own, and submits with a single native attempt (`NativeDevice_TryReadAsync` /
+`NativeDevice_TryWriteAsync`) that reports a full ring instead of retrying. A submission that
+finds no free slot or a full ring is deferred: the drainer keeps it, in order, and retries it
+after each of its reap passes, polling its rings rather than blocking on one while any are
+deferred. No other thread, ThreadPool or otherwise, takes part.
+
 ### `--device-io-contexts` (ring count `N`)
 
 The single most important knob for **io_uring**. It is the ring count, decoupled from the
@@ -260,7 +270,9 @@ shard's `0→1` in-flight transition and decrement it on the `1→0` transition 
 always reflects the live set of concurrently-submitting shards, with no global in-flight counter
 and no periodic reconciliation. Once more submitter threads than `NumShards` are active they
 collide on the fixed shard set, so this counts occupied shards rather than distinct threads; the
-shard count is sized so that stays a close proxy for concurrent submitter count.
+shard count is sized so that stays a close proxy for concurrent submitter count. The drainers'
+own submissions use one extra shard per drainer, which `activeShards` does not count and the
+throttle does not gate (see [`--device-completion-threads`](#--device-completion-threads)).
 
 Because `perThread` saturates at `MaxPerThreadInFlight`, device-wide in-flight is bounded by
 `NumShards × MaxPerThreadInFlight` = **4096** (on hosts with ≥ 16 logical processors)
@@ -275,6 +287,7 @@ occupied one at a time with no completions in between: for `T = 120` across 32 s
 aggregate settles near `Σ(⌊120/k⌋ + 1) ≈ 510`, roughly 4× the configured value. Exact
 kernel-queue safety does not depend on this — it is enforced downstream by the native ring-full
 retry (a submit that finds the ring full unwinds to `Pending` and retries after a completion).
+A drainer's own submission is not retried there: the drainer defers it and retries it itself.
 
 ## Internal constants
 
@@ -297,7 +310,7 @@ correct regime — but they define the tuning envelope.
 | `SlotsPerShard` | `256` | completion-slot free-list size per shard. |
 | `MaxPerThreadInFlight` | `128` (`SlotsPerShard / 2`) | per-thread in-flight clamp; half of `SlotsPerShard` so a shard's free-list keeps 2× headroom and never empties under the throttle. |
 | `ShardCounter` | `128 B` | cache-line-pair-padded per-shard in-flight counter struct (each shard's counter owns its own line, preventing false sharing). |
-| `MaxResults` | `NumShards × 256` | size of the completion-context slot table (pure managed memory). |
+| `MaxResults` | `NumShards × 256` | size of the ordinary shards' part of the completion-context slot table (pure managed memory); the table also holds one 256-slot shard per completion thread. |
 
 ## Floor, cap, ceiling, headroom {#floor-cap-ceiling-headroom}
 
