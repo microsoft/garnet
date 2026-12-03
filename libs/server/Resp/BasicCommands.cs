@@ -2140,6 +2140,8 @@ namespace Garnet.server
                     }
                 });
             }
+            else if (txnManager.HasDatabaseFlushLocks)
+                txnManager.FlushDatabase(cmd, unsafeTruncateLog);
             else
                 ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
 

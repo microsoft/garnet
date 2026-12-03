@@ -173,6 +173,10 @@ namespace Garnet.server
             {
                 try
                 {
+                    // A background request must return before waiting for its caller's flush exclusion.
+                    if (background)
+                        await Task.Yield();
+
                     var result = await TakeCheckpointAsync(defaultDatabase, logger: logger, token: token).ConfigureAwait(false);
                     RecordCheckpointOutcome(defaultDatabase, result);
                     return result.IsSuccessful;

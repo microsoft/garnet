@@ -672,6 +672,9 @@ namespace Garnet.server
             databaseManager.FlushAllDatabases(unsafeTruncateLog);
         }
 
+        internal void FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => databaseManager.FlushDatabaseUnderLock(db, unsafeTruncateLog, entryType);
+
         /// <summary>
         /// Clear a replica for full sync without recording a live flush marker.
         /// </summary>

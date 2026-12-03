@@ -437,6 +437,9 @@ namespace Garnet.server
             log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog, db.Id, boundary);
         }
 
+        void IDatabaseManager.FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => FlushDatabaseWithAof(db, unsafeTruncateLog, entryType);
+
         /// <summary>
         /// Replay a database flush without recording another marker or selecting a new AOF boundary.
         /// </summary>

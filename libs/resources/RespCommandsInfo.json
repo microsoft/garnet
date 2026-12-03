@@ -876,7 +876,7 @@
         "Command": "CLUSTER_REPLICATE",
         "Name": "CLUSTER|REPLICATE",
         "Arity": 3,
-        "Flags": "Admin, NoAsyncLoading, Stale",
+        "Flags": "Admin, NoAsyncLoading, NoMulti, Stale",
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
@@ -4090,7 +4090,7 @@
     "Command": "REPLICAOF",
     "Name": "REPLICAOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -4672,7 +4672,7 @@
     "Command": "SECONDARYOF",
     "Name": "SECONDARYOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -5011,7 +5011,7 @@
     "Command": "SECONDARYOF",
     "Name": "SLAVEOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
