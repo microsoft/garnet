@@ -78,6 +78,8 @@ namespace Garnet.server
 
         /// <summary>
         /// Gets the address the replay scan reached, which is below the requested address when the scan ended early.
+        /// Multi-log replay is prefix-consistent by sequence number, so records beyond the boundary may be skipped
+        /// even though the scan has read past them. The scan position can therefore be ahead of the applied records.
         /// </summary>
         public long RecoveredUntilAddress => Math.Min(replayIterator.NextAddress, untilAddress);
 
