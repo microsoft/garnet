@@ -16,6 +16,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.common;
+using Garnet.networking;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 
@@ -363,8 +364,8 @@ namespace Garnet.test
             var handlerType = handler.GetType();
             while (handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance) == null)
                 handlerType = handlerType.BaseType;
-            var buffer = (byte[])handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(handler);
-            ClassicAssert.AreEqual(256, buffer.Length, "A large response must not permanently inflate the TLS plaintext buffer.");
+            var buffer = (ReceiveBuffer)handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(handler);
+            ClassicAssert.AreEqual(256, buffer.length, "A large response must not permanently inflate the TLS plaintext buffer.");
         }
 
         [Test]
