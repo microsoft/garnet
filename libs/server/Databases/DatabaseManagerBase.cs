@@ -460,6 +460,8 @@ namespace Garnet.server
                 }
 
                 FlushDatabaseCore(db, unsafeTruncateLog);
+                // Keep truncation logical: replay can still borrow unread bytes from the same AOF page.
+                // Fast truncation refreshes that log's epoch and can reclaim the page before replay finishes.
                 if (truncatedUntil.Length != 0)
                     db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
             }

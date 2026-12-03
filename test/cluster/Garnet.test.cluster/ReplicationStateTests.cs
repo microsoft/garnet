@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.cluster;
@@ -11,6 +12,7 @@ using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
 using StackExchange.Redis;
+using Tsavorite.core;
 
 namespace Garnet.test.cluster
 {
@@ -359,6 +361,151 @@ namespace Garnet.test.cluster
                         "A checkpoint taken for reattachment may retire more AOF, but cannot restore the flushed prefix.");
                 }
             }
+        }
+
+        [TestCase(AofEntryType.FlushDb, false)]
+        [TestCase(AofEntryType.FlushDb, true)]
+        [TestCase(AofEntryType.FlushAll, false)]
+        [TestCase(AofEntryType.FlushAll, true)]
+        [CancelAfter(60_000)]
+        public async Task FlushReplayKeepsUnreadResidentInput(AofEntryType entryType, bool fastAofTruncate,
+            CancellationToken cancellationToken)
+        {
+            context.CreateInstances(2, enableAOF: true, tryRecover: true, lowMemory: true,
+                FastAofTruncate: fastAofTruncate, AofMemorySize: "256k", AofPageSize: "32k",
+                CommitFrequencyMs: -1, OnDemandCheckpoint: true, asyncReplay: true, replayTaskCount: 1);
+            context.MeetAndAssignSlotsAllNodes(2);
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var log = wrapper.appendOnlyFile.Log.SingleLog;
+            var allocator = GetAofAllocator(log);
+            long retainedBoundary;
+            using (var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]])))
+            {
+                var db = client.GetDatabase();
+                var startAddress = log.TailAddress;
+                var shippingStart = AofAddress.Create(1, startAddress);
+                var remoteNodeId = context.clusterTestUtils.GetNodeIdFromNode(1, context.logger);
+                Assert.That(provider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(
+                    remoteNodeId, ref shippingStart, out _), Is.True);
+                db.StringSet("before", "old");
+                var boundary = wrapper.appendOnlyFile.Log.TailAddress;
+                retainedBoundary = boundary[0];
+                wrapper.appendOnlyFile.Log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog: false, dbId: 0, boundary);
+                var afterAddress = log.TailAddress;
+                db.StringIncrement("after");
+                var untilAddress = log.TailAddress;
+                var pageSize = allocator.GetPageSize();
+                var pageEnd = ((startAddress / pageSize) + 1) * pageSize;
+                Assert.That(untilAddress, Is.LessThan(pageEnd), "The prefix, flush and increment must share one input page.");
+
+                var padding = new string('x', 512);
+                while (log.TailAddress < pageEnd)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    db.StringSet("padding", padding);
+                }
+                allocator.ShiftAddressesWithWait(log.TailAddress, allocator.HeadAddress, waitForEviction: false);
+                db.StringSet("padding", padding);
+                var tailAddress = log.TailAddress;
+                Assert.That(allocator.HeadAddress, Is.LessThanOrEqualTo(startAddress),
+                    "The paused shipping cursor must keep the input resident until replay acquires its epoch.");
+                Assert.That(log.RefreshSafeTailAddress(), Is.GreaterThanOrEqualTo(untilAddress));
+
+                using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                using (var driver = new ReplicaReplayDriver(0, provider, null, cancellation))
+                using (var consumer = new FlushReplayConsumer(driver, log, boundary[0], afterAddress, pageEnd, cancellation))
+                using (var iterator = log.ScanSingle(startAddress, untilAddress, scanUncommitted: true))
+                {
+                    var scan = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await iterator.BulkConsumeAllAsync(consumer, token: cancellation.Token);
+                        }
+                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                        { }
+                    });
+                    try
+                    {
+                        if (await Task.WhenAny(consumer.Paused, scan).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken) == scan)
+                            await scan;
+                        Assert.That(consumer.Paused.IsCompleted, Is.True);
+
+                        allocator.ShiftAddressesWithWait(pageEnd, pageEnd, waitForEviction: false);
+                        Assert.That(allocator.HeadAddress, Is.EqualTo(pageEnd));
+                        Assert.That(allocator.ClosedUntilAddress, Is.LessThan(pageEnd),
+                            "The replay thread must still protect the borrowed input page before the flush.");
+                        consumer.Release();
+                        await scan.WaitAsync(cancellationToken);
+                        Assert.That(consumer.Finished, Is.True);
+                    }
+                    finally
+                    {
+                        cancellation.Cancel();
+                        consumer.Release();
+                        await scan.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                }
+
+                Assert.That(allocator.ClosedUntilAddress, Is.GreaterThanOrEqualTo(pageEnd),
+                    "The queued eviction must finish after replay releases its input.");
+                Assert.That(db.KeyExists("before"), Is.False);
+                Assert.That((long)db.StringGet("after"), Is.EqualTo(1), "The suffix must be applied exactly once.");
+                Assert.That(log.BeginAddress, Is.EqualTo(boundary[0]));
+                Assert.That(log.TailAddress, Is.EqualTo(tailAddress), "Replay must not append another flush marker.");
+                Assert.That(provider.replicationManager.GetSublogReplicationOffset(0), Is.EqualTo(untilAddress));
+                await wrapper.appendOnlyFile.Log.CommitAsync(token: cancellationToken);
+                Assert.That(log.CommittedBeginAddress, Is.EqualTo(boundary[0]));
+                // Fast truncation does not promise AOF-only recovery, so persist the replayed store as well.
+                if (fastAofTruncate)
+                    Assert.That(await wrapper.TakeCheckpointAsync(background: false), Is.EqualTo(CheckpointStatus.Success));
+            }
+
+            context.RestartNode(0);
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            Assert.That(recovered.GetDatabase().KeyExists("before"), Is.False);
+            Assert.That((long)recovered.GetDatabase().StringGet("after"), Is.EqualTo(1));
+            Assert.That(context.nodes[0].Provider.StoreWrapper.appendOnlyFile.Log.BeginAddress[0],
+                fastAofTruncate ? Is.GreaterThanOrEqualTo(retainedBoundary) : Is.EqualTo(retainedBoundary));
+        }
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "allocator")]
+        static extern ref TsavoriteLogAllocatorImpl GetAofAllocator(TsavoriteLog log);
+
+        sealed class FlushReplayConsumer(ReplicaReplayDriver driver, TsavoriteLog log, long flushAddress,
+            long afterAddress, long pageEnd, CancellationTokenSource cancellation) : IBulkLogEntryConsumer, IDisposable
+        {
+            readonly TaskCompletionSource<bool> paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            readonly ManualResetEventSlim resume = new();
+
+            internal Task Paused => paused.Task;
+            internal bool Finished { get; private set; }
+
+            public unsafe void Consume(byte* record, int recordLength, long currentAddress, long nextAddress, bool isProtected)
+            {
+                Assert.That(isProtected, Is.True, "Replay must borrow resident log memory, not a disk frame.");
+                Assert.That(currentAddress, Is.LessThan(flushAddress));
+                Assert.That(nextAddress, Is.GreaterThan(afterAddress), "The suffix must share the flush's borrowed chunk.");
+                var prefixLength = checked((int)(flushAddress - currentAddress));
+                var flushLength = checked((int)(afterAddress - flushAddress));
+                driver.Consume(record, prefixLength, currentAddress, flushAddress, isProtected);
+                paused.SetResult(true);
+                resume.Wait(cancellation.Token);
+
+                // Keep the original pointer and epoch across dispatches, but check lifetime before reading the suffix.
+                driver.Consume(record + prefixLength, flushLength, flushAddress, afterAddress, isProtected);
+                Assert.That(GetAofAllocator(log).ClosedUntilAddress, Is.LessThan(pageEnd),
+                    "Flush replay must not release the input page while the chunk still has unread records.");
+                driver.Consume(record + prefixLength + flushLength, recordLength - prefixLength - flushLength,
+                    afterAddress, nextAddress, isProtected);
+                Finished = true;
+                cancellation.Cancel();
+            }
+
+            public void Throttle() { }
+            internal void Release() => resume.Set();
+            public void Dispose() => resume.Dispose();
         }
 
 #if DEBUG
