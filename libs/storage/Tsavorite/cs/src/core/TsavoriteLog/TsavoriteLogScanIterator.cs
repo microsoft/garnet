@@ -868,7 +868,15 @@ namespace Tsavorite.core
                         && new ReadOnlySpan<byte>((void*)physicalAddress, (int)(allocator.PageSize - _currentOffset)).IndexOfAnyExcept((byte)0) >= 0)
                         throw new TsavoriteException($"Data found after end-of-page padding at address {currentAddress}");
 
-                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page. 
+                    // In an uncommitted scan, zero bytes are only end-of-page padding if the log's tail has moved past this page (the
+                    // allocator skips to the next page when a record does not fit). If the tail is still on this page, the space has not
+                    // been written (yet), so the scan has simply caught up: report no more entries now rather than skipping the page, which
+                    // would permanently miss whatever is appended to it. This does not rely on the cached SafeTailAddress, so it also holds
+                    // if that value is ever stale.
+                    if (scanUncommitted && allocator.GetPage(allocator.GetTailAddress()) <= allocator.GetPage(currentAddress))
+                        return false;
+
+                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page.
                     var nextStart = allocator.GetLogicalAddressOfStartOfPage(1 + allocator.GetPage(currentAddress));
                     if (Utility.MonotonicUpdate(ref nextAddress, nextStart, out _))
                     {
