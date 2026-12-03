@@ -313,6 +313,9 @@ namespace Garnet.server
             {
                 private readonly GetDBKeysInfo info;
 
+                // Disable fetching values, per Reader that is illegal
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal UnifiedStoreGetDBKeys() => info = new();
 
                 internal void Initialize(List<byte[]> keys, byte* patternB, int length, Type matchType = null)

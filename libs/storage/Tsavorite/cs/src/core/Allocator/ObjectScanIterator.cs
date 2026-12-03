@@ -47,6 +47,7 @@ namespace Tsavorite.core
         /// <param name="includeClosedRecords"></param>
         /// <param name="epoch">Epoch to use for protection; may be null if <paramref name="assumeInMemory"/> is true.</param>
         /// <param name="assumeInMemory">Provided address range is known by caller to be in memory, even if less than HeadAddress</param>
+        /// <param name="unsafeSkipLocking">Do not acquire locks, this is unsafe unless outside synchronization is employed</param>
         /// <param name="logger"></param>
         /// <param name="includeValues">Whether in-memory snapshots must retain values.</param>
         /// <param name="invalidRecordFilter">Invalid records to skip before copying their fields.</param>
