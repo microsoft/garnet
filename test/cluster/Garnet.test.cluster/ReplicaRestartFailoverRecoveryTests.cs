@@ -19,7 +19,7 @@ namespace Garnet.test.cluster
     /// files must hold the same bytes at every address that both have committed.
     /// </summary>
     [TestFixture, NonParallelizable]
-    public class ReplicaRestartFailoverRecoveryTests
+    public class ReplicaRestartFailoverRecoveryTests : TestBase
     {
         const int KeyLength = 16;
         const int KeyCount = 100;
