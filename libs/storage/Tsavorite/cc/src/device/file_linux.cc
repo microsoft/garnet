@@ -273,6 +273,11 @@ int QueueIoHandler::QueueRunFor(int idx, int timeout_secs) {
             io_callback_t callback = reinterpret_cast<io_callback_t>(ep->data);
             callback(ctx, ep->obj, ep->res, ep->res2);
         }
+        // Only the first wait blocks: after a full batch, take what else is available and return, rather than wait
+        // again. A callback above may have deferred a submission, which the managed completion thread retries only
+        // once this returns; a second blocking wait on an idle ring would hold that retry for the whole timeout.
+        timeout.tv_sec = 0;
+        timeout.tv_nsec = 0;
     } while (n == IO_BATCH_EVENTS);
 
     if (ret) return ret;
