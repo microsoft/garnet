@@ -295,9 +295,10 @@ sequenceDiagram
 
 ### How the design prevents it {#how-it-is-prevented}
 
-`CompletionWorker` marks its thread as a drainer of its device, in the thread-static `currentDrainer`. `ReadAsync` and
-`WriteAsync` check it before taking a slot, and send a drainer's submission to its own device to `SubmitFromDrainer` instead of the
-ordinary path:
+`CompletionWorker` gives its thread its drainer shard as the thread's shard on its device (`shardIndex`), before the thread first
+touches the device. Every submission reads its thread's shard anyway, so `ReadAsync` and `WriteAsync` recognize one of the
+device's own drainers by a shard at or above the ordinary shard count, before taking a slot, and send its submission to
+`SubmitFromDrainer` instead of the ordinary path:
 
 1. **A shard of its own.** The drainer takes its slot from its drainer shard, which follows the ordinary shards. No other thread
    uses those slots, and `activeShards` does not count the shard, so the throttle is unaffected.
@@ -315,9 +316,11 @@ ordinary path:
 6. **Disposal.** Once `Dispose` publishes disposal, the drainer fails its deferred submissions through their callbacks
    (`FailDeferredSubmissions`), so that `Dispose`'s wait for in-flight IO ends.
 
-Every other submission takes the ordinary path, which pays one thread-static read for the check. A drainer of one device that
-submits to another device also takes that device's ordinary path: the other device's own drainers reap its rings, so its waits end
-without this drainer's help.
+Every other submission takes the ordinary path, which adds only a compare of the shard it has already read. A drainer of one device
+that submits to another device has an ordinary shard there, so it takes that device's ordinary path: the other device's own drainers
+reap its rings, so its waits end without this drainer's help. A drainer is also never throttled on its own device (`Throttle`
+returns false for a drainer shard): its shard's in-flight count includes its deferred submissions, which only its own drain loop
+retries, so waiting for that count to fall would be a wait on itself.
 
 ```mermaid
 flowchart TD
