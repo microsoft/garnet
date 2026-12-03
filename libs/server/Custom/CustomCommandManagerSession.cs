@@ -22,7 +22,7 @@ namespace Garnet.server
 
         // These session specific maps are indexed by the same ID as the arrays in CustomCommandManager
         // Maps between the transaction ID and a tuple of the per-session transaction procedure and its arity
-        ExpandableMap<(CustomTransactionProcedure, int)> sessionTransactionProcMap;
+        ExpandableMap<(CustomTransactionProcedure, (int Arity, string Name))> sessionTransactionProcMap;
         // Maps between the custom procedure ID and the per-session custom procedure instance
         ExpandableMap<CustomProcedure> sessionCustomProcMap;
 
@@ -30,7 +30,7 @@ namespace Garnet.server
         {
             this.customCommandManager = customCommandManager;
 
-            sessionTransactionProcMap = new ExpandableMap<(CustomTransactionProcedure, int)>(MinMapSize, 0, byte.MaxValue);
+            sessionTransactionProcMap = new ExpandableMap<(CustomTransactionProcedure, (int Arity, string Name))>(MinMapSize, 0, byte.MaxValue);
             sessionCustomProcMap = new ExpandableMap<CustomProcedure>(MinMapSize, 0, byte.MaxValue);
         }
 
@@ -67,18 +67,19 @@ namespace Garnet.server
         /// <param name="txnManager">txnManager</param>
         /// <param name="scratchBufferAllocator">scratchBufferAllocator</param>
         /// <param name="arity">The arity of the transaction</param>
+        /// <param name="customCommandName">Name of custom transaction command</param>
         /// <returns>The per-session instance of the transaction</returns>
         /// <exception cref="GarnetException"></exception>
         public CustomTransactionProcedure GetCustomTransactionProcedure(int id, RespServerSession respServerSession,
-            TransactionManager txnManager, ScratchBufferAllocator scratchBufferAllocator, out int arity)
+            TransactionManager txnManager, ScratchBufferAllocator scratchBufferAllocator, out int arity, out string customCommandName)
         {
             // Check if we already have a cached entry of the per-session custom transaction instance
-            if (sessionTransactionProcMap.TryGetValue(id, out var tranToArity))
+            if (sessionTransactionProcMap.TryGetValue(id, out var tranToArityAndName))
             {
-                if (tranToArity.Item1 != null)
+                if (tranToArityAndName.Item1 != null)
                 {
-                    arity = tranToArity.Item2;
-                    return tranToArity.Item1;
+                    (arity, customCommandName) = tranToArityAndName.Item2;
+                    return tranToArityAndName.Item1;
                 }
             }
 
@@ -92,8 +93,9 @@ namespace Garnet.server
             customTranProc.respServerSession = respServerSession;
 
             arity = entry.arity;
-            tranToArity = new ValueTuple<CustomTransactionProcedure, int>(customTranProc, arity);
-            sessionTransactionProcMap.TrySetValueByRef(id, ref tranToArity);
+            customCommandName = entry.NameStr;
+            tranToArityAndName = new ValueTuple<CustomTransactionProcedure, (int Arity, string Name)>(customTranProc, (arity, customCommandName));
+            sessionTransactionProcMap.TrySetValueByRef(id, ref tranToArityAndName);
 
             return customTranProc;
         }
