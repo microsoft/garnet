@@ -608,7 +608,10 @@ namespace Tsavorite.core
                 Volatile.Write(ref lastPublishedSafeTailPage, resetPage);
                 Volatile.Write(ref lastProducerObservedPage, resetPage);
 
-                AdvanceSafeTailFloor(committedUntilAddress);
+                // Initialize rewinds the log (allocator.Reset + RestoreHybridLog), so the cached safe tail must be set
+                // to the restored address, even if that is lower than its current value. Leaving a stale, higher value
+                // (e.g. a replica's pre-restart recovered tail) would let iterators read unwritten (zero) space.
+                Volatile.Write(ref cachedSafeTailAddress, committedUntilAddress);
 
                 commitNum = lastCommitNum;
                 this.beginAddress = beginAddress;

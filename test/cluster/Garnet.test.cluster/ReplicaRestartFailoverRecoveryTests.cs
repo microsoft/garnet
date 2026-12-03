@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -128,6 +129,63 @@ namespace Garnet.test.cluster
                 ? string.Empty
                 : $"AOF files differ in {differing.Length} bytes between addresses {from + differing[0]} and {from + differing[^1]} of the common range [{from}, {until}){Environment.NewLine}{string.Join(Environment.NewLine, aofTrace)}";
             ClassicAssert.IsEmpty(differing, diagnostics);
+        }
+
+        /// <summary>
+        /// A node that wrote far into its AOF attaches as a replica to a primary whose AOF tail is much lower, which re-initializes the
+        /// replica's log to that lower tail within the same process. Records that the primary streams afterwards must all be replayed.
+        /// </summary>
+        [Test, CancelAfter(240_000)]
+        public void ReplicaAttachedToLowerTailPrimaryReplaysAllStreamedRecords()
+        {
+            context.CreateInstances(
+                2,
+                enableDisklessSync: false,
+                enableAOF: true,
+                lowMemory: true,
+                memorySize: "64m",
+                pageSize: "1m",
+                AofMemorySize: "8m",
+                AofPageSize: "2m",
+                CommitFrequencyMs: 10,
+                asyncReplay: true,
+                deviceType: DeviceType.FileStream);
+            context.CreateConnection();
+
+            // The first node owns every slot and writes far into its AOF; the second node starts with no data
+            const int oldPrimary = 0, newPrimary = 1;
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.AddDelSlotsRange(oldPrimary, [(0, 16383)], true, context.logger));
+            context.clusterTestUtils.SetConfigEpoch(oldPrimary, oldPrimary + 1, context.logger);
+            context.clusterTestUtils.SetConfigEpoch(newPrimary, newPrimary + 1, context.logger);
+            context.clusterTestUtils.Meet(oldPrimary, newPrimary, context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(oldPrimary, newPrimary);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(newPrimary, oldPrimary);
+
+            var written = new Dictionary<string, int>();
+            context.PopulatePrimary(ref written, KeyLength, 300, oldPrimary, randomSeed: 1);
+            var oldPrimaryTail = context.clusterTestUtils.GetPersistenceInfo(oldPrimary, context.logger).TailAddress[0];
+
+            // The second node takes over the slots and the first node attaches to it as a replica
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.AddDelSlotsRange(oldPrimary, [(0, 16383)], false, context.logger));
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.AddDelSlotsRange(newPrimary, [(0, 16383)], false, context.logger));
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.AddDelSlotsRange(newPrimary, [(0, 16383)], true, context.logger));
+            var newPrimaryId = context.clusterTestUtils.GetNodeIdFromNode(newPrimary, context.logger);
+            ClassicAssert.AreEqual("OK", context.clusterTestUtils.ClusterReplicate(oldPrimary, newPrimaryId, async: false, logger: context.logger));
+            context.clusterTestUtils.WaitForReplicaRecovery(oldPrimary, context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(newPrimary, oldPrimary, context.logger, context.cts.Token);
+
+            var attachedTail = context.clusterTestUtils.GetPersistenceInfo(oldPrimary, context.logger).TailAddress[0];
+            ClassicAssert.Less(attachedTail, oldPrimaryTail, "The replica's AOF must be re-initialized below the tail it had before attaching");
+
+            // Each record is written once the replica has replayed the one before it, so the replica's replay has caught up with its own
+            // tail and reads the space beyond it before the next record arrives
+            for (var i = 0; i < 3; i++)
+            {
+                var batch = new Dictionary<string, int>();
+                context.PopulatePrimary(ref batch, KeyLength, 1, newPrimary, randomSeed: 100 + i);
+                Assert.That(() => CountMatching(oldPrimary, batch), Is.EqualTo(1).After(30_000, 100), $"Replica must replay record {i}");
+                Thread.Sleep(500);
+            }
         }
 
         bool AllCommitted(int node)
