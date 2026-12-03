@@ -260,5 +260,9 @@ namespace Garnet.common
         /// Pause a queued ASYNC flush before it executes.
         /// </summary>
         Flush_Pause_Before_Async_Execution,
+        /// <summary>
+        /// Pause diskless sync after provisional AOF drivers are registered, before preparing the snapshot.
+        /// </summary>
+        Replication_Pause_After_Diskless_Driver_Registration,
     }
 }

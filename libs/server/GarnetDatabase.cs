@@ -86,7 +86,10 @@ namespace Garnet.server
         /// </summary>
         public SingleWriterMultiReaderLock CheckpointingLock;
 
-        internal readonly common.ReaderWriterLock FlushLock = new();
+        /// <summary>
+        /// Excludes database flushes from checkpoint and replication snapshot preparation.
+        /// </summary>
+        public readonly common.ReaderWriterLock FlushLock = new();
 
         /// <summary>
         /// Per-DB VectorManager
@@ -189,20 +192,29 @@ namespace Garnet.server
             FlushLock.WriteLock(cancellationToken);
             try
             {
-                cancellationToken.ThrowIfCancellationRequested();
-                var success = Store.TryInitiateFullCheckpoint(out var checkpointToken,
-                    CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken);
-                if (success)
-                {
-                    // Retain exclusion until execution finishes, even when checkpoint cancellation is requested.
-                    await Store.CompleteCheckpointAsync().ConfigureAwait(false);
-                }
-                return (success, checkpointToken);
+                return await TakeStreamingCheckpointUnderFlushLockAsync(iteratorFunctions, cancellationToken).ConfigureAwait(false);
             }
             finally
             {
                 FlushLock.WriteUnlock();
             }
+        }
+
+        /// <summary>
+        /// Take a streaming checkpoint while the caller retains the database flush lock until completion.
+        /// </summary>
+        /// <param name="iteratorFunctions">Streaming snapshot callbacks.</param>
+        /// <param name="cancellationToken">Cancellation token for checkpoint execution.</param>
+        /// <returns>The checkpoint outcome and token.</returns>
+        public async ValueTask<(bool success, Guid token)> TakeStreamingCheckpointUnderFlushLockAsync(
+            IStreamingSnapshotIteratorFunctions iteratorFunctions, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var success = Store.TryInitiateFullCheckpoint(out var checkpointToken,
+                CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken);
+            if (success)
+                await Store.CompleteCheckpointAsync().ConfigureAwait(false);
+            return (success, checkpointToken);
         }
 
         /// <summary>

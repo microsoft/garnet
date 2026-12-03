@@ -173,6 +173,8 @@ namespace Garnet.cluster
         {
             // Parameters for sync operation
             var syncInProgressAcquired = false;
+            var database = ClusterProvider.storeWrapper.DefaultDatabase;
+            var flushLockAcquired = false;
             try
             {
                 // Lock to avoid the addition of new replica sync sessions while sync is in progress
@@ -194,6 +196,10 @@ namespace Garnet.cluster
                 // Take lock to ensure no other task will be taking a checkpoint
                 while (!ClusterProvider.storeWrapper.TryPauseCheckpoints())
                     await Task.Yield();
+
+                // Provisional drivers can stall AOF appends before shipping starts, so exclude flushes first.
+                database.FlushLock.WriteLock(cts.Token);
+                flushLockAcquired = true;
 
                 // Choose to perform a full sync or not
                 var fullSync = await PrepareForSyncAsync().ConfigureAwait(false);
@@ -218,6 +224,9 @@ namespace Garnet.cluster
             }
             finally
             {
+                if (flushLockAcquired)
+                    database.FlushLock.WriteUnlock();
+
                 // Clear array of sync sessions
                 GetSessionStore.Clear();
 
@@ -252,6 +261,11 @@ namespace Garnet.cluster
                     await Task.Yield();
                 }
                 #endregion
+
+#if DEBUG
+                await ExceptionInjectionHelper.ResetAndWaitAsync(
+                    ExceptionInjectionType.Replication_Pause_After_Diskless_Driver_Registration).ConfigureAwait(false);
+#endif
 
                 #region chooseBetweenFullAndPartialSync
                 var fullSync = false;
@@ -300,8 +314,8 @@ namespace Garnet.cluster
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
                 // Iterate through store
-                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.DefaultDatabase.
-                    TakeStreamingCheckpointAsync(manager.StoreSnapshotIterator, cts.Token);
+                var mainStoreCheckpointTask = database.
+                    TakeStreamingCheckpointUnderFlushLockAsync(manager.StoreSnapshotIterator, cts.Token);
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)

@@ -1188,16 +1188,26 @@ namespace Garnet.server
             }
         }
 
+        static bool ShouldApplyBackpressure(AofEntryType opType)
+            => opType is not (AofEntryType.MainStoreStreamingCheckpointStartCommit or
+                AofEntryType.MainStoreStreamingCheckpointEndCommit or
+                AofEntryType.ObjectStoreStreamingCheckpointStartCommit or
+                AofEntryType.ObjectStoreStreamingCheckpointEndCommit);
+
         /// <summary>
         /// Enqueues an entry to all physical sublogs (broadcast). Used for markers that must
         /// be visible to all replay tasks (e.g., database commit, safe-flush, checkpoint).
         /// </summary>
         private unsafe void EnqueueBroadcastEntry(AofHeader basicHeader, ReadOnlySpan<byte> payload = default)
         {
-            if (usingSinglePhysicalLog)
-                backpressure?.Wait(0, GetTailAddress(0));
-            else
-                BackpressureWaitVector(AllLogsBitmask());
+            // Streaming snapshot markers must progress before provisional drivers can start shipping.
+            if (ShouldApplyBackpressure(basicHeader.opType))
+            {
+                if (usingSinglePhysicalLog)
+                    backpressure?.Wait(0, GetTailAddress(0));
+                else
+                    BackpressureWaitVector(AllLogsBitmask());
+            }
 
             if (usingSingleLog)
             {

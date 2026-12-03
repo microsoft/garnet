@@ -509,6 +509,63 @@ namespace Garnet.test.cluster
         }
 
 #if DEBUG
+        [TestCase(false, 1)]
+        [TestCase(true, 1)]
+        [TestCase(false, 2)]
+        [TestCase(true, 2)]
+        [CancelAfter(60_000)]
+        public async Task DisklessSyncExcludesFlushBeforeShippingStarts(bool flushAll, int sublogCount)
+        {
+            context.CreateInstances(2, enableAOF: true, enableDisklessSync: true, sublogCount: sublogCount);
+            context.CreateConnection();
+            context.clusterTestUtils.MeetAndAssignSlots(0, 2, context.logger);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]], allowAdmin: true));
+            var db = client.GetDatabase();
+            db.StringSet("before", new string('v', 4096));
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var backpressure = wrapper.appendOnlyFile.backpressure;
+            backpressure.SetBudget(1);
+            const ExceptionInjectionType pause = ExceptionInjectionType.Replication_Pause_After_Diskless_Driver_Registration;
+            using var started = new ManualResetEventSlim();
+            Task flush = Task.CompletedTask;
+            using (ExceptionInjectionHelper.EnabledScope(pause))
+            {
+                try
+                {
+                    context.clusterTestUtils.ClusterReplicate(1, 0, async: true, logger: context.logger);
+                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.That(backpressure.AnyStalled(), Is.True,
+                        "The provisional driver must retain more AOF than the shipping budget.");
+                    flush = Task.Run(() =>
+                    {
+                        started.Set();
+                        if (flushAll)
+                            wrapper.FlushAllDatabases(unsafeTruncateLog: false);
+                        else
+                            wrapper.FlushDatabase(unsafeTruncateLog: false);
+                    });
+                    Assert.That(started.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                    Assert.That(flush.Wait(TimeSpan.FromMilliseconds(100)), Is.False);
+                    ExceptionInjectionHelper.EnableException(pause);
+                    await flush.WaitAsync(TimeSpan.FromSeconds(20));
+                    context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: context.cts.Token);
+                    Assert.That(db.KeyExists("before"), Is.False);
+                    var replica = client.GetServer(context.endpoints[1]);
+                    replica.Execute("READONLY");
+                    Assert.That(replica.Execute("GET", ["before"], CommandFlags.NoRedirect).IsNull, Is.True);
+                    db.StringSet("after", "value");
+                    context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: context.cts.Token);
+                    Assert.That(replica.Execute("GET", ["after"], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.EnableException(pause);
+                    backpressure.SetBudget(-1);
+                    await flush.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public async Task AsyncFlushFailureAfterDemotionIsLogged(bool flushAll)
