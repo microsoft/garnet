@@ -163,6 +163,66 @@ namespace Garnet.test
         }
 
         [TestCase(1, 1, false)]
+        [TestCase(1, 1, true)]
+        [TestCase(1, 2, false)]
+        [TestCase(1, 2, true)]
+        [TestCase(2, 2, false)]
+        [TestCase(2, 2, true)]
+        public async Task SwapAndFlushRecoverTheSameAof(int sublogCount, int replayTaskCount, bool swapBeforeFlush)
+        {
+            StartServer(sublogCount, replayTaskCount);
+            var persistedDbId = swapBeforeFlush ? 1 : 0;
+            AofAddress boundary;
+            using (var client = TestUtils.CreateRequest(countResponseType: CountResponseType.Bytes))
+            {
+                for (var dbId = 0; dbId < 2; dbId++)
+                {
+                    Assert.That(client.Execute($"SELECT {dbId}", 5), Is.EqualTo("+OK\r\n"));
+                    Assert.That(client.Execute($"SET before db{dbId}", 5), Is.EqualTo("+OK\r\n"));
+                }
+                var wrapper = server.Provider.StoreWrapper;
+                Assert.That(await wrapper.TakeCheckpointAsync(background: false), Is.EqualTo(CheckpointStatus.Success));
+                Assert.That(wrapper.TryGetOrAddDatabase(persistedDbId, out var database, out _), Is.True);
+                var log = database.AppendOnlyFile.Log;
+                boundary = log.TailAddress;
+
+                Assert.That(client.Execute("SELECT 0", 5), Is.EqualTo("+OK\r\n"));
+                if (swapBeforeFlush)
+                    Assert.That(client.Execute("SWAPDB 0 1", 5), Is.EqualTo("+OK\r\n"));
+                Assert.That(client.Execute("FLUSHDB SYNC", 5), Is.EqualTo("+OK\r\n"));
+                if (!swapBeforeFlush)
+                    Assert.That(client.Execute("SWAPDB 0 1", 5), Is.EqualTo("+OK\r\n"));
+
+                var flushedDbId = swapBeforeFlush ? 0 : 1;
+                Assert.That(client.Execute($"SELECT {flushedDbId}", 5), Is.EqualTo("+OK\r\n"));
+                Assert.That(client.Execute("EXISTS before", 4), Is.EqualTo(":0\r\n"));
+                Assert.That(client.Execute("SET after flushed", 5), Is.EqualTo("+OK\r\n"));
+                Assert.That(client.Execute($"SELECT {1 - flushedDbId}", 5), Is.EqualTo("+OK\r\n"));
+                Assert.That(client.Execute("EXISTS before", 4), Is.EqualTo(":1\r\n"));
+                Assert.That(client.Execute("SET after untouched", 5), Is.EqualTo("+OK\r\n"));
+                _ = await server.Store.CommitAOFAsync(default);
+                Assert.That(log.BeginAddress.Equals(boundary), Is.True);
+            }
+
+            for (var restart = 0; restart < 2; restart++)
+            {
+                server.Dispose(false);
+                server = null;
+                StartServer(sublogCount, replayTaskCount, recover: true);
+                using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+                // Recovery opens each persisted AOF by its original ID, independently of the live SWAPDB mapping.
+                var flushed = redis.GetDatabase(persistedDbId);
+                var untouched = redis.GetDatabase(1 - persistedDbId);
+                Assert.That(flushed.KeyExists("before"), Is.False);
+                Assert.That(flushed.StringGet("after").ToString(), Is.EqualTo("flushed"));
+                Assert.That(untouched.StringGet("before").ToString(), Is.EqualTo($"db{1 - persistedDbId}"));
+                Assert.That(untouched.StringGet("after").ToString(), Is.EqualTo("untouched"));
+                Assert.That(server.Provider.StoreWrapper.TryGetOrAddDatabase(persistedDbId, out var database, out _), Is.True);
+                Assert.That(database.AppendOnlyFile.Log.BeginAddress.Equals(boundary), Is.True);
+            }
+        }
+
+        [TestCase(1, 1, false)]
         [TestCase(1, 2, true)]
         [TestCase(2, 1, true)]
         [TestCase(2, 2, false)]
@@ -338,9 +398,13 @@ namespace Garnet.test
             }
         }
 
-        [TestCase(AofEntryType.FlushDb)]
-        [TestCase(AofEntryType.FlushAll)]
-        public async Task RecordedFlushIsScopedToItsDatabase(AofEntryType entryType)
+        [TestCase(AofEntryType.FlushDb, 0)]
+        [TestCase(AofEntryType.FlushDb, 1)]
+        [TestCase(AofEntryType.FlushDb, 255)]
+        [TestCase(AofEntryType.FlushAll, 0)]
+        [TestCase(AofEntryType.FlushAll, 1)]
+        [TestCase(AofEntryType.FlushAll, 255)]
+        public async Task RecordedFlushIsScopedToItsDatabase(AofEntryType entryType, int recordedDbId)
         {
             StartServer();
             using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
@@ -351,7 +415,7 @@ namespace Garnet.test
                     Is.EqualTo(CheckpointStatus.Success));
                 Assert.That(server.Provider.StoreWrapper.TryGetOrAddDatabase(1, out var database, out _), Is.True);
                 var log = database.AppendOnlyFile.Log;
-                log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog: false, dbId: 1, log.TailAddress);
+                log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog: false, dbId: recordedDbId, log.TailAddress);
                 redis.GetDatabase(0).StringSet("after", "db0");
                 redis.GetDatabase(1).StringSet("after", "db1");
                 _ = await server.Store.CommitAOFAsync(default);
@@ -436,7 +500,6 @@ namespace Garnet.test
         [TestCase("wrong-length")]
         [TestCase("negative-address")]
         [TestCase("past-tail")]
-        [TestCase("wrong-database")]
         [TestCase("legacy-version")]
         [TestCase("chunked")]
         public async Task InvalidRecordedBoundaryDoesNotClearData(string invalidRecord)
@@ -467,9 +530,6 @@ namespace Garnet.test
                     break;
                 case "past-tail":
                     BitConverter.GetBytes(log.GetTailAddress(0) + 1).CopyTo(record, AofHeader.TotalSize + sizeof(int));
-                    break;
-                case "wrong-database":
-                    record[3] = 1;
                     break;
                 case "legacy-version":
                     record[0] = AofHeader.FlushTruncationAddressVersion - 1;

@@ -404,8 +404,6 @@ namespace Garnet.server
             var headerLength = (int)(payload - ptr);
             if (header.aofHeaderVersion >= AofHeader.FlushTruncationAddressVersion)
             {
-                if (header.databaseId != activeDbId)
-                    ExceptionUtils.ThrowException(new GarnetException("Invalid address-bearing AOF flush header."));
                 var boundaryLength = storeWrapper.serverOptions.AofPhysicalSublogCount * sizeof(long);
                 if (length != headerLength + sizeof(int) + boundaryLength || *(int*)payload != boundaryLength)
                     ExceptionUtils.ThrowException(new GarnetException("Invalid AOF flush boundary length."));
@@ -441,8 +439,9 @@ namespace Garnet.server
                 }
                 else
                 {
-                    if (!storeWrapper.TryGetOrAddDatabase(header.databaseId, out var db, out _))
-                        ExceptionUtils.ThrowException(new GarnetException($"Unable to replay flush for database {header.databaseId}."));
+                    var dbId = truncatedUntil.Length != 0 ? activeDbId : header.databaseId;
+                    if (!storeWrapper.TryGetOrAddDatabase(dbId, out var db, out _))
+                        ExceptionUtils.ThrowException(new GarnetException($"Unable to replay flush for database {dbId}."));
                     DatabaseManagerBase.ReplayFlushDatabase(db, header.UnsafeTruncateLog, truncatedUntil);
                 }
             }
