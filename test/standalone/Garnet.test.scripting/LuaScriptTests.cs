@@ -4168,5 +4168,24 @@ return count";
             var exc = Assert.ThrowsAsync<RedisServerException>(() => db.ScriptEvaluateAsync(Script));
             ClassicAssert.AreEqual("ERR Lua encountered an error: bad argument to unpack", exc.Message);
         }
+
+        [Test]
+        public async Task LuaCMsgPackPackLargeOverflowAsync()
+        {
+            if (!string.IsNullOrEmpty(limitTimeout))
+            {
+                ClassicAssert.Ignore("Allocation time will exceed timeout, ignoring test");
+            }
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            const string Script = "return #cmsgpack.pack(string.rep('A',1000000000), string.rep('B',1200000000))";
+
+            var exc = Assert.ThrowsAsync<RedisServerException>(() => db.ScriptEvaluateAsync(Script));
+
+            // Message varies based on exact configuration, but should be Lua and should mention memory
+            ClassicAssert.IsTrue(exc.Message.StartsWith("ERR Lua encountered an error: ", StringComparison.OrdinalIgnoreCase) && exc.Message.Contains(" memory", StringComparison.OrdinalIgnoreCase));
+        }
     }
 }
