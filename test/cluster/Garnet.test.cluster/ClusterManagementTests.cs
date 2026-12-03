@@ -1282,8 +1282,8 @@ namespace Garnet.test.cluster
             }
             ClassicAssert.AreEqual(value, result);
 
-            // Try to flushall on replica
-            var exception = Assert.Throws<RedisServerException>(() => context.clusterTestUtils.GetServer(replicaIndex).FlushAllDatabases());
+            // Try to flushall on replica - SE.Redis will stop that before sending, so use GarnetClientSession
+            var exception = Assert.ThrowsAsync<Exception>(() => context.clusterTestUtils.GetGarnetClientSession(replicaIndex).ExecuteAsync("FLUSHALL"));
             ClassicAssert.AreEqual("ERR You can't write against a read only replica.", exception.Message);
 
             // Flushall on primary

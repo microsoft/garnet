@@ -862,7 +862,7 @@ namespace Tsavorite.core
                     if (scanUncommitted && allocator.GetPage(allocator.GetTailAddress()) <= allocator.GetPage(currentAddress))
                         return false;
 
-                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page. 
+                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page.
                     var nextStart = allocator.GetLogicalAddressOfStartOfPage(1 + allocator.GetPage(currentAddress));
                     if (Utility.MonotonicUpdate(ref nextAddress, nextStart, out _))
                     {

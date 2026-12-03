@@ -66,6 +66,11 @@ namespace Tsavorite.core
         internal long AllocatorBeginAddress => allocator.BeginAddress;
 
         /// <summary>
+        /// The allocator, used in tests
+        /// </summary>
+        internal TsavoriteLogAllocatorImpl Allocator => allocator;
+
+        /// <summary>
         /// The allocator page that <paramref name="logicalAddress"/> maps to; used in tests to verify that TsavoriteLog uses the
         /// full logical-address range (no read-cache-bit masking), unlike the main-store allocators.
         /// </summary>
@@ -612,6 +617,8 @@ namespace Tsavorite.core
                 // to the restored address, even if that is lower than its current value. Leaving a stale, higher value
                 // (e.g. a replica's pre-restart recovered tail) would let iterators read unwritten (zero) space.
                 Volatile.Write(ref cachedSafeTailAddress, committedUntilAddress);
+
+                NotifyParkedWaiters();
 
                 commitNum = lastCommitNum;
                 this.beginAddress = beginAddress;
