@@ -168,8 +168,9 @@ namespace Tsavorite.core
         const int MaxPerThreadInFlight = SlotsPerShard / 2;
 
         /// <summary>
-        /// Size of the in-flight completion-tracking pool (the <see cref="results"/> array): one entry per slot
-        /// across all shards. Pure managed memory (no kernel cost). Derived from <see cref="NumShards"/>.
+        /// Number of completion-tracking slots in the ordinary submitter shards (<see cref="NumShards"/> of them). The
+        /// <see cref="results"/> array also holds one shard per completion (drainer) thread after these; see <see cref="numDrainerShards"/>.
+        /// Pure managed memory (no kernel cost).
         /// </summary>
         static readonly int MaxResults = NumShards * SlotsPerShard;
 
@@ -181,6 +182,13 @@ namespace Tsavorite.core
         /// kCABIExceptionSentinel (native_device_wrapper.cc).
         /// </summary>
         const int NativeCABIExceptionSentinel = int.MinValue;
+
+        /// <summary>
+        /// The native <c>FASTER::core::Status::Pending</c>, returned only by the single-attempt submits a drainer uses
+        /// (NativeDevice_TryReadAsync / NativeDevice_TryWriteAsync) when the kernel ring is full: nothing was submitted and no
+        /// completion will follow. The other submits never return it.
+        /// </summary>
+        const int NativeStatusPending = 1;
 
         /// <summary>
         /// Floor sector size used when the alignment probe fails (parent directory missing,
@@ -199,6 +207,8 @@ namespace Tsavorite.core
         /// <see cref="CompleteShard"/>. It drives <see cref="Throttle"/> and <see cref="Dispose()"/>'s drain-wait,
         /// and its exact 0↔1 transitions maintain the live <see cref="activeShards"/> occupancy count.
         /// Completion-slot assignment is handled separately by the per-shard free-lists (<see cref="shardFreeSlots"/>).
+        /// The first <see cref="NumShards"/> elements are the ordinary submitter shards; one drainer shard per completion
+        /// thread follows (<see cref="numDrainerShards"/>).
         /// </summary>
         ShardCounter[] shardInFlight;
 
@@ -233,9 +243,19 @@ namespace Tsavorite.core
         /// device's out-of-order completions — a monotonic counter-ring cannot, because a single slow IO can stay
         /// in flight while newer submits wrap the ring back onto its slot and overwrite the still-pending
         /// <see cref="NativeResult"/>, delivering a stale/duplicate context on the late completion. Sharding the
-        /// list (rather than one global queue) keeps this off the contended cache lines at high IOPS.
+        /// list (rather than one global queue) keeps this off the contended cache lines at high IOPS. Indexed like
+        /// <see cref="shardInFlight"/>: the ordinary shards, then the drainer shards.
         /// </summary>
         ConcurrentQueue<int>[] shardFreeSlots;
+
+        /// <summary>
+        /// Number of drainer shards, one per completion thread the device can start (<c>numCompletionThreads</c>), after the
+        /// <see cref="NumShards"/> ordinary shards. A completion thread rents the slots of its own submissions from its drainer
+        /// shard, so no ordinary submitter can leave it without a slot, and it never waits for one: see <see cref="DrainerState"/>.
+        /// Drainer shards are excluded from <see cref="activeShards"/>, so they do not change any ordinary thread's
+        /// <see cref="PerThreadLimit"/>.
+        /// </summary>
+        readonly int numDrainerShards;
 
         /// <summary>
         /// Per-device, per-thread shard assignment. The value factory (<see cref="AssignShard"/>) hands out the
@@ -256,7 +276,8 @@ namespace Tsavorite.core
         /// counter's own return value, so it tracks true occupancy at all times and cannot ratchet up as the .NET
         /// ThreadPool retires and re-injects submitter threads. Because <see cref="Throttle"/> gates each shard's
         /// whole in-flight, dividing the budget by occupied-shard count (rather than by distinct threads) makes the
-        /// aggregate device cap equal the configured throttle regardless of how many threads share a shard.
+        /// aggregate device cap equal the configured throttle regardless of how many threads share a shard. Counts
+        /// ordinary shards only; the drainer shards (<see cref="numDrainerShards"/>) are not throttled.
         /// </summary>
         int activeShards;
 
@@ -270,6 +291,19 @@ namespace Tsavorite.core
         /// native device — and this value — have been established.
         /// </summary>
         int effectiveThrottleLimit = DefaultThrottleLimit;
+
+        /// <summary>
+        /// The calling thread's state as a completion (drainer) thread: set by <see cref="CompletionWorker"/> for the life of
+        /// each drainer thread, and null on every other thread. A drainer drains exactly one device, so the state's
+        /// <see cref="DrainerState.Device"/> tells <see cref="ReadAsync"/> and <see cref="WriteAsync"/> whether a submission
+        /// comes from one of this device's own drainers.
+        /// </summary>
+        [ThreadStatic]
+        static DrainerState currentDrainer;
+
+        /// <summary>Number of submissions by this device's drainers that found the kernel ring full or no free slot in the
+        /// drainer's shard, and were deferred; read by tests.</summary>
+        long deferredDrainerSubmissionCount;
 
         /// <summary>
         /// Configuration captured at construction time; the underlying native device is created
@@ -782,6 +816,14 @@ namespace Tsavorite.core
         [DllImport(NativeLibraryName, EntryPoint = "NativeDevice_WriteAsync", CallingConvention = CallingConvention.Cdecl)]
         static extern int NativeDevice_WriteAsync(IntPtr device, IntPtr source, ulong dest, uint length, AsyncIOCallback callback, IntPtr context);
 
+        // Single-attempt submits for the device's completion threads: they return NativeStatusPending, having submitted nothing,
+        // where the two above would wait for a completion to free room in the kernel ring. A null device returns an error at once.
+        [DllImport(NativeLibraryName, EntryPoint = "NativeDevice_TryReadAsync", CallingConvention = CallingConvention.Cdecl)]
+        static extern int NativeDevice_TryReadAsync(IntPtr device, ulong source, IntPtr dest, uint length, AsyncIOCallback callback, IntPtr context);
+
+        [DllImport(NativeLibraryName, EntryPoint = "NativeDevice_TryWriteAsync", CallingConvention = CallingConvention.Cdecl)]
+        static extern int NativeDevice_TryWriteAsync(IntPtr device, IntPtr source, ulong dest, uint length, AsyncIOCallback callback, IntPtr context);
+
         [DllImport(NativeLibraryName, EntryPoint = "NativeDevice_CreateDir", CallingConvention = CallingConvention.Cdecl)]
         static extern int NativeDevice_CreateDir(IntPtr device, string dir, int deleteExisting);
 
@@ -882,12 +924,13 @@ namespace Tsavorite.core
         /// it transitions 0→1 (the shard becomes occupied), bumps <see cref="activeShards"/>. The 0→1 test reads
         /// the interlocked increment's own return value, so exactly one caller observes the transition even under
         /// concurrent submit/complete on the same shard — keeping <see cref="activeShards"/> an exact, always-current
-        /// live-occupancy count (no background reconciliation, no birth-only ratchet under ThreadPool churn).
+        /// live-occupancy count (no background reconciliation, no birth-only ratchet under ThreadPool churn). A drainer
+        /// shard (index &gt;= <see cref="NumShards"/>) is not counted, so the shard test runs only on these transitions.
         /// </summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         void SubmitToShard(int shard)
         {
-            if (Interlocked.Increment(ref shardInFlight[shard].InFlight) == 1L)
+            if (Interlocked.Increment(ref shardInFlight[shard].InFlight) == 1L && shard < NumShards)
                 Interlocked.Increment(ref activeShards);
         }
 
@@ -901,7 +944,7 @@ namespace Tsavorite.core
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         void CompleteShard(int shard)
         {
-            if (Interlocked.Decrement(ref shardInFlight[shard].InFlight) == 0L)
+            if (Interlocked.Decrement(ref shardInFlight[shard].InFlight) == 0L && shard < NumShards)
                 Interlocked.Decrement(ref activeShards);
         }
 
@@ -909,8 +952,9 @@ namespace Tsavorite.core
         /// Rents a free completion-tracking slot offset from the calling submitter's shard. Under the throttle a
         /// shard never holds more than <see cref="MaxPerThreadInFlight"/> slots at once (&lt; <see cref="SlotsPerShard"/>),
         /// so the fast <see cref="ConcurrentQueue{T}.TryDequeue"/> path always succeeds; the spin is a safety net for
-        /// the rare unthrottled bulk caller (e.g. page reads on recovery). Completions run on separate drainer
-        /// threads that return slots via <see cref="ReturnSlot"/>, so the spin cannot self-deadlock.
+        /// the rare unthrottled bulk caller (e.g. page reads on recovery). The spin waits for a completion to return a
+        /// slot via <see cref="ReturnSlot"/>, which a drainer thread runs; so a drainer never calls this for its own
+        /// device, but takes a slot of its drainer shard without waiting (<see cref="SubmitFromDrainer"/>).
         /// </summary>
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         int RentSlot(int shard)
@@ -950,11 +994,11 @@ namespace Tsavorite.core
         long InFlightInShard(int shard)
             => Volatile.Read(ref shardInFlight[shard].InFlight);
 
-        /// <summary>Sum of in-flight IOs across all shards. Cold path only (Dispose drain, instrumentation).</summary>
+        /// <summary>Sum of in-flight IOs across all shards, ordinary and drainer. Cold path only (Dispose drain, instrumentation).</summary>
         long TotalInFlight()
         {
             long total = 0;
-            for (int s = 0; s < NumShards; s++)
+            for (int s = 0; s < shardInFlight.Length; s++)
                 total += Volatile.Read(ref shardInFlight[s].InFlight);
             return total;
         }
@@ -984,11 +1028,11 @@ namespace Tsavorite.core
             CompleteShard(shard);
         }
 
-        /// <summary>Sum of native-call leases across all shards. Cold path only (Dispose teardown).</summary>
+        /// <summary>Sum of native-call leases across all shards, ordinary and drainer. Cold path only (Dispose teardown).</summary>
         long TotalLeases()
         {
             long total = 0;
-            for (int s = 0; s < NumShards; s++)
+            for (int s = 0; s < shardInFlight.Length; s++)
                 total += Volatile.Read(ref shardInFlight[s].Leases);
             return total;
         }
@@ -1099,6 +1143,348 @@ namespace Tsavorite.core
                 // completion may run on a drainer thread whose own shard differs from the submitter's.
                 CompleteShard(offset / SlotsPerShard);
                 ReturnSlot(offset);
+            }
+        }
+
+        /// <summary>
+        /// The state of one completion (drainer) thread. A drainer reaps the completions of the rings it owns and runs their
+        /// callbacks, and those callbacks can submit to this device: a flush completion submits its page's next queued flush
+        /// fragment (AllocatorBase.AsyncFlushPageCallback), and a read completion can re-issue its read. Normally no other
+        /// thread reaps the drainer's rings, so such a submission must never wait for capacity that only reaping frees, a
+        /// completion slot or room in a kernel ring; otherwise the drainer waits for itself and its rings deliver no
+        /// completion again. So a drainer's submission (<see cref="SubmitFromDrainer"/>):
+        /// <list type="bullet">
+        /// <item>rents its slot from <see cref="Shard"/>, a drainer shard of its own, so no ordinary submitter can take its
+        /// slots;</item>
+        /// <item>submits through the native single-attempt submit, which reports a full ring as
+        /// <see cref="NativeStatusPending"/> instead of retrying until a completion frees room;</item>
+        /// <item>and, when its shard has no free slot or the ring is full, is deferred: kept in this drainer's FIFO list,
+        /// holding its in-flight count (and its slot, once it has one), and retried by <see cref="RetryDeferredSubmissions"/>
+        /// after each of the drainer's reap passes, which free both. While the list is non-empty,
+        /// <see cref="CompletionWorker"/> polls its rings rather than blocking on one, so the retries are not delayed.</item>
+        /// </list>
+        /// While submissions are deferred, a new one joins the tail of the list without an attempt, so a deferred submission
+        /// is never overtaken by a later one from the same drainer. A deferred submission waits only while the slots or the
+        /// ring are truly full, and the drainer, which waits for nothing, keeps reaping and so frees them. Once disposal is
+        /// published, the drainer fails its deferred submissions through their callbacks, so that <see cref="Dispose()"/>'s
+        /// wait for in-flight IO ends.
+        /// </summary>
+        /// <remarks>
+        /// Only its drainer thread touches this state: the submissions it defers and its retries both run on that thread, so
+        /// the state is unsynchronized. Deferral allocates only when the list outgrows its array. Drainers run only on the
+        /// Linux backends: the Windows backend completes IO on the .NET ThreadPool, where a waiting thread stops no other
+        /// completion, and so starts none.
+        /// </remarks>
+        sealed class DrainerState
+        {
+            /// <summary>Initial length of <see cref="deferred"/>, a power of two.</summary>
+            const int InitialDeferredCapacity = 8;
+
+            /// <summary>The device this drainer drains, the only one whose submissions it handles this way.</summary>
+            internal readonly NativeStorageDevice Device;
+
+            /// <summary>This drainer's slot shard, at or above <see cref="NumShards"/>.</summary>
+            internal readonly int Shard;
+
+            /// <summary>The deferred submissions: a circular FIFO starting at <see cref="deferredHead"/>, whose length is a
+            /// power of two.</summary>
+            DeferredSubmission[] deferred = new DeferredSubmission[InitialDeferredCapacity];
+
+            /// <summary>Index in <see cref="deferred"/> of the oldest deferred submission.</summary>
+            int deferredHead;
+
+            /// <summary>Number of deferred submissions.</summary>
+            int deferredCount;
+
+            internal DrainerState(NativeStorageDevice device, int shard)
+            {
+                Device = device;
+                Shard = shard;
+            }
+
+            /// <summary>Whether any submission is deferred.</summary>
+            internal bool HasDeferred => deferredCount > 0;
+
+            /// <summary>The oldest deferred submission. Valid only while <see cref="HasDeferred"/>, and only until the list
+            /// next changes.</summary>
+            internal ref DeferredSubmission Oldest => ref deferred[deferredHead];
+
+            /// <summary>Appends <paramref name="submission"/> to the list, growing its array if it is full.</summary>
+            internal void Append(in DeferredSubmission submission)
+            {
+                if (deferredCount == deferred.Length)
+                {
+                    var grown = new DeferredSubmission[deferred.Length * 2];
+                    for (var i = 0; i < deferredCount; i++)
+                        grown[i] = deferred[(deferredHead + i) & (deferred.Length - 1)];
+                    deferred = grown;
+                    deferredHead = 0;
+                }
+                deferred[(deferredHead + deferredCount) & (deferred.Length - 1)] = submission;
+                deferredCount++;
+            }
+
+            /// <summary>Removes and returns the oldest deferred submission, clearing its element so that it roots nothing.</summary>
+            internal DeferredSubmission RemoveOldest()
+            {
+                var submission = deferred[deferredHead];
+                deferred[deferredHead] = default;
+                deferredHead = (deferredHead + 1) & (deferred.Length - 1);
+                deferredCount--;
+                return submission;
+            }
+        }
+
+        /// <summary>A drainer's read or write that the kernel has not yet accepted; see <see cref="DrainerState"/>.</summary>
+        struct DeferredSubmission
+        {
+            /// <summary>The native device address, segment and offset combined, as the native submit takes it.</summary>
+            internal ulong DeviceAddress;
+
+            /// <summary>The IO's buffer: a write's source, a read's destination.</summary>
+            internal IntPtr Buffer;
+
+            /// <summary>The caller's completion callback.</summary>
+            internal DeviceIOCompletionCallback Callback;
+
+            /// <summary>The caller's context for <see cref="Callback"/>.</summary>
+            internal object Context;
+
+            /// <summary>Bytes to transfer.</summary>
+            internal uint Length;
+
+            /// <summary>The submission's slot, in its drainer's shard, or -1 until it has one.</summary>
+            internal int Offset;
+
+            /// <summary>Whether the submission is a write; otherwise a read.</summary>
+            internal bool IsWrite;
+        }
+
+        /// <summary>
+        /// Submits a read or write for one of this device's drainers, which must not wait: see <see cref="DrainerState"/>. As an
+        /// ordinary submit does, it accepts the IO at once, and the caller's callback runs exactly once, when the IO completes or
+        /// fails; the kernel takes the IO now, or it is deferred and retried after the drainer's next reap pass.
+        /// </summary>
+        /// <param name="drainer">The calling thread's drainer state, whose device is this one.</param>
+        /// <param name="isWrite">Whether the submission is a write; otherwise a read.</param>
+        /// <param name="deviceAddress">The native device address, segment and offset combined.</param>
+        /// <param name="buffer">The IO's buffer: a write's source, a read's destination.</param>
+        /// <param name="length">Bytes to transfer.</param>
+        /// <param name="callback">The caller's completion callback.</param>
+        /// <param name="context">The caller's context for <paramref name="callback"/>.</param>
+        void SubmitFromDrainer(DrainerState drainer, bool isWrite, ulong deviceAddress, IntPtr buffer, uint length,
+            DeviceIOCompletionCallback callback, object context)
+        {
+            // The IO's in-flight count, on the drainer's shard. Its completion (_callback) drops it, or its failure, here, in a retry,
+            // or once disposal is published; Dispose waits for it as for any IO, so a deferred submission holds it until then. Unlike
+            // an ordinary submitter, a drainer takes no native-call lease: Dispose joins every drainer before it frees the native handle.
+            int shard = drainer.Shard;
+            SubmitToShard(shard);
+            if (Volatile.Read(ref disposedFlag) != 0)
+            {
+                // The Dekker-style fence of ReadAsync: either Dispose's drain observes the bump above, or this observes disposal.
+                CompleteShard(shard);
+                callback(uint.MaxValue, 0, context, ioException: default);
+                return;
+            }
+
+            var submission = new DeferredSubmission
+            {
+                DeviceAddress = deviceAddress,
+                Buffer = buffer,
+                Callback = callback,
+                Context = context,
+                Length = length,
+                Offset = -1,
+                IsWrite = isWrite,
+            };
+
+            // While submissions are deferred, a new one joins the tail of the list, so that it does not overtake them.
+            if (drainer.HasDeferred || !shardFreeSlots[shard].TryDequeue(out submission.Offset))
+            {
+                submission.Offset = -1;
+                DeferDrainerSubmission(drainer, in submission);
+                return;
+            }
+            results[submission.Offset] = new NativeResult { callback = callback, context = context };
+
+            int status;
+            try
+            {
+                status = TrySubmitOnce(nativeDevice, in submission);
+            }
+            catch (Exception e)
+            {
+                // As in ReadAsync and WriteAsync, the failure goes to the callback, and an exception the callback throws propagates.
+                logger?.LogCritical(e, "NativeStorageDevice: a drainer's {operation} submission failed", isWrite ? nameof(WriteAsync) : nameof(ReadAsync));
+                try
+                {
+                    callback(uint.MaxValue, 0, context, ioException: e);
+                }
+                finally
+                {
+                    CompleteShard(shard);
+                    ReturnSlot(submission.Offset);
+                }
+                return;
+            }
+
+            if (status == 0)
+                return;
+            if (status == NativeStatusPending)
+            {
+                // The ring is full: keep the slot and the in-flight count, and retry after the drainer's next reap pass.
+                DeferDrainerSubmission(drainer, in submission);
+                return;
+            }
+
+            var error = SubmissionError(isWrite, status);
+            logger?.LogCritical(error, "NativeStorageDevice: a drainer's {operation} submission failed", isWrite ? nameof(WriteAsync) : nameof(ReadAsync));
+            try
+            {
+                callback((uint)(error.HResult & 0x0000FFFF), 0, context, ioException: error);
+            }
+            finally
+            {
+                CompleteShard(shard);
+                ReturnSlot(submission.Offset);
+            }
+        }
+
+        /// <summary>Defers a drainer's submission that cannot be made now; see <see cref="DrainerState"/>.</summary>
+        void DeferDrainerSubmission(DrainerState drainer, in DeferredSubmission submission)
+        {
+            drainer.Append(in submission);
+            _ = Interlocked.Increment(ref deferredDrainerSubmissionCount);
+        }
+
+        /// <summary>Number of drainer submissions that were deferred; see <see cref="DrainerState"/>.</summary>
+        internal long DeferredDrainerSubmissionCount => Volatile.Read(ref deferredDrainerSubmissionCount);
+
+        /// <summary>Makes one native submission attempt for <paramref name="submission"/>, which holds a slot, and returns the native
+        /// status: 0 once the kernel has the IO, <see cref="NativeStatusPending"/> for a full ring, or an error.</summary>
+        int TrySubmitOnce(IntPtr device, in DeferredSubmission submission)
+            => NativeStatus(submission.IsWrite
+                ? NativeDevice_TryWriteAsync(device, submission.Buffer, submission.DeviceAddress, submission.Length, _callbackDelegate, (IntPtr)submission.Offset)
+                : NativeDevice_TryReadAsync(device, submission.DeviceAddress, submission.Buffer, submission.Length, _callbackDelegate, (IntPtr)submission.Offset));
+
+        /// <summary>The exception that reports a native submission's error <paramref name="status"/>, worded as ReadAsync and WriteAsync
+        /// word it. Must be created on the submitting thread, whose native last error it includes.</summary>
+        static IOException SubmissionError(bool isWrite, int status)
+            => new(isWrite
+                ? $"Error writing to log file (status {status}){FormatNativeError()}"
+                : $"Error reading from log file (status {status}){FormatNativeError()}", status);
+
+        /// <summary>
+        /// Retries <paramref name="drainer"/>'s deferred submissions after one of its reap passes, oldest first, and stops at the
+        /// first that still finds no free slot in the drainer's shard or a full ring, since later passes free those. Once disposal
+        /// is published, fails them instead. Runs on the drainer's thread, and never throws.
+        /// </summary>
+        /// <returns>Whether any deferred submission was submitted or failed.</returns>
+        bool RetryDeferredSubmissions(DrainerState drainer, IntPtr device)
+        {
+            var progressed = false;
+            while (drainer.HasDeferred)
+            {
+                if (Volatile.Read(ref disposedFlag) != 0)
+                {
+                    FailDeferredSubmissions(drainer);
+                    return true;
+                }
+
+                // No callback runs while this reference is in use, so the list cannot change under it: a native submit never
+                // runs a completion inline.
+                ref var oldest = ref drainer.Oldest;
+                if (oldest.Offset < 0)
+                {
+                    if (!shardFreeSlots[drainer.Shard].TryDequeue(out var offset))
+                        return progressed;
+                    oldest.Offset = offset;
+                    results[offset] = new NativeResult { callback = oldest.Callback, context = oldest.Context };
+                }
+
+                int status;
+                Exception exception = null;
+                try
+                {
+                    status = TrySubmitOnce(device, in oldest);
+                }
+                catch (Exception e)
+                {
+                    status = -1;
+                    exception = e;
+                }
+                if (status == NativeStatusPending)
+                    return progressed;
+
+                var submission = drainer.RemoveOldest();
+                progressed = true;
+                if (status == 0)
+                    continue;
+
+                // The failure's callback may submit again, which appends to the list; the loop then retries that too.
+                uint errorCode;
+                if (exception is null)
+                {
+                    exception = SubmissionError(submission.IsWrite, status);
+                    errorCode = (uint)(status & 0x0000FFFF);
+                }
+                else
+                    errorCode = uint.MaxValue;
+                try
+                {
+                    logger?.LogCritical(exception, "NativeStorageDevice: a deferred drainer submission failed");
+                }
+                catch
+                {
+                    // The logger is host-supplied and may throw; nothing may escape the drainer's loop.
+                }
+                FailDrainerSubmission(drainer.Shard, in submission, errorCode, exception);
+            }
+            return progressed;
+        }
+
+        /// <summary>
+        /// Fails every deferred submission of <paramref name="drainer"/> through its callback, as a submission that observes
+        /// disposal fails, so that <see cref="Dispose()"/>'s wait for in-flight IO ends. Runs on the drainer's thread, and never
+        /// throws.
+        /// </summary>
+        void FailDeferredSubmissions(DrainerState drainer)
+        {
+            while (drainer.HasDeferred)
+            {
+                var submission = drainer.RemoveOldest();
+                FailDrainerSubmission(drainer.Shard, in submission, uint.MaxValue, ioException: null);
+            }
+        }
+
+        /// <summary>
+        /// Reports a drainer submission's failure to its callback, then releases its in-flight count and its slot, if it has one,
+        /// in the order <see cref="_callback"/> releases them for a completion. Never throws: on the drainer's loop there is no
+        /// caller to report an exception to.
+        /// </summary>
+        void FailDrainerSubmission(int shard, in DeferredSubmission submission, uint errorCode, Exception ioException)
+        {
+            try
+            {
+                submission.Callback(errorCode, 0, submission.Context, ioException);
+            }
+            catch (Exception ex)
+            {
+                try
+                {
+                    logger?.LogCritical(ex, "Unhandled exception in the IO completion callback of a deferred drainer submission");
+                }
+                catch
+                {
+                    // Nothing further can be reported from the drainer's loop.
+                }
+            }
+            finally
+            {
+                CompleteShard(shard);
+                if (submission.Offset >= 0)
+                    ReturnSlot(submission.Offset);
             }
         }
 
@@ -1352,15 +1738,19 @@ namespace Tsavorite.core
             // In-flight accounting is sharded per submitter thread to avoid the global cache-line
             // contention at high IOPS. The counter array is allocated up front (small,
             // a few KB) because Throttle() may run before the first IO creates the native device.
-            shardInFlight = new ShardCounter[NumShards];
+            // The ordinary shards are followed by one drainer shard per completion thread the device can start (see
+            // numDrainerShards); a device whose backend starts no drainers (Windows) leaves those unused.
+            numDrainerShards = numCompletionThreadsConfig;
+            int totalShards = NumShards + numDrainerShards;
+            shardInFlight = new ShardCounter[totalShards];
             shardIndex = new ThreadLocal<int>(AssignShard);
 
             // Per-shard free-list of completion slots, each pre-populated with its shard's contiguous block of
             // slot offsets into results[]. Allocated up front (not lazily per shard) so a completion drainer can
             // safely return a slot to its owning shard's list without racing that list's construction. See
             // shardFreeSlots. results[] itself is allocated lazily on first IO (EnsureNativeDeviceCreated).
-            shardFreeSlots = new ConcurrentQueue<int>[NumShards];
-            for (int s = 0; s < NumShards; s++)
+            shardFreeSlots = new ConcurrentQueue<int>[totalShards];
+            for (int s = 0; s < totalShards; s++)
             {
                 var freeList = new ConcurrentQueue<int>();
                 int baseOffset = s * SlotsPerShard;
@@ -1535,7 +1925,7 @@ namespace Tsavorite.core
                             "Rebuild the native library from this branch (libs/storage/Tsavorite/cc) and reinstall the resulting binary into libs/storage/Tsavorite/cs/src/core/Device/runtimes/<rid>/native/.");
                     }
 
-                    if (results == null) results = new NativeResult[MaxResults];
+                    if (results == null) results = new NativeResult[shardFreeSlots.Length * SlotsPerShard];
 
                     // NativeDevice_QueueRun doubles as the platform capability probe: a negative result
                     // means the backend has no drainable completion queue, so no drainer is started. Only
@@ -1550,13 +1940,18 @@ namespace Tsavorite.core
                             _ = NativeDevice_NumIoContexts(newDevice);
                             _ = NativeDevice_QueueRunFor(newDevice, 0, 0);
                             _ = NativeDevice_TryCompleteMine(newDevice);
+                            // The drainers submit through the single-attempt exports. Given a null device, each returns an error
+                            // at once without submitting, so this only checks that they exist.
+                            _ = NativeDevice_TryReadAsync(IntPtr.Zero, 0, IntPtr.Zero, 0, null, IntPtr.Zero);
+                            _ = NativeDevice_TryWriteAsync(IntPtr.Zero, IntPtr.Zero, 0, 0, null, IntPtr.Zero);
                         }
                         catch (EntryPointNotFoundException ex)
                         {
                             throw new TsavoriteException(
                                 "Loaded libnative_device.so/dll is missing the sharded-ABI exports " +
-                                "NativeDevice_NumIoContexts / NativeDevice_QueueRunFor / NativeDevice_TryCompleteMine. " +
-                                "The shared library predates the multi-io-context change and must be rebuilt from this branch " +
+                                "NativeDevice_NumIoContexts / NativeDevice_QueueRunFor / NativeDevice_TryCompleteMine, " +
+                                "or the single-attempt exports NativeDevice_TryReadAsync / NativeDevice_TryWriteAsync. " +
+                                "The shared library predates them and must be rebuilt from this branch " +
                                 "(libs/storage/Tsavorite/cc) and the resulting binary installed to " +
                                 "libs/storage/Tsavorite/cs/src/core/Device/runtimes/<rid>/native/.", ex);
                         }
@@ -1597,7 +1992,9 @@ namespace Tsavorite.core
                             int startCtx = nextStart;
                             int count = baseCount + (i < remainder ? 1 : 0);
                             nextStart += count;
-                            var drainer = new Thread(() => CompletionWorker(newDevice, startCtx, count))
+                            // numDrainers <= numCompletionThreadsConfig == numDrainerShards, so each drainer has a shard of its own.
+                            var drainerState = new DrainerState(this, NumShards + i);
+                            var drainer = new Thread(() => CompletionWorker(newDevice, startCtx, count, drainerState))
                             {
                                 IsBackground = true
                             };
@@ -1719,6 +2116,14 @@ namespace Tsavorite.core
             // operations is negligible vs the syscall itself.
             ThrowIfMisaligned(sourceAddress, readLength, destinationAddress, nameof(ReadAsync));
 
+            // One of this device's own drainers must not wait for a slot or for ring room, which only its reaping frees.
+            var drainer = currentDrainer;
+            if (drainer is not null && ReferenceEquals(drainer.Device, this))
+            {
+                SubmitFromDrainer(drainer, isWrite: false, ((ulong)segmentId << segmentSizeBits) | sourceAddress, destinationAddress, readLength, callback, context);
+                return;
+            }
+
             // Sharded, contention-free slot + in-flight accounting. The slot is rented from this submitter's
             // shard free-list and returned only when the IO completes (in _callback or an error path below), so
             // a slow IO's slot is never reused while it is still in flight — the correctness the counter-ring it
@@ -1806,6 +2211,14 @@ namespace Tsavorite.core
             // actual offsets/lengths/buffer pointers visible so the caller can diagnose
             // whichever upper-layer staging buffer is misaligned.
             ThrowIfMisaligned(destinationAddress, numBytesToWrite, sourceAddress, nameof(WriteAsync));
+
+            // One of this device's own drainers must not wait; see ReadAsync.
+            var drainer = currentDrainer;
+            if (drainer is not null && ReferenceEquals(drainer.Device, this))
+            {
+                SubmitFromDrainer(drainer, isWrite: true, ((ulong)segmentId << segmentSizeBits) | destinationAddress, sourceAddress, numBytesToWrite, callback, context);
+                return;
+            }
 
             // Sharded slot + in-flight accounting; see ReadAsync for the full rationale.
             int shard = GetShard();
@@ -2137,7 +2550,9 @@ namespace Tsavorite.core
             // the flag, so — Dekker-style — either they observe disposal and back out without touching the
             // handle, or this drain observes their bump and waits. The in-flight decrement for an accepted IO
             // runs in _callback's `finally` after the user callback, so once in-flight reaches 0 all completions
-            // (and their user callbacks) have finished.
+            // (and their user callbacks) have finished. A drainer's deferred submission holds its in-flight count
+            // too; the drainer, which polls while it holds any, fails them through their callbacks once it observes
+            // the flag (RetryDeferredSubmissions), so they do not hold this drain up.
             //
             // Bounded, because in-flight only returns to zero if the kernel completes every accepted IO. A
             // completion that never arrives (a stalled device or driver, a dropped CQE, an io_uring ring whose
@@ -2458,7 +2873,10 @@ namespace Tsavorite.core
         /// fire. For a range it never blocks on any one ring — blocking would hide completions on the
         /// siblings for the whole timeout — so it polls every ring non-blocking (timeout 0), yields on a
         /// brief idle, and sleeps 1 ms only after <see cref="CompletionWorkerIdleSpinBudget"/> consecutive
-        /// idle passes; cancellation is observed within one pass, with no wake dependency.
+        /// idle passes; cancellation is observed within one pass, with no wake dependency. While the drainer
+        /// holds deferred submissions (<see cref="DrainerState"/>) it retries them after every pass, and the
+        /// single-ring path polls the same way, so that neither waits on a ring whose completions may not be
+        /// the ones that free room.
         /// </summary>
         /// <param name="device">
         /// The native handle to drain, passed by value rather than read from <c>nativeDevice</c>, which is published
@@ -2467,8 +2885,12 @@ namespace Tsavorite.core
         /// </param>
         /// <param name="startCtx">First ring shard owned by this drainer.</param>
         /// <param name="ctxCount">Number of contiguous ring shards owned by this drainer.</param>
-        void CompletionWorker(IntPtr device, int startCtx, int ctxCount)
+        /// <param name="drainer">This drainer's slot shard and deferred submissions; see <see cref="DrainerState"/>.</param>
+        void CompletionWorker(IntPtr device, int startCtx, int ctxCount, DrainerState drainer)
         {
+            // Callbacks this thread runs can submit to this device; ReadAsync and WriteAsync then take the drainer's path.
+            currentDrainer = drainer;
+
             // Defense-in-depth: catch around the whole drain loop. _callback already swallows
             // all exceptions from the user callback (see its big comment), but if anything
             // else managed-side throws here (e.g. nativeDevice goes IntPtr.Zero mid-call
@@ -2478,7 +2900,8 @@ namespace Tsavorite.core
             // whole engine deadlocks. So if anything escapes, log it loudly and exit cleanly.
             try
             {
-                // Consecutive idle poll-passes for the multi-ring path below; reset on any drained event.
+                // Consecutive idle poll-passes, for the multi-ring path and for the single-ring path while it holds deferred
+                // submissions; reset on any drained event or deferred submission that made progress.
                 long idleSpins = 0;
                 // Timestamp before which no further broken-drain report is emitted; 0 reports the next one at once.
                 long nextBrokenDrainReport = 0;
@@ -2488,8 +2911,10 @@ namespace Tsavorite.core
 
                     if (ctxCount <= 1)
                     {
-                        // Single ring: block directly on it with the timeout (single-ring fast path).
-                        int rc = NativeDevice_QueueRunFor(device, startCtx, CompletionWorkerTimeoutSecs);
+                        // Single ring: block directly on it with the timeout (single-ring fast path), unless this drainer holds
+                        // deferred submissions. Those wait for a slot of its shard or for room in the ring its thread submits to,
+                        // which another drainer may own, so blocking here could delay them for the whole timeout; poll instead.
+                        int rc = NativeDevice_QueueRunFor(device, startCtx, drainer.HasDeferred ? 0 : CompletionWorkerTimeoutSecs);
                         if (rc == NativeCABIExceptionSentinel)
                         {
                             // The native drain threw and was firewalled by the C ABI guard (instead of
@@ -2511,6 +2936,19 @@ namespace Tsavorite.core
                         else
                         {
                             nextBrokenDrainReport = 0;
+                        }
+
+                        // Retry deferred submissions after the pass, which may have freed slots or room, or deferred more. While
+                        // they wait without progress, back off as the multi-ring path does when idle.
+                        if (drainer.HasDeferred)
+                        {
+                            if (RetryDeferredSubmissions(drainer, device) || rc > 0)
+                                idleSpins = 0;
+                            else if (++idleSpins >= CompletionWorkerIdleSpinBudget)
+                            {
+                                Thread.Sleep(1);
+                                continue;
+                            }
                         }
                         Thread.Yield();
                         continue;
@@ -2538,6 +2976,10 @@ namespace Tsavorite.core
                         else if (rc < 0)
                             undrainable++;
                     }
+
+                    // Retry deferred submissions after the pass, which may have freed slots or room; progress keeps the loop hot.
+                    var progressed = drainer.HasDeferred && RetryDeferredSubmissions(drainer, device);
+
                     if (faulted)
                     {
                         logger?.LogError("NativeStorageDevice completion drainer (startCtx={startCtx}, count={ctxCount}) hit a native exception: {error}", startCtx, ctxCount, GetNativeLastError());
@@ -2566,7 +3008,7 @@ namespace Tsavorite.core
                             Thread.Sleep(BrokenDrainBackoffMs);
                             idleSpins = 0;
                         }
-                        else if (drained > 0)
+                        else if (drained > 0 || progressed)
                         {
                             idleSpins = 0;      // stay hot: re-poll immediately
                         }
@@ -2584,6 +3026,13 @@ namespace Tsavorite.core
             catch (Exception ex)
             {
                 logger?.LogCritical(ex, "NativeStorageDevice completion drainer (startCtx={startCtx}) terminated by unhandled exception", startCtx);
+            }
+            finally
+            {
+                // The loop ends after Dispose has waited for in-flight IO, which includes deferred submissions, so the list is
+                // normally empty here. Fail whatever a drain timeout or a fault left, so that no caller waits for it.
+                FailDeferredSubmissions(drainer);
+                currentDrainer = null;
             }
         }
 
