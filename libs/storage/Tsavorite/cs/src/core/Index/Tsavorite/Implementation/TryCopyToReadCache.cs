@@ -53,7 +53,7 @@ namespace Tsavorite.core
                 return false;
             var newLogRecord = WriteNewRecordInfo(inputLogRecord, readcacheBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, inNewVersion: false, previousAddress: stackCtx.hei.Address);
 
-            stackCtx.SetNewRecord(newLogicalAddress | RecordInfo.kIsReadCacheBitMask);
+            stackCtx.SetNewRecord(newLogicalAddress | kIsReadCacheBitMask);
             _ = newLogRecord.TryCopyFrom(in inputLogRecord, in sizeInfo);
 
             // Insert the new record by CAS'ing it into the hash entry (read-cache records are always head-inserted).
@@ -62,7 +62,7 @@ namespace Tsavorite.core
             // have changed hei.entry and failed this CAS - or it already existed when the pending read completed, in
             // which case the pending-read pre-check / re-issue (see InternalContinuePendingRead) would have used it
             // instead of promoting. So a successful CAS here cannot shadow a newer value.
-            if (!stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
+            if (!stackCtx.hei.TryCAS(newLogicalAddress | kIsReadCacheBitMask))
             {
                 // Another insert won the head; abandon this copy (read-cache population is best-effort).
                 stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);

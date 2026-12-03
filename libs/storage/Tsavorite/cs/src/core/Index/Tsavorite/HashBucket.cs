@@ -12,7 +12,7 @@ namespace Tsavorite.core
     [StructLayout(LayoutKind.Explicit, Size = Constants.kEntriesPerBucket * 8)]
     internal unsafe struct HashBucket
     {
-        // We use the first overflow bucket for latching, reusing all bits after the address.
+        // Overflow addresses are unshifted allocator indices, not packed record addresses. The first overflow word also holds latches.
         const int kSharedLatchBits = 63 - kAddressBits;
         const int kExclusiveLatchBits = 1;
 

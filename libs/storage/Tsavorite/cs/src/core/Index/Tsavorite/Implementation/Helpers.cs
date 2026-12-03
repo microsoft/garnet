@@ -46,7 +46,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool IsRecordVersionNew(long logicalAddress)
         {
-            HashBucketEntry entry = new() { word = logicalAddress };
+            HashBucketEntry entry = new() { Address = logicalAddress };
             return IsEntryVersionNew(ref entry);
         }
 

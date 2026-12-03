@@ -79,7 +79,7 @@ namespace Tsavorite.core
             HashBucketEntry updatedEntry = new()
             {
                 Tag = tag,
-                Address = newLogicalAddress & kAddressBitMask,
+                Address = newLogicalAddress,
                 Tentative = false
             };
 

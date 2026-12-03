@@ -208,7 +208,7 @@ namespace Tsavorite.core
                 //                   |----- readcache records -----|    |------ main log records ------|
                 //      hashtable -> rcN -> ... -> rc3 -> rc2 -> rc1 -> mN -> ... -> m3 -> m2 -> m1 -> 0
 
-                // This diagram shows that this readcache record's PreviousAddress (in 'entry') is always a lower-readcache or non-readcache logicalAddress,
+                // This diagram shows that this readcache record's PreviousAddress is always a lower-readcache or non-readcache logicalAddress,
                 // and therefore this record and the entire sub-chain "to the right" should be evicted. The sequence of events is:
                 //  1. Get the key from the readcache for this to-be-evicted record.
                 //  2. Call FindTag on that key in the main store to get the start of the hash chain.
@@ -239,10 +239,10 @@ namespace Tsavorite.core
             // nextPhysicalAddress remains Constants.kInvalidAddress if hei.Address is < HeadAddress; othrwise, it is the lowest-address readcache record
             // remaining following this eviction, and its .PreviousAddress is updated to each lower record in turn until we hit a non-readcache record.
             var nextPhysicalAddress = kInvalidAddress;
-            HashBucketEntry entry = new() { word = hei.entry.word };
-            while (entry.IsReadCache)
+            var address = hei.Address;
+            while (IsReadCache(address))
             {
-                var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(entry.Address));
+                var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(address));
                 ref var recordInfo = ref logRecord.InfoRef;
 
 #if DEBUG
@@ -254,36 +254,35 @@ namespace Tsavorite.core
 #endif
 
                 // If the record's address is above the eviction range, leave it there and track nextPhysicalAddress.
-                if (AbsoluteAddress(entry.Address) >= rcToLogicalAddress)
+                if (AbsoluteAddress(address) >= rcToLogicalAddress)
                 {
-                    Debug.Assert(!IsReadCache(recordInfo.PreviousAddress) || entry.Address > recordInfo.PreviousAddress, "Invalid ordering in readcache chain");
+                    Debug.Assert(!IsReadCache(recordInfo.PreviousAddress) || address > recordInfo.PreviousAddress, "Invalid ordering in readcache chain");
 
                     nextPhysicalAddress = logRecord.physicalAddress;
-                    entry.word = recordInfo.PreviousAddress;
+                    address = recordInfo.PreviousAddress;
                     continue;
                 }
 
-                // The record is being evicted. If we have a higher readcache record that is not being evicted, unlink 'entry.Address' by setting
-                // (nextPhysicalAddress).PreviousAddress to (entry.Address).PreviousAddress.
+                // If a higher readcache record is retained, unlink this record through that record's PreviousAddress.
                 if (nextPhysicalAddress != kInvalidAddress)
                 {
                     ref var nextri = ref LogRecord.GetInfoRef(nextPhysicalAddress);
-                    if (nextri.TryUpdateAddress(entry.Address, recordInfo.PreviousAddress))
+                    if (nextri.TryUpdateAddress(address, recordInfo.PreviousAddress))
                     {
                         recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
-                        entry.word = nextri.PreviousAddress;
+                        address = nextri.PreviousAddress;
                     }
                     else
-                        Debug.Assert(entry.word == nextri.PreviousAddress, "We should be about to retry nextri.PreviousAddress");
+                        Debug.Assert(address == nextri.PreviousAddress, "We should be about to retry nextri.PreviousAddress");
                     continue;
                 }
 
-                // We are evicting the record whose address is in the hash bucket; unlink 'la' by setting the hash bucket to point to (la).PreviousAddress.
+                // Unlink the record at the hash-chain head by pointing the hash bucket to its PreviousAddress.
                 if (hei.TryCAS(recordInfo.PreviousAddress))
                     recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
                 else
                     hei.SetToCurrent();
-                entry.word = hei.entry.word;
+                address = hei.Address;
             }
         }
     }

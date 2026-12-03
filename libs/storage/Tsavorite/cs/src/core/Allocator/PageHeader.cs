@@ -10,8 +10,8 @@ namespace Tsavorite.core
     {
         /// <summary>Current version of <see cref="PageHeader"/></summary>
         const ushort CurrentHeaderVersion = 0;
-        /// <summary>Current version of <see cref="RecordInfo"/>, <see cref="RecordDataHeader"/>, and layout of objects on the page</summary>
-        const ushort CurrentRecordVersion = 0;
+        /// <summary>Version 1 packs <see cref="RecordInfo.PreviousAddress"/> in eight-byte units; record and page-header sizes are unchanged.</summary>
+        const ushort CurrentRecordVersion = 1;
 
         /// <summary>The number of bits in the size of the struct. Currently set to make <see cref="Size"/> the size that the 0'th page offset was in earlier versions; 64 bytes</summary>
         internal const int SizeBits = 6;

@@ -109,6 +109,39 @@ namespace Tsavorite.test.recovery
         /// not exercise read-cache eviction, so the rewrite is a no-op.</summary>
         private static unsafe SkipReadCache NoOpSkipReadCache() => static bucket => { };
 
+        [Test]
+        public unsafe void HighRecordAddressesSurviveIndexCheckpointWithOverflow()
+        {
+            table = new TsavoriteBase();
+            table.Initialize(16, SectorSize);
+            for (var ii = 0; ii < 64; ++ii)
+            {
+                HashEntryInfo hei = new((long)(ii + 1) << HashBucketEntry.kHashTagShift);
+                table.FindOrCreateTag(ref hei, 0);
+                Assert.That(hei.TryCAS((1L << 49) + LogAddress.FirstValidAddress + ii * 8), Is.True);
+            }
+
+            table.TakeIndexFuzzyCheckpoint(0, htDevice, out var htBytes, ofbDevice, out var ofbBytes, out var numOfbBuckets);
+            table.IsIndexFuzzyCheckpointCompletedAsync().GetAwaiter().GetResult();
+            Assert.That(numOfbBuckets, Is.GreaterThan(0));
+            var recovered = new TsavoriteBase();
+            try
+            {
+                recovered.Initialize(16, SectorSize);
+                recovered.RecoverFuzzyIndexAsync(0, htDevice, htBytes, ofbDevice, numOfbBuckets, ofbBytes, default).GetAwaiter().GetResult();
+                for (var ii = 0; ii < 64; ++ii)
+                {
+                    HashEntryInfo hei = new((long)(ii + 1) << HashBucketEntry.kHashTagShift);
+                    Assert.That(recovered.FindTag(ref hei), Is.True);
+                    Assert.That(hei.Address, Is.EqualTo((1L << 49) + LogAddress.FirstValidAddress + ii * 8));
+                }
+            }
+            finally
+            {
+                recovered.Free();
+            }
+        }
+
         /// <summary>Assert that <paramref name="requests"/> cover [0, <paramref name="totalBytes"/>) exactly once, in
         /// order, with no request larger than <paramref name="maxBytesPerRequest"/>.</summary>
         private static void AssertChunksTile((ulong offset, uint length)[] requests, ulong totalBytes, long maxBytesPerRequest)

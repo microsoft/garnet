@@ -6,6 +6,31 @@ title: Code Structure
 
 # Garnet Code Structure
 
+## Tsavorite logical addresses
+
+Main-log records are eight-byte aligned. Logical addresses passed between runtime
+components remain byte-addressed `long` values, with 50 address bits (a 1 PiB
+logical range) and an optional read-cache indicator at zero-based bit 50.
+`RecordInfo.PreviousAddress`, hash-index entries, and revivification free-record
+entries store addresses shifted right three bits; their accessors restore byte
+addresses. The packed read-cache indicator remains at bit 47. Overflow-bucket
+allocator indices are not main-log byte addresses and are not shifted.
+The allocator's existing signed 32-bit tail page number also limits its range:
+reaching the full 1 PiB requires pages of at least 512 KiB. The default 16 MiB
+pages satisfy this; smaller pages can reach the page-number limit first.
+
+This encoding uses hybrid-log checkpoint format 8, index checkpoint format 2,
+and main-page record format 1. Metadata address fields remain byte-addressed,
+and object-log bytes are unchanged. Older checkpoint formats are rejected:
+existing stores require a separate upgrade utility before recovery with this
+format. That utility is not part of this runtime change. `TsavoriteLog` (used for
+the AOF) retains its existing untagged byte-address representation.
+Rebuild applications that consume Tsavorite address constants: public constants
+such as the temporary-invalid sentinel (now 8 rather than 1) are embedded in
+already-compiled callers.
+
+## Projects and folders
+
 In the following list, we describe the C\# projects part of the Garnet Visual Studio solution as well as the folder containing them:
 * **\\.azure\pipelines** folder
     * **Description:** Contains .yml files and other resources for running CI/CD pipelines in Azure DevOps

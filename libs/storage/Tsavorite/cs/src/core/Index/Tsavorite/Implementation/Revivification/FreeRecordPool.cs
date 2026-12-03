@@ -34,11 +34,15 @@ namespace Tsavorite.core
 
         internal const int StructSize = sizeof(long);
 
-        /// <summary>LogicalAddress of the recordPtr.</summary>
+        /// <summary>Unpacked main-log byte address; the stored address is in eight-byte units and has no read-cache tag.</summary>
         public long Address
         {
-            readonly get => word & kAddressBitMask;
-            set => word = (word & ~kAddressBitMask) | (value & kAddressBitMask);
+            readonly get => UnpackAddress(word);
+            set
+            {
+                Debug.Assert(!IsReadCache(value), "Revivification addresses must not contain a read-cache tag");
+                word = (word & ~kAddressBitMask) | PackAddress(value);
+            }
         }
 
         /// <summary>Inline size of the recordPtr. May contain overflow allocations.</summary>
@@ -57,7 +61,8 @@ namespace Tsavorite.core
             if (oldRecord.IsSet && oldRecord.Address >= minAddress)
                 return false;
 
-            var newWord = (recordSize << kSizeShiftInWord) | (address & kAddressBitMask);
+            Debug.Assert(!IsReadCache(address), "Revivification addresses must not contain a read-cache tag");
+            var newWord = (recordSize << kSizeShiftInWord) | PackAddress(address);
             return Interlocked.CompareExchange(ref word, newWord, oldRecord.word) == oldRecord.word;
         }
 

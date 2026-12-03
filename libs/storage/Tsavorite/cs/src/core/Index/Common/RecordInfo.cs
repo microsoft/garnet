@@ -17,7 +17,7 @@ namespace Tsavorite.core
     //      [Unused1]..[Unused11]
     //   RecordInfo bits:
     //      [Sealed][Modified][InNewVersion][Valid][Tombstone]
-    //   LogAddress bits (where A = address):
+    //   Packed LogAddress bits (where A = byte address shifted right by 3, R = packed read-cache indicator):
     //      [R][AAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA]
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     public struct RecordInfo
@@ -47,7 +47,6 @@ namespace Tsavorite.core
         const int kUnused1BitOffset = kUnused2BitOffset + 1;
         const int kUnused0BitOffset = kUnused1BitOffset + 1;
 
-        internal const long kIsReadCacheBitMask = 1L << kIsReadCacheBitOffset;
         const long kTombstoneBitMask = 1L << kTombstoneBitOffset;
         const long kValidBitMask = 1L << kValidBitOffset;
         const long kInNewVersionBitMask = 1L << kInNewVersionBitOffset;
@@ -271,16 +270,16 @@ namespace Tsavorite.core
         public long PreviousAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get { return word & kAddressBitMask; }
+            readonly get { return UnpackAddress(word); }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { word = (word & ~kAddressBitMask) | (value & kAddressBitMask); }
+            set { word = (word & ~kAddressBitMask) | PackAddress(value); }
         }
 
         internal bool IsReadCache
         {
-            readonly get => (word & kIsReadCacheBitMask) != 0;
-            set => word = value ? word | kIsReadCacheBitMask : word & ~kIsReadCacheBitMask;
+            readonly get => IsPackedReadCache(word);
+            set => word = value ? word | kIsPackedReadCacheBitMask : word & ~kIsPackedReadCacheBitMask;
         }
 
         internal bool Unused0

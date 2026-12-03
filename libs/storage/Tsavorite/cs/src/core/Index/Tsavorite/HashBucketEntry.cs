@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using static Tsavorite.core.LogAddress;
@@ -11,7 +12,7 @@ namespace Tsavorite.core
 {
     // Long value layout: [1-bit tentative][15-bit TAG][48-bit address]
     // Physical little endian memory layout: [48-bit address][15-bit TAG][1-bit tentative]
-    // The top bit of the 48-bit address is the readcache indicator (see LogAddress).
+    // The address is in eight-byte units; its top bit is the packed read-cache indicator (see LogAddress).
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     internal struct HashBucketEntry
     {
@@ -36,17 +37,26 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(long address, ushort tag)
         {
-            word = (address & kAddressBitMask)
+            word = PackAddress(address)
                  | ((tag & kTagMask) << kTagShift);
         }
 
         public long Address
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get => word & kAddressBitMask;
+            readonly get => UnpackAddress(word);
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set => word = (word & ~kAddressBitMask) | (value & kAddressBitMask);
+            set => word = (word & ~kAddressBitMask) | PackAddress(value);
+        }
+
+        /// <summary>Compare the stored address with an unpacked byte boundary without decoding each bucket entry.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool IsAddressBelow(long address)
+        {
+            Debug.Assert(address >= 0);
+            // Subtract before rounding so zero and unaligned boundaries retain a strict byte-address comparison.
+            return (word & kAddressBitMask) <= ((address - 1) >> Constants.kRecordAlignmentShift);
         }
 
         public ushort Tag
@@ -70,7 +80,7 @@ namespace Tsavorite.core
         public readonly bool IsReadCache
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => LogAddress.IsReadCache(word);
+            get => IsPackedReadCache(word);
         }
 
         public override readonly string ToString()

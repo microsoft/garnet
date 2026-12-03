@@ -2084,7 +2084,7 @@ namespace Tsavorite.test.Revivification
                     var flag = flags[addressBase];
                     ClassicAssert.AreEqual(Unadded, flag, $"Invalid flag {flag} trying to add addressBase {addressBase}, tid {tid}, iteration {iteration}");
                     flags[addressBase] = 1;
-                    ClassicAssert.IsTrue(freeRecordPool.TryAdd(addressBase + AddressIncrement, ref logRecord_AddSize, ref revivStats), $"Failed to add addressBase {addressBase}, tid {tid}, iteration {iteration}");
+                    ClassicAssert.IsTrue(freeRecordPool.TryAdd(AddressIncrement + addressBase * Constants.kRecordAlignment, ref logRecord_AddSize, ref revivStats), $"Failed to add addressBase {addressBase}, tid {tid}, iteration {iteration}");
                 }
             }
 
@@ -2095,7 +2095,7 @@ namespace Tsavorite.test.Revivification
                 {
                     if (freeRecordPool.bins[0].TryTake(AddRecordSize, 0, store, out long address, ref revivStats))
                     {
-                        var addressBase = address - AddressIncrement;
+                        var addressBase = (address - AddressIncrement) / Constants.kRecordAlignment;
                         var prevFlag = Interlocked.CompareExchange(ref flags[addressBase], RemovedBase + tid, Added);
                         ClassicAssert.AreEqual(1, prevFlag, $"Take() found unexpected addressBase {addressBase} (flag {prevFlag}), tid {tid}, iteration {iteration}");
                         _ = Interlocked.Increment(ref totalTaken);
@@ -2160,10 +2160,10 @@ namespace Tsavorite.test.Revivification
             var logRecord_TakeSize = artificialFreeBinAllocator.AllocateLogRecord(TakeRecordSize);
 
             RevivificationStats revivStats = new();
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(AddressIncrement + 1, ref logRecord_TakeSize, ref revivStats));
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(AddressIncrement + Constants.kRecordAlignment, ref logRecord_TakeSize, ref revivStats));
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress: AddressIncrement, out var address, ref revivStats));
 
-            ClassicAssert.AreEqual(AddressIncrement + 1, address, "out address");
+            ClassicAssert.AreEqual(AddressIncrement + Constants.kRecordAlignment, address, "out address");
             ClassicAssert.AreEqual(1, revivStats.successfulAdds, "Successful Adds");
             ClassicAssert.AreEqual(1, revivStats.successfulTakes, "Successful Takes");
             _ = revivStats.Dump();
@@ -2189,13 +2189,13 @@ namespace Tsavorite.test.Revivification
             int expectedAdds = 0, expectedTakes = 0;
             if (wrapMode == WrapMode.Wrap)
             {
-                int minAddress = AddressIncrement - freeRecordPool.bins[0].recordCount - 10;
+                int minAddress = AddressIncrement - (freeRecordPool.bins[0].recordCount + 10) * Constants.kRecordAlignment;
 
                 // Add too-small records to wrap around the end of the bin records. Use lower addresses so we don't mix up the "real" results.
                 const int smallSize = 32;   // min size for 8-byte key (8 RI + 8 RDH + 8 key + 8 value); 8-byte aligned so AlignedSum == ActualSize
                 var logRecord_smallSize = artificialFreeBinAllocator.AllocateLogRecord(smallSize);
                 for (var ii = 0; ii < freeRecordPool.bins[0].recordCount - 2; ++ii, ++expectedAdds)
-                    ClassicAssert.IsTrue(freeRecordPool.TryAdd(minAddress + ii + 1, ref logRecord_smallSize, ref revivStats));
+                    ClassicAssert.IsTrue(freeRecordPool.TryAdd(minAddress + (ii + 1) * Constants.kRecordAlignment, ref logRecord_smallSize, ref revivStats));
 
                 // Now take out the four at the beginning.
                 for (var ii = 0; ii < 4; ++ii, ++expectedTakes)
@@ -2207,12 +2207,12 @@ namespace Tsavorite.test.Revivification
             var logRecord_TakeSizePlus1 = artificialFreeBinAllocator.AllocateLogRecord(TakeRecordSize + 1);
             var logRecord_TakeSizePlus2 = artificialFreeBinAllocator.AllocateLogRecord(TakeRecordSize + 2);
             var logRecord_TakeSizePlus3 = artificialFreeBinAllocator.AllocateLogRecord(TakeRecordSize + 3);
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSizePlus1, ref revivStats));
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSizePlus2, ref revivStats));
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSizePlus3, ref revivStats));
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSize, ref revivStats));     // 4
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSize, ref revivStats));     // 5 
-            ClassicAssert.IsTrue(freeRecordPool.TryAdd(++address, ref logRecord_TakeSize, ref revivStats));
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSizePlus1, ref revivStats));
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSizePlus2, ref revivStats));
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSizePlus3, ref revivStats));
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSize, ref revivStats));     // 4
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSize, ref revivStats));     // 5
+            ClassicAssert.IsTrue(freeRecordPool.TryAdd(address += Constants.kRecordAlignment, ref logRecord_TakeSize, ref revivStats));
             expectedAdds += 6;
 
             ClassicAssert.AreEqual(expectedAdds, revivStats.successfulAdds, "Successful Adds");
@@ -2233,20 +2233,20 @@ namespace Tsavorite.test.Revivification
             var expectedTakes = revivStats.successfulTakes;
             var minAddress = AddressIncrement;
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out var address, ref revivStats));
-            ClassicAssert.AreEqual(4, address - AddressIncrement);
+            ClassicAssert.AreEqual(4 * Constants.kRecordAlignment, address - AddressIncrement);
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
-            ClassicAssert.AreEqual(5, address - AddressIncrement);
+            ClassicAssert.AreEqual(5 * Constants.kRecordAlignment, address - AddressIncrement);
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
-            ClassicAssert.AreEqual(1, address - AddressIncrement);
+            ClassicAssert.AreEqual(Constants.kRecordAlignment, address - AddressIncrement);
 
             // Now that we've taken the first item, the new first-fit will be moved up one, which brings the last exact-fit into scanLimit range.
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
-            ClassicAssert.AreEqual(6, address - AddressIncrement);
+            ClassicAssert.AreEqual(6 * Constants.kRecordAlignment, address - AddressIncrement);
             // Now Take will return them in order until we have no more
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
-            ClassicAssert.AreEqual(2, address - AddressIncrement);
+            ClassicAssert.AreEqual(2 * Constants.kRecordAlignment, address - AddressIncrement);
             ClassicAssert.IsTrue(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
-            ClassicAssert.AreEqual(3, address - AddressIncrement);
+            ClassicAssert.AreEqual(3 * Constants.kRecordAlignment, address - AddressIncrement);
             ClassicAssert.IsFalse(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
             expectedTakes += 6; // Plus one failure
 
@@ -2272,7 +2272,7 @@ namespace Tsavorite.test.Revivification
             {
                 if (!freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats))
                     Assert.Fail($"Take failed at ii {ii}: pool.HasRecords {RevivificationTestUtils.HasRecords(freeRecordPool)}");
-                ClassicAssert.AreEqual(ii + 1, address -= AddressIncrement, $"address comparison failed at ii {ii}");
+                ClassicAssert.AreEqual(AddressIncrement + (ii + 1) * Constants.kRecordAlignment, address, $"address comparison failed at ii {ii}");
             }
             ClassicAssert.IsFalse(freeRecordPool.TryTake(TakeRecordSize, minAddress, out address, ref revivStats));
 

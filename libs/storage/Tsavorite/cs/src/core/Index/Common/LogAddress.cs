@@ -3,6 +3,7 @@
 
 #pragma warning disable IDE1006 // Naming Styles: Must begin with uppercase letter
 
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 
 namespace Tsavorite.core
@@ -10,27 +11,49 @@ namespace Tsavorite.core
     /// <summary>Static utility class for manipulating logical addresses.</summary>
     public static class LogAddress
     {
-        /// <summary>Address is 48 bits, with the top bit being the readcache indicator.</summary>
+        /// <summary>Packed addresses occupy 48 bits: 47 bits in eight-byte units and a read-cache indicator.</summary>
         public const int kAddressBits = 48;
-        /// <summary>Mask off the address from a long; e.g. <see cref="RecordInfo.PreviousAddress"/> is 48 bits, with the top bit being the readcache indicator.</summary>
+        /// <summary>Mask for a packed address field, or an unshifted overflow-bucket allocator index. Not a byte-address mask.</summary>
         public const long kAddressBitMask = (1L << kAddressBits) - 1;
 
-        // Get the absolute address by masking out the address type bits.
-        internal const long kAbsoluteAddressBitMask = ((1L << kAddressBits) - 1) & ~RecordInfo.kIsReadCacheBitMask;
+        /// <summary>Read-cache indicator in a packed record or hash-entry word; other word bits may contain flags or tags.</summary>
+        internal const long kIsPackedReadCacheBitMask = 1L << (kAddressBits - 1);
+        /// <summary>Read-cache indicator in an unpacked logical byte address, above its 50 address bits.</summary>
+        internal const long kIsReadCacheBitMask = kIsPackedReadCacheBitMask << Constants.kRecordAlignmentShift;
+        /// <summary>Mask for an unpacked absolute byte address, excluding the read-cache indicator.</summary>
+        internal const long kAbsoluteAddressBitMask = kIsReadCacheBitMask - 1;
 
         /// <summary>Invalid record logical address; used for initialization. Zero means an IsNull RecordInfo is Invalid.</summary>
         public const long kInvalidAddress = 0L;
         /// <summary>Invalid record logical address used for some specific initializations.</summary>
-        public const long kTempInvalidAddress = 1L;
+        public const long kTempInvalidAddress = Constants.kRecordAlignment;
 
-        /// <summary>First valid address in the log; ensures space for page header and that 0 and 1 are never valid addresses.</summary>
+        /// <summary>First valid address in the log; reserves the page header and excludes both invalid-address sentinels.</summary>
         public const long FirstValidAddress = PageHeader.Size;
 
-        /// <summary>The max valid address is the in-memory mask (which is greater than the on-disk mask) and the full absolute address range.</summary>
+        /// <summary>Inclusive maximum byte address in the 1 PiB range. The last aligned record start is seven bytes lower.</summary>
         public const long MaxValidAddress = kAbsoluteAddressBitMask;
 
+        /// <summary>Pack an aligned logical byte address, including its optional read-cache indicator, into a storage field.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static bool IsReadCache(long address) => ((ulong)address & RecordInfo.kIsReadCacheBitMask) == RecordInfo.kIsReadCacheBitMask;
+        internal static long PackAddress(long address)
+        {
+            Debug.Assert((address & Constants.kRecordAlignmentMask) == 0, "Packed record addresses must be eight-byte aligned");
+            Debug.Assert((address & ~(kAbsoluteAddressBitMask | kIsReadCacheBitMask)) == 0, "Logical address exceeds the packed address range");
+            return (address >> Constants.kRecordAlignmentShift) & kAddressBitMask;
+        }
+
+        /// <summary>Extract an unpacked logical byte address from a packed word, discarding neighboring flags or tags.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static long UnpackAddress(long word) => (word & kAddressBitMask) << Constants.kRecordAlignmentShift;
+
+        /// <summary>Test the read-cache indicator in a packed word, not an unpacked logical address.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsPackedReadCache(long word) => (word & kIsPackedReadCacheBitMask) != 0;
+
+        /// <summary>Test the read-cache indicator in an unpacked logical byte address.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static bool IsReadCache(long address) => (address & kIsReadCacheBitMask) != 0;
 
         /// <summary>Get the absolute address (no readcache bit)</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

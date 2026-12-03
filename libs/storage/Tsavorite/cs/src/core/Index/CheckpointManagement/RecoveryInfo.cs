@@ -13,7 +13,8 @@ namespace Tsavorite.core
     /// </summary>
     public struct HybridLogRecoveryInfo
     {
-        public const int CheckpointVersion = 7;
+        /// <summary>Version 8 stores main-log PreviousAddress fields in eight-byte units; metadata addresses and object-log bytes are unchanged.</summary>
+        public const int CheckpointVersion = 8;
 
         /// <summary>
         /// HybridLogRecoveryVersion 
@@ -337,7 +338,8 @@ namespace Tsavorite.core
 
     internal struct IndexRecoveryInfo
     {
-        const int CheckpointVersion = 1;
+        /// <summary>Version 2 stores hash-entry record addresses in eight-byte units; overflow-bucket indices and metadata addresses are unchanged.</summary>
+        const int CheckpointVersion = 2;
         public Guid token;
         public long table_size;
         /// <summary>Size of the main hash index in the index checkpoint file, including any padding to the writing device's sector
