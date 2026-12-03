@@ -499,7 +499,10 @@ namespace Garnet.cluster
 
             checkpointStore.WaitForReplicas();
             replicaSyncSessionTaskStore.Dispose();
-            ReplicaReplayDriverStore?.Dispose();
+            lock (replicaReplayLifecycleLock)
+            {
+                ReplicaReplayDriverStore?.Dispose();
+            }
             ctsRepManager.Dispose();
             aofSyncDriverStore.Dispose();
 
