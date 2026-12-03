@@ -87,13 +87,14 @@ drainers are a backstop for rings whose owning thread is idle.
 
 A drainer runs the callbacks of the completions it reaps, and a callback can submit to the
 same device: a log flush completion submits its page's next queued flush fragment, which the
-AOF does on most of its flushes. Normally no other thread reaps the drainer's rings, so such a
+AOF does on most of its flushes. No other thread is sure to reap the drainer's rings, so such a
 submission never waits for a completion slot or for ring room. It takes its slot from a shard of
 the drainer's own, and submits with a single native attempt (`NativeDevice_TryReadAsync` /
 `NativeDevice_TryWriteAsync`) that reports a full ring instead of retrying. A submission that
 finds no free slot or a full ring is deferred: the drainer keeps it, in order, and retries it
 after each of its reap passes, polling its rings rather than blocking on one while any are
-deferred. No other thread, ThreadPool or otherwise, takes part.
+deferred. No other thread, ThreadPool or otherwise, takes part. See
+[Native Device on Linux](tsavorite/native-device.md#drainer-never-waits) for how this works.
 
 ### `--device-io-contexts` (ring count `N`)
 
@@ -387,3 +388,5 @@ queues full. Only reach for the knobs below for a specific reason.
 
 * [Configuration](configuration.md) — how all Garnet settings are parsed and applied.
 * [Storage layer (Tsavorite)](tsavorite/intro.md) — the hybrid-log allocator that drives the device.
+* [Native Device on Linux](tsavorite/native-device.md) — rings, completion threads, shards and
+  completion slots, and why a completion thread never waits on its own device.
