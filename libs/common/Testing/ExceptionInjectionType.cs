@@ -103,6 +103,10 @@ namespace Garnet.common
         /// </summary>
         Replication_Diskless_Sync_Reset_Cts,
         /// <summary>
+        /// Pause diskless snapshot iteration after reporting record progress.
+        /// </summary>
+        Replication_Diskless_Sync_Slow_Record_Iteration,
+        /// <summary>
         /// Fail TakeOverAsPrimary during failover by throwing before BeginRecovery is called.
         /// </summary>
         Failover_Fail_TakeOverAsPrimary,
@@ -264,5 +268,15 @@ namespace Garnet.common
         /// Pause diskless sync after provisional AOF drivers are registered, before preparing the snapshot.
         /// </summary>
         Replication_Pause_After_Diskless_Driver_Registration,
+        // Not prefixed "Network": NetworkTests.NetworkExceptions enables every such point and expects it to fail the connection.
+        /// <summary>
+        /// Network handler: hold a receive buffer replacement until cleared, after the new buffer is allocated and filled and before it is
+        /// installed. Unlike a parked injection point, server shutdown does not release it.
+        /// </summary>
+        ReceiveBuffer_Hold_Before_Swap,
+        /// <summary>
+        /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
+        /// </summary>
+        Handler_Signal_After_Dispose,
     }
 }

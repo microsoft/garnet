@@ -299,7 +299,10 @@ namespace Garnet.server
 
                     while (toAlign-- > 0)
                     {
-                        AddAlignmentPadding(this);
+                        if (!TryAddAlignmentPadding(this, out var errIndex))
+                        {
+                            return LuaWrappedError(1, errIndex);
+                        }
                     }
 
                     switch (opt)
@@ -321,9 +324,13 @@ namespace Garnet.server
                                 break;
                             }
                         case 'x':
-                            AddAlignmentPadding(this);
-                            break;
-
+                            {
+                                if (!TryAddAlignmentPadding(this, out var errIndex))
+                                {
+                                    return LuaWrappedError(1, errIndex);
+                                }
+                                break;
+                            }
                         case 'f':
                             {
                                 if (!TryEncodeSingle(this, size, 1, h, out var errIndex))
@@ -382,11 +389,20 @@ namespace Garnet.server
             }
 
             // Helper functions
-            static void AddAlignmentPadding(LuaRunner self)
+            static bool TryAddAlignmentPadding(LuaRunner self, out int constStrRegisteryIndex)
             {
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
                 into[0] = 0x00;
                 self.scratchBufferBuilder.MoveOffset(1);
+
+                constStrRegisteryIndex = -1;
+                return true;
             }
 
             static bool TryEncodeInteger(LuaRunner self, char opt, int size, int stackIndex, Header h, out int constStrRegisteryIndex)
@@ -404,12 +420,27 @@ namespace Garnet.server
                 {
                     case 'b':
                     case 'B':
-                        self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span[0] = (byte)value;
-                        self.scratchBufferBuilder.MoveOffset(size);
-                        break;
+                        {
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size);
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
+
+                            into.Span[0] = (byte)value;
+                            self.scratchBufferBuilder.MoveOffset(size);
+
+                            break;
+                        }
                     case 'h':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -425,7 +456,12 @@ namespace Garnet.server
                         }
                     case 'H':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -441,7 +477,12 @@ namespace Garnet.server
                         }
                     case 'l':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -457,7 +498,12 @@ namespace Garnet.server
                         }
                     case 'L':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -473,7 +519,12 @@ namespace Garnet.server
                         }
                     case 'T':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -489,7 +540,12 @@ namespace Garnet.server
                         }
                     case 'i':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -505,7 +561,12 @@ namespace Garnet.server
                         }
                     case 'I':
                         {
-                            var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
 
                             if (h.Endian == (int)Endian.BIG)
                             {
@@ -539,7 +600,12 @@ namespace Garnet.server
 
                 var value = self.state.CheckNumber(stackIndex);
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
 
                 if (h.Endian == Native.Endian) // header endian == native endian
                 {
@@ -575,7 +641,12 @@ namespace Garnet.server
 
                 var value = self.state.CheckNumber(stackIndex);
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(8).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 8).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
 
                 if (h.Endian == Native.Endian) // header endian == native endian
                 {
@@ -626,13 +697,23 @@ namespace Garnet.server
                 }
 
                 // When l > size, that is, the Lua string is longer than the requested size.Only the first size bytes of the string are copied into the buffer. The extra bytes beyond size are ignored.
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(size).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
                 data[..size].CopyTo(into[0..]);
                 self.scratchBufferBuilder.MoveOffset(size);
 
                 if (opt is 's')
                 {
-                    AddAlignmentPadding(self);
+                    if (!TryAddAlignmentPadding(self, out constStrRegisteryIndex))
+                    {
+                        return false;
+                    }
+
                     size++;
                 }
 

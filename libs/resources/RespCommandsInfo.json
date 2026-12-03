@@ -4485,7 +4485,7 @@
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
-    "AclCategories": "Transaction, Garnet"
+    "AclCategories": "Transaction, Garnet, Custom, Dangerous"
   },
   {
     "Command": "SADD",
