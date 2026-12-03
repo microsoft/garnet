@@ -288,8 +288,9 @@ namespace Garnet.test
             AssertReplayPosition(0);
         }
 
-        [Test]
-        public async Task FollowerTimeoutPreventsLeaderFromCompletingReplay()
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task FollowerTimeoutPreventsLeaderFromCompletingReplay(bool failOperation)
         {
             CreateCoordinator();
             options.ReplicaSyncTimeout = TimeSpan.FromSeconds(1);
@@ -302,7 +303,9 @@ namespace Garnet.test
                 operationStarted.Set();
                 if (!finishOperation.Wait(TimeSpan.FromSeconds(5)))
                     throw new TimeoutException("Test did not release the operation.");
-                return Task.CompletedTask;
+                return failOperation
+                    ? Task.FromException(new InvalidOperationException("Operation failed after the follower timed out."))
+                    : Task.CompletedTask;
             }
 
             var participants = new[] { ReplayAsync(0, Operation), ReplayAsync(1, Operation) };

@@ -761,7 +761,7 @@ namespace Garnet.server
                     {
                         // Failed barriers stay registered so late arrivals observe the same failure.
                         leaderBarrier.Release(ex);
-                        throw;
+                        ExceptionUtils.ThrowException(leaderBarrier.GetException());
                     }
 
                     if (!TryRemoveBarrier(barrierId, sequenceNumber))
