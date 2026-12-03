@@ -263,7 +263,7 @@ namespace Garnet.test
         public async Task FlushTransactionWaitsBeforeRegisteringVersion(int sublogCount, bool streaming)
         {
             using var session = (RespServerSession)server.Provider.GetSession(WireFormat.ASCII, null);
-            session.txnManager.ContainsDatabaseFlush = true;
+            session.txnManager.commandFlags = TransactionCommandFlags.FlushDb;
             using var started = new ManualResetEventSlim();
             using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
             using var iterator = new BlockingStreamingSnapshot();

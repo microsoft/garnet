@@ -20,6 +20,15 @@ namespace Garnet.server
         Unified = 1 << 2,
     }
 
+    [Flags]
+    internal enum TransactionCommandFlags : byte
+    {
+        None = 0,
+        Writes = 1,
+        FlushDb = 1 << 1,
+        FlushAll = 1 << 2,
+    }
+
     /// <summary>
     /// Transaction manager
     /// </summary>
@@ -110,10 +119,10 @@ namespace Garnet.server
         internal int txnStartHead;
         internal int operationCntTxn;
 
-        // Track whether transaction contains write operations
-        internal bool PerformWrites;
-        internal bool ContainsDatabaseFlush;
-        internal bool ContainsFlushAll;
+        internal TransactionCommandFlags commandFlags;
+        bool PerformWrites => (commandFlags & TransactionCommandFlags.Writes) != 0;
+        internal bool ContainsDatabaseFlush => (commandFlags & (TransactionCommandFlags.FlushDb | TransactionCommandFlags.FlushAll)) != 0;
+        bool ContainsFlushAll => (commandFlags & TransactionCommandFlags.FlushAll) != 0;
         readonly StoreWrapper storeWrapper;
         readonly GarnetDatabase database;
         GarnetDatabase[] flushLockedDatabases;
@@ -287,9 +296,7 @@ namespace Garnet.server
             this.state = TxnState.None;
             this.storeTypes = TransactionStoreTypes.None;
             functionsState.StoredProcMode = false;
-            this.PerformWrites = false;
-            this.ContainsDatabaseFlush = false;
-            this.ContainsFlushAll = false;
+            this.commandFlags = TransactionCommandFlags.None;
 
             // Reset cluster key parse state
             if (clusterEnabled)
