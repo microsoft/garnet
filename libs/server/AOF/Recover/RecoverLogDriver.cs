@@ -186,7 +186,8 @@ namespace Garnet.server
             replayTasks = [.. Enumerable.Range(0, serverOptions.AofReplayTaskCount).Select(i => Task.Run(() => RecoverReplayTaskAsync(i, physicalSublog)))];
         }
 
-        public void Throttle() { }
+        // Stop between chunks once replay is cancelled, so nothing past the sequence limit is applied
+        public void Throttle() => cts.Token.ThrowIfCancellationRequested();
 
         /// <summary>
         /// Starts a background task to replay and recover data until a specified address or when cancellation is requested.
