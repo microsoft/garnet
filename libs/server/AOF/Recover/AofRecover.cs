@@ -66,9 +66,10 @@ namespace Garnet.server
 
                     _ = Interlocked.Add(ref total_number_of_replayed_records, recordsReplayed);
 
-                    // Report where the replay stopped, so a caller does not take a shorter replay for a complete one
+                    // The caller decides whether stopping short is acceptable: a replica attach fails, while crash recovery
+                    // legitimately stops at the prefix-consistent address
                     if (!recoveredUntil.EqualsAll(untilAddress))
-                        logger?.LogError("AOF replay stopped at address {recoveredUntil} before the requested address {untilAddress} (DB ID: {id})", recoveredUntil, untilAddress, db.Id);
+                        logger?.LogInformation("AOF replay reached address {recoveredUntil} of the requested address {untilAddress} (DB ID: {id})", recoveredUntil, untilAddress, db.Id);
 
                     return recoveredUntil;
                 }
@@ -136,10 +137,11 @@ namespace Garnet.server
         /// <param name="untilAddress">An address indicating the point up to which log records should be recovered. This must be within the valid
         /// range of the log.</param>
         /// <param name="recordsReplayed">The total number of log records that were successfully replayed during the recovery process.</param>
-        /// <returns>The address the recovery reached in each sublog. It replays up to a sequence number, so this is the requested address.</returns>
+        /// <returns>The address the recovery reached in each sublog, which is below the requested address when a scan ended early.</returns>
         private AofAddress MultiLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, AofAddress untilAddress, out long recordsReplayed)
         {
             recordsReplayed = 0L;
+            var recoveredUntil = untilAddress;
             if (appendOnlyFile.Log.RecoverLatestSequenceNumber(out var recoverUntilSequenceNumber))
             {
                 var beginAddress = appendOnlyFile.Log.BeginAddress;
@@ -166,6 +168,8 @@ namespace Garnet.server
                     AsyncUtils.BlockingWait(recoveryTasks);
 
                     recordsReplayed = recoverDrivers.Sum(driver => driver.ReplayedRecordCount);
+                    for (var physicalSublogIdx = 0; physicalSublogIdx < untilAddress.Length; physicalSublogIdx++)
+                        recoveredUntil[physicalSublogIdx] = recoverDrivers[physicalSublogIdx].RecoveredUntilAddress;
                 }
                 finally
                 {
@@ -174,7 +178,7 @@ namespace Garnet.server
                 }
             }
 
-            return untilAddress;
+            return recoveredUntil;
         }
     }
 }

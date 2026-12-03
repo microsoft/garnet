@@ -76,6 +76,11 @@ namespace Garnet.server
         /// </summary>
         public long ReplayedRecordCount { get; private set; } = 0;
 
+        /// <summary>
+        /// Gets the address the replay scan reached, which is below the requested address when the scan ended early.
+        /// </summary>
+        public long RecoveredUntilAddress => Math.Min(replayIterator.NextAddress, untilAddress);
+
         public void Dispose()
         {
             replayIterator?.Dispose();
