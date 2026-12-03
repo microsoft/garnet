@@ -276,6 +276,33 @@ namespace Garnet.test
             Assert.That(replayedUntil[0], Is.GreaterThanOrEqualTo(committed[0]));
         }
 
+        [Test, CancelAfter(60_000)]
+        public void MultiLogReplayReportsBeginAddressWhenSublogHasNoRecoveredCommit()
+        {
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, commitFrequencyMs: -1, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+            var storeWrapper = server.Provider.StoreWrapper;
+            var begin = storeWrapper.appendOnlyFile.Log.BeginAddress;
+
+            // An empty requested range needs no replay, so it is complete even without recovered commit metadata
+            var emptyRange = storeWrapper.ReplayAOF(begin);
+            Assert.That(emptyRange.EqualsAll(begin), Is.True);
+
+            for (var i = 0; i < 100; i++)
+                Assert.That(db.StringSet($"key{i}", "value"), Is.True);
+            var requested = storeWrapper.TailAddress;
+            Assert.That(requested.AnyGreater(begin), Is.True);
+
+            // No sublog has committed metadata, so nothing is replayed and the requested address must not be reported
+            var replayedUntil = storeWrapper.ReplayAOF(requested);
+            Assert.That(replayedUntil.EqualsAll(begin), Is.True, $"replayed {replayedUntil}, begin {begin}, requested {requested}");
+            Assert.That(replayedUntil.EqualsAll(requested), Is.False);
+        }
+
         [Test]
         public async Task AofSetConditionalOnNonStringKeysRecoverTestAsync()
         {

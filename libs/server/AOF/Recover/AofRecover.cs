@@ -142,9 +142,19 @@ namespace Garnet.server
         {
             recordsReplayed = 0L;
             var recoveredUntil = untilAddress;
-            if (appendOnlyFile.Log.RecoverLatestSequenceNumber(out var recoverUntilSequenceNumber))
+            var beginAddress = appendOnlyFile.Log.BeginAddress;
+            if (!appendOnlyFile.Log.RecoverLatestSequenceNumber(out var recoverUntilSequenceNumber))
             {
-                var beginAddress = appendOnlyFile.Log.BeginAddress;
+                // Without a recovered sequence number the prefix-consistent cutoff is unknown and nothing is replayed.
+                // This is only complete when the requested range is empty
+                if (untilAddress.AnyGreater(beginAddress))
+                {
+                    recoveredUntil = beginAddress;
+                    logger?.LogInformation("AOF sublog is missing recovered commit metadata, no records were replayed (DB ID: {id})", dbId);
+                }
+            }
+            else
+            {
                 var recoverDrivers = new RecoverLogDriver[untilAddress.Length];
                 for (var physicalSublogIdx = 0; physicalSublogIdx < untilAddress.Length; physicalSublogIdx++)
                 {
