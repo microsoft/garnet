@@ -607,6 +607,7 @@ namespace Tsavorite.core
                 // to the restored address, even if that is lower than its current value. Leaving a stale, higher value
                 // (e.g. a replica's pre-restart recovered tail) would let iterators read unwritten (zero) space.
                 Volatile.Write(ref cachedSafeTailAddress, committedUntilAddress);
+                NotifyParkedWaiters();
 
                 commitNum = lastCommitNum;
                 this.beginAddress = beginAddress;
