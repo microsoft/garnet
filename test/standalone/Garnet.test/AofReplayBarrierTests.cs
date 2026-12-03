@@ -7,6 +7,8 @@ using System.Threading.Tasks;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
+using StackExchange.Redis;
+using Tsavorite.core;
 
 namespace Garnet.test
 {
@@ -170,6 +172,98 @@ namespace Garnet.test
             foreach (var result in results)
                 ClassicAssert.AreSame(failure, result);
             AssertReplayPosition(0);
+        }
+
+        [Test]
+        public unsafe void ReleaseBarrierTimeoutReleasesTransactionLocksAndVersion()
+        {
+            CreateCoordinator();
+            options.ReplicaSyncTimeout = TimeSpan.FromSeconds(1);
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            ClassicAssert.IsTrue(db.StringSet("transaction-key", "value"));
+
+            var txnManager = coordinator.GetReplayContext(0).respServerSession.txnManager;
+            var otherTxnManager = coordinator.GetReplayContext(1).respServerSession.txnManager;
+            var group = new TransactionGroup(0, 2, 100);
+            ReadOnlySpan<byte> key = "transaction-key"u8;
+            var record = new byte[AofShardedHeader.TotalSize + sizeof(int) + key.Length];
+            fixed (byte* recordPtr = record)
+            {
+                *(AofShardedHeader*)recordPtr = new AofShardedHeader
+                {
+                    basicHeader = new AofHeader
+                    {
+                        HeaderType = AofHeaderType.ShardedHeader,
+                        opType = AofEntryType.UnifiedStoreDelete,
+                        storeVersion = server.Provider.StoreWrapper.store.CurrentVersion,
+                    },
+                    sequenceNumber = 150,
+                };
+                *(int*)(recordPtr + AofShardedHeader.TotalSize) = key.Length;
+                key.CopyTo(new Span<byte>(recordPtr + AofShardedHeader.TotalSize + sizeof(int), key.Length));
+                group.Operations.Add(new ReplayOperation(record));
+
+                var commit = new AofShardedLogTransactionHeader
+                {
+                    shardedHeader = new AofShardedHeader
+                    {
+                        basicHeader = new AofHeader
+                        {
+                            HeaderType = AofHeaderType.ShardedLogTransactionHeader,
+                            opType = AofEntryType.TxnCommit,
+                            sessionID = -1,
+                        },
+                        sequenceNumber = 200,
+                    },
+                    participantCount = 2,
+                };
+                var commitPtr = (byte*)&commit;
+
+                // The peer joins the acquire barrier but never reaches the release barrier.
+                var peer = ReplayAsync(1, null);
+                try
+                {
+                    var failure = Assert.Throws<TimeoutException>(() =>
+                        coordinator.ProcessTransactionGroup(0, commitPtr, true, group));
+                    ClassicAssert.IsNull(peer.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult());
+                    ClassicAssert.AreEqual(TxnState.None, txnManager.state);
+
+                    var lateFailure = Assert.Throws<TimeoutException>(() =>
+                        coordinator.ProcessSynchronizedOperation(1, 200, 2, -1, null));
+                    ClassicAssert.AreSame(failure, lateFailure);
+                    var consistency = server.Provider.StoreWrapper.appendOnlyFile.readConsistencyManager;
+                    ClassicAssert.AreEqual(150, consistency.GetPhysicalSublogMax(0));
+                    ClassicAssert.AreEqual(100, consistency.GetPhysicalSublogMax(1));
+
+                    otherTxnManager.SaveKeyEntryToLock(
+                        PinnedSpanByte.FromLengthPrefixedPinnedPointer(recordPtr + AofShardedHeader.TotalSize), LockType.Exclusive);
+                    var acquired = otherTxnManager.Run(internal_txn: true, fail_fast_on_lock: true, lock_timeout: TimeSpan.FromSeconds(1));
+                    try
+                    {
+                        ClassicAssert.IsTrue(acquired, "The failed replay transaction retained its key lock.");
+                    }
+                    finally
+                    {
+                        if (acquired)
+                            otherTxnManager.Commit(true);
+                    }
+                }
+                finally
+                {
+                    if (txnManager.state == TxnState.Running)
+                        txnManager.Commit(true);
+                    peer.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+                    group.Discard();
+                }
+            }
+
+            ClassicAssert.IsFalse(db.KeyExists("transaction-key"), "Cleanup does not roll back applied operations.");
+            using var checkpointCts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            ClassicAssert.AreEqual(CheckpointStatus.Success,
+                server.Provider.StoreWrapper.TakeCheckpointAsync(background: false, token: checkpointCts.Token)
+                    .WaitAsync(TimeSpan.FromSeconds(10)).GetAwaiter().GetResult(),
+                "The failed replay transaction retained its active transaction version.");
         }
 
         [Test]

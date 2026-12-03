@@ -459,23 +459,30 @@ namespace Garnet.server
                         SaveTransactionGroupKeysToLock(txnManager, txnGroup);
                         _ = txnManager.Run(internal_txn: true);
 
-                        // Process transaction group operations
-                        ProcessTransactionGroupOperations(
-                            aofProcessor,
-                            txnManager.StringTransactionalContext,
-                            txnManager.ObjectTransactionalContext,
-                            txnManager.UnifiedTransactionalContext,
-                            txnGroup,
-                            asReplica,
-                            entryAddress);
+                        try
+                        {
+                            // Process transaction group operations
+                            ProcessTransactionGroupOperations(
+                                aofProcessor,
+                                txnManager.StringTransactionalContext,
+                                txnManager.ObjectTransactionalContext,
+                                txnManager.UnifiedTransactionalContext,
+                                txnGroup,
+                                asReplica,
+                                entryAddress);
 
-                        // Release-barrier: synchronize all participants before committing using TxnCommit sequence number
-                        ProcessSynchronizedOperation(
-                            sublogIdx,
-                            commitSeqNum,
-                            partCount,
-                            sessionId,
-                            null);
+                            // Release-barrier: synchronize all participants before committing using TxnCommit sequence number
+                            ProcessSynchronizedOperation(
+                                sublogIdx,
+                                commitSeqNum,
+                                partCount,
+                                sessionId,
+                                null);
+                        }
+                        finally
+                        {
+                            txnManager.Commit(true);
+                        }
 
                         Task ReplayOrderedTransactionAsync()
                         {
@@ -532,10 +539,10 @@ namespace Garnet.server
                             txnGroup,
                             asReplica,
                             entryAddress);
-                    }
 
-                    // Commit (NOTE: need to ensure that we do not write to log here)
-                    txnManager.Commit(true);
+                        // Commit (NOTE: need to ensure that we do not write to log here)
+                        txnManager.Commit(true);
+                    }
                 }
 
                 static bool RequiresOrderedReplay(ReplayOperation operation)
