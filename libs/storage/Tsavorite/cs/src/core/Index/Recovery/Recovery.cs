@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
@@ -556,6 +556,10 @@ namespace Tsavorite.core
             overflowBucketsAllocator.Dispose();
             overflowBucketsAllocator = NewOverflowBucketsAllocator(state[resizeInfo.version].size);
 
+            // The index is now empty, so the next recovery must restore it from its checkpoint. GetInitialRecoveryAddress ignores an index checkpoint
+            // while recoveryCountdown is set, taking that to mean the index was already recovered, and would replay the whole log from BeginAddress.
+            recoveryCountdown = null;
+
             // Reset the hybrid log
             hlogBase.Reset();
 
@@ -909,6 +913,28 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>
+        /// Evict the pages the read loop brought in below <see cref="RecoveryStatus.headAddress"/>. Recovery reads them only to replay the index
+        /// (it starts at the index checkpoint's address, or at BeginAddress without one), and any it changed have been flushed. Nothing else evicts
+        /// below headAddress, and <see cref="AllocatorBase{TStoreFunctions, TAllocator}.RecoveryReset"/> starts ClosedUntilAddress there, so a page
+        /// left as read would never be freed or cleared, and the tail would later reuse its slot as is: the page header's object-log floor and any
+        /// bytes past the last record would be the old page's. Evicting that page would then walk the old records, whose object and overflow fields
+        /// hold their on-disk lengths rather than ObjectIdMap ids.
+        /// </summary>
+        /// <param name="recoveryStatus">The <see cref="RecoveryStatus"/> instance</param>
+        /// <param name="startPage">The first page the read loop read</param>
+        /// <param name="endPage">The page after the last page the read loop read</param>
+        private void EvictPagesReadBelowHeadAddress(RecoveryStatus recoveryStatus, long startPage, long endPage)
+        {
+            // A later page read into the same slot replaced an earlier one, so only the last BufferSize pages read can still hold their own slots.
+            var headPage = hlogBase.GetPage(recoveryStatus.headAddress);
+            for (var page = Math.Max(startPage, endPage - hlogBase.BufferSize); page < headPage; page++)
+            {
+                if (hlogBase.IsAllocated(hlogBase.GetPageIndexForPage(page)))
+                    hlogBase.EvictPageForRecovery(page);
+            }
+        }
+
         private async ValueTask<long> ReadPagesForRecoveryAsync(long untilAddress, RecoveryStatus recoveryStatus, long endPage, int numPagesToReadPerIteration, long page,
             int firstPageReadOffset, CancellationToken cancellationToken)
         {
@@ -972,6 +998,7 @@ namespace Tsavorite.core
             }
 
             await WaitUntilAllPagesHaveBeenFlushedAsync(startPage, endPage, recoveryStatus, cancellationToken).ConfigureAwait(false);
+            EvictPagesReadBelowHeadAddress(recoveryStatus, startPage, endPage);
 
             // The undo of v+1 records is done, and no objects are loaded yet, so the records still hold their object-log positions.
             recoveryStatus.keptObjectsEnd = hlogBase.GetObjectLogEndOfKeptRecordsOnPage(untilAddress);
