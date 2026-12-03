@@ -727,7 +727,7 @@ namespace Garnet.server
 
                 // Synchronize execution across sublogs
                 var leaderBarrier = GetBarrier(barrierId, sequenceNumber, participantCount);
-                var isLeader = leaderBarrier.TrySignalOrWait(out var signalException, serverOptions.ReplicaSyncTimeout);
+                var isLeader = leaderBarrier.TrySignalOrWait(out var signalException, serverOptions.ReplicaSyncTimeout, aofProcessor.replayCancellationToken);
                 if (signalException != null)
                     ExceptionUtils.ThrowException(signalException);
 

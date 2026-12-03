@@ -33,7 +33,7 @@ namespace Garnet.test
             TestUtils.OnTearDown();
         }
 
-        void CreateCoordinator(bool allowDataLoss = false)
+        void CreateCoordinator(bool allowDataLoss = false, CancellationToken cancellationToken = default)
         {
             options = TestUtils.GetGarnetServerOptions(
                 checkpointDir: TestUtils.MethodTestDir,
@@ -46,7 +46,9 @@ namespace Garnet.test
                 sublogCount: 2);
             server = new GarnetServer(options);
             server.Start();
-            processor = new AofProcessor(server.Provider.StoreWrapper);
+            processor = cancellationToken.CanBeCanceled
+                ? new AofProcessor(server.Provider.StoreWrapper, clusterProvider: null, recordToAof: false, logger: null, replayCancellationToken: cancellationToken)
+                : new AofProcessor(server.Provider.StoreWrapper);
             coordinator = new AofProcessor.AofReplayCoordinator(options, processor);
         }
 
@@ -93,6 +95,80 @@ namespace Garnet.test
 
             ClassicAssert.AreSame(failure, lateFailure);
             ClassicAssert.AreEqual(0, executions);
+            AssertReplayPosition(0);
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task CancellationFailsInfiniteReplayWaitAndLateArrival(bool explicitInfiniteTimeout)
+        {
+            using var cts = new CancellationTokenSource();
+            CreateCoordinator(cancellationToken: cts.Token);
+            options.ReplicaSyncTimeout = explicitInfiniteTimeout ? Timeout.InfiniteTimeSpan : TimeSpan.Zero;
+            var executions = 0;
+            Task Operation()
+            {
+                Interlocked.Increment(ref executions);
+                return Task.CompletedTask;
+            }
+
+            var participant = ReplayAsync(0, Operation);
+            cts.CancelAfter(TimeSpan.FromMilliseconds(100));
+            Exception failure;
+            Exception lateFailure;
+            try
+            {
+                failure = await participant.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            finally
+            {
+                // Release the participant even if cancellation propagation regresses.
+                lateFailure = await ReplayAsync(1, Operation).WaitAsync(TimeSpan.FromSeconds(5));
+                await participant.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            ClassicAssert.IsInstanceOf<OperationCanceledException>(failure);
+            ClassicAssert.AreSame(failure, lateFailure);
+            ClassicAssert.AreEqual(cts.Token, ((OperationCanceledException)failure).CancellationToken);
+            ClassicAssert.AreEqual(0, executions);
+            AssertReplayPosition(0);
+        }
+
+        [Test]
+        public async Task CancellationReleasesFollowerWaitingForLeaderOperation()
+        {
+            using var cts = new CancellationTokenSource();
+            CreateCoordinator(cancellationToken: cts.Token);
+            options.ReplicaSyncTimeout = TimeSpan.Zero;
+            using var operationStarted = new ManualResetEventSlim();
+            using var finishOperation = new ManualResetEventSlim();
+            Task Operation()
+            {
+                operationStarted.Set();
+                if (!finishOperation.Wait(TimeSpan.FromSeconds(10)))
+                    throw new TimeoutException("Test did not release the operation.");
+                return Task.CompletedTask;
+            }
+
+            var participants = new[] { ReplayAsync(0, Operation), ReplayAsync(1, Operation) };
+            Exception failure;
+            Exception[] results;
+            try
+            {
+                ClassicAssert.IsTrue(operationStarted.Wait(TimeSpan.FromSeconds(5)));
+                await cts.CancelAsync();
+                var follower = await Task.WhenAny(participants).WaitAsync(TimeSpan.FromSeconds(5));
+                failure = await follower;
+                ClassicAssert.IsInstanceOf<OperationCanceledException>(failure);
+            }
+            finally
+            {
+                finishOperation.Set();
+                results = await Task.WhenAll(participants).WaitAsync(TimeSpan.FromSeconds(5));
+            }
+
+            foreach (var result in results)
+                ClassicAssert.AreSame(failure, result);
             AssertReplayPosition(0);
         }
 

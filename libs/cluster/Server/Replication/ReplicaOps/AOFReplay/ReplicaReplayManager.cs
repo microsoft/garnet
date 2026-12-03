@@ -39,10 +39,11 @@ namespace Garnet.cluster
             AsyncUtils.BlockingWait(clusterProvider.storeWrapper.SuspendReplicaOnlyTasksAsync());
             // A new replay generation cannot inherit failed barriers or buffered transactions.
             aofProcessor.Dispose();
-            aofProcessor = new AofProcessor(storeWrapper, recordToAof: false, clusterProvider: clusterProvider, logger: logger);
+            var replayDriverStore = new ReplicaReplayDriverStore(clusterProvider, logger);
+            aofProcessor = new AofProcessor(storeWrapper, clusterProvider: clusterProvider, recordToAof: false, logger: logger, replayCancellationToken: replayDriverStore.ReplayCancellationToken);
             if (clusterProvider.IsReplica())
                 clusterProvider.storeWrapper.StartReplicaTasks();
-            ReplicaReplayDriverStore = new ReplicaReplayDriverStore(clusterProvider, logger);
+            ReplicaReplayDriverStore = replayDriverStore;
         }
     }
 }
