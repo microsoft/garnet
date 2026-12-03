@@ -93,8 +93,8 @@ the drainer's own, and submits with a single native attempt (`NativeDevice_TryRe
 `NativeDevice_TryWriteAsync`) that reports a full ring instead of retrying. A submission that
 finds no free slot or a full ring is deferred: the drainer keeps it, in order, and retries it
 after each of its reap passes, polling its rings rather than blocking on one while any are
-deferred. No other thread, ThreadPool or otherwise, takes part. See
-[Native Device on Linux](tsavorite/native-device.md#drainer-never-waits) for how this works.
+deferred. No other thread, ThreadPool or otherwise, takes part. See [Native Device on Linux](tsavorite/native-device.md#a-drainer-never-waits-on-its-own-device)
+for how this works.
 
 ### `--device-io-contexts` (ring count `N`)
 
