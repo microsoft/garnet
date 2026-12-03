@@ -86,8 +86,23 @@ namespace Garnet.cluster
                 // Leader participates in the barrier alongside every replay task, hence + 1.
                 barrier = new DoubleTurnstileBarrier(replayTaskCount + 1);
                 replayTasks = [.. Enumerable.Range(0, replayTaskCount).Select(i => new ReplicaReplayTask(i, this, clusterProvider, cts, logger))];
+                // Disposal drains worker lifetimes before replay state can be reset.
+                if (!activeWorkerMonitor.TryEnter(replayTaskCount, out _))
+                    ExceptionUtils.ThrowException(new InvalidOperationException("Replay driver closed before workers were started."));
                 foreach (var replayTask in replayTasks)
-                    _ = Task.Run(() => replayTask.FullPageBasedBackgroundReplayAsync());
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await replayTask.FullPageBasedBackgroundReplayAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            SuspendReplay();
+                        }
+                    });
+                }
             }
         }
 

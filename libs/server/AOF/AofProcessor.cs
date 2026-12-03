@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using System.Threading.Tasks;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
@@ -87,6 +88,7 @@ namespace Garnet.server
     {
         readonly StoreWrapper storeWrapper;
         readonly AofReplayCoordinator aofReplayCoordinator;
+        readonly CancellationToken replayCancellationToken;
 
         int activeDbId;
         internal VectorManager activeVectorManager;
@@ -124,7 +126,26 @@ namespace Garnet.server
             IClusterProvider clusterProvider = null,
             bool recordToAof = false,
             ILogger logger = null)
+            : this(storeWrapper, clusterProvider, recordToAof, logger, CancellationToken.None)
         {
+        }
+
+        /// <summary>
+        /// Create a new AOF processor whose synchronized replay waits observe cancellation.
+        /// </summary>
+        /// <param name="storeWrapper">Store to replay into.</param>
+        /// <param name="clusterProvider">Cluster provider for replay sessions.</param>
+        /// <param name="recordToAof">Whether replayed operations are recorded in the AOF.</param>
+        /// <param name="logger">Logger for replay operations.</param>
+        /// <param name="replayCancellationToken">Cancellation token for the replay generation.</param>
+        public AofProcessor(
+            StoreWrapper storeWrapper,
+            IClusterProvider clusterProvider,
+            bool recordToAof,
+            ILogger logger,
+            CancellationToken replayCancellationToken)
+        {
+            this.replayCancellationToken = replayCancellationToken;
             this.storeWrapper = storeWrapper;
             this.clusterProvider = clusterProvider;
             this.replayAofStoreWrapper = new StoreWrapper(storeWrapper, recordToAof);
