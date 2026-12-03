@@ -168,11 +168,11 @@ namespace Tsavorite.core
         const int MaxPerThreadInFlight = SlotsPerShard / 2;
 
         /// <summary>
-        /// Number of completion-tracking slots in the ordinary submitter shards (<see cref="NumShards"/> of them). The
-        /// <see cref="results"/> array also holds one shard per completion (drainer) thread after these; see <see cref="numDrainerShards"/>.
-        /// Pure managed memory (no kernel cost).
+        /// Size of the in-flight completion-tracking pool (the <see cref="results"/> array): one entry per slot
+        /// across all shards, the <see cref="NumShards"/> ordinary shards and then the <see cref="numDrainerShards"/>
+        /// drainer shards. Pure managed memory (no kernel cost).
         /// </summary>
-        static readonly int MaxResults = NumShards * SlotsPerShard;
+        int MaxResults => (NumShards + numDrainerShards) * SlotsPerShard;
 
         /// <summary>
         /// Sentinel returned by an int-valued native entry point (currently NativeDevice_QueueRunFor)
@@ -1925,7 +1925,7 @@ namespace Tsavorite.core
                             "Rebuild the native library from this branch (libs/storage/Tsavorite/cc) and reinstall the resulting binary into libs/storage/Tsavorite/cs/src/core/Device/runtimes/<rid>/native/.");
                     }
 
-                    if (results == null) results = new NativeResult[shardFreeSlots.Length * SlotsPerShard];
+                    if (results == null) results = new NativeResult[MaxResults];
 
                     // NativeDevice_QueueRun doubles as the platform capability probe: a negative result
                     // means the backend has no drainable completion queue, so no drainer is started. Only

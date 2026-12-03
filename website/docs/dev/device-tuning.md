@@ -310,7 +310,7 @@ correct regime — but they define the tuning envelope.
 | `SlotsPerShard` | `256` | completion-slot free-list size per shard. |
 | `MaxPerThreadInFlight` | `128` (`SlotsPerShard / 2`) | per-thread in-flight clamp; half of `SlotsPerShard` so a shard's free-list keeps 2× headroom and never empties under the throttle. |
 | `ShardCounter` | `128 B` | cache-line-pair-padded per-shard in-flight counter struct (each shard's counter owns its own line, preventing false sharing). |
-| `MaxResults` | `NumShards × 256` | size of the ordinary shards' part of the completion-context slot table (pure managed memory); the table also holds one 256-slot shard per completion thread. |
+| `MaxResults` | `(NumShards + completion threads) × 256` | size of the completion-context slot table (pure managed memory): one 256-slot shard per ordinary shard and one per completion thread. |
 
 ## Floor, cap, ceiling, headroom {#floor-cap-ceiling-headroom}
 
