@@ -230,8 +230,17 @@ namespace Tsavorite.test.epoch
                         catch (NullReferenceException)
                         {
                             Interlocked.Increment(ref exceptions);
-                            if (epoch.ThisInstanceProtected())
-                                epoch.Suspend();
+                            while (epoch.ThisInstanceProtected())
+                            {
+                                try
+                                {
+                                    epoch.Suspend();
+                                }
+                                catch (NullReferenceException)
+                                {
+                                    Interlocked.Increment(ref exceptions);
+                                }
+                            }
                         }
                     }
                     Interlocked.Add(ref registered, localRegistered);
