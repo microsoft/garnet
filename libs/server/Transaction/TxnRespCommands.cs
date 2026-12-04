@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
@@ -143,9 +144,9 @@ namespace Garnet.server
 
             // todo: Remove once this is supported by enabling transactions across databases
             // SELECT / SWAPDB currently not allowed during TXN
-            var isMultiDbCommand = cmd == RespCommand.SELECT || cmd == RespCommand.SWAPDB;
+            var isMaybeForbiddenCommand = cmd is RespCommand.SELECT or RespCommand.SWAPDB or RespCommand.HCOLLECT or RespCommand.ZCOLLECT or RespCommand.SCAN;
 
-            if (invalidNumArgs || isWatch || isMultiDbCommand)
+            if (invalidNumArgs || isWatch || isMaybeForbiddenCommand)
             {
                 if (isWatch)
                 {
@@ -175,6 +176,21 @@ namespace Garnet.server
                         if (parseState.TryGetInt(0, out var index) && index != activeDbId)
                         {
                             errMsg = CmdStrings.RESP_ERR_SELECT_IN_TXN_UNSUPPORTED;
+                            abort = true;
+                        }
+                        break;
+                    case RespCommand.HCOLLECT:
+                        errMsg = CmdStrings.RESP_ERR_HCOLLECT_IN_TXN_UNSUPPORTED;
+                        abort = true;
+                        break;
+                    case RespCommand.ZCOLLECT:
+                        errMsg = CmdStrings.RESP_ERR_ZCOLLECT_IN_TXN_UNSUPPORTED;
+                        abort = true;
+                        break;
+                    case RespCommand.SCAN:
+                        if (HasTypeParameter(ref parseState))
+                        {
+                            errMsg = CmdStrings.RESP_ERR_SCAN_TYPE_IN_TXN_UNSUPPORTED;
                             abort = true;
                         }
                         break;
@@ -232,6 +248,34 @@ namespace Garnet.server
 
             txnManager.operationCntTxn++;
             return true;
+
+            // Rare case where we need to check this, so don't inline to keep code size down
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static bool HasTypeParameter(ref SessionParseState parseState)
+            {
+                // SCAN starts [cursor] and then is followed by flag pairs
+                if (parseState.Count <= 1)
+                {
+                    return false;
+                }
+
+                for (var ix = 1; ix < parseState.Count; ix++)
+                {
+                    ref var flag = ref parseState.GetArgSliceByRef(ix);
+
+                    if (ix + 1 >= parseState.Count)
+                    {
+                        return false;
+                    }
+
+                    if (flag.ReadOnlySpan.EqualsLowerCaseSpanIgnoringCase("TYPE"u8, allowNonAlphabeticChars: false))
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
+            }
         }
 
         /// <summary>

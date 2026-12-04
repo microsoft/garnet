@@ -355,11 +355,7 @@ namespace Garnet.server
                 }
             }
 
-            if (!typeParameterValue.IsEmpty && txnManager.state == TxnState.Running)
-            {
-                txnManager.Abort();
-                return AbortWithErrorMessage("ERR Cannot use SCAN TYPE filter in transaction"u8);
-            }
+            Debug.Assert(typeParameterValue.IsEmpty || txnManager.state == TxnState.None, "Cannot run SCAN with TYPE parameter in a transaction");
 
         tryAgain:
             _ = storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
