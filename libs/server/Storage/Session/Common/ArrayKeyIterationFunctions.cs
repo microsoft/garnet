@@ -45,50 +45,18 @@ namespace Garnet.server
         /// <param name="storeCursor"></param>
         /// <param name="keys">The list with the keys from the store</param>
         /// <param name="count">size of every block or keys to return</param>
-        /// <param name="typeObject">The type object to filter out</param>
         /// <returns></returns>
-        internal unsafe bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> keys, long count = 10, ReadOnlySpan<byte> typeObject = default)
+        internal unsafe bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> keys, long count = 10)
         {
             Keys ??= new();
             Keys.Clear();
 
             keys = Keys;
 
-            Type matchType = null;
-            if (!typeObject.IsEmpty)
-            {
-                if (typeObject.SequenceEqual(CmdStrings.ZSET) || typeObject.SequenceEqual(CmdStrings.zset))
-                {
-                    matchType = typeof(SortedSetObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.LIST) || typeObject.SequenceEqual(CmdStrings.list))
-                {
-                    matchType = typeof(ListObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.SET) || typeObject.SequenceEqual(CmdStrings.set))
-                {
-                    matchType = typeof(SetObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.HASH) || typeObject.SequenceEqual(CmdStrings.hash))
-                {
-                    matchType = typeof(HashObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.STRING) || typeObject.SequenceEqual(CmdStrings.stringt))
-                {
-                    matchType = typeof(string);
-                }
-                else if (!typeObject.SequenceEqual(CmdStrings.STRING) && !typeObject.SequenceEqual(CmdStrings.stringt))
-                {
-                    // Unexpected typeObject type
-                    storeCursor = lastScanCursor = 0;
-                    return true;
-                }
-            }
-
             var patternPtr = patternB.ToPointer();
 
             unifiedStoreDbScanFuncs ??= IsConsistentReadSession ? new ConsistentUnifiedStoreGetDBKeys(readSessionState) : new UnifiedStoreGetDBKeys();
-            unifiedStoreDbScanFuncs.Initialize(Keys, allKeys ? null : patternPtr, patternB.Length, matchType);
+            unifiedStoreDbScanFuncs.Initialize(Keys, allKeys ? null : patternPtr, patternB.Length);
 
             storeCursor = cursor;
             var remainingCount = count;
@@ -235,14 +203,12 @@ namespace Garnet.server
                 internal List<byte[]> keys;
                 internal byte* patternB;
                 internal int patternLength;
-                internal Type matchType;
 
-                internal void Initialize(List<byte[]> keys, byte* patternB, int length, Type matchType = null)
+                internal void Initialize(List<byte[]> keys, byte* patternB, int length)
                 {
                     this.keys = keys;
                     this.patternB = patternB;
                     this.patternLength = length;
-                    this.matchType = matchType;
                 }
             }
 
@@ -318,8 +284,8 @@ namespace Garnet.server
 
                 internal UnifiedStoreGetDBKeys() => info = new();
 
-                internal void Initialize(List<byte[]> keys, byte* patternB, int length, Type matchType = null)
-                    => info.Initialize(keys, patternB, length, matchType);
+                internal void Initialize(List<byte[]> keys, byte* patternB, int length)
+                    => info.Initialize(keys, patternB, length);
 
                 public virtual bool Reader<TSourceLogRecord>(in TSourceLogRecord logRecord, RecordMetadata recordMetadata, long numberOfRecords, out CursorRecordResult cursorRecordResult)
                     where TSourceLogRecord : ISourceLogRecord
@@ -346,14 +312,6 @@ namespace Garnet.server
                             cursorRecordResult = CursorRecordResult.Skip;
                             return true;
                         }
-                    }
-
-                    if (info.matchType != null &&
-                        ((logRecord.DataHeader.ValueIsObject && (info.matchType == typeof(string) || info.matchType != logRecord.ValueObject.GetType())) ||
-                         (!logRecord.DataHeader.ValueIsObject && info.matchType != typeof(string))))
-                    {
-                        cursorRecordResult = CursorRecordResult.Skip;
-                        return true;
                     }
 
                     info.keys.Add(key.ToArray());

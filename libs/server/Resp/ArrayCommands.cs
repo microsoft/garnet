@@ -355,8 +355,58 @@ namespace Garnet.server
                 }
             }
 
-            storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
-                !typeParameterValue.IsEmpty ? long.MaxValue : countValue, typeParameterValue);
+            if (!typeParameterValue.IsEmpty && txnManager.state == TxnState.Running)
+            {
+                txnManager.Abort();
+                return AbortWithErrorMessage("ERR Cannot use SCAN TYPE filter in transaction"u8);
+            }
+
+        tryAgain:
+            _ = storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
+                !typeParameterValue.IsEmpty ? long.MaxValue : countValue);
+
+            // After the scan do some filtering by TYPE if needed
+            // 
+            // We can't do this during the scan because we can't touch the values then
+            if (!typeParameterValue.IsEmpty)
+            {
+                Span<byte> typeBuffer = stackalloc byte[64];
+
+                for (var i = 0; i < keys.Count; i++)
+                {
+                    var key = keys[i];
+
+                    fixed (byte* keyPtr = key)
+                    {
+                        var input = new UnifiedInput(RespCommand.TYPE);
+                        var output = new UnifiedOutput(SpanByteAndMemory.FromPinnedSpan(typeBuffer));
+                        try
+                        {
+                            var res = storageApi.TYPE(PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length), ref input, ref output);
+
+                            // The output will be +<type> (lower case) on OK here
+                            if (res != GarnetStatus.OK || output.SpanByteAndMemory.Length < typeParameterValue.Length + 1 || !typeParameterValue.EqualsLowerCaseSpanIgnoringCase(output.SpanByteAndMemory.Span.Slice(1, typeParameterValue.Length), allowNonAlphabeticChars: false))
+                            {
+                                keys.RemoveAt(i);
+                                i--;
+
+                                continue;
+                            }
+                        }
+                        finally
+                        {
+                            output.Dispose();
+                        }
+                    }
+                }
+
+                // If post filtering removed all keys, try again
+                if (keys.Count == 0 && cursor != 0)
+                {
+                    cursorFromInput = cursor;
+                    goto tryAgain;
+                }
+            }
 
             // Prepare values for output
             if (keys.Count == 0)
