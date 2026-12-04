@@ -2540,9 +2540,42 @@ namespace Garnet.test
             {
                 exception = true;
                 var msg = ex.Message;
-                ClassicAssert.AreEqual("ERR value is not an integer or out of range.", msg);
+                // Here the INCRBY/DECRBY argument itself is out of range
+                var expectedMsg = cmd is RespCommand.INCR or RespCommand.DECR
+                    ? "ERR increment or decrement would overflow"
+                    : "ERR value is not an integer or out of range.";
+                ClassicAssert.AreEqual(expectedMsg, msg);
             }
             ClassicAssert.IsTrue(exception);
+        }
+
+        /// <summary>
+        /// An increment or decrement that overflows returns the overflow error and leaves the value unchanged.
+        /// </summary>
+        [Test]
+        public void IncrementOverflowIsReportedAsOverflow([Values("INCR", "INCRBY", "DECR", "DECRBY")] string cmd, [Values] bool readOnlyRegion)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var store = server.Provider.StoreWrapper.store;
+
+            var hasArgument = cmd is "INCRBY" or "DECRBY";
+            var stored = cmd switch
+            {
+                "INCR" => long.MaxValue,
+                "DECR" => long.MinValue,
+                "INCRBY" => long.MaxValue - 1,
+                _ => long.MinValue + 1,
+            };
+            var storedString = stored.ToString(CultureInfo.InvariantCulture);
+
+            _ = db.StringSet("key", storedString);
+            if (readOnlyRegion)
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+
+            var ex = ClassicAssert.Throws<RedisServerException>(() => _ = hasArgument ? db.Execute(cmd, "key", "2") : db.Execute(cmd, "key"));
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
+            ClassicAssert.AreEqual(storedString, (string)db.StringGet("key"));
         }
 
         [Test]
@@ -2581,10 +2614,10 @@ namespace Garnet.test
 
             _ = db.StringSet("decr", minValue);
             var ex = ClassicAssert.Throws<RedisServerException>(() => db.StringDecrement("decr"));
-            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", ex.Message);
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             ex = ClassicAssert.Throws<RedisServerException>(() => db.StringDecrement("decr"));
-            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", ex.Message);
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
             ClassicAssert.AreEqual(minValue, (string)db.StringGet("decr"));
         }
 
