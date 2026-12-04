@@ -263,6 +263,8 @@ namespace Garnet.server
             // (no contiguous record image is materialized).
             if (header.IsChunked)
             {
+                if (header.opType is AofEntryType.FlushDb or AofEntryType.FlushAll)
+                    ExceptionUtils.ThrowException(new GarnetException("AOF flush records cannot be chunked."));
                 if (replayContext.chunkedReader.ReadChunk(ptr, length, out var acc))
                     ProcessAofRecordInternal(virtualSublogIdx, acc, asReplica, logAddressSequenceNumber);
                 return;
@@ -373,38 +375,8 @@ namespace Garnet.server
                     }
                     break;
                 case AofEntryType.FlushAll:
-                    if (!usingShardedLog)
-                    {
-                        storeWrapper.FlushAllDatabases(unsafeTruncateLog: header.UnsafeTruncateLog);
-                    }
-                    else
-                    {
-                        GetSynchronizedOperationParams(ptr, logAddressSequenceNumber, out var seqNum, out var partCount);
-                        aofReplayCoordinator.ProcessSynchronizedOperation(
-                            virtualSublogIdx,
-                            seqNum,
-                            partCount,
-                            (int)LeaderBarrierType.FLUSH_DB_ALL,
-                            () => { storeWrapper.FlushAllDatabases(unsafeTruncateLog: header.UnsafeTruncateLog); return Task.CompletedTask; }
-                        );
-                    }
-                    break;
                 case AofEntryType.FlushDb:
-                    if (!usingShardedLog)
-                    {
-                        storeWrapper.FlushDatabase(unsafeTruncateLog: header.UnsafeTruncateLog, dbId: header.databaseId);
-                    }
-                    else
-                    {
-                        GetSynchronizedOperationParams(ptr, logAddressSequenceNumber, out var seqNum, out var partCount);
-                        aofReplayCoordinator.ProcessSynchronizedOperation(
-                            virtualSublogIdx,
-                            seqNum,
-                            partCount,
-                            (int)LeaderBarrierType.FLUSH_DB,
-                            () => { storeWrapper.FlushDatabase(unsafeTruncateLog: header.UnsafeTruncateLog, dbId: header.databaseId); return Task.CompletedTask; }
-                        );
-                    }
+                    ProcessFlushRecord(virtualSublogIdx, header, ptr, length, logAddressSequenceNumber);
                     break;
                 case AofEntryType.StoredProcedure:
                     aofReplayCoordinator.ReplayStoredProc(virtualSublogIdx, header.procedureId, ptr, logAddressSequenceNumber);
@@ -422,6 +394,56 @@ namespace Garnet.server
                         asReplica,
                         logAddressSequenceNumber);
                     break;
+            }
+        }
+
+        void ProcessFlushRecord(int virtualSublogIdx, AofHeader header, byte* ptr, int length, long logAddressSequenceNumber)
+        {
+            var truncatedUntil = default(AofAddress);
+            var payload = AofHeader.SkipHeader(ptr);
+            var headerLength = (int)(payload - ptr);
+            if (header.aofHeaderVersion >= AofHeader.FlushTruncationAddressVersion)
+            {
+                var boundaryLength = storeWrapper.serverOptions.AofPhysicalSublogCount * sizeof(long);
+                if (length != headerLength + sizeof(int) + boundaryLength || *(int*)payload != boundaryLength)
+                    ExceptionUtils.ThrowException(new GarnetException("Invalid AOF flush boundary length."));
+                truncatedUntil = AofAddress.FromSpan(new Span<byte>(payload + sizeof(int), boundaryLength));
+            }
+            else if (length != headerLength)
+            {
+                ExceptionUtils.ThrowException(new GarnetException("Unexpected payload on a legacy AOF flush."));
+            }
+
+            if (!usingShardedLog)
+            {
+                ReplayFlush();
+            }
+            else
+            {
+                GetSynchronizedOperationParams(ptr, logAddressSequenceNumber, out var sequenceNumber, out var participantCount);
+                aofReplayCoordinator.ProcessSynchronizedOperation(
+                    virtualSublogIdx,
+                    sequenceNumber,
+                    participantCount,
+                    (int)(header.opType == AofEntryType.FlushAll ? LeaderBarrierType.FLUSH_DB_ALL : LeaderBarrierType.FLUSH_DB),
+                    () => { ReplayFlush(); return Task.CompletedTask; });
+            }
+
+            void ReplayFlush()
+            {
+                // Inline boundaries belong to the database whose AOF carries the marker.
+                if (header.opType == AofEntryType.FlushAll && truncatedUntil.Length == 0)
+                {
+                    foreach (var db in storeWrapper.GetDatabasesSnapshot())
+                        DatabaseManagerBase.ReplayFlushDatabase(db, header.UnsafeTruncateLog, truncatedUntil);
+                }
+                else
+                {
+                    var dbId = truncatedUntil.Length != 0 ? activeDbId : header.databaseId;
+                    if (!storeWrapper.TryGetOrAddDatabase(dbId, out var db, out _))
+                        ExceptionUtils.ThrowException(new GarnetException($"Unable to replay flush for database {dbId}."));
+                    DatabaseManagerBase.ReplayFlushDatabase(db, header.UnsafeTruncateLog, truncatedUntil);
+                }
             }
         }
 

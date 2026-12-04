@@ -206,7 +206,12 @@ namespace Garnet.server
             }
 
             txnManager.LockKeys(commandInfo, isSubCommand);
-            txnManager.ContainsDatabaseFlush |= cmd is RespCommand.FLUSHDB or RespCommand.FLUSHALL;
+            txnManager.commandFlags |= cmd switch
+            {
+                RespCommand.FLUSHDB => TransactionCommandFlags.FlushDb,
+                RespCommand.FLUSHALL => TransactionCommandFlags.FlushAll,
+                _ => TransactionCommandFlags.None,
+            };
 
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_QUEUED, ref dcurr, dend))
                 SendAndReset();

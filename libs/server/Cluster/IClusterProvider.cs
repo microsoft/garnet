@@ -140,6 +140,16 @@ namespace Garnet.server
         void SafeTruncateAOF(in AofAddress truncateUntil);
 
         /// <summary>
+        /// Safely truncate the primary AOF and return its published logical truncation frontier.
+        /// </summary>
+        /// <param name="truncateUntil">Requested truncation boundary.</param>
+        /// <param name="truncatedUntil">Monotonic frontier captured under the sync-driver writer lock.
+        /// This does not imply completion of physical log reclamation.</param>
+        /// <exception cref="InvalidOperationException">The local node is not a primary.</exception>
+        /// <exception cref="ObjectDisposedException">The AOF sync-driver store has been disposed.</exception>
+        void SafeTruncateAOF(in AofAddress truncateUntil, out AofAddress truncatedUntil);
+
+        /// <summary>
         /// Start cluster operations
         /// </summary>
         void Start();
