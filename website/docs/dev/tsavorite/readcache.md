@@ -93,6 +93,8 @@ sets its `PreviousAddress` to the current chain head, and **CAS's it into the ha
 population is best-effort). Read promotion is *value-preserving*: it caches the
 current committed value.
 
+Promotion is skipped while an index grow keeps the read cache empty (see [Index growth](#index-growth)), and when the hash entry has no records yet. A newly created tag's entry holds `kTempInvalidAddress` until its creator links a record, and `ReadCacheEvict` treats a read-cache record whose `PreviousAddress` is `kTempInvalidAddress` as one that is not linked, so it would never unlink a record promoted into such an entry.
+
 ### Second chance on read-cache hits
 
 A successful read of a cached record below the read cache's `SafeReadOnlyAddress`,
@@ -174,16 +176,17 @@ safe lock-free for two reasons:
    (`OnPagesClosedWorker`), and `readcache.HeadAddress` is published *before* that
    action is queued. So a walker either (a) reaches a record below `HeadAddress` and is
    sent to wait + restart by `ReadCacheNeedToWaitForEviction`
-   (`SpinWaitUntilRecordIsClosed`), or (b) holds an epoch that gates the eviction action
-   until it drains — so a record it is currently examining is not unlinked underneath
-   it, and epoch protection keeps the page alive while it reads. A walker therefore
-   never observes a half-unlinked record. (`SkipReadCache` walks the same chain
+   (`SpinWaitUntilRecordIsClosed`), or (b) reaches a record at or above `HeadAddress`,
+   whose close can only be queued after that check and so cannot run until the walker
+   refreshes or releases its epoch — so a record it is currently examining is not
+   unlinked underneath it, and epoch protection keeps the page alive while it reads. A
+   walker therefore never observes a half-unlinked record. (`SkipReadCache` walks the same chain
    *without* any `kTempInvalidAddress` check and is correct, which confirms the stamp is
    not part of walker coordination.)
 
-Eviction keeps the head untouched except to advance it monotonically toward the main
-log when the head record itself is evicted — so it never restores a superseded head
-and cannot cause the A-B-A.
+   The check in (a) is required before *every* record a walker reads, not just the first. The epoch does not protect a record that was already below `HeadAddress` when the walker acquired or last refreshed the epoch: that record's close may have been queued earlier, and it can unlink the record, stamp it, and free its page while the walker holds its epoch. A chain can reach such a record from the hash entry, or through the `PreviousAddress` of a record above it.
+
+Eviction moves the head only when it evicts the head record, and then only toward the main log, to that record's `PreviousAddress`. That can be a lower read-cache record in the same eviction range, which was itself the head before the evicted record was inserted, so eviction briefly republishes it before evicting it in turn. A stale head CAS that expects that record can succeed in that window. This is safe: while the evicted record was still in the chain, no update can have detached the prefix, so the main-log head is the same as when the republished record was last the head, and eviction's next CAS fails and it continues from the new head. Eviction never republishes a head that an update superseded, so it cannot cause the A-B-A.
 
 ### The value-changing vs value-preserving dividing line
 
@@ -225,6 +228,22 @@ Note that a single atomic `PreviousAddress` transition between two valid chains 
 safe for a concurrent reader **without** epoch protection (the reader observes either
 the old or the new successor, both valid); epoch is needed so eviction does not *free*
 a page a reader or in-flight operation still references.
+
+That protection covers only records the thread found at or above `HeadAddress` after it last acquired or refreshed the epoch; a close queued before then can complete while the thread holds the epoch. This is why every walker checks `HeadAddress` before reading a record (see [Eviction](#eviction-value-preserving-keep-survivors-via-interior-cas)).
+
+## Index checkpoints
+
+An index checkpoint does not save read-cache records. `BeginMainIndexCheckpoint` and the overflow-bucket checkpoint copy a chunk of the hash table under the epoch, then `SkipReadCacheBucket` rewrites each read-cache entry in the copy with the first main-log address of its chain.
+
+The copy can hold read-cache addresses whose close was queued before the checkpoint thread acquired the epoch, so the rewrite follows the walker rule: it checks each address against `HeadAddress` before reading its record. On a lower address it waits for the close, then restarts that entry from the live bucket, which eviction has updated by then. This records that entry from a later state of the table than the rest of the copy, which a fuzzy index checkpoint allows.
+
+Eviction unlinks the records of a range before `ClosedUntilAddress` passes the range, so after the wait the live entry cannot reach a record below the `ClosedUntilAddress` read before re-reading it. If it does, eviction left a dangling read-cache address in the index, and the checkpoint fails rather than write an address that cannot be resolved.
+
+## Index growth
+
+Growing the index splits each bucket of the old table into two buckets of the new one. `SplitChunk` copies each old entry to the half its head record's key hashes to, and starts the other half's chain at the first record that belongs there. With a read-cache prefix that record can be inside the prefix, so the two new entries would share the rest of it, and an entry would reach read-cache records whose keys hash to the other half. Eviction finds a record only through its own key's entry, so it would unlink a shared record through one entry, stamp it, and free its page while the other entry still links it.
+
+So a grow keeps the read cache empty. Before `PREPARE_GROW`, `SuspendReadCacheInsertionsAndEvict` sets a flag that `TryCopyToReadCache` checks immediately before its hash-entry CAS, waits for an epoch drain so that no promotion that missed the flag can still link a record, and evicts the read cache a page at a time. Promotions resume when the grow reaches `REST`, or if it aborts, and later reads refill the cache.
 
 ## Heap-size tracking parity
 

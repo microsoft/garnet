@@ -46,6 +46,12 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
             where TSourceLogRecord : ISourceLogRecord
         {
+            // Do not promote while an index grow keeps the read cache empty, or into an entry whose chain has no records: a newly created tag's
+            // entry holds kTempInvalidAddress until its creator links a record, and ReadCacheEvict skips a record with that PreviousAddress
+            // because it also marks a record that is not linked, so the record would stay linked after its page is freed.
+            if (readCacheInsertionsSuspended || stackCtx.hei.Address <= kTempInvalidAddress)
+                return false;
+
             var sizeInfo = new RecordSizeInfo() { FieldInfo = inputLogRecord.GetRecordFieldInfo() };
             hlog.PopulateRecordSizeInfo(ref sizeInfo);
 
@@ -62,9 +68,11 @@ namespace Tsavorite.core
             // have changed hei.entry and failed this CAS - or it already existed when the pending read completed, in
             // which case the pending-read pre-check / re-issue (see InternalContinuePendingRead) would have used it
             // instead of promoting. So a successful CAS here cannot shadow a newer value.
-            if (!stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
+            // The suspension is checked again immediately before the CAS: SuspendReadCacheInsertionsAndEvict waits for every thread to refresh
+            // its epoch after setting it, and nothing from here through the CAS refreshes the epoch, so no promotion can link a record after that wait.
+            if (readCacheInsertionsSuspended || !stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
             {
-                // Another insert won the head; abandon this copy (read-cache population is best-effort).
+                // Another insert won the head, or an index grow suspended insertions; abandon this copy (read-cache population is best-effort).
                 stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
                 OnDispose(ref newLogRecord, DisposeReason.InitialWriterCASFailed);
                 newLogRecord.InfoRef.PreviousAddress = kTempInvalidAddress;     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull
