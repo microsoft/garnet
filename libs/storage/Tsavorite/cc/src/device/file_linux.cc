@@ -24,11 +24,13 @@ namespace {
 /// In-epoch submission yield budget. ScheduleOperation runs inside NativeDeviceImpl's epoch
 /// protection; on transient kernel back-pressure during submission (libaio io_submit == 0,
 /// uring io_uring_get_sqe == nullptr or io_uring_submit -EAGAIN/-EBUSY) we yield this many times
-/// to absorb the common microsecond-scale drain latency, then UNWIND (return Status::Pending) so
-/// SubmitWithEpoch can wait WITHOUT holding the epoch/thread-id slot. Kept small: with the ring
-/// sized to the throttle limit a sustained-full ring is exceptional, so we favor releasing the
-/// epoch quickly over avoiding the per-retry io_context rebuild. Permanent submission errors are
-/// surfaced immediately and not retried.
+/// to absorb the common microsecond-scale drain latency, then UNWIND (return Status::Pending),
+/// having submitted nothing. NativeDeviceImpl::SubmitWithEpoch (ReadAsync / WriteAsync) then waits
+/// and retries WITHOUT holding the epoch/thread-id slot; SubmitOnceWithEpoch (TryReadAsync /
+/// TryWriteAsync, which the managed completion threads use) returns Pending to its caller. Kept
+/// small: with the ring sized to the throttle limit a sustained-full ring is exceptional, so we
+/// favor releasing the epoch quickly over avoiding the per-retry io_context rebuild. Permanent
+/// submission errors are surfaced immediately and not retried.
 constexpr int kSubmitYieldBudget = 16;
 } // anonymous namespace
 
@@ -412,11 +414,13 @@ Status QueueFile::ScheduleOperation(FileOperationType operationType, uint8_t* bu
   // that budget (sustained saturation — only reachable when in-flight exceeds the ring depth,
   // which the throttle-sized ring normally prevents), we return Status::Pending. Nothing was
   // submitted, so the RAII guards below free io_context/caller_context_copy cleanly.
-  // NativeDeviceImpl::SubmitWithEpoch catches Pending, RELEASES the epoch (and its thread-id
-  // slot) so other submitters and the drainer make progress, backs off, and retries the whole
-  // op — re-resolving the segment bundle under fresh epoch protection. This preserves the
-  // "submit either succeeds or returns a permanent error" contract toward the managed layer
-  // (Pending never escapes NativeDeviceImpl) while never holding the epoch across a long wait.
+  // For ReadAsync / WriteAsync, NativeDeviceImpl::SubmitWithEpoch catches Pending, RELEASES the
+  // epoch (and its thread-id slot) so other submitters and the drainer make progress, backs off,
+  // and retries the whole op — re-resolving the segment bundle under fresh epoch protection. This
+  // preserves their "submit either succeeds or returns a permanent error" contract toward the
+  // managed layer while never holding the epoch across a long wait. TryReadAsync / TryWriteAsync
+  // (SubmitOnceWithEpoch) instead return Pending to the managed layer: its completion threads must
+  // not wait for ring room that only their own reaping frees, so they retry later themselves.
   int retries = 0;
   int result;
   while (true) {
@@ -427,7 +431,7 @@ Status QueueFile::ScheduleOperation(FileOperationType operationType, uint8_t* bu
     if (result < 0 && result != -EAGAIN && result != -EINTR) return Status::IOError;
     // result == 0 (ring full), -EAGAIN (kernel saying "try later"), or -EINTR (signal)
     if (retries >= kSubmitYieldBudget) {
-      // Unwind to NativeDeviceImpl::SubmitWithEpoch to wait without holding the epoch.
+      // Unwind: the caller retries outside the epoch, or returns Pending (see kSubmitYieldBudget).
       return Status::Pending;
     }
     ::sched_yield();
@@ -733,8 +737,8 @@ Status UringFile::ScheduleOperation(FileOperationType operationType, uint8_t* bu
   // Acquire an SQE. io_uring_get_sqe returns nullptr when the SQ ring is full; brief in-lock-free
   // yield budget, then unwind — same rationale and contract as the libaio path
   // (QueueFile::ScheduleOperation): a short yield burst absorbs the common transient, and a
-  // sustained-full ring returns Status::Pending so NativeDeviceImpl::SubmitWithEpoch can wait
-  // and retry WITHOUT holding the epoch. Nothing has been committed to the ring at this point
+  // sustained-full ring returns Status::Pending, which the caller retries WITHOUT holding the
+  // epoch, or returns (see kSubmitYieldBudget). Nothing has been committed to the ring at this point
   // (no SQE obtained), so the RAII guards free io_context/caller_context_copy on the Pending
   // return. sq_lock is released before yielding/unwinding so other submitters are not blocked.
   struct io_uring_sqe* sqe = nullptr;
@@ -745,7 +749,7 @@ Status UringFile::ScheduleOperation(FileOperationType operationType, uint8_t* bu
     if (sqe != nullptr) break;
     sq_lock->Release();
     if (retries >= kSubmitYieldBudget) {
-      // Sustained-full SQ ring: unwind to SubmitWithEpoch to wait without holding the epoch.
+      // Sustained-full SQ ring: unwind (Pending); the caller retries outside the epoch, or returns Pending.
       return Status::Pending;
     }
     ::sched_yield();
@@ -873,8 +877,8 @@ Status UringFile::ScheduleOperation(FileOperationType operationType, uint8_t* bu
   }
   sq_lock->Release();
   if (!submitted) {
-    // RAII frees io_context/caller_context_copy on return. Sustained transient -> SubmitWithEpoch
-    // retries the whole op outside the epoch (Pending); a permanent error surfaces to the caller.
+    // RAII frees io_context/caller_context_copy on return. Sustained transient -> Pending: the caller
+    // retries the whole op outside the epoch, or returns Pending; a permanent error surfaces to the caller.
     return permanent ? Status::IOError : Status::Pending;
   }
 

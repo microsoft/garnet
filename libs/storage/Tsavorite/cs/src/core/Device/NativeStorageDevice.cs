@@ -1153,8 +1153,8 @@ namespace Tsavorite.core
         /// <summary>
         /// The state of one completion (drainer) thread. A drainer reaps the completions of the rings it owns and runs their
         /// callbacks, and those callbacks can submit to this device: a flush completion submits its page's next queued flush
-        /// fragment (AllocatorBase.AsyncFlushPageCallback), and a read completion can re-issue its read. Normally no other
-        /// thread reaps the drainer's rings, so such a submission must never wait for capacity that only reaping frees, a
+        /// fragment (AllocatorBase.AsyncFlushPageCallback), and a read completion can re-issue its read. No other thread is
+        /// sure to reap the drainer's rings, so such a submission must never wait for capacity that only reaping frees, a
         /// completion slot or room in a kernel ring; otherwise the drainer waits for itself and its rings deliver no
         /// completion again. So a drainer's submission (<see cref="SubmitFromDrainer"/>):
         /// <list type="bullet">
