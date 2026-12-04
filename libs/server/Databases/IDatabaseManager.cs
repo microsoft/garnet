@@ -237,6 +237,12 @@ namespace Garnet.server
         public void FlushAllDatabases(bool unsafeTruncateLog);
 
         /// <summary>
+        /// Flush a database while the caller owns its flush lock.
+        /// </summary>
+        internal void FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => throw new NotSupportedException("The database manager does not support caller-locked flushes.");
+
+        /// <summary>
         /// Try to swap between two database instances
         /// </summary>
         /// <param name="dbId1">First database ID</param>

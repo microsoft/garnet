@@ -672,6 +672,31 @@ namespace Garnet.server
             databaseManager.FlushAllDatabases(unsafeTruncateLog);
         }
 
+        internal void FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => databaseManager.FlushDatabaseUnderLock(db, unsafeTruncateLog, entryType);
+
+        /// <summary>
+        /// Clear a replica for full sync without recording a live flush marker.
+        /// </summary>
+        public void ResetForFullSync()
+        {
+            if (!serverOptions.EnableCluster || !clusterProvider.IsReplica())
+                ExceptionUtils.ThrowException(new InvalidOperationException("Full-sync resets require a replica."));
+
+            var db = DefaultDatabase;
+            db.FlushLock.WriteLock();
+            try
+            {
+                DatabaseManagerBase.FlushDatabaseCore(db, unsafeTruncateLog: false);
+                if (serverOptions.EnableAOF)
+                    clusterProvider.SafeTruncateAOF(db.AppendOnlyFile.Log.TailAddress);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
+        }
+
         /// <summary>
         /// Try to swap between two database instances
         /// </summary>

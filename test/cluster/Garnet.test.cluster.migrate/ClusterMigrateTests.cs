@@ -2224,6 +2224,8 @@ namespace Garnet.test.cluster
             ClassicAssert.AreEqual(config1.Nodes.Last().NodeId, config2.Nodes.First().NodeId);
             ClassicAssert.AreEqual(config2.Nodes.Last().NodeId, config1.Nodes.First().NodeId);
 
+            context.clusterTestUtils.Reconnect();
+
             var db = context.clusterTestUtils.GetDatabase();
             foreach (var pair in data)
                 ClassicAssert.IsTrue(db.StringSet(pair.Item1, pair.Item2));

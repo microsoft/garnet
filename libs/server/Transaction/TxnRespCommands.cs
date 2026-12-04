@@ -200,7 +200,12 @@ namespace Garnet.server
             }
 
             txnManager.LockKeys(commandInfo, isSubCommand);
-            txnManager.ContainsDatabaseFlush |= cmd is RespCommand.FLUSHDB or RespCommand.FLUSHALL;
+            txnManager.commandFlags |= cmd switch
+            {
+                RespCommand.FLUSHDB => TransactionCommandFlags.FlushDb,
+                RespCommand.FLUSHALL => TransactionCommandFlags.FlushAll,
+                _ => TransactionCommandFlags.None,
+            };
 
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_QUEUED, ref dcurr, dend))
                 SendAndReset();
@@ -311,11 +316,12 @@ namespace Garnet.server
 
             CustomTransactionProcedure proc;
             int arity;
+            string commandName;
 
             try
             {
                 proc = customCommandManagerSession.GetCustomTransactionProcedure(txId, this, txnManager,
-                    scratchBufferAllocator, out arity);
+                    scratchBufferAllocator, out arity, out commandName);
             }
             catch (Exception e)
             {
@@ -336,7 +342,21 @@ namespace Garnet.server
                     SendAndReset();
             }
             else
-                TryTransactionProc((byte)txId, proc, 1);
+            {
+                // Have to do ACL check here, as this is the earliest point at which we have the command name.
+                //
+                // RUNTXP has perms have already been checked, so this is just checking the custom command itself.
+                // Mirrors the check performed for CustomTxn
+                if (!_userHandle.User.CanAccessCustomCommand(RespCommand.CustomTxn, commandName))
+                {
+                    while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NOPERM, ref dcurr, dend))
+                        SendAndReset();
+                }
+                else
+                {
+                    _ = TryTransactionProc((byte)txId, proc, 1);
+                }
+            }
 
             return true;
         }

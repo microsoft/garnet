@@ -649,8 +649,10 @@ namespace Garnet.cluster
                 return true;
             }
 
-            // Flush all keys
-            clusterProvider.storeWrapper.FlushAllDatabases(unsafeTruncateLog: false);
+            if (clusterProvider.IsReplica())
+                clusterProvider.storeWrapper.ResetForFullSync();
+            else
+                clusterProvider.storeWrapper.FlushAllDatabases(unsafeTruncateLog: false);
 
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
