@@ -5,6 +5,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.server;
@@ -335,6 +336,78 @@ namespace Garnet.test
                 ClassicAssert.AreEqual("v3", (string)db.StringGet("set"));
                 ClassicAssert.AreEqual(expireTime, db.KeyExpireTime("set"));
             }
+        }
+
+        [Test]
+        public async Task AofShardedRecoverWritesBetweenCommitsTestAsync()
+        {
+            // Recovery replays the resident tail page under epoch protection, so each commit between writes must end its chunk
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < 8; i++)
+                {
+                    db.StringSet($"key{i}", $"value{i}");
+                    _ = await server.Store.CommitAOFAsync(default);
+                }
+            }
+
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, enableAOF: true, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < 8; i++)
+                    ClassicAssert.AreEqual($"value{i}", (string)db.StringGet($"key{i}"));
+            }
+        }
+
+        [Test, CancelAfter(60_000)]
+        public async Task AofShardedRecoverSkipsCommitsPastSequenceLimitTestAsync(CancellationToken cancellationToken)
+        {
+            // Sublog 0 commits past sublog 1, so recovery stops sublog 0 at sublog 1's last commit; adjacent commits after
+            // that point arrive in their own chunk and must not be applied
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, commitFrequencyMs: -1, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            var appendOnlyFile = server.Provider.StoreWrapper.appendOnlyFile;
+            var key = Enumerable.Range(0, 100).Select(i => $"key{i}").First(k => appendOnlyFile.Log.GetPhysicalSublogIdx(Encoding.ASCII.GetBytes(k)) == 0);
+            var sublog = appendOnlyFile.Log.GetSubLog(0);
+            long prefixCommit;
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            {
+                var db = redis.GetDatabase(0);
+                Assert.That(db.StringSet(key, "committed"), Is.True);
+                _ = await server.Store.CommitAOFAsync(cancellationToken);
+                prefixCommit = sublog.CommittedUntilAddress;
+                Assert.That(db.StringSet(key, "past-limit"), Is.True);
+            }
+
+            // Commit only sublog 0, twice, with cookies past every write
+            for (var i = 0; i < 2; i++)
+                sublog.Commit(spinWait: true, cookie: BitConverter.GetBytes(appendOnlyFile.seqNumGen.GetSequenceNumber()));
+            Assert.That(sublog.CommittedUntilAddress, Is.GreaterThan(prefixCommit));
+
+            server.Dispose(false);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, enableAOF: true, commitFrequencyMs: -1, aofPhysicalSublogCount: 2);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+                Assert.That((string)redis.GetDatabase(0).StringGet(key), Is.EqualTo("committed"));
+
+            // The commit worker applies replayed commit metadata asynchronously; wait for it, then make sure it stays put
+            var recovered = server.Provider.StoreWrapper.appendOnlyFile.Log.GetSubLog(0);
+            Assert.That(() => recovered.CommittedUntilAddress, Is.EqualTo(prefixCommit).After(5_000, 10));
+            await Task.Delay(200, cancellationToken);
+            Assert.That(recovered.CommittedUntilAddress, Is.EqualTo(prefixCommit), "Commit metadata past the recovery limit must not be applied.");
         }
 
         [Test]
