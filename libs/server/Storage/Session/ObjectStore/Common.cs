@@ -905,10 +905,7 @@ namespace Garnet.server
             where TObjectContext : ITsavoriteContext<FixedSpanByteKey, ObjectInput, ObjectOutput, long, ObjectSessionFunctions, StoreFunctions, StoreAllocator>
         {
             // Cannot run any collect command in a transaction
-            if (txnManager.state == TxnState.Running)
-            {
-                txnManager.Abort();
-            }
+            Debug.Assert(txnManager.state == TxnState.None, "Cannot run an object collection scan in a transaction");
 
             if (!collectLock.TryWriteLock())
                 return GarnetStatus.NOTFOUND;

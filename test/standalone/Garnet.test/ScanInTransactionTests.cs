@@ -37,10 +37,6 @@ namespace Garnet.test
         [Test]
         public async Task DBSizeAsync()
         {
-#if !DEBUG
-            ClassicAssert.Ignore("Deadlocks are lethal in RELEASE builds");
-#endif
-
             var dbSize = (int)await RunInTransactionAsync("a", static db => db.ExecuteAsync("DBSIZE")).ConfigureAwait(false);
             ClassicAssert.AreEqual(1, dbSize);
         }
@@ -48,10 +44,6 @@ namespace Garnet.test
         [Test]
         public async Task KeysAsync()
         {
-#if !DEBUG
-            ClassicAssert.Ignore("Deadlocks are lethal in RELEASE builds");
-#endif
-
             var keysRes = (string[])await RunInTransactionAsync("a", static db => db.ExecuteAsync("KEYS", ["*"])).ConfigureAwait(false);
             ClassicAssert.AreEqual(1, keysRes.Length);
             ClassicAssert.AreEqual("a", keysRes[0]);
@@ -60,10 +52,6 @@ namespace Garnet.test
         [Test]
         public async Task ScanAsync()
         {
-#if !DEBUG
-            ClassicAssert.Ignore("Deadlocks are lethal in RELEASE builds");
-#endif
-
             var scanRes = (RedisResult[])await RunInTransactionAsync("a", static db => db.ExecuteAsync("SCAN", ["0"])).ConfigureAwait(false);
             ClassicAssert.IsTrue(scanRes.Length >= 2);
             ClassicAssert.AreEqual(0, (long)scanRes[0]);
@@ -78,12 +66,62 @@ namespace Garnet.test
         [Test]
         public async Task InfoKeyspaceAsync()
         {
-#if !DEBUG
-            ClassicAssert.Ignore("Deadlocks are lethal in RELEASE builds");
-#endif
-
             var infoRes = (string)await RunInTransactionAsync("a", static db => db.ExecuteAsync("INFO", ["KEYSPACE"])).ConfigureAwait(false);
             ClassicAssert.IsNotNull(infoRes);
+        }
+
+        [Test]
+        public async Task ScanWithTypeAbortsAsync()
+        {
+            await CheckForbiddenInTransactionAsync(DoScanWithTypeAsync).ConfigureAwait(false);
+
+            static Task<RedisResult> DoScanWithTypeAsync(IDatabase tran)
+            {
+                return tran.ExecuteAsync("SCAN", "*", "TYPE", "HASH");
+            }
+        }
+
+        [Test]
+        public async Task HCollectAbortsAsync()
+        {
+            await CheckForbiddenInTransactionAsync(DoHCollectAsync).ConfigureAwait(false);
+
+            static Task<RedisResult> DoHCollectAsync(IDatabase tran)
+            {
+                return tran.ExecuteAsync("HCOLLECT", "*");
+            }
+        }
+
+        [Test]
+        public async Task ZCollectAbortsAsync()
+        {
+            await CheckForbiddenInTransactionAsync(DoZCollectAsync).ConfigureAwait(false);
+
+            static Task<RedisResult> DoZCollectAsync(IDatabase tran)
+            {
+                return tran.ExecuteAsync("ZCOLLECT", "*");
+            }
+        }
+
+        /// <summary>
+        /// Helper which sets up a transaction, queues up a provided command, and then checks that the transaction aborts.
+        /// </summary>
+        /// <returns></returns>
+        private static async Task CheckForbiddenInTransactionAsync(Func<IDatabase, Task<RedisResult>> queueCommand)
+        {
+            var config = TestUtils.GetConfig(allowAdmin: true);
+            config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
+            using var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false);
+
+            var db = redis.GetDatabase();
+
+            ClassicAssert.IsTrue(await db.StringSetAsync("foo", "bar").ConfigureAwait(false));
+
+            var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+            ClassicAssert.AreEqual("OK", startTran);
+
+            var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => queueCommand(db));
+            ClassicAssert.IsTrue(exc.Message.EndsWith(" is currently unsupported inside a transaction."));
         }
 
         /// <summary>

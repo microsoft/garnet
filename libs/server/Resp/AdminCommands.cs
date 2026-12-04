@@ -682,6 +682,7 @@ namespace Garnet.server
                 default:
                     while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_HCOLLECT_ALREADY_IN_PROGRESS, ref dcurr, dend))
                         SendAndReset();
+
                     break;
             }
 
