@@ -1697,7 +1697,7 @@ namespace Tsavorite.core
         internal override bool UnsafeNullLockingScanLookup<TScanFunctions>(TsavoriteKV<TStoreFunctions, ObjectAllocator<TStoreFunctions>> store, ScanCursorState scanCursorState, ref long cursor, long count, TScanFunctions scanFunctions, long endAddress, bool validateCursor, long maxAddress, bool resetCursor = true, bool includeTombstones = false)
         {
             using ObjectScanIterator<TStoreFunctions, ObjectAllocator<TStoreFunctions>> iter = new(store, this, cursor, endAddress, epoch, GetScanCursorBufferingMode(count),
-                includeClosedRecords: maxAddress < long.MaxValue, unsafeSkipLocking: true, logger: logger);
+                includeClosedRecords: maxAddress < long.MaxValue, unsafeSkipLocking: true, includeValues: false, invalidRecordFilter: InvalidRecordScanFilter.SkipUnsealed, logger: logger);
             return UnsafeNullLockingScanLookup<long, long, TScanFunctions, ObjectScanIterator<TStoreFunctions, ObjectAllocator<TStoreFunctions>>>(store, scanCursorState, ref cursor, count, scanFunctions, iter, validateCursor,
                 maxAddress, resetCursor: resetCursor, includeTombstones: includeTombstones);
         }

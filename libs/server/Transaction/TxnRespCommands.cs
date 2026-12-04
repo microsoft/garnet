@@ -267,10 +267,13 @@ namespace Garnet.server
                         return false;
                     }
 
-                    if (flag.ReadOnlySpan.EqualsLowerCaseSpanIgnoringCase("TYPE"u8, allowNonAlphabeticChars: false))
+                    if (flag.ReadOnlySpan.EqualsUpperCaseSpanIgnoringCase("TYPE"u8, allowNonAlphabeticChars: false))
                     {
                         return true;
                     }
+
+                    // Advance past the associated value (we don't care what it is)
+                    ix++;
                 }
 
                 return false;

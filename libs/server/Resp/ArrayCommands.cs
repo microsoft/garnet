@@ -380,11 +380,11 @@ namespace Garnet.server
                         {
                             var res = storageApi.TYPE(PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length), ref input, ref output);
 
-                            // The output will be +<type> (lower case) on OK here
-                            if (res != GarnetStatus.OK || output.SpanByteAndMemory.Length < typeParameterValue.Length + 1 || !typeParameterValue.EqualsLowerCaseSpanIgnoringCase(output.SpanByteAndMemory.Span.Slice(1, typeParameterValue.Length), allowNonAlphabeticChars: false))
+                            // The output will be +<type>\r\n (lower case) on OK here
+                            if (res != GarnetStatus.OK || output.SpanByteAndMemory.Length != (typeParameterValue.Length + 3) || !typeParameterValue.EqualsLowerCaseSpanIgnoringCase(output.SpanByteAndMemory.Span[1..^2], allowNonAlphabeticChars: false))
                             {
-                                keys.RemoveAt(i);
-                                i--;
+                                keys[^1] = keys[i];
+                                keys.RemoveAt(keys.Count - 1);
 
                                 continue;
                             }
