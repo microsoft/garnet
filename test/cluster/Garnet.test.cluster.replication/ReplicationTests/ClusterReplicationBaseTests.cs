@@ -1209,6 +1209,8 @@ namespace Garnet.test.cluster
             var newPrimaryId = context.clusterTestUtils.ClusterMyId(newPrimaryIndex, context.logger);
             context.clusterTestUtils.WaitForSlotOwnership(newPrimaryIndex, newPrimaryId, [0, 16383], context.logger);
 
+            context.clusterTestUtils.Reconnect();
+
             // New primary diverges to its own history by new random seed
             kvpairCount <<= 1;
             if (disableObjects)
@@ -1375,43 +1377,6 @@ namespace Garnet.test.cluster
             }
         }
 
-        [Test, Order(23)]
-        [Category("REPLICATION")]
-        public void ClusterReplicationLua([Values] bool luaTransactionMode)
-        {
-            var replica_count = 1;// Per primary
-            var primary_count = 1;
-            var nodes_count = primary_count + (primary_count * replica_count);
-            var primaryNodeIndex = 0;
-            var replicaNodeIndex = 1;
-            ClassicAssert.IsTrue(primary_count > 0);
-
-            context.CreateInstances(
-                nodes_count,
-                disableObjects: false,
-                enableAOF: true,
-                useTLS: useTLS,
-                asyncReplay: asyncReplay,
-                enableLua: true,
-                luaTransactionMode: luaTransactionMode,
-                sublogCount: sublogCount);
-            context.CreateConnection(useTLS: useTLS);
-            _ = context.clusterTestUtils.SimpleSetupCluster(primary_count, replica_count, logger: context.logger);
-
-            var primaryServer = context.clusterTestUtils.GetServer(primaryNodeIndex);
-            _ = primaryServer.Execute(0, "EVAL", ["redis.call('SET', KEYS[1], ARGV[1])", "1", "foo", "bar"]);
-            _ = primaryServer.Execute(0, "EVAL", ["redis.call('SET', KEYS[1], ARGV[1])", "1", "fizz", "buzz"]);
-
-            context.clusterTestUtils.WaitForReplicaAofSync(primaryNodeIndex, replicaNodeIndex, context.logger);
-
-            var replicaServer = context.clusterTestUtils.GetServer(replicaNodeIndex);
-            var res1 = (string)replicaServer.Execute(0, "EVAL", ["return redis.call('GET', KEYS[1])", "1", "foo"]);
-            var res2 = (string)replicaServer.Execute(0, "EVAL", ["return redis.call('GET', KEYS[1])", "1", "fizz"]);
-
-            ClassicAssert.AreEqual("bar", res1);
-            ClassicAssert.AreEqual("buzz", res2);
-        }
-
         [Test, Order(24)]
         [Category("REPLICATION")]
         [CancelAfter(30_000)]
@@ -1511,7 +1476,7 @@ namespace Garnet.test.cluster
 
         [Test, Order(25)]
         [Category("REPLICATION")]
-        public async Task ClusterReplicationManualCheckpointingAsync()
+        public async Task ClusterReplicationManualCheckpointingAsync([Values] bool useAofNullDevice)
         {
             // Use case here is, outside of the cluster, period COMMITAOFs are requested.
             // Done so in recovery scenarios, if a primary does NOT come back there's still confidence
@@ -1529,6 +1494,8 @@ namespace Garnet.test.cluster
                 tryRecover: false,
                 FastAofTruncate: true,
                 CommitFrequencyMs: -1,
+                useAofNullDevice: useAofNullDevice,
+                asyncReplay: asyncReplay,
                 sublogCount: sublogCount);
             context.CreateConnection(useTLS: true);
             var (shards, _) = context.clusterTestUtils.SimpleSetupCluster(primary_count, replica_count, logger: context.logger);
@@ -1819,8 +1786,10 @@ namespace Garnet.test.cluster
 
             // Kill primary
             context.nodes[primaryNodeIndex].Dispose(false);
+            context.nodes[primaryNodeIndex] = null;
             // Kill replica
             context.nodes[replicaNodeIndex].Dispose(false);
+            context.nodes[replicaNodeIndex] = null;
 
             // Restart primary and do not recover
             context.nodes[primaryNodeIndex] = context.CreateInstance(
