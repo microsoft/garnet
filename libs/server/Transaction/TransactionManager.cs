@@ -329,6 +329,7 @@ namespace Garnet.server
             functionsState.StoredProcMode = false;
             this.lockVectorManagerContextMetadata = false;
             this.vectorContextMetadataLocked = false;
+            this.commandFlags = TransactionCommandFlags.None;
             this.lockEntireKeyspace = false;
 
             // Reset cluster key parse state
