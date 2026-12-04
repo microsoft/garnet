@@ -256,6 +256,15 @@ replica_announced:1
 192.168.1.26:7001>
 ```
 
+On a replica, `master_link_status` reports whether all AOF replication streams from its configured primary have initialized and remain connected.
+It does not report gossip connectivity, and `up` does not mean the replica has caught up with its primary.
+An idle replication stream remains `up`; a detected disconnect makes the link `down`, even if gossip reconnects.
+
+Automatic replication reattachment is disabled by default (`--cluster-replication-reestablishment-timeout 0`).
+After a primary restarts or a stream is lost, the coordinator must explicitly reattach the replica using `REPLICAOF <primary-address> <primary-port>`.
+Set a positive value to enable automatic reattachment, with that value specifying the minimum interval between attempts in seconds.
+This setting does not enable automatic failover or leader election.
+
 # Diskless Replication
 
 When AOF gets truncated, full synchronization requires taking a checkpoint and sending that checkpoint over to the attaching replica.
