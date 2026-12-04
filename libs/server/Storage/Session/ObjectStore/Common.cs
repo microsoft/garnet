@@ -901,27 +901,60 @@ namespace Garnet.server
         /// <param name="input">The input object for the operation.</param>
         /// <param name="objectContext">The context of the object store.</param>
         /// <returns>The status of the operation.</returns>
-        private GarnetStatus ObjectCollect<TObjectContext>(PinnedSpanByte searchKey, ReadOnlySpan<byte> typeObject, SingleWriterMultiReaderLock collectLock, ref ObjectInput input, ref TObjectContext objectContext)
+        private unsafe GarnetStatus ObjectCollect<TObjectContext>(PinnedSpanByte searchKey, ReadOnlySpan<byte> typeObject, SingleWriterMultiReaderLock collectLock, ref ObjectInput input, ref TObjectContext objectContext)
             where TObjectContext : ITsavoriteContext<FixedSpanByteKey, ObjectInput, ObjectOutput, long, ObjectSessionFunctions, StoreFunctions, StoreAllocator>
         {
+            // Cannot run any collect command in a transaction
+            if (txnManager.state == TxnState.Running)
+            {
+                txnManager.Abort();
+            }
+
             if (!collectLock.TryWriteLock())
                 return GarnetStatus.NOTFOUND;
 
             try
             {
+                Span<byte> typeBuffer = stackalloc byte[64];
+
                 long cursor = 0;
                 long storeCursor = 0;
 
                 do
                 {
-                    if (!DbScan(searchKey, true, cursor, out storeCursor, out var hashKeys, 100, typeObject))
+                    if (!DbScan(searchKey, true, cursor, out storeCursor, out var hashKeys, 100))
                         return GarnetStatus.OK;
 
                     foreach (var hashKey in hashKeys)
                     {
+                        var isCorrectType = true;
+
+                        fixed (byte* keyPtr = hashKey)
+                        {
+                            var typeInput = new UnifiedInput(RespCommand.TYPE);
+                            var typeOutput = new UnifiedOutput(SpanByteAndMemory.FromPinnedSpan(typeBuffer));
+                            try
+                            {
+                                var res = Read_UnifiedStore(MemoryMarshal.CreateReadOnlySpan(ref *keyPtr, hashKey.Length), ref typeInput, ref typeOutput, ref unifiedBasicContext);
+
+                                // The output will be +<type> (lower case) on OK here
+                                if (res != GarnetStatus.OK || typeOutput.SpanByteAndMemory.Length < typeObject.Length + 1 || !typeObject.EqualsLowerCaseSpanIgnoringCase(typeOutput.SpanByteAndMemory.Span.Slice(1, typeObject.Length), allowNonAlphabeticChars: false))
+                                {
+                                    isCorrectType = false;
+                                }
+                            }
+                            finally
+                            {
+                                typeOutput.Dispose();
+                            }
+                        }
+
                         // A new output for each key: a flag one key sets (RemoveKey, WrongType) must not carry over to the next
-                        var output = new ObjectOutput();
-                        RMWObjectStoreOperation(hashKey, ref input, ref objectContext, ref output);
+                        if (isCorrectType)
+                        {
+                            var output = new ObjectOutput();
+                            _ = RMWObjectStoreOperation(hashKey, ref input, ref objectContext, ref output);
+                        }
                     }
 
                     cursor = storeCursor;
