@@ -355,7 +355,7 @@ namespace Garnet.server
                 }
             }
 
-            Debug.Assert(typeParameterValue.IsEmpty || txnManager.state == TxnState.None, "Cannot run SCAN with TYPE parameter in a transaction");
+            Debug.Assert(typeParameterValue.IsEmpty || (txnManager?.state ?? TxnState.None) == TxnState.None, "Cannot run SCAN with TYPE parameter in a transaction");
 
         tryAgain:
             _ = storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
