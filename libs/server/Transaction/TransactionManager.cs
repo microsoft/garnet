@@ -671,7 +671,8 @@ namespace Garnet.server
                 state = TxnState.Running;
                 return true;
 
-            }catch when(HasDatabaseFlushLocks)
+            }
+            catch when (HasDatabaseFlushLocks)
             {
                 Reset(txnVersion != 0);
                 throw;
