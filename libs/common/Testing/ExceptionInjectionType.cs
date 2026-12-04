@@ -260,6 +260,14 @@ namespace Garnet.common
         /// SET over a non-string key: pause while holding the key's lock, before rechecking its type.
         /// </summary>
         Set_Pause_Before_NonString_Recheck,
+        /// <summary>
+        /// Pause a queued ASYNC flush before it executes.
+        /// </summary>
+        Flush_Pause_Before_Async_Execution,
+        /// <summary>
+        /// Pause diskless sync after provisional AOF drivers are registered, before preparing the snapshot.
+        /// </summary>
+        Replication_Pause_After_Diskless_Driver_Registration,
         // Not prefixed "Network": NetworkTests.NetworkExceptions enables every such point and expects it to fail the connection.
         /// <summary>
         /// Network handler: hold a receive buffer replacement until cleared, after the new buffer is allocated and filled and before it is

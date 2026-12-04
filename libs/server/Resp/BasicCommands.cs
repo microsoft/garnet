@@ -1284,8 +1284,6 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_FLUSHALL_READONLY_REPLICA);
             }
 
-            // Since Garnet currently only supports a single database,
-            // FLUSHALL and FLUSHDB share the same logic
             FlushDb(RespCommand.FLUSHALL);
 
             return true;
@@ -2128,22 +2126,40 @@ namespace Garnet.server
                 return;
             }
 
+            var dbId = activeDbId;
             if (async)
-                _ = Task.Run(() => ExecuteFlushDb(cmd, unsafeTruncateLog));
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+#if DEBUG
+                        ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Flush_Pause_Before_Async_Execution);
+#endif
+                        ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogError(ex, "Asynchronous {command} failed for database {databaseId}", cmd, dbId);
+                    }
+                });
+            }
+            else if (txnManager.HasDatabaseFlushLocks)
+                txnManager.FlushDatabase(cmd, unsafeTruncateLog);
             else
-                ExecuteFlushDb(cmd, unsafeTruncateLog);
+                ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
 
             logger?.LogInformation($"Running {nameof(cmd)} {{async}} {{mode}}", async ? "async" : "sync", unsafeTruncateLog ? " with unsafetruncatelog." : string.Empty);
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
         }
 
-        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog)
+        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog, int dbId)
         {
             switch (cmd)
             {
                 case RespCommand.FLUSHDB:
-                    storeWrapper.FlushDatabase(unsafeTruncateLog, activeDbId);
+                    storeWrapper.FlushDatabase(unsafeTruncateLog, dbId);
                     break;
                 case RespCommand.FLUSHALL:
                     storeWrapper.FlushAllDatabases(unsafeTruncateLog);
