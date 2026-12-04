@@ -156,6 +156,18 @@ namespace Garnet.server
         /// </summary>
         private TxnKeyEntries keyEntries;
 
+        private readonly VectorManager vectorManager;
+
+        /// <summary>
+        /// True if we need to try and lock <see cref="vectorManager"/>'s ContextMetadata before starting the transaction.
+        /// </summary>
+        private bool lockVectorManagerContextMetadata;
+
+        /// <summary>
+        /// True if <see cref="vectorManager"/>'s ContextMetadata is currently locked.
+        /// </summary>
+        private bool vectorContextMetadataLocked;
+
         internal TransactionManager(
             StoreWrapper storeWrapper,
             RespServerSession respSession,
@@ -216,6 +228,8 @@ namespace Garnet.server
                 garnetConsistentTxFinalizeApi = garnetConsistentApi;
             }
 
+            this.vectorManager = storageSession.vectorManager;
+
             this.clusterEnabled = clusterEnabled;
             if (clusterEnabled)
             {
@@ -273,6 +287,11 @@ namespace Garnet.server
                     {
                         keyEntries.UnlockAllKeys();
 
+                        if (vectorContextMetadataLocked)
+                        {
+                            vectorManager.UnlockContextMetadata();
+                        }
+
                         // Release contexts
                         if ((storeTypes & TransactionStoreTypes.Main) == TransactionStoreTypes.Main)
                             stringTransactionalContext.EndTransaction();
@@ -296,6 +315,8 @@ namespace Garnet.server
             this.state = TxnState.None;
             this.storeTypes = TransactionStoreTypes.None;
             functionsState.StoredProcMode = false;
+            this.lockVectorManagerContextMetadata = false;
+            this.vectorContextMetadataLocked = false;
             this.commandFlags = TransactionCommandFlags.None;
 
             // Reset cluster key parse state
@@ -523,6 +544,8 @@ namespace Garnet.server
 
         internal bool Run(bool internal_txn = false, bool fail_fast_on_lock = false, TimeSpan lock_timeout = default)
         {
+            const int VectorSetMetadataContextKeySpace = 8;
+
             // Save watch keys to lock list
             if (!internal_txn)
                 watchContainer.SaveKeysToLock(this);
@@ -542,10 +565,41 @@ namespace Garnet.server
                 bool lockSuccess;
                 if (fail_fast_on_lock)
                 {
-                    lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                    if (lockVectorManagerContextMetadata)
+                    {
+                        Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
+
+                        if (vectorManager.TryLockContextMetadata(lock_timeout, ref contextMetadataLocks))
+                        {
+                            vectorContextMetadataLocked = true;
+
+                            keyEntries.AddKeys(contextMetadataLocks);
+
+                            lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                        }
+                        else
+                        {
+                            lockSuccess = false;
+                        }
+                    }
+                    else
+                    {
+                        lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                    }
                 }
                 else
                 {
+                    if (lockVectorManagerContextMetadata)
+                    {
+                        Span<TxnKeyEntry> contextMetadataLocks = stackalloc TxnKeyEntry[VectorSetMetadataContextKeySpace];
+
+                        vectorManager.LockContextMetadata(ref contextMetadataLocks);
+
+                        vectorContextMetadataLocked = true;
+
+                        keyEntries.AddKeys(contextMetadataLocks);
+                    }
+
                     keyEntries.LockAllKeys();
                     lockSuccess = true;
                 }
