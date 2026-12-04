@@ -241,7 +241,7 @@ flowchart TD
 - Every submission's callback runs exactly once: at completion, on an error, or at disposal.
 - A drainer's submissions reach the kernel in the order it made them.
 
-It does not guarantee how soon a deferred submission is accepted: it waits as long as its ring stays full. The drainer retries right after each reap pass, so it is first to see room that its own reaping frees, but other submitters compete for room in the same ring.
+It does not guarantee how soon a deferred submission is accepted: it waits as long as its ring stays full. The drainer retries right after each reap pass, which ends after at most 1,024 completions even when more are ready, so it is first to see room that its own reaping frees, but other submitters compete for room in the same ring.
 
 ### Why it is built this way
 
@@ -271,7 +271,7 @@ Rules for anyone changing this code:
 4. The in-flight count balances: plus 1 on entry to `SubmitFromDrainer`, minus 1 in `_callback`, an error path, or `FailDrainerSubmission`.
 5. A slot returns to its own shard: a slot's shard is its index divided by 256.
 6. No submission from a drainer overtakes one of its deferred submissions.
-7. Deferred submissions are retried after every reap pass, and a drainer polls its rings while any is deferred.
+7. Deferred submissions are retried after every reap pass, a reap pass returns after at most 1,024 completions (`kMaxReapEventsPerRun`, in `file_linux.cc`) even when more are ready, and a drainer polls its rings while any is deferred.
 8. `Status::Pending` from the file layer means that nothing was submitted.
 9. Code that runs in an IO completion callback must not wait for IO progress on the same device, such as a later completion, a slot or ring room: on Linux it runs on a drainer.
 

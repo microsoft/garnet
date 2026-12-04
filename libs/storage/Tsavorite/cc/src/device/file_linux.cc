@@ -32,6 +32,15 @@ namespace {
 /// favor releasing the epoch quickly over avoiding the per-retry io_context rebuild. Permanent
 /// submission errors are surfaced immediately and not retried.
 constexpr int kSubmitYieldBudget = 16;
+
+/// Most completions one QueueRunFor call reaps before it returns, in both backends. A managed completion thread (drainer)
+/// retries the submissions it deferred (NativeStorageDevice.RetryDeferredSubmissions), and polls the other rings it owns,
+/// only between calls. Without a bound, a ring that always has completions ready would keep the call going, and those
+/// waiting, for as long as that load lasts. Completions beyond the bound are not consumed: they stay in the ring for the
+/// drainer's next call, which follows at once (after it polls its other rings, if it owns several) and does not block,
+/// since a completion is ready. Large enough that the extra return costs nothing measurable when a drainer is saturated
+/// (one return and yield per this many completions).
+constexpr int kMaxReapEventsPerRun = 1024;
 } // anonymous namespace
 
 namespace {
@@ -280,7 +289,9 @@ int QueueIoHandler::QueueRunFor(int idx, int timeout_secs) {
         // once this returns; a second blocking wait on an idle ring would hold that retry for the whole timeout.
         timeout.tv_sec = 0;
         timeout.tv_nsec = 0;
-    } while (n == IO_BATCH_EVENTS);
+        // For the same reason, return after kMaxReapEventsPerRun even if more are ready: a ring that never runs dry
+        // would otherwise hold that retry for as long as its load lasts.
+    } while (n == IO_BATCH_EVENTS && ret < kMaxReapEventsPerRun);
 
     if (ret) return ret;
     if (n < 0) {
@@ -625,9 +636,13 @@ int UringIoHandler::QueueRunFor(int idx, int timeout_secs) {
         UringIoHandler::IoCallbackContext* context;
     } snapshot[kCqeBatch];
 
-    for (;;) {
+    // Reap at most kMaxReapEventsPerRun per call, even when more are ready, so that the managed completion thread gets to
+    // retry the submissions it deferred and to poll its other rings: see kMaxReapEventsPerRun. Each batch takes at most
+    // what is left of that bound, so a call never reaps more.
+    while (ret < kMaxReapEventsPerRun) {
+        const unsigned left = static_cast<unsigned>(kMaxReapEventsPerRun - ret);
         cq_lock->Acquire();
-        unsigned n = io_uring_peek_batch_cqe(ring, cqes, kCqeBatch);
+        unsigned n = io_uring_peek_batch_cqe(ring, cqes, left < kCqeBatch ? left : kCqeBatch);
         if (n == 0) {
             cq_lock->Release();
             break;
