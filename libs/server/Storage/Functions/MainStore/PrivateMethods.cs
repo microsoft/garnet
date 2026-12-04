@@ -450,7 +450,7 @@ namespace Garnet.server
                 var newVal = unchecked(val + input);
                 if (((val ^ newVal) & (input ^ newVal)) < 0)
                 {
-                    output.OutputFlags |= StringOutputFlags.InvalidTypeError;
+                    output.OutputFlags |= StringOutputFlags.OverflowError;
                     return true;
                 }
                 val = newVal;
@@ -487,7 +487,7 @@ namespace Garnet.server
                     var newVal = unchecked(val + input);
                     if (((val ^ newVal) & (input ^ newVal)) < 0)
                     {
-                        output.OutputFlags |= StringOutputFlags.InvalidTypeError;
+                        output.OutputFlags |= StringOutputFlags.OverflowError;
                         return true;
                     }
                     val = newVal;
@@ -639,7 +639,7 @@ namespace Garnet.server
             }
             catch
             {
-                output.OutputFlags |= StringOutputFlags.InvalidTypeError;
+                output.OutputFlags |= StringOutputFlags.OverflowError;
                 return false;
             }
 
