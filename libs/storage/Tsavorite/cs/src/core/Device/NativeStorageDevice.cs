@@ -1315,7 +1315,7 @@ namespace Tsavorite.core
             catch (Exception e)
             {
                 // As in ReadAsync and WriteAsync, the failure goes to the callback, and an exception the callback throws propagates.
-                logger?.LogCritical(e, "NativeStorageDevice: a drainer's {operation} submission failed", isWrite ? nameof(WriteAsync) : nameof(ReadAsync));
+                LogDrainerSubmissionFailure(e, isWrite);
                 try
                 {
                     callback(uint.MaxValue, 0, context, ioException: e);
@@ -1338,7 +1338,7 @@ namespace Tsavorite.core
             }
 
             var error = SubmissionError(isWrite, status);
-            logger?.LogCritical(error, "NativeStorageDevice: a drainer's {operation} submission failed", isWrite ? nameof(WriteAsync) : nameof(ReadAsync));
+            LogDrainerSubmissionFailure(error, isWrite);
             try
             {
                 callback((uint)(error.HResult & 0x0000FFFF), 0, context, ioException: error);
@@ -1347,6 +1347,26 @@ namespace Tsavorite.core
             {
                 CompleteShard(shard);
                 ReturnSlot(submission.Offset);
+            }
+        }
+
+        /// <summary>
+        /// Logs the failure of a drainer's submission, before <see cref="SubmitFromDrainer"/> reports it to the submission's callback.
+        /// The logger is host-supplied and may throw. Nothing on the drainer would catch that before the drainer's own completion
+        /// wrapper, so the failure would never reach its callback and the submission's slot and in-flight count would never be
+        /// released. So what the logger throws is dropped here, as <see cref="RetryDeferredSubmissions"/> drops it.
+        /// </summary>
+        /// <param name="error">The submission's failure.</param>
+        /// <param name="isWrite">Whether the submission is a write; otherwise a read.</param>
+        void LogDrainerSubmissionFailure(Exception error, bool isWrite)
+        {
+            try
+            {
+                logger?.LogCritical(error, "NativeStorageDevice: a drainer's {operation} submission failed", isWrite ? nameof(WriteAsync) : nameof(ReadAsync));
+            }
+            catch
+            {
+                // Dropped: see the summary.
             }
         }
 
