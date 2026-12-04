@@ -383,8 +383,12 @@ namespace Garnet.server
                             // The output will be +<type>\r\n (lower case) on OK here
                             if (res != GarnetStatus.OK || output.SpanByteAndMemory.Length != (typeParameterValue.Length + 3) || !typeParameterValue.EqualsLowerCaseSpanIgnoringCase(output.SpanByteAndMemory.Span[1..^2], allowNonAlphabeticChars: false))
                             {
-                                keys[^1] = keys[i];
+                                // Overwrite current with tail, then remove tail - avoids resizing underlying array
+                                keys[i] = keys[^1];
                                 keys.RemoveAt(keys.Count - 1);
+
+                                // Check the key we just swapped in next
+                                i--;
 
                                 continue;
                             }
