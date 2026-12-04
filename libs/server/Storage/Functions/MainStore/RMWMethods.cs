@@ -144,6 +144,7 @@ namespace Garnet.server
                         }
 
                         value = logRecord.ValueSpan;
+                        value.Clear();
                         if (logRecord.IsPinnedValue)
                             HyperLogLog.DefaultHLL.InitSparse(logRecord.PinnedValuePointer);
                         else
