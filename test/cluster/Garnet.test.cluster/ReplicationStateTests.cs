@@ -566,6 +566,91 @@ namespace Garnet.test.cluster
             }
         }
 
+        [Test, CancelAfter(60_000)]
+        public async Task TimedOutDiskbasedRecoveryExcludesAnotherAttachReset(CancellationToken cancellationToken)
+        {
+            const int primaryIndex = 0, replicaIndex = 1;
+            const ExceptionInjectionType replay = ExceptionInjectionType.Replication_Pause_Before_Diskbased_Aof_Replay;
+            const ExceptionInjectionType cleanup = ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup;
+
+            context.CreateInstances(2, enableAOF: true, replicaSyncTimeout: 2, timeout: 30);
+            context.CreateConnection();
+            _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(primaryIndex, 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(replicaIndex, 2, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, replicaIndex, logger: context.logger);
+
+            context.kvPairs = [];
+            context.PopulatePrimary(ref context.kvPairs, keyLength: 32, kvpairCount: 16, primaryIndex);
+            var lastSave = context.clusterTestUtils.LastSave(primaryIndex, context.logger);
+            context.clusterTestUtils.WaitUntilNextSecond(primaryIndex, lastSave);
+            context.clusterTestUtils.Checkpoint(primaryIndex, context.logger);
+            context.clusterTestUtils.WaitCheckpoint(primaryIndex, lastSave, context.logger);
+
+            Assert.That(context.clusterTestUtils.ClusterReplicate(replicaIndex, primaryIndex, logger: context.logger), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaRecovery(replicaIndex, context.logger);
+            context.PopulatePrimary(ref context.kvPairs, keyLength: 32, kvpairCount: 16, primaryIndex);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger);
+            await context.nodes[replicaIndex].Store.CommitAOFAsync(cancellationToken);
+
+            var endpoint = context.endpoints[replicaIndex].ToIPEndPoint();
+            var primaryEndpoint = context.endpoints[primaryIndex].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var replica = client.GetServer(endpoint);
+            var store = context.nodes[replicaIndex].Provider.StoreWrapper.store;
+            var manager = ((ClusterProvider)context.nodes[replicaIndex].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Task<string> firstAttach = null;
+            var retryEntered = false;
+            ExceptionInjectionHelper.EnableException(replay);
+            ExceptionInjectionHelper.EnableException(cleanup);
+            try
+            {
+                firstAttach = ReattachAsync();
+                await ExceptionInjectionHelper.WaitOnClearAsync(replay).WaitAsync(cancellationToken);
+                var recoveredTail = store.Log.TailAddress;
+                Assert.That(recoveredTail, Is.GreaterThan(64), "The checkpoint must be materialized before replay is held.");
+
+                // The primary's recovery-response timeout completes the attach request while replay is still held.
+                await ExceptionInjectionHelper.WaitOnClearAsync(cleanup).WaitAsync(cancellationToken);
+                retryEntered = manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false);
+                if (retryEntered)
+                    context.nodes[replicaIndex].Provider.StoreWrapper.Reset();
+
+                Assert.That(store.Log.TailAddress, Is.EqualTo(recoveredTail),
+                    "A retry must not reset the store while the timed-out BEGIN_RECOVERY is still using it.");
+                Assert.That(retryEntered, Is.False, "The in-flight recovery must retain attach exclusion after timeout.");
+            }
+            finally
+            {
+                ExceptionInjectionHelper.SuspendParking();
+                try
+                {
+                    if (retryEntered)
+                        manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+                    ExceptionInjectionHelper.DisableException(replay);
+                    ExceptionInjectionHelper.DisableException(cleanup);
+                    if (firstAttach != null)
+                        await firstAttach.WaitAsync(TimeSpan.FromSeconds(15));
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.ResumeParking();
+                }
+            }
+
+            async Task<string> ReattachAsync()
+            {
+                try
+                {
+                    return (string)await replica.ExecuteAsync("REPLICAOF", primaryEndpoint.Address.ToString(), primaryEndpoint.Port);
+                }
+                catch (RedisServerException ex)
+                {
+                    return ex.Message;
+                }
+            }
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         public async Task AsyncFlushFailureAfterDemotionIsLogged(bool flushAll)

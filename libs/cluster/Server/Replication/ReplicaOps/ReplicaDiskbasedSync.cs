@@ -221,6 +221,9 @@ namespace Garnet.cluster
                     {
                         EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
                     }
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup).ConfigureAwait(false);
+#endif
                     recvCheckpointHandler?.Dispose();
                     gcs?.Dispose();
                     if (!resetHandler.TryReset())
@@ -331,6 +334,9 @@ namespace Garnet.cluster
 
                 if (replayAOFMap > 0)
                 {
+#if DEBUG
+                    ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Before_Diskbased_Aof_Replay);
+#endif
                     logger?.LogError("ReplicaRecover: replay local AOF from {beginAddress} until {recoveredReplicationOffset}", beginAddress, recoveredReplicationOffset);
                     var replayUntil = recoveredReplicationOffset;
                     for (var sublogIdx = 0; sublogIdx < recoveredReplicationOffset.Length; sublogIdx++)

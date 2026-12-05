@@ -282,5 +282,13 @@ namespace Garnet.common
         /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
         /// </summary>
         Handler_Signal_After_Dispose,
+        /// <summary>
+        /// Pause disk-based replica recovery after checkpoint recovery, before local AOF replay.
+        /// </summary>
+        Replication_Pause_Before_Diskbased_Aof_Replay,
+        /// <summary>
+        /// Pause disk-based attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskbased_Attach_Cleanup,
     }
 }
