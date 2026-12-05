@@ -696,6 +696,97 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(30_000)]
+        public async Task ReplicaAttachTimeoutWaitsForEntireBeginRecovery(CancellationToken cancellationToken)
+        {
+            const int primaryIndex = 0, replicaIndex = 1;
+            const ExceptionInjectionType begin = ExceptionInjectionType.Replication_Pause_At_Begin_Recovery;
+            const ExceptionInjectionType timedOut = ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout;
+            const ExceptionInjectionType finished = ExceptionInjectionType.Replication_Signal_After_Begin_Recovery;
+            const ExceptionInjectionType cleanup = ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup;
+
+            context.CreateInstances(2, enableAOF: true, replicaSyncTimeout: 60, timeout: 30);
+            context.CreateConnection();
+            _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(primaryIndex, 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(replicaIndex, 2, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, replicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(primaryIndex, replicaIndex, logger: context.logger);
+            context.clusterTestUtils.ConfigSet(replicaIndex, "repl-attach-timeout", "3", context.logger);
+
+            context.kvPairs = [];
+            context.PopulatePrimary(ref context.kvPairs, keyLength: 32, kvpairCount: 16, primaryIndex);
+            var lastSave = context.clusterTestUtils.LastSave(primaryIndex, context.logger);
+            context.clusterTestUtils.WaitUntilNextSecond(primaryIndex, lastSave);
+            context.clusterTestUtils.Checkpoint(primaryIndex, context.logger);
+            context.clusterTestUtils.WaitCheckpoint(primaryIndex, lastSave, context.logger);
+
+            var endpoint = context.endpoints[replicaIndex].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var replica = client.GetServer(endpoint);
+            var primaryNodeId = context.clusterTestUtils.GetNodeIdFromNode(primaryIndex, context.logger);
+            var manager = ((ClusterProvider)context.nodes[replicaIndex].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Task<string> attachTask = null;
+            var beginStarted = false;
+            ExceptionInjectionHelper.EnableException(begin);
+            ExceptionInjectionHelper.EnableException(timedOut);
+            ExceptionInjectionHelper.EnableException(finished);
+            ExceptionInjectionHelper.EnableException(cleanup);
+            try
+            {
+                attachTask = AttachAsync();
+                await ExceptionInjectionHelper.WaitOnClearAsync(begin).WaitAsync(cancellationToken);
+                beginStarted = true;
+                Assert.That(ExceptionInjectionHelper.IsEnabled(timedOut), Is.True,
+                    "BEGIN_RECOVERY must start before the replica's attach timeout expires.");
+                await ExceptionInjectionHelper.WaitOnClearAsync(timedOut).WaitAsync(cancellationToken);
+                await ExceptionInjectionHelper.WaitOnClearAsync(cleanup).WaitAsync(cancellationToken);
+
+                // Once BEGIN_RECOVERY starts, any attach error must wait for the entire handler to finish.
+                Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.ClusterReplicate),
+                    "The replica's own attach timeout must not release recovery exclusion while BEGIN_RECOVERY is executing.");
+            }
+            finally
+            {
+                // Restore ownership only to let a failing baseline finish the paused handler safely.
+                var recoveryReacquired = beginStarted && manager.currentRecoveryStatus == RecoveryStatus.NoRecovery &&
+                    manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false);
+                ExceptionInjectionHelper.SuspendParking();
+                try
+                {
+                    ExceptionInjectionHelper.DisableException(begin);
+                    ExceptionInjectionHelper.DisableException(cleanup);
+                    if (beginStarted)
+                        await ExceptionInjectionHelper.WaitOnClearAsync(finished).WaitAsync(TimeSpan.FromSeconds(15));
+                    if (recoveryReacquired)
+                        manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+                    if (attachTask != null)
+                        await attachTask.WaitAsync(TimeSpan.FromSeconds(15));
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.DisableException(timedOut);
+                    ExceptionInjectionHelper.DisableException(finished);
+                    ExceptionInjectionHelper.ResumeParking();
+                }
+            }
+
+            Assert.That(await attachTask, Does.Contain("timed out"));
+            Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.NoRecovery));
+
+            async Task<string> AttachAsync()
+            {
+                try
+                {
+                    return (string)await replica.ExecuteAsync("CLUSTER", "REPLICATE", primaryNodeId);
+                }
+                catch (RedisServerException ex)
+                {
+                    return ex.Message;
+                }
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
         public async Task RoleResponseKeepsItsReplicaSnapshotDuringPromotion([Values] bool sharded)
         {
             context.CreateInstances(2, enableAOF: true, sublogCount: sharded ? 2 : 1);

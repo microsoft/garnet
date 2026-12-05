@@ -290,5 +290,17 @@ namespace Garnet.common
         /// Pause disk-based attach cleanup after its request has completed or timed out.
         /// </summary>
         Replication_Pause_Diskbased_Attach_Cleanup,
+        /// <summary>
+        /// Pause BEGIN_RECOVERY after request admission, before parsing and storage recovery.
+        /// </summary>
+        Replication_Pause_At_Begin_Recovery,
+        /// <summary>
+        /// Signal that the replica's own disk-based attach timeout has expired.
+        /// </summary>
+        Replication_Signal_Replica_Attach_Timeout,
+        /// <summary>
+        /// Signal that the BEGIN_RECOVERY handler has finished writing its response.
+        /// </summary>
+        Replication_Signal_After_Begin_Recovery,
     }
 }

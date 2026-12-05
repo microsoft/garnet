@@ -201,6 +201,10 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+#if DEBUG
+                    if (ex is TimeoutException)
+                        ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
+#endif
                     logger?.LogError(ex, "An error occurred at ReplicationManager.RetrieveStoreCheckpoint");
 
                     if (options.AllowReplicaResetOnFailure)

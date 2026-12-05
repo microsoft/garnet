@@ -432,6 +432,9 @@ namespace Garnet.cluster
                 return true;
             }
 
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
+#endif
             if (!parseState.TryGetBool(0, out var recoverStoreFromToken) || !parseState.TryGetLong(1, out var replayAOFMap))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_BOOLEAN, ref dcurr, dend))
@@ -466,6 +469,9 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
+#if DEBUG
+            ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
+#endif
             return true;
         }
 
