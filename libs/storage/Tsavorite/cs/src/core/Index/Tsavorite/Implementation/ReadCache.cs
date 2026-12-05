@@ -162,16 +162,17 @@ namespace Tsavorite.core
         /// <param name="bucket">The copy to rewrite.</param>
         /// <param name="sourceBucket">The live bucket the copy was taken from.</param>
         /// <remarks>
-        /// <para>The caller holds the epoch, which keeps a record's page from closing only if the record was at or above the read cache's
-        /// HeadAddress at some time after the caller acquired or last refreshed the epoch. The close of a lower record may have been queued
-        /// before that, so eviction can unlink it, stamp its PreviousAddress with kTempInvalidAddress, and free its page at any moment. The
-        /// copy can hold such an address, and so can the PreviousAddress of a record above it. So every read-cache address is checked against
-        /// HeadAddress before its record is read. On a lower one, wait for its close, after which eviction has unlinked it from every live
-        /// chain, and restart the entry from the live bucket. That records the entry from a later state of the table than the rest of the
-        /// copy, which a fuzzy index checkpoint allows.</para>
-        /// <para>Eviction unlinks the records of a range before ClosedUntilAddress passes the range, so after the wait no live chain reaches
-        /// a record below the ClosedUntilAddress read before re-reading the live entry. If one does, eviction has left a dangling read-cache
-        /// address in the index; fail the checkpoint rather than write an address that cannot be resolved.</para>
+        /// <para>The caller holds the epoch, but the epoch protects a record only if the record was at or above the read cache's HeadAddress at
+        /// some time after the caller last acquired or refreshed the epoch. The close of a record that was already below HeadAddress may have been
+        /// queued before that acquire or refresh, and that close can then unlink the record, stamp the record's PreviousAddress with
+        /// kTempInvalidAddress, and free the record's page at any moment. The copy can hold the address of such a record, and so can the
+        /// PreviousAddress of a record that precedes such a record in the chain. So every read-cache address is checked against HeadAddress
+        /// before its record is read. When an address is below HeadAddress, wait for that record's close, after which eviction has unlinked the
+        /// record from every live chain, and restart the entry from the live bucket. The restarted entry reflects a later state of the table than
+        /// the rest of the copy, which a fuzzy index checkpoint allows.</para>
+        /// <para>Eviction unlinks the records of a range before ClosedUntilAddress passes the range, so after the wait no live chain reaches a
+        /// record below the ClosedUntilAddress value read before re-reading the live entry. A restarted chain that does reach such a record means
+        /// eviction has left a dangling read-cache address in the index; fail the checkpoint rather than write an address that cannot be resolved.</para>
         /// </remarks>
         internal void SkipReadCacheBucket(HashBucket* bucket, HashBucket* sourceBucket)
         {
@@ -179,7 +180,8 @@ namespace Tsavorite.core
             {
                 var entry = (HashBucketEntry*)&bucket->bucket_entries[index];
 
-                // No live chain reaches a read-cache record below this. Zero for the copied entry, which may predate any close.
+                // No live chain reaches a read-cache record below closedUntilAddress, which stays zero for the copied entry because the copy
+                // may predate any close.
                 var closedUntilAddress = kInvalidAddress;
                 while (entry->IsReadCache)
                 {
@@ -200,7 +202,7 @@ namespace Tsavorite.core
         /// Follow a read-cache chain from <paramref name="logicalAddress"/> to its first main-log address, returned in <paramref name="address"/>.
         /// </summary>
         /// <param name="logicalAddress">The read-cache address at the head of the chain.</param>
-        /// <param name="closedUntilAddress">No read-cache address on the chain may be below this.</param>
+        /// <param name="closedUntilAddress">No read-cache address on the chain may be below this address.</param>
         /// <param name="address">The first main-log address, or the absolute address of a read-cache record below HeadAddress.</param>
         /// <returns>False if the chain reaches a read-cache record below HeadAddress, whose record must not be read.</returns>
         private bool TrySkipReadCacheChain(long logicalAddress, long closedUntilAddress, out long address)
@@ -227,9 +229,10 @@ namespace Tsavorite.core
         /// <see cref="ResumeReadCacheInsertions"/>.
         /// </summary>
         /// <remarks>
-        /// An index grow calls this before splitting buckets, from a thread that is not epoch-protected. A split can link a read-cache record
-        /// from two hash entries, or from an entry its key no longer hashes to, but eviction finds a record only through its own key's entry,
-        /// so it would free the record's page while the record is still linked. With no read-cache addresses in the index the split cannot.
+        /// An index grow calls this method before splitting buckets, from a thread that is not epoch-protected. A split can link a read-cache
+        /// record from two hash entries, or from an entry that the record's key no longer hashes to. Eviction finds a record only through the
+        /// hash entry of the record's own key, so eviction would free the record's page while another entry still links the record. With no
+        /// read-cache addresses in the index, the split cannot create such links.
         /// </remarks>
         internal void SuspendReadCacheInsertionsAndEvict()
         {
@@ -252,7 +255,7 @@ namespace Tsavorite.core
                 drained.Wait();
             }
 
-            // Evict a page at a time: each close runs as a single epoch-drain action, which holds back all later drain actions until it ends.
+            // Evict a page at a time: each close runs as a single epoch-drain action, which holds back all later drain actions until that close ends.
             var tailAddress = readcacheBase.GetTailAddress();
             for (var address = readcacheBase.GetLogicalAddressOfStartOfPage(readcacheBase.GetPage(readcacheBase.HeadAddress) + 1); address < tailAddress; address += readcacheBase.PageSize)
                 readcacheBase.ShiftAddressesWithWait(address, address, waitForEviction: true);

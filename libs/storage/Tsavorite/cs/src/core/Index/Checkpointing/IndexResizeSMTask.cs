@@ -29,8 +29,9 @@ namespace Tsavorite.core
                 case Phase.PREPARE_GROW:
                     lastVersion = next.Version;
 
-                    // A split can leave a read-cache record linked from two hash entries, or from an entry its key no longer hashes to, and
-                    // eviction finds a record only through its own key's entry. So empty the read cache, and keep it empty until the grow ends.
+                    // A split can leave a read-cache record linked from two hash entries, or from an entry that the record's key no longer hashes to,
+                    // but eviction finds a record only through the entry of the record's own key. So empty the read cache, and keep the read cache
+                    // empty until the grow ends.
                     if (store.UseReadCache)
                         store.SuspendReadCacheInsertionsAndEvict();
                     break;

@@ -22,7 +22,7 @@ namespace Tsavorite.test.recovery
     /// Read-cache eviction racing index checkpoints and index growth.
     /// </summary>
     /// <remarks>Keys hash to themselves (<see cref="LongKeyComparerModulo"/> with no modulus), so a key's low bits choose its bucket and its top
-    /// bits its tag. The read cache is a few pages, so reads that promote keys into it continually evict its oldest page.</remarks>
+    /// bits its tag. The read cache is a few pages, so reads that promote keys into the read cache continually evict the read cache's oldest page.</remarks>
     [TestFixture]
     internal class ReadCacheEvictionTests : TestBase
     {
@@ -66,8 +66,8 @@ namespace Tsavorite.test.recovery
         private ClientSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> NewSession(ReadCopyOptions readCopyOptions = default)
             => store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions(), readCopyOptions: readCopyOptions);
 
-        /// <summary>Write <paramref name="keys"/>, then evict them from the main log's memory, so that reading one promotes it into the read cache,
-        /// or else make them read-only, so that a read that copies from immutable records promotes it.</summary>
+        /// <summary>Write <paramref name="keys"/>, then either evict them from the main log's memory, so that reading a key promotes the key into
+        /// the read cache, or make them read-only, so that a read that copies from immutable records promotes the key.</summary>
         private void Populate(IEnumerable<long> keys, bool evict = true)
         {
             using var session = NewSession();
@@ -107,7 +107,7 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>Read random <paramref name="keys"/> until <paramref name="stop"/> is set, checking each value. Every read of a key that is not
-        /// in the read cache promotes it there, so this drives read-cache eviction.</summary>
+        /// in the read cache promotes the key there, so these reads drive read-cache eviction.</summary>
         private void ReadUntilStopped(long[] keys, int seed, ReadCopyOptions readCopyOptions, CancellationToken stop)
         {
             using var session = NewSession(readCopyOptions);
@@ -156,9 +156,9 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// With no operations running, check the read-cache prefix of every entry in the current hash table: each read-cache record it reaches
-        /// is in memory, is linked from no other entry, and belongs to that entry by its key's hash. Eviction finds a record through its own key's
-        /// entry only, so a record reachable any other way can outlive its page.
+        /// With no operations running, check the read-cache prefix of every entry in the current hash table: each read-cache record that an entry
+        /// reaches is in memory, is linked from no other entry, and has a key that hashes to that entry. Eviction finds a record only through the
+        /// entry of the record's own key, so a record reachable any other way can outlive its page.
         /// </summary>
         private unsafe void AssertReadCacheChainsAreValid()
         {
@@ -207,9 +207,10 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// An index checkpoint copies the hash table, then rewrites each read-cache entry in the copy with the main-log address its chain reaches.
-        /// A page close queued before the checkpoint acquired the epoch can unlink a copied record in between, stamping its PreviousAddress with
-        /// <see cref="kTempInvalidAddress"/>, and free its page. The rewrite must take the entry from the live bucket instead.
+        /// An index checkpoint copies the hash table, then rewrites each read-cache entry in the copy with the main-log address that the entry's
+        /// chain reaches. A page close queued before the checkpoint acquired the epoch can, in between, unlink a copied record, stamp the record's
+        /// PreviousAddress with <see cref="kTempInvalidAddress"/>, and free the record's page. The rewrite must then take the entry from the live
+        /// bucket instead.
         /// </summary>
         [Test]
         [Category(ReadCacheTestCategory)]
@@ -246,8 +247,8 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// After waiting for a copied record's close, the live entry cannot reach a closed record unless eviction missed it. The checkpoint must
-        /// fail then, rather than write an address it cannot resolve.
+        /// After waiting for a copied record's close, the live entry cannot reach a closed record unless eviction missed that record. The
+        /// checkpoint must then fail, rather than write an address that cannot be resolved.
         /// </summary>
         [Test]
         [Category(ReadCacheTestCategory)]
@@ -268,7 +269,7 @@ namespace Tsavorite.test.recovery
             hei.SetToCurrent();
             var mainLogWord = hei.entry.word;
 
-            // Simulate an eviction that missed the entry by putting the evicted read-cache address back into it.
+            // Simulate an eviction that missed the entry by putting the evicted read-cache address back into the live entry.
             hei.bucket->bucket_entries[hei.slot] = readCacheWord;
             Exception thrown = null;
             store.epoch.Resume();
@@ -375,9 +376,9 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// Keys <c>b</c> and <c>b + 64</c> share bucket <c>b</c> of a 64-bucket index, and are split apart when it grows. Promoting <c>b + 64</c>
-        /// and then <c>b</c> puts a record of each half in one read-cache chain. Splitting it must not leave a read-cache record reachable from
-        /// an entry other than its own key's, which eviction would not find.
+        /// Keys <c>b</c> and <c>b + 64</c> share bucket <c>b</c> of a 64-bucket index, and are split apart when the index grows. Promoting
+        /// <c>b + 64</c> and then <c>b</c> puts a record of each half in one read-cache chain. Splitting that chain must not leave a read-cache
+        /// record reachable from an entry other than the entry of the record's own key, because eviction would not find such a record.
         /// </summary>
         [Test]
         [Category(ReadCacheTestCategory)]
@@ -404,7 +405,7 @@ namespace Tsavorite.test.recovery
         /// chain and every key.
         /// </summary>
         /// <remarks>Keys stay in the main log's read-only region and are promoted from there, so no read goes pending: a pending read that
-        /// completes during a grow looks up its key's bucket without splitting it first, which is a separate defect.</remarks>
+        /// completes during a grow looks up its key's bucket without first splitting the bucket's chunk, which is a separate defect.</remarks>
         [Test]
         [Category(ReadCacheTestCategory)]
         public async Task GrowIndexDuringReadCacheEviction()
@@ -419,7 +420,7 @@ namespace Tsavorite.test.recovery
             var readers = StartReaders(keys, count: 4, stop.Token, new(ReadCopyFrom.AllImmutable, ReadCopyTo.ReadCache));
             try
             {
-                // A bucket split that fails part-way leaves its chunk claimed, and every later lookup of that chunk waits for it forever.
+                // A bucket split that fails partway leaves its chunk claimed, and every later lookup in that chunk waits for the claimed chunk forever.
                 for (var grow = 0; grow < NumGrows; grow++)
                 {
                     await Task.Delay(50).ConfigureAwait(false);
@@ -441,8 +442,8 @@ namespace Tsavorite.test.recovery
 
         /// <summary>
         /// Eviction skips a read-cache record whose PreviousAddress is <see cref="kTempInvalidAddress"/>, which marks a record that is not linked.
-        /// An entry whose tag was just created holds that address until its creator links a record, so a read promoted into it in the meantime
-        /// links a record that eviction never unlinks.
+        /// An entry whose tag was just created holds that address until the entry's creator links a record, so a read promoted into that entry
+        /// in the meantime links a record that eviction never unlinks.
         /// </summary>
         [Test]
         [Category(ReadCacheTestCategory)]
