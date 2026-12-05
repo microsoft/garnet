@@ -592,6 +592,7 @@ namespace Garnet.test.cluster
             context.PopulatePrimary(ref context.kvPairs, keyLength: 32, kvpairCount: 16, primaryIndex);
             context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger);
             await context.nodes[replicaIndex].Store.CommitAOFAsync(cancellationToken);
+            ((ClusterProvider)context.nodes[primaryIndex].Provider.StoreWrapper.clusterProvider).replicationManager.AofSyncDriverStore.Reset();
 
             var endpoint = context.endpoints[replicaIndex].ToIPEndPoint();
             var primaryEndpoint = context.endpoints[primaryIndex].ToIPEndPoint();
