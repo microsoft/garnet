@@ -44,8 +44,8 @@ namespace Garnet.server.Lua
             private ulong packedState;
 
             internal SessionScriptCache ScriptCache { get; }
-            internal uint Cookie => (uint)(packedState >> 32);
-            internal uint Count => (uint)packedState;
+            internal uint Cookie => (uint)Volatile.Read(ref packedState);
+            internal uint Count => (uint)(Volatile.Read(ref packedState) >> 32);
 
             internal Registration(LuaTimeoutManager owner, SessionScriptCache cache)
             {
@@ -330,7 +330,6 @@ namespace Garnet.server.Lua
                 if (reg.AdvanceTimeout(out var cookie))
                 {
                     reg.ScriptCache.RequestTimeout(cookie);
-                    break;
                 }
             }
         }

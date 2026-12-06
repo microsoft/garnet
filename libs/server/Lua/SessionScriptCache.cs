@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.ACL;
 using Garnet.server.Auth;
@@ -70,6 +71,7 @@ namespace Garnet.server
         // It's OK if this wraps around, because ~4 billion invocations are unlikely
         // to race.
         uint timeoutRunningCookie;
+        uint activeTimeoutCookie;
 
         public SessionScriptCache(StoreWrapper storeWrapper, IGarnetAuthenticator authenticator, LuaTimeoutManager timeoutManager, ILogger logger = null)
         {
@@ -147,8 +149,13 @@ namespace Garnet.server
 
             if (timeoutRegistration != null)
             {
-                timeoutRegistration.SetCookie(++timeoutRunningCookie);
-                timeoutRunningScript = script;
+                var cookie = ++timeoutRunningCookie;
+                if (cookie == 0)
+                    cookie = ++timeoutRunningCookie;
+
+                Volatile.Write(ref timeoutRunningScript, script);
+                Volatile.Write(ref activeTimeoutCookie, cookie);
+                timeoutRegistration.SetCookie(cookie);
             }
 
             return true;
@@ -164,7 +171,8 @@ namespace Garnet.server
             if (timeoutRegistration != null)
             {
                 timeoutRegistration.SetCookie(0);
-                timeoutRunningScript = null;
+                Volatile.Write(ref activeTimeoutCookie, 0);
+                Volatile.Write(ref timeoutRunningScript, null);
             }
 
             _ = scriptRunMonitor.Exit();
@@ -175,10 +183,24 @@ namespace Garnet.server
         /// </summary>
         public void RequestTimeout(uint cookie)
         {
-            if (cookie == timeoutRunningCookie)
+            if (cookie == 0 || !scriptRunMonitor.TryEnter())
+                return;
+
+            try
             {
-                // No race, request the timeout
-                timeoutRunningScript.RequestTimeout();
+                if (cookie == Volatile.Read(ref activeTimeoutCookie))
+                {
+                    var script = Volatile.Read(ref timeoutRunningScript);
+                    if (script != null && cookie == Volatile.Read(ref activeTimeoutCookie))
+                    {
+                        // No race, request the timeout while scriptRunMonitor prevents Clear() from disposing runners
+                        script.RequestTimeout();
+                    }
+                }
+            }
+            finally
+            {
+                _ = scriptRunMonitor.Exit();
             }
         }
 
