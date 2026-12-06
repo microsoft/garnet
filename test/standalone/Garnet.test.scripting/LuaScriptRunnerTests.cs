@@ -925,6 +925,71 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task SessionScriptCacheDisposeWhileInfiniteScriptRunningCompletesOnTimeoutAsync()
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            try
+            {
+                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableLua: true, luaTimeout: TimeSpan.FromMilliseconds(250));
+                server.Start();
+
+                var cache = new SessionScriptCache(server.Provider.StoreWrapper, authenticator: null, server.Provider.StoreWrapper.luaTimeoutManager);
+                ReadOnlySpan<byte> source = "while true do end"u8;
+                Span<byte> digest = stackalloc byte[SessionScriptCache.SHA1Len];
+                cache.GetScriptDigest(source, digest);
+                var key = new ScriptHashKey(digest);
+                ClassicAssert.IsTrue(cache.TryGetOrCreateRunnerFromSource(null, source, key, out var handle, out var runner, out _));
+
+                using (handle)
+                {
+                    using var scriptStarted = new ManualResetEventSlim(false);
+                    Exception scriptException = null;
+
+                    var runTask = Task.Run(() =>
+                    {
+                        ClassicAssert.IsTrue(cache.StartRunningScript(runner));
+                        scriptStarted.Set();
+                        try
+                        {
+                            _ = runner.RunForRunner([], []);
+                        }
+                        catch (Exception ex)
+                        {
+                            scriptException = ex;
+                        }
+                        finally
+                        {
+                            cache.StopRunningScript();
+                        }
+                    });
+
+                    ClassicAssert.IsTrue(scriptStarted.Wait(TimeSpan.FromSeconds(5)), "Script failed to start");
+
+                    // Start disposing the cache before the 250ms timeout fires; Clear() closes scriptRunMonitor
+                    // and blocks until the running script exits, so timeout delivery must still succeed while draining.
+                    var disposeTask = Task.Run(cache.Dispose);
+                    var completed = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+                    if (!ReferenceEquals(disposeTask, completed))
+                    {
+                        runner.RequestTimeout();
+                        await Task.WhenAll(runTask, disposeTask).ConfigureAwait(false);
+                        ClassicAssert.Fail("SessionScriptCache.Dispose deadlocked because timeout delivery was blocked while draining");
+                    }
+
+                    await disposeTask.ConfigureAwait(false);
+                    await runTask.ConfigureAwait(false);
+
+                    ClassicAssert.IsNotNull(scriptException);
+                    StringAssert.Contains("timeout", scriptException.Message);
+                }
+            }
+            finally
+            {
+                TestUtils.OnTearDown(waitForDelete: true);
+            }
+        }
+
+        [Test]
         public async Task TimeoutManagerDoesNotStarveOtherSessionsAsync()
         {
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);

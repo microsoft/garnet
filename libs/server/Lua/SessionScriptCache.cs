@@ -183,24 +183,21 @@ namespace Garnet.server
         /// </summary>
         public void RequestTimeout(uint cookie)
         {
-            if (cookie == 0 || !scriptRunMonitor.TryEnter())
+            if (cookie == 0)
                 return;
 
-            try
+            // Do not gate on scriptRunMonitor.TryEnter(): Clear()/Dispose() closes scriptRunMonitor
+            // before waiting for an in-flight script to exit, so rejecting timeouts while draining would
+            // deadlock disposal on a running infinite script. LuaStateWrapper.TrySetHook already
+            // synchronizes with LuaStateWrapper.Dispose() via stateUpdateLock.
+            if (cookie == Volatile.Read(ref activeTimeoutCookie))
             {
-                if (cookie == Volatile.Read(ref activeTimeoutCookie))
+                var script = Volatile.Read(ref timeoutRunningScript);
+                if (script != null && cookie == Volatile.Read(ref activeTimeoutCookie))
                 {
-                    var script = Volatile.Read(ref timeoutRunningScript);
-                    if (script != null && cookie == Volatile.Read(ref activeTimeoutCookie))
-                    {
-                        // No race, request the timeout while scriptRunMonitor prevents Clear() from disposing runners
-                        script.RequestTimeout();
-                    }
+                    // No race, request the timeout
+                    script.RequestTimeout();
                 }
-            }
-            finally
-            {
-                _ = scriptRunMonitor.Exit();
             }
         }
 
