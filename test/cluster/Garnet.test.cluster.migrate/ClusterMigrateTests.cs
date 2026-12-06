@@ -615,6 +615,11 @@ namespace Garnet.test.cluster
         [TestCase("ERR incomplete slotrange", "SLOTSRANGE", "0", "0", "1")]
         [TestCase("ERR syntax error", "SLOTSRANGE", "1", "0")]
         [TestCase("ERR syntax error", "SLOTSRANGE", "0", "0", "2", "1")]
+        [TestCase("ERR Slot -1 out of range.", "SLOTSRANGE", "-1", "0")]
+        [TestCase("ERR Slot 16384 out of range.", "SLOTSRANGE", "0", "16384")]
+        [TestCase("ERR Slot 16384 out of range.", "SLOTSRANGE", "16384", "2147483647")]
+        [TestCase("ERR Slot 2147483647 out of range.", "SLOTSRANGE", "0", "2147483647")]
+        [TestCase("ERR Slot -2147483648 out of range.", "SLOTSRANGE", "-2147483648", "2147483647")]
         [Category("CLUSTER")]
         public void ClusterMigrateRejectsInvalidTransfer(string expectedError, params string[] transferArguments)
         {
