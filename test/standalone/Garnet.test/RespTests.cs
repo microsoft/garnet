@@ -1007,6 +1007,17 @@ namespace Garnet.test
             var exMismatch = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k3", 0, mismatchPayload));
             StringAssert.Contains("DUMP payload version or checksum are wrong", exMismatch.Message);
 
+            // Valid CRC64 and version, but uses unsupported 64-bit RDB length marker (0x81) instead of 32-bit (0x80)
+            var marker64Body = new byte[] { 0x00, 0x81, 0x00, 0x00, 0x00, 0x04, (byte)'a', (byte)'b', (byte)'c', (byte)'d', 11, 0 };
+            var marker64Crc = Garnet.common.Crc64.Hash(marker64Body);
+            var marker64Payload = new byte[marker64Body.Length + marker64Crc.Length];
+            marker64Body.CopyTo(marker64Payload, 0);
+            marker64Crc.CopyTo(marker64Payload, marker64Body.Length);
+
+            var exUnsupportedMarker = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k4", 0, marker64Payload));
+            StringAssert.Contains("DUMP payload length format is invalid", exUnsupportedMarker.Message);
+            ClassicAssert.IsTrue(db.StringGet("k4").IsNull);
+
             // Session must still be alive after malformed RESTORE attempts
             ClassicAssert.AreEqual("PONG", db.Execute("PING").ToString());
         }
@@ -1048,7 +1059,18 @@ namespace Garnet.test
 
             // 32-bit length with MSB set (negative when interpreted as signed Int32)
             ReadOnlySpan<byte> negative32 = [0x80, 0x80, 0x00, 0x00, 0x00];
-            ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(negative32, out _, out _));
+            ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(negative32, out var negLen, out var negRead));
+            ClassicAssert.AreEqual(0, negLen);
+            ClassicAssert.AreEqual(0, negRead);
+
+            // Unsupported 64-bit RDB length marker (0x81) and invalid 0b10xxxxxx markers (0x82, 0xBF)
+            foreach (var invalidMarker in new byte[] { 0x81, 0x82, 0xBF })
+            {
+                ReadOnlySpan<byte> invalidHeader = [invalidMarker, 0x00, 0x00, 0x00, 0x04];
+                ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(invalidHeader, out var invalidLen, out var invalidRead));
+                ClassicAssert.AreEqual(0, invalidLen);
+                ClassicAssert.AreEqual(0, invalidRead);
+            }
         }
 
         /// <summary>
