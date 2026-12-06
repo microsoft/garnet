@@ -620,6 +620,9 @@ namespace Garnet.test.cluster
         [TestCase("ERR Slot 16384 out of range.", "SLOTSRANGE", "16384", "2147483647")]
         [TestCase("ERR Slot 2147483647 out of range.", "SLOTSRANGE", "0", "2147483647")]
         [TestCase("ERR Slot -2147483648 out of range.", "SLOTSRANGE", "-2147483648", "2147483647")]
+        [TestCase("ERR slot 8192 not owned by current node.", "SLOTSRANGE", "8192", "8194")]
+        [TestCase("ERR slot 8192 not owned by current node.", "SLOTSRANGE", "8191", "8193")]
+        [TestCase("ERR Slot 1 specified multiple times.", "SLOTSRANGE", "0", "2", "1", "2")]
         [Category("CLUSTER")]
         public void ClusterMigrateRejectsInvalidTransfer(string expectedError, params string[] transferArguments)
         {
