@@ -1321,6 +1321,9 @@ namespace Garnet.test.cluster
             var newPrimaryId = context.clusterTestUtils.ClusterMyId(newPrimaryIndex, context.logger);
             context.clusterTestUtils.WaitForSlotOwnership(newPrimaryIndex, newPrimaryId, [0, 16383], context.logger);
 
+            // Refresh the client, which still treats the promoted node as a replica and would refuse to send it writes
+            context.clusterTestUtils.Reconnect();
+
             // The new primary writes more than the second replica's extra records, so that an unlimited replay would end inside its own AOF
             context.PopulatePrimary(ref context.kvPairs, keyLength, kvpairCount * 2, primaryIndex: newPrimaryIndex, randomSeed: 1234);
 
