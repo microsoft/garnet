@@ -901,7 +901,7 @@ namespace Garnet.server
             unsafe
             {
                 // WriteLengthCallback is: data callback, data pointer (maybe null), data length (may be 0), out nuint size and returns a bool (0 == false, 1 == true)
-                input.WriteLengthCallback = (delegate* unmanaged[SuppressGCTransition]<nint, nint, nuint, nint, byte>)writeLengthCallback;
+                input.WriteLengthCallback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nuint, nint, byte>)writeLengthCallback;
             }
 
             // If we're modifying a shallow copy, the RMW should _fail_ to create a new record until we consult the (already immutable) chain of contexts
