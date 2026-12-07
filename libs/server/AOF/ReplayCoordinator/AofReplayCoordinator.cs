@@ -274,7 +274,8 @@ namespace Garnet.server
                         default:
                             throw new GarnetException($"Unexpected header type {headerType}");
                     }
-                    aofProcessor.storeWrapper.appendOnlyFile.readConsistencyManager.UpdateVirtualSublogMaxSequenceNumber(virtualSublogIdx, sequenceNumber);
+                    // Sequence tracking is only enabled for multi-log AOFs.
+                    aofProcessor.storeWrapper.appendOnlyFile.readConsistencyManager?.UpdateVirtualSublogMaxSequenceNumber(virtualSublogIdx, sequenceNumber);
                 }
             }
 
