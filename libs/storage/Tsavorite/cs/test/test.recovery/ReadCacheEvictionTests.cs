@@ -456,8 +456,7 @@ namespace Tsavorite.test.recovery
             var context = session.BasicContext;
             ClassicAssert.IsTrue(context.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output).IsPending);
 
-            // While the read is pending, replace the key's entry with a newly created one, as when an entry reclaimed after truncation or
-            // elided by a delete has its tag created again by an update that has not yet linked its record.
+            // Construct an empty tag to exercise the promotion guard independently of production elision eligibility.
             HashEntryInfo hei = new(key);
             ClassicAssert.IsTrue(store.FindTag(ref hei));
             ClassicAssert.IsTrue(hei.TryElide());
@@ -465,11 +464,95 @@ namespace Tsavorite.test.recovery
             ClassicAssert.AreEqual(kTempInvalidAddress, hei.Address);
 
             _ = context.CompletePendingWithOutputs(out var outputs, wait: true);
-            using (outputs)
-                ClassicAssert.IsTrue(outputs.Next());
+            var (status, value) = GetSinglePendingResult(outputs);
+            ClassicAssert.IsTrue(status.Found, status.ToString());
+            ClassicAssert.IsFalse(status.Record.CopiedToReadCache, status.ToString());
+            ClassicAssert.AreEqual(ValueOf(key), value);
 
             store.ReadCache.FlushAndEvict(wait: true);
             AssertReadCacheChainsAreValid();
+        }
+
+        [Test]
+        [Category(ReadCacheTestCategory)]
+        public unsafe void ReadDoesNotPromoteTruncatedSource([Values] bool pending, [Values] bool survivingCollision)
+        {
+            CreateStore(1L << 12);
+            long key = 42, collision = key + (1L << 12), output = 0;
+            Populate(survivingCollision ? [key, collision] : [key], evict: pending);
+
+            var newBeginAddress = store.Log.TailAddress;
+            if (survivingCollision)
+            {
+                HashEntryInfo hei = new(collision);
+                ClassicAssert.IsTrue(store.FindTag(ref hei));
+                newBeginAddress = hei.Address;
+            }
+
+            var functions = new TruncatingReadFunctions(() => store.Log.ShiftBeginAddress(newBeginAddress));
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(functions,
+                readCopyOptions: new(ReadCopyFrom.AllImmutable, ReadCopyTo.ReadCache));
+            var context = session.BasicContext;
+            var status = context.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output);
+            ClassicAssert.AreEqual(pending, status.IsPending, status.ToString());
+            if (status.IsPending)
+            {
+                _ = context.CompletePendingWithOutputs(out var outputs, wait: true);
+                (status, output) = GetSinglePendingResult(outputs);
+            }
+            ClassicAssert.IsTrue(status.Found, status.ToString());
+            ClassicAssert.AreEqual(ValueOf(key), output);
+            ClassicAssert.IsFalse(status.Record.CopiedToReadCache, status.ToString());
+            ClassicAssert.AreEqual(newBeginAddress, store.Log.BeginAddress);
+
+            status = context.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output);
+            if (status.IsPending)
+            {
+                _ = context.CompletePendingWithOutputs(out var outputs, wait: true);
+                (status, output) = GetSinglePendingResult(outputs);
+            }
+            ClassicAssert.IsTrue(status.NotFound, status.ToString());
+            if (survivingCollision)
+                _ = Read(context, collision);
+            AssertReadCacheChainsAreValid();
+        }
+
+        [Test]
+        [Category(ReadCacheTestCategory)]
+        public unsafe void ReadCanPromoteSourceAtBeginAddress([Values] bool pending)
+        {
+            CreateStore(1L << 12);
+            long key = 42, output = 0;
+            Populate([key], evict: pending);
+            HashEntryInfo hei = new(key);
+            ClassicAssert.IsTrue(store.FindTag(ref hei));
+            ClassicAssert.AreEqual(store.Log.BeginAddress, hei.Address);
+            using var session = NewSession(new(ReadCopyFrom.AllImmutable, ReadCopyTo.ReadCache));
+            var context = session.BasicContext;
+            var status = context.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output);
+            if (status.IsPending)
+            {
+                _ = context.CompletePendingWithOutputs(out var outputs, wait: true);
+                (status, output) = GetSinglePendingResult(outputs);
+            }
+            ClassicAssert.IsTrue(status.Found, status.ToString());
+            ClassicAssert.AreEqual(ValueOf(key), output);
+            ClassicAssert.IsTrue(status.Record.CopiedToReadCache, status.ToString());
+            _ = Read(context, key);
+        }
+
+        private sealed class TruncatingReadFunctions(Action truncate) : SimpleLongSimpleFunctions
+        {
+            private Action truncate = truncate;
+
+            public override bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref long input, ref long output, ref ReadInfo readInfo)
+            {
+                var result = base.Reader(in srcLogRecord, ref input, ref output, ref readInfo);
+                var action = truncate;
+                truncate = null;
+                action?.Invoke();
+                return result;
+            }
         }
     }
 }

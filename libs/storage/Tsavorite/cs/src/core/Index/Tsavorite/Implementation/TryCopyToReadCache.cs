@@ -46,11 +46,13 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
             where TSourceLogRecord : ISourceLogRecord
         {
-            // Do not promote while an index grow keeps the read cache empty, or into an entry whose chain has no records. A newly created tag's
-            // entry holds kTempInvalidAddress until its creator links a record, and ReadCacheEvict skips any read-cache record whose PreviousAddress
-            // is kTempInvalidAddress, because that value also marks records that are not linked; a record promoted into such an entry would
-            // therefore stay linked after its page is freed.
-            if (readCacheInsertionsSuspended || stackCtx.hei.Address <= kTempInvalidAddress)
+            // New tags hold LogAddress.kTempInvalidAddress in HashBucketEntry.Address. Eviction skips cached records whose
+            // RecordInfo.PreviousAddress holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
+            // A fetched main-log source below hlogBase.BeginAddress may still be returned to the in-progress read, but must not be cached.
+            // Check the source as well as the head: a colliding key can keep the head in range after the source is truncated.
+            // Read-cache sources have a separate address space and must not be compared with hlogBase.BeginAddress.
+            if (readCacheInsertionsSuspended || stackCtx.hei.Address < hlogBase.BeginAddress
+                || (!stackCtx.recSrc.HasReadCacheSrc && operationState.logicalAddress < hlogBase.BeginAddress))
                 return false;
 
             var sizeInfo = new RecordSizeInfo() { FieldInfo = inputLogRecord.GetRecordFieldInfo() };
@@ -69,11 +71,13 @@ namespace Tsavorite.core
             // have changed hei.entry and failed this CAS - or it already existed when the pending read completed, in
             // which case the pending-read pre-check / re-issue (see InternalContinuePendingRead) would have used it
             // instead of promoting. So a successful CAS here cannot shadow a newer value.
-            // The suspension flag is checked again immediately before the CAS: SuspendReadCacheInsertionsAndEvict waits for every thread to refresh
-            // its epoch after setting the flag, and nothing from here through the CAS refreshes the epoch, so no promotion can link a record after that wait.
-            if (readCacheInsertionsSuspended || !stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
+            // Allocation can refresh the epoch, so recheck suspension and truncation immediately before publication.
+            // No epoch refresh occurs between this check and the CAS, preserving the index-grow suspension barrier.
+            if (readCacheInsertionsSuspended || stackCtx.hei.Address < hlogBase.BeginAddress
+                || (!stackCtx.recSrc.HasReadCacheSrc && operationState.logicalAddress < hlogBase.BeginAddress)
+                || !stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
             {
-                // Another insert won the head, or an index grow suspended insertions; abandon this copy (read-cache population is best-effort).
+                // Population is best-effort; abandon a copy that cannot be published.
                 stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
                 OnDispose(ref newLogRecord, DisposeReason.InitialWriterCASFailed);
                 newLogRecord.InfoRef.PreviousAddress = kTempInvalidAddress;     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull

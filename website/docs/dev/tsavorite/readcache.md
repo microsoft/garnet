@@ -93,7 +93,11 @@ sets its `PreviousAddress` to the current chain head, and **CAS's it into the ha
 population is best-effort). Read promotion is *value-preserving*: it caches the
 current committed value.
 
-Promotion is skipped while an index grow keeps the read cache empty (see [Index growth](#index-growth)), and when the hash entry has no records yet. A newly created tag's entry holds `kTempInvalidAddress` until the entry's creator links a record, and `ReadCacheEvict` treats a read-cache record whose `PreviousAddress` is `kTempInvalidAddress` as one that is not linked, so `ReadCacheEvict` would never unlink a record promoted into such an entry.
+Promotion is skipped while an index grow keeps the read cache empty (see [Index growth](#index-growth)), when the hash entry's address is below the main log's `BeginAddress`, or when the main-log source has fallen below `BeginAddress`. The head and source checks run before allocation and again immediately before publication: a colliding key can keep the head in range even after the requested source is truncated. A read that has already fetched the value can still return the value, but must not cache that retired source for subsequent reads. Read-cache second-chance sources use a separate address space and are not compared with the main log's `BeginAddress`.
+
+The head check also rejects a newly created tag whose entry holds `LogAddress.kTempInvalidAddress` until the entry's creator links a record. `ReadCacheEvict` treats a read-cache record whose `RecordInfo.PreviousAddress` is that sentinel as one that is not linked, so eviction would never unlink a record promoted into such an entry.
+
+These checks suppress new copies of already-retired main-log sources. Advancing the main log's `BeginAddress` does not itself invalidate records already in the read cache; invalidation of existing cached values after a direct logical truncation is a separate requirement.
 
 ### Second chance on read-cache hits
 
