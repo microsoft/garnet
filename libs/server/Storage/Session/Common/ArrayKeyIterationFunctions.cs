@@ -226,6 +226,8 @@ namespace Garnet.server
                 public long deletedCount;
                 protected StorageSession storageSession;
 
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 public void Initialize(StorageSession storageSession)
                     => this.storageSession = storageSession;
 
@@ -338,6 +340,8 @@ namespace Garnet.server
 
                 internal int Count => info.count;
 
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal UnifiedStoreGetDBSize() => info = new();
 
                 internal void Initialize() => info.Initialize();
@@ -382,6 +386,8 @@ namespace Garnet.server
 
                 internal long ExpireCount => info.expireCount;
 
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal UnifiedStoreGetKeyspaceStats() => info = new();
 
                 internal void Initialize() => info.Initialize();
@@ -418,6 +424,8 @@ namespace Garnet.server
                 private StorageSession storageSession;
                 private HashSet<int> slots;
 
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal void Initialize(StorageSession storageSession, HashSet<int> slots)
                 {
                     this.storageSession = storageSession;
@@ -451,6 +459,8 @@ namespace Garnet.server
             {
                 private List<int> slots;
                 internal bool Found;
+
+                bool IScanIteratorFunctions.IncludeValues => false;
 
                 internal void Initialize(List<int> slots)
                 {

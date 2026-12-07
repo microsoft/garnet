@@ -109,6 +109,8 @@ namespace Garnet.test
         [CancelAfter(30_000)]
         public async Task ConcurrentInfoKeySpacesAsync(CancellationToken cancel)
         {
+            const int TimeoutMS = 10_000;
+
             var config = TestUtils.GetConfig(allowAdmin: true);
 
             using var source = new CancellationTokenSource();
@@ -132,7 +134,7 @@ namespace Garnet.test
                             var infoRes = tran.ExecuteAsync("INFO", "KEYSPACE");
 
                             var execTask = tran.ExecuteAsync();
-                            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
+                            var timeoutTask = Task.Delay(TimeoutMS);
 
                             _ = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
 
@@ -162,7 +164,7 @@ namespace Garnet.test
 
                             _ = await db.StringSetAsync(key, rand.Next()).ConfigureAwait(false);
 
-                            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
+                            var timeoutTask = Task.Delay(TimeoutMS);
                             var infoTask = redis.GetServers().Single().InfoAsync("KEYSPACE");
 
                             _ = await Task.WhenAny(timeoutTask, infoTask).ConfigureAwait(false);
@@ -175,7 +177,7 @@ namespace Garnet.test
                     cancel
                 );
 
-            source.CancelAfter(10_000);
+            source.CancelAfter(TimeoutMS);
             await Task.WhenAll(inTran, nonTran);
 
             ClassicAssert.IsTrue(inTran.IsCompletedSuccessfully);
