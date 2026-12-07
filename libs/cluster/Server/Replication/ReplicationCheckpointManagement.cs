@@ -14,6 +14,8 @@ namespace Garnet.cluster
         public bool InitializeCheckpointStore()
         {
             checkpointStore.Initialize();
+            if (storeWrapper.appendOnlyFile != null)
+                aofSyncDriverStore.UpdateTruncatedUntil(storeWrapper.appendOnlyFile.Log.BeginAddress);
             if (checkpointStore.TryGetLatestCheckpointEntryFromMemory(out var cEntry))
             {
                 aofSyncDriverStore.UpdateTruncatedUntil(cEntry.GetMinAofCoveredAddress());

@@ -299,6 +299,11 @@ namespace Tsavorite.core
             var snapshotFileStartAddress = current.info.snapshotFinalLogicalAddress > Math.Max(current.info.flushedLogicalAddress, hlogBase.GetFirstValidLogicalAddressOnPage(flushedPage))
                 ? hlogBase.GetLogicalAddressOfStartOfPage(flushedPage) - snapshotDeviceOffset
                 : snapshotFileEndAddress;
+            var hybridLogFileStartAddress = hlogBase.GetLogicalAddressOfStartOfPage(hlogBase.GetPage(current.info.beginAddress));
+            // Advancing BeginAddress can retire an unwritten prefix without flushing it to the main log.
+            var hybridLogFileEndAddress = current.info.beginAddress < current.info.flushedLogicalAddress
+                ? current.info.flushedLogicalAddress
+                : hybridLogFileStartAddress;
 
             return new LogFileInfo
             {
@@ -312,8 +317,8 @@ namespace Tsavorite.core
                 //     Recovery reads only from snapshotFileStartAddress, and the flush may skip pages below it.
                 // The overlap between the FlushedUntilAddress for the main log being recorded after the flush completes and the FlushedUntilAddress for the snapshot 
                 // being recorded before the flush starts ensures there is no gap.
-                hybridLogFileStartAddress = hlogBase.GetLogicalAddressOfStartOfPage(hlogBase.GetPage(current.info.beginAddress)),
-                hybridLogFileEndAddress = current.info.flushedLogicalAddress,
+                hybridLogFileStartAddress = hybridLogFileStartAddress,
+                hybridLogFileEndAddress = hybridLogFileEndAddress,
                 snapshotFileStartAddress = snapshotFileStartAddress,
                 snapshotFileEndAddress = snapshotFileEndAddress,
 

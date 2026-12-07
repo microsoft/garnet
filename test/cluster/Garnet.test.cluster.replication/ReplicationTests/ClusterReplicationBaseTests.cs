@@ -1476,7 +1476,7 @@ namespace Garnet.test.cluster
 
         [Test, Order(25)]
         [Category("REPLICATION")]
-        public async Task ClusterReplicationManualCheckpointingAsync()
+        public async Task ClusterReplicationManualCheckpointingAsync([Values] bool useAofNullDevice)
         {
             // Use case here is, outside of the cluster, period COMMITAOFs are requested.
             // Done so in recovery scenarios, if a primary does NOT come back there's still confidence
@@ -1494,6 +1494,8 @@ namespace Garnet.test.cluster
                 tryRecover: false,
                 FastAofTruncate: true,
                 CommitFrequencyMs: -1,
+                useAofNullDevice: useAofNullDevice,
+                asyncReplay: asyncReplay,
                 sublogCount: sublogCount);
             context.CreateConnection(useTLS: true);
             var (shards, _) = context.clusterTestUtils.SimpleSetupCluster(primary_count, replica_count, logger: context.logger);

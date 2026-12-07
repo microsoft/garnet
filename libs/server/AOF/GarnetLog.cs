@@ -1188,20 +1188,33 @@ namespace Garnet.server
             }
         }
 
+        static bool ShouldApplyBackpressure(AofEntryType opType)
+            => opType is not (AofEntryType.MainStoreStreamingCheckpointStartCommit or
+                AofEntryType.MainStoreStreamingCheckpointEndCommit or
+                AofEntryType.ObjectStoreStreamingCheckpointStartCommit or
+                AofEntryType.ObjectStoreStreamingCheckpointEndCommit);
+
         /// <summary>
         /// Enqueues an entry to all physical sublogs (broadcast). Used for markers that must
         /// be visible to all replay tasks (e.g., database commit, safe-flush, checkpoint).
         /// </summary>
-        private unsafe void EnqueueBroadcastEntry(AofHeader basicHeader)
+        private unsafe void EnqueueBroadcastEntry(AofHeader basicHeader, ReadOnlySpan<byte> payload = default)
         {
-            if (usingSinglePhysicalLog)
-                backpressure?.Wait(0, GetTailAddress(0));
-            else
-                BackpressureWaitVector(AllLogsBitmask());
+            // Streaming snapshot markers must progress before provisional drivers can start shipping.
+            if (ShouldApplyBackpressure(basicHeader.opType))
+            {
+                if (usingSinglePhysicalLog)
+                    backpressure?.Wait(0, GetTailAddress(0));
+                else
+                    BackpressureWaitVector(AllLogsBitmask());
+            }
 
             if (usingSingleLog)
             {
-                singleLog.log.Enqueue(basicHeader, out _);
+                if (payload.IsEmpty)
+                    singleLog.log.Enqueue(basicHeader, out _);
+                else
+                    singleLog.log.Enqueue(basicHeader, payload, out _);
             }
             else if (usingSinglePhysicalLog)
             {
@@ -1214,7 +1227,10 @@ namespace Garnet.server
                 };
                 new Span<byte>(singleLogTxnHeader.replayTaskAccessVector, AofShardedLogTransactionHeader.ReplayTaskAccessVectorBytes).Fill(0xFF);
 
-                singleLog.log.Enqueue(singleLogTxnHeader, out _);
+                if (payload.IsEmpty)
+                    singleLog.log.Enqueue(singleLogTxnHeader, out _);
+                else
+                    singleLog.log.Enqueue(singleLogTxnHeader, payload, out _);
             }
             else
             {
@@ -1240,7 +1256,10 @@ namespace Garnet.server
                     while (_physicalSublogAccessVector > 0)
                     {
                         var physicalSublogIdx = _physicalSublogAccessVector.GetNextOffset();
-                        shardedLog.sublog[physicalSublogIdx].Enqueue(header, out _);
+                        if (payload.IsEmpty)
+                            shardedLog.sublog[physicalSublogIdx].Enqueue(header, out _);
+                        else
+                            shardedLog.sublog[physicalSublogIdx].Enqueue(header, payload, out _);
                     }
                 }
                 finally
@@ -1270,6 +1289,7 @@ namespace Garnet.server
         {
             var basicHeader = new AofHeader
             {
+                aofHeaderVersion = AofHeader.FlushTruncationAddressVersion - 1,
                 HeaderType = AofHeaderType.BasicHeader,
                 opType = opType,
                 storeVersion = 0,
@@ -1278,6 +1298,40 @@ namespace Garnet.server
                 databaseId = (byte)dbId
             };
             EnqueueBroadcastEntry(basicHeader);
+        }
+
+        /// <summary>
+        /// Record a database-scoped flush with its selected logical AOF truncation boundary.
+        /// </summary>
+        /// <param name="opType">Flush command represented by the marker.</param>
+        /// <param name="unsafeTruncateLog">Physically truncate the store log.</param>
+        /// <param name="dbId">Database to clear during replay.</param>
+        /// <param name="truncatedUntil">Selected per-sublog truncation boundary.</param>
+        internal void EnqueueSafeFlushAOF(AofEntryType opType, bool unsafeTruncateLog, int dbId, in AofAddress truncatedUntil)
+        {
+            if (opType is not (AofEntryType.FlushDb or AofEntryType.FlushAll))
+                ExceptionUtils.ThrowException(new ArgumentOutOfRangeException(nameof(opType)));
+            if ((uint)dbId > byte.MaxValue)
+                ExceptionUtils.ThrowException(new ArgumentOutOfRangeException(nameof(dbId)));
+            if (truncatedUntil.Length != physicalSublogCount)
+                ExceptionUtils.ThrowException(new ArgumentException("The flush boundary must contain one address per physical AOF sublog.", nameof(truncatedUntil)));
+            for (var i = 0; i < truncatedUntil.Length; i++)
+            {
+                if (truncatedUntil[i] < 0 || truncatedUntil[i] > GetTailAddress(i))
+                    ExceptionUtils.ThrowException(new ArgumentOutOfRangeException(nameof(truncatedUntil), "The flush boundary must be within the AOF."));
+            }
+
+            var basicHeader = new AofHeader
+            {
+                HeaderType = AofHeaderType.BasicHeader,
+                opType = opType,
+                storeVersion = 0,
+                sessionID = -1,
+                UnsafeTruncateLog = unsafeTruncateLog,
+                databaseId = (byte)dbId
+            };
+            var boundary = truncatedUntil;
+            EnqueueBroadcastEntry(basicHeader, boundary.Span);
         }
     }
 }

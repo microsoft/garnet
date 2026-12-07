@@ -1105,47 +1105,65 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(120_000)]
-        public async Task InternalFlushTransactionBypassesPause([Values] bool allDatabases, [Values] bool demote)
-        {
-            SetupReplica(1);
-            var primary = Provider(0);
-            using var connection = new TcpClient();
-            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var token = deadline.Token;
-            var session = await ConnectIdleSessionAsync(connection, token);
-            session.SetInternalWriteSession();
-            primary.failoverManager.PauseWrites(true);
-            try
-            {
-                if (demote)
-                    primary.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(1, context.logger));
-                Assert.That(await ExecuteCommandAsync(connection, "*1\r\n$5\r\nMULTI\r\n", token), Is.EqualTo("+OK"));
-                var command = allDatabases ? "FLUSHALL" : "FLUSHDB";
-                Assert.That(await ExecuteCommandAsync(connection, $"*1\r\n${command.Length}\r\n{command}\r\n", token),
-                    Is.EqualTo("+QUEUED"));
-                await connection.GetStream().WriteAsync("*1\r\n$4\r\nEXEC\r\n"u8.ToArray(), token);
-                Assert.That(await ReadFixedResponseAsync(connection, "*1\r\n+OK\r\n".Length, token),
-                    Is.EqualTo("*1\r\n+OK\r\n"));
-                Assert.That(primary.failoverManager.IsWritePaused, Is.True);
-                Assert.That(context.clusterTestUtils.GetServer(0).DatabaseSize(), Is.Zero);
-            }
-            finally
-            {
-                primary.failoverManager.PauseWrites(false);
-            }
-        }
-
-        [Test, CancelAfter(120_000)]
-        public async Task ReplicationReplaysTransactionWhileWritesArePaused()
+        public async Task ReplicaFlushRejectsClientReadModes([Values] bool allDatabases,
+            [Values("default", "READONLY", "READWRITE")] string mode)
         {
             SetupReplica(1);
             var replica = Provider(1);
+            using var connection = new TcpClient();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var token = deadline.Token;
+            var session = await ConnectIdleSessionAsync(connection, token, index: 1);
+            if (mode != "default")
+                Assert.That(await ExecuteCommandAsync(connection, $"*1\r\n${mode.Length}\r\n{mode}\r\n", token), Is.EqualTo("+OK"));
+            Assert.That(session.IsInternalWriteSession, Is.False);
+            var storeBegin = replica.storeWrapper.store.Log.BeginAddress;
+            var log = replica.storeWrapper.appendOnlyFile.Log;
+            var aofBegin = log.BeginAddress;
+            var aofTail = log.TailAddress;
+            replica.failoverManager.PauseWrites(true);
+            try
+            {
+                var command = allDatabases ? "FLUSHALL" : "FLUSHDB";
+                foreach (var flushMode in new[] { "SYNC", "ASYNC" })
+                {
+                    var flush = $"*2\r\n${command.Length}\r\n{command}\r\n${flushMode.Length}\r\n{flushMode}\r\n";
+                    const string ReadOnlyError = "-ERR You can't write against a read only replica.";
+                    Assert.That(await ExecuteCommandAsync(connection, flush, token), Is.EqualTo(ReadOnlyError));
+                    Assert.That(await ExecuteCommandAsync(connection, "*1\r\n$5\r\nMULTI\r\n", token), Is.EqualTo("+OK"));
+                    Assert.That(await ExecuteCommandAsync(connection, flush, token), Is.EqualTo("+QUEUED"));
+                    Assert.That(await ExecuteCommandAsync(connection, "*1\r\n$4\r\nEXEC\r\n", token), Is.EqualTo(ReadOnlyError));
+                    Assert.That(await ExecuteCommandAsync(connection, "*1\r\n$4\r\nPING\r\n", token), Is.EqualTo("+PONG"));
+                    Assert.That(replica.storeWrapper.store.Log.BeginAddress, Is.EqualTo(storeBegin));
+                    Assert.That(log.BeginAddress.Equals(aofBegin), Is.True);
+                    Assert.That(log.TailAddress.Equals(aofTail), Is.True);
+                    context.ValidateKVCollectionAgainstReplica(ref context.kvPairs, 1, 0);
+                }
+                Assert.That(replica.failoverManager.IsWritePaused, Is.True);
+                Assert.That(session.IsInternalWriteSession, Is.False);
+            }
+            finally
+            {
+                replica.failoverManager.PauseWrites(false);
+            }
+        }
+
+        [TestCase(1, false)]
+        [TestCase(1, true)]
+        [TestCase(2, false)]
+        [TestCase(2, true)]
+        [CancelAfter(120_000)]
+        public async Task ReplicationReplaysTransactionWhileWritesArePaused(int sublogCount, bool allDatabases)
+        {
+            SetupReplica(sublogCount);
+            var replica = Provider(1);
             var db = context.clusterTestUtils.GetDatabase();
+            var oldKey = context.kvPairs.Keys.First();
             replica.failoverManager.PauseWrites(true);
             try
             {
                 var transaction = db.CreateTransaction();
-                var flush = transaction.ExecuteAsync("FLUSHDB");
+                var flush = transaction.ExecuteAsync(allDatabases ? "FLUSHALL" : "FLUSHDB");
                 var first = transaction.StringSetAsync("{replay}first", "one");
                 var second = transaction.StringIncrementAsync("{replay}second");
                 Assert.That(await transaction.ExecuteAsync(), Is.True);
@@ -1161,6 +1179,8 @@ namespace Garnet.test.cluster
                 var replicaDb = connection.GetDatabase();
                 Assert.That(await replicaDb.StringGetAsync("{replay}first", CommandFlags.PreferReplica), Is.EqualTo((RedisValue)"one"));
                 Assert.That(await replicaDb.StringGetAsync("{replay}second", CommandFlags.PreferReplica), Is.EqualTo((RedisValue)"1"));
+                Assert.That(await replicaDb.KeyExistsAsync(oldKey, CommandFlags.PreferReplica), Is.False);
+                Assert.That(context.clusterTestUtils.GetServer(1).DatabaseSize(), Is.EqualTo(2));
                 Assert.That(replica.failoverManager.IsWritePaused, Is.True);
             }
             finally
