@@ -159,8 +159,11 @@ namespace Garnet.server
             }
             else
             {
-                ReadIndex(indexSpan, out _, out _, out _, out _, out _, out _, out _, out _, out shallowCopyOfContext, out _);
+                ReadIndex(indexSpan, out var curContext, out _, out _, out _, out _, out _, out _, out _, out shallowCopyOfContext, out _);
+                knownContext = curContext;
             }
+
+            ActiveThreadLatestContext = knownContext.Value;
 
             if (shallowCopyOfContext != 0)
             {
@@ -225,6 +228,7 @@ namespace Garnet.server
         private static void ClearActiveThreadSession()
         {
             ActiveThreadSession = null;
+            ActiveThreadLatestContext = default;
 
             if (!ActiveThreadShallowCopyBackReferences.IsEmpty)
             {

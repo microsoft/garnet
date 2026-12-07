@@ -591,6 +591,9 @@ namespace Garnet.server
         [ThreadStatic]
         internal static ReadOnlyMemory<ulong> ActiveThreadShallowCopyBackReferences;
 
+        [ThreadStatic]
+        internal static ulong ActiveThreadLatestContext;
+
         /// <summary>
         /// Destination for copying the small graph "stub" records (NeighborList adjacency, internal/external id
         /// maps, quantized vectors) back into memory when they are read from disk (see
@@ -744,6 +747,7 @@ namespace Garnet.server
         private static unsafe byte WriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nint writeData, nuint writeLength)
         {
             Debug.Assert(((context & (ContextStep - 1)) is DiskANNService.InternalIdMap or DiskANNService.Attributes) || (keyLength % 4) == 0, "Unaligned key provided by DiskANN");
+            Debug.Assert((context & ~(ContextStep - 1)) == ActiveThreadLatestContext, "Expect writes only on the latest context");
 
             var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
 
@@ -774,6 +778,7 @@ namespace Garnet.server
         private static byte DeleteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength)
         {
             Debug.Assert(((context & (ContextStep - 1)) is DiskANNService.InternalIdMap or DiskANNService.Attributes) || (keyLength % 4) == 0, "Unaligned key provided by DiskANN");
+            Debug.Assert((context & ~(ContextStep - 1)) == ActiveThreadLatestContext, "Expect deletes only on the latest context");
 
             var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
 
@@ -874,7 +879,7 @@ namespace Garnet.server
             input.CopyOnWrite = !ActiveThreadShallowCopyBackReferences.IsEmpty ? VectorInput.CopyOnWriteOperation.DisallowCreate : default;
 
         retryInitialRMW:
-            var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
+            var keyWithNamespace = MakeVectorElementKey(ActiveThreadLatestContext | (context & (ContextStep - 1)), keyData, keyLength);
             var status = ctx.RMW(keyWithNamespace, ref input);
             if (status.IsPending)
             {
