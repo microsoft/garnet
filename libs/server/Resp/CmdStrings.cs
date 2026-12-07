@@ -574,6 +574,7 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> LUA_DIFF => "DIFF"u8;
         public static ReadOnlySpan<byte> LUA_KEYS => "KEYS"u8;
         public static ReadOnlySpan<byte> LUA_ARGV => "ARGV"u8;
+        public static ReadOnlySpan<byte> LUA_not_allowed_in_transaction => "Command not allow in transaction"u8;
         public static ReadOnlySpan<byte> EXPDELSCAN => "EXPDELSCAN"u8;
     }
 }
