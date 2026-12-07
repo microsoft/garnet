@@ -175,6 +175,7 @@ namespace Garnet.cluster
                         checkpointEntry: checkpointEntry);
 
                     // Exception injection point for testing cluster reset during diskless replication
+                    OpenReplicaRecovery();
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_InProgress_During_Diskless_Replica_Attach_Sync).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
 
                     var resp = await gcs.ExecuteClusterAttachSync(syncMetadata.ToByteArray()).
@@ -182,37 +183,42 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+#if DEBUG
+                    if (ex is TimeoutException)
+                        ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
+#endif
                     logger?.LogError(ex, $"{nameof(TryBeginReplicaSyncAsync)}");
 
-                    if (options.AllowReplicaResetOnFailure)
-                    {
-                        clusterProvider.clusterManager.TryResetReplica();
-                        restoredPrimary = true;
-                    }
+                    restoredPrimary = options.AllowReplicaResetOnFailure;
 
                     return ex.Message;
                 }
                 finally
                 {
-                    if (downgradeLock)
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup).ConfigureAwait(false);
+#endif
+                    await DrainReplicaRecoveryAsync().ConfigureAwait(false);
+                    try
                     {
-                        EndRecovery(RecoveryStatus.ReadRole, downgradeLock: true);
+                        gcs?.Dispose();
+                        recvCheckpointHandler?.Dispose();
+                        recvCheckpointHandler = null;
+                        if (!resetHandler.TryReset())
+                        {
+                            resetHandler.Dispose();
+                            resetHandler = new CancellationTokenSource();
+                        }
+                        if (restoredPrimary)
+                        {
+                            clusterProvider.clusterManager.TryResetReplica();
+                            await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
+                            storeWrapper.StartPrimaryTasks();
+                        }
                     }
-                    else
+                    finally
                     {
-                        EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
-                    }
-                    gcs?.Dispose();
-                    recvCheckpointHandler?.Dispose();
-                    if (!resetHandler.TryReset())
-                    {
-                        resetHandler.Dispose();
-                        resetHandler = new CancellationTokenSource();
-                    }
-                    if (restoredPrimary)
-                    {
-                        await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
-                        storeWrapper.StartPrimaryTasks();
+                        EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
                     }
                 }
                 return null;

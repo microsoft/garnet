@@ -432,6 +432,14 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(out var recovery))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_CANNOT_ACQUIRE_RECOVERY_LOCK, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var recoveryGuard = recovery;
+
 #if DEBUG
             ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
 #endif
@@ -495,6 +503,20 @@ namespace Garnet.cluster
             var checkpointEntryBytes = parseState.GetArgSliceByRef(0).ToArray();
             var syncMetadata = SyncMetadata.FromByteArray(checkpointEntryBytes);
 
+            ReplicationManager.ReplicaRecoveryGuard recovery = default;
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA &&
+                !clusterProvider.replicationManager.TryBeginReplicaRecovery(out recovery))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_CANNOT_ACQUIRE_RECOVERY_LOCK, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var recoveryGuard = recovery;
+#if DEBUG
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA)
+                ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
+#endif
+
             ReadOnlySpan<byte> errorMessage;
             var replicationOffset = AofAddress.Create(clusterProvider.serverOptions.AofPhysicalSublogCount, -1);
             if (syncMetadata.originNodeRole == NodeRole.REPLICA)
@@ -519,6 +541,10 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
+#if DEBUG
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA)
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
+#endif
             return true;
         }
 

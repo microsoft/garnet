@@ -302,5 +302,13 @@ namespace Garnet.common
         /// Signal that the BEGIN_RECOVERY handler has finished writing its response.
         /// </summary>
         Replication_Signal_After_Begin_Recovery,
+        /// <summary>
+        /// Pause diskless attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskless_Attach_Cleanup,
+        /// <summary>
+        /// Signal that attach cleanup has closed replica recovery admission and is draining active operations.
+        /// </summary>
+        Replication_Signal_Replica_Recovery_Draining,
     }
 }

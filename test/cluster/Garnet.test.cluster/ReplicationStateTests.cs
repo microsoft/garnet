@@ -696,15 +696,18 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(30_000)]
-        public async Task ReplicaAttachTimeoutWaitsForEntireBeginRecovery(CancellationToken cancellationToken)
+        public async Task ReplicaAttachTimeoutWaitsForEntireBeginRecovery([Values] bool diskless, CancellationToken cancellationToken)
         {
             const int primaryIndex = 0, replicaIndex = 1;
             const ExceptionInjectionType begin = ExceptionInjectionType.Replication_Pause_At_Begin_Recovery;
             const ExceptionInjectionType timedOut = ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout;
             const ExceptionInjectionType finished = ExceptionInjectionType.Replication_Signal_After_Begin_Recovery;
-            const ExceptionInjectionType cleanup = ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup;
+            const ExceptionInjectionType draining = ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining;
+            var cleanup = diskless
+                ? ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup
+                : ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup;
 
-            context.CreateInstances(2, enableAOF: true, replicaSyncTimeout: 60, timeout: 30);
+            context.CreateInstances(2, enableAOF: true, enableDisklessSync: diskless, replicaSyncTimeout: 60, timeout: 30);
             context.CreateConnection();
             _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
             context.clusterTestUtils.SetConfigEpoch(primaryIndex, 1, logger: context.logger);
@@ -731,6 +734,7 @@ namespace Garnet.test.cluster
             ExceptionInjectionHelper.EnableException(timedOut);
             ExceptionInjectionHelper.EnableException(finished);
             ExceptionInjectionHelper.EnableException(cleanup);
+            ExceptionInjectionHelper.EnableException(draining);
             try
             {
                 attachTask = AttachAsync();
@@ -744,6 +748,12 @@ namespace Garnet.test.cluster
                 // Once BEGIN_RECOVERY starts, any attach error must wait for the entire handler to finish.
                 Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.ClusterReplicate),
                     "The replica's own attach timeout must not release recovery exclusion while BEGIN_RECOVERY is executing.");
+                Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.False);
+                Assert.That(manager.TryBeginReplicaRecovery(out _), Is.False, "A duplicate recovery must fail without waiting.");
+                ExceptionInjectionHelper.EnableException(cleanup);
+                await ExceptionInjectionHelper.WaitOnClearAsync(draining).WaitAsync(cancellationToken);
+                Assert.That(attachTask.IsCompleted, Is.False, "A synchronous attach must wait for the recovery handler.");
+                Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.ClusterReplicate));
             }
             finally
             {
@@ -766,18 +776,20 @@ namespace Garnet.test.cluster
                 {
                     ExceptionInjectionHelper.DisableException(timedOut);
                     ExceptionInjectionHelper.DisableException(finished);
+                    ExceptionInjectionHelper.DisableException(draining);
                     ExceptionInjectionHelper.ResumeParking();
                 }
             }
 
             Assert.That(await attachTask, Does.Contain("timed out"));
             Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.NoRecovery));
+            Assert.That(manager.TryBeginReplicaRecovery(out _), Is.False, "Cleanup must reject late recovery.");
 
             async Task<string> AttachAsync()
             {
                 try
                 {
-                    return (string)await replica.ExecuteAsync("CLUSTER", "REPLICATE", primaryNodeId);
+                    return (string)await replica.ExecuteAsync("CLUSTER", "REPLICATE", primaryNodeId, "SYNC");
                 }
                 catch (RedisServerException ex)
                 {
