@@ -1247,6 +1247,108 @@ namespace Garnet.test.cluster
                 context.ValidateNodeObjects(ref context.kvPairsObj, replicaIndex: newPrimaryIndex, set: set);
         }
 
+        /// <summary>
+        /// A replica that is ahead of a newly promoted primary in the old primary's history, and holds the same checkpoint, attaches to the new
+        /// primary. The new primary then skips sending its checkpoint and has the replica replay its own AOF; that replay must stop at the
+        /// address where the new primary's history splits from the old primary's (its ReplicationOffset2).
+        /// </summary>
+        /// <remarks>
+        /// The new primary skips its checkpoint only if the replica's checkpoint carries the old primary's history ID. A replica's checkpoints
+        /// carry it only once the replica has restarted since attaching, so the replica restarts before the checkpoint is taken. Without the
+        /// limit, the replica replays the old primary's writes past the split, and the new primary's stream then starts at an address that is
+        /// not a record boundary in its own AOF.
+        /// </remarks>
+        [Test, Order(21)]
+        [Category("REPLICATION")]
+        public void ClusterDivergentReplicaLocalReplayStopsAtFailoverTest()
+        {
+            var oldPrimaryIndex = 0;
+            var newPrimaryIndex = 1;
+            var replicaIndex = 2;
+            context.CreateInstances(3, disableObjects: true, enableAOF: true, useTLS: useTLS, asyncReplay: asyncReplay, sublogCount: sublogCount);
+            context.CreateConnection(useTLS: useTLS);
+            _ = context.clusterTestUtils.SimpleSetupCluster(1, 2, logger: context.logger);
+
+            // Restart the replica so that the checkpoint it takes next carries the old primary's history ID
+            context.nodes[replicaIndex].Dispose(false);
+            context.nodes[replicaIndex] = context.CreateInstance(
+                context.clusterTestUtils.GetEndPoint(replicaIndex),
+                disableObjects: true,
+                tryRecover: true,
+                enableAOF: true,
+                timeout: timeout,
+                useTLS: useTLS,
+                asyncReplay: asyncReplay,
+                cleanClusterConfig: false,
+                sublogCount: sublogCount);
+            context.nodes[replicaIndex].Start();
+            context.clusterTestUtils.WaitForReplicaAofSync(oldPrimaryIndex, replicaIndex, context.logger);
+
+            // Shared history, with a checkpoint that both replicas take
+            var keyLength = 8;
+            var kvpairCount = 16;
+            context.kvPairs = [];
+            context.PopulatePrimary(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: oldPrimaryIndex);
+            var oldPrimaryLastSaveTime = context.clusterTestUtils.LastSave(oldPrimaryIndex, logger: context.logger);
+            var newPrimaryLastSaveTime = context.clusterTestUtils.LastSave(newPrimaryIndex, logger: context.logger);
+            var replicaLastSaveTime = context.clusterTestUtils.LastSave(replicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNextSecond(oldPrimaryIndex, oldPrimaryLastSaveTime);
+            context.clusterTestUtils.WaitUntilNextSecond(newPrimaryIndex, newPrimaryLastSaveTime);
+            context.clusterTestUtils.WaitUntilNextSecond(replicaIndex, replicaLastSaveTime);
+            context.clusterTestUtils.Checkpoint(oldPrimaryIndex, logger: context.logger);
+            context.clusterTestUtils.WaitCheckpoint(oldPrimaryIndex, oldPrimaryLastSaveTime, logger: context.logger);
+            context.clusterTestUtils.WaitCheckpoint(newPrimaryIndex, newPrimaryLastSaveTime, logger: context.logger);
+            context.clusterTestUtils.WaitCheckpoint(replicaIndex, replicaLastSaveTime, logger: context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(oldPrimaryIndex, newPrimaryIndex, context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(oldPrimaryIndex, replicaIndex, context.logger);
+
+            // Promote the first replica; its AOF end becomes the split address
+            _ = context.clusterTestUtils.ReplicaOf(newPrimaryIndex, logger: context.logger);
+
+            // The old primary goes on writing, and only the second replica receives these writes
+            Dictionary<string, int> oldPrimaryOnlyKeys = [];
+            context.PopulatePrimary(ref oldPrimaryOnlyKeys, keyLength, kvpairCount, primaryIndex: oldPrimaryIndex);
+            context.clusterTestUtils.WaitForReplicaAofSync(oldPrimaryIndex, replicaIndex, context.logger);
+
+            context.nodes[oldPrimaryIndex].Dispose(false);
+            context.nodes[oldPrimaryIndex] = null;
+            _ = context.clusterTestUtils.AddDelSlotsRange(newPrimaryIndex, [(0, 16383)], addslot: false, context.logger);
+            _ = context.clusterTestUtils.AddDelSlotsRange(replicaIndex, [(0, 16383)], addslot: false, context.logger);
+            _ = context.clusterTestUtils.AddDelSlotsRange(newPrimaryIndex, [(0, 16383)], addslot: true, context.logger);
+            context.clusterTestUtils.BumpEpoch(newPrimaryIndex, logger: context.logger);
+            var newPrimaryId = context.clusterTestUtils.ClusterMyId(newPrimaryIndex, context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(newPrimaryIndex, newPrimaryId, [0, 16383], context.logger);
+
+            // The new primary writes more than the second replica's extra records, so that an unlimited replay would end inside its own AOF
+            context.PopulatePrimary(ref context.kvPairs, keyLength, kvpairCount * 2, primaryIndex: newPrimaryIndex, randomSeed: 1234);
+
+            while (true)
+            {
+                var clusterNode = context.clusterTestUtils.ClusterNodes(replicaIndex, context.logger).GetBySlot(0);
+                if (clusterNode != null && clusterNode.NodeId.Equals(newPrimaryId))
+                    break;
+                _ = Thread.Yield();
+            }
+
+            var resp = context.clusterTestUtils.ReplicaOf(replicaIndex, newPrimaryIndex, failEx: false, logger: context.logger);
+            while (string.IsNullOrEmpty(resp) || !resp.Equals("OK"))
+            {
+                ClusterTestUtils.BackOff(cancellationToken: context.cts.Token);
+                resp = context.clusterTestUtils.ReplicaOf(replicaIndex, newPrimaryIndex, failEx: false, logger: context.logger);
+            }
+            context.clusterTestUtils.WaitForReplicaRecovery(replicaIndex, context.logger);
+
+            foreach (var key in oldPrimaryOnlyKeys.Keys)
+            {
+                var value = context.clusterTestUtils.GetKey(replicaIndex, Encoding.ASCII.GetBytes(key), out _, out _, out var state, logger: context.logger);
+                ClassicAssert.IsTrue(state != ResponseState.OK || value == null,
+                    $"The replica replayed the old primary's write of {key}, which follows the point where the new primary's history splits from it");
+            }
+
+            context.clusterTestUtils.WaitForReplicaAofSync(newPrimaryIndex, replicaIndex, context.logger);
+            context.ValidateKVCollectionAgainstReplica(ref context.kvPairs, replicaIndex: replicaIndex, primaryIndex: newPrimaryIndex);
+        }
+
         [Test, Order(22)]
         [Category("REPLICATION")]
         public async Task ClusterReplicationCheckpointAlignmentTestAsync([Values] bool performRMW)
