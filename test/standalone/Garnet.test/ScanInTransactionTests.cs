@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -103,6 +105,83 @@ namespace Garnet.test
             }
         }
 
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ConcurrentInfoKeySpacesAsync(CancellationToken cancel)
+        {
+            var config = TestUtils.GetConfig(allowAdmin: true);
+
+            using var source = new CancellationTokenSource();
+
+            var inTran =
+                Task.Run(
+                    async () =>
+                    {
+                        await using var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false);
+
+                        var db = redis.GetDatabase();
+
+                        var rand = new Random(2026_12_07_00);
+
+                        while (!source.Token.IsCancellationRequested)
+                        {
+                            var key = $"{nameof(ConcurrentInfoKeySpacesAsync)}_{rand.Next()}";
+
+                            var tran = db.CreateTransaction();
+                            var setRes = tran.StringSetAsync(key, rand.Next());
+                            var infoRes = tran.ExecuteAsync("INFO", "KEYSPACE");
+
+                            var execTask = tran.ExecuteAsync();
+                            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
+
+                            _ = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
+
+                            ClassicAssert.IsTrue(execTask.IsCompletedSuccessfully, "EXEC timed out");
+                            ClassicAssert.IsTrue(await execTask.ConfigureAwait(false));
+
+                            _ = await setRes.ConfigureAwait(false);
+                            _ = await infoRes.ConfigureAwait(false);
+                        }
+                    },
+                    cancel
+                );
+
+            var nonTran =
+                Task.Run(
+                    async () =>
+                    {
+                        await using var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false);
+
+                        var db = redis.GetDatabase();
+
+                        var rand = new Random(2026_12_07_01);
+
+                        while (!source.Token.IsCancellationRequested)
+                        {
+                            var key = $"{nameof(ConcurrentInfoKeySpacesAsync)}_{rand.Next()}";
+
+                            _ = await db.StringSetAsync(key, rand.Next()).ConfigureAwait(false);
+
+                            var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
+                            var infoTask = redis.GetServers().Single().InfoAsync("KEYSPACE");
+
+                            _ = await Task.WhenAny(timeoutTask, infoTask).ConfigureAwait(false);
+
+                            ClassicAssert.IsTrue(infoTask.IsCompletedSuccessfully);
+
+                            _ = await infoTask.ConfigureAwait(false);
+                        }
+                    },
+                    cancel
+                );
+
+            source.CancelAfter(10_000);
+            await Task.WhenAll(inTran, nonTran);
+
+            ClassicAssert.IsTrue(inTran.IsCompletedSuccessfully);
+            ClassicAssert.IsTrue(nonTran.IsCompletedSuccessfully);
+        }
+
         /// <summary>
         /// Helper which sets up a transaction, queues up a provided command, and then checks that the transaction aborts.
         /// </summary>
@@ -134,7 +213,6 @@ namespace Garnet.test
             var canRetry = true;
 
         retry:
-
             var config = TestUtils.GetConfig(allowAdmin: true);
             config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
             using (var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false))
