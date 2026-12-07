@@ -568,7 +568,7 @@ namespace Garnet.server
         private unsafe delegate* unmanaged[Cdecl]<ulong, uint, uint, nint, nuint, nint, nint, void> ReadCallbackPtr { get; } = &ReadCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nint, nuint, byte> WriteCallbackPtr { get; } = &WriteCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, byte> DeleteCallbackPtr { get; } = &DeleteCallbackUnmanaged;
-        private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nuint, nint, nint, byte> ReadModifyWriteCallbackPtr { get; } = &ReadModifyWriteCallbackUnmanaged;
+        private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nuint, nint, nint, nint, byte> ReadModifyWriteCallbackPtr { get; } = &ReadModifyWriteCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, void> LogCallbackPtr { get; } = &LogCallbackUnmanaged;
 
         private static readonly FilterCallbackDelegate FilterCallbackObject = FilterCallbackManaged;
@@ -862,18 +862,24 @@ namespace Garnet.server
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        private static byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint dataCallback, nint dataCallbackContext)
+        private static byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint writeLengthCallback, nint dataCallback, nint callbackContext)
         {
             const int MaximumOnStackAllocationBytes = 1_024;
 
             Debug.Assert(((context & (ContextStep - 1)) is DiskANNService.InternalIdMap or DiskANNService.Attributes) || (keyLength % 4) == 0, "Unaligned key provided by DiskANN");
+            Debug.Assert((writeLength != 0 && writeLengthCallback == 0) || (writeLength == 0 && writeLengthCallback != 0), "Only one of writeLength and writeLengthCallback can be set");
 
             ref var ctx = ref ActiveThreadSession.vectorBasicContext;
 
             VectorInput input = default;
             input.Callback = dataCallback;
-            input.CallbackContext = dataCallbackContext;
+            input.CallbackContext = callbackContext;
             input.WriteDesiredSize = (int)writeLength;
+            unsafe
+            {
+                // WriteLengthCallback is: data callback, data pointer (maybe null), data length (may be 0), out nuint size and returns a bool (0 == false, 1 == true)
+                input.WriteLengthCallback = (delegate* unmanaged[SuppressGCTransition]<nint, nint, nuint, nint, byte>)writeLengthCallback;
+            }
 
             // If we're modifying a shallow copy, the RMW should _fail_ to create a new record until we consult the (already immutable) chain of contexts
             input.CopyOnWrite = !ActiveThreadShallowCopyBackReferences.IsEmpty ? VectorInput.CopyOnWriteOperation.DisallowCreate : default;

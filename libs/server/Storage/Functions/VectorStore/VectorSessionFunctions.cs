@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using Garnet.common;
 using Tsavorite.core;
 
 namespace Garnet.server
@@ -192,29 +193,87 @@ namespace Garnet.server
         #region RMWs
         #region Variable Length
         /// <summary>Length of resulting value object when performing RMW modification of value using given input</summary>
-        public readonly RecordFieldInfo GetRMWModifiedFieldInfo<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref VectorInput input)
+        public readonly unsafe RecordFieldInfo GetRMWModifiedFieldInfo<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref VectorInput input)
             where TSourceLogRecord : ISourceLogRecord
         {
             var value = srcLogRecord.ValueSpan;
 
-            if (input.WriteDesiredSize < 0)
+            int effectiveSize;
+
+            if (input.WriteLengthCallback != null)
             {
-                // Add to value, this is a dynamically sized type - which are only used from Garnet, not DiskANN
-                return new() { KeySize = srcLogRecord.Key.Length, ValueSize = value.Length + (-input.WriteDesiredSize), ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in srcLogRecord) };
+                nuint size = 0;
+                var sizeRef = (nint)Unsafe.AsPointer(ref size);
+
+                byte success;
+                if (srcLogRecord.IsPinnedValue)
+                {
+                    success = input.WriteLengthCallback(input.CallbackContext, (nint)srcLogRecord.PinnedValuePointer, (nuint)value.Length, sizeRef);
+                }
+                else
+                {
+                    fixed (byte* valuePtr = value)
+                    {
+                        success = input.WriteLengthCallback(input.CallbackContext, (nint)valuePtr, (nuint)value.Length, sizeRef);
+                    }
+                }
+
+                if (success != 1 || size > int.MaxValue)
+                {
+                    throw new GarnetException("WriteLengthCallback failed");
+                }
+
+                effectiveSize = (int)size;
+
+                // Remember requested size for later operations
+                input.WriteDesiredSize = effectiveSize;
+            }
+            else
+            {
+                if (input.WriteDesiredSize < 0)
+                {
+                    // Add to value, this is a dynamically sized type - which are only used from Garnet, not DiskANN
+                    effectiveSize = value.Length + (-input.WriteDesiredSize);
+                }
+                else
+                {
+                    // Exactly requested size
+                    effectiveSize = input.WriteDesiredSize;
+                }
             }
 
-            return new() { KeySize = srcLogRecord.Key.Length, ValueSize = input.WriteDesiredSize, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in srcLogRecord) };
+            return new() { KeySize = srcLogRecord.Key.Length, ValueSize = effectiveSize, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in srcLogRecord) };
         }
 
         /// <summary>Initial expected length of value object when populated by RMW using given input</summary>
-        public readonly RecordFieldInfo GetRMWInitialFieldInfo<TKey>(TKey key, ref VectorInput input)
+        public readonly unsafe RecordFieldInfo GetRMWInitialFieldInfo<TKey>(TKey key, ref VectorInput input)
             where TKey : IKey, allows ref struct
         {
-            var effectiveWriteDesiredSize = input.WriteDesiredSize;
+            int effectiveWriteDesiredSize;
 
-            if (effectiveWriteDesiredSize < 0)
+            if (input.WriteLengthCallback != null)
             {
-                effectiveWriteDesiredSize = -effectiveWriteDesiredSize;
+                nuint size = 0;
+                var sizeRef = (nint)Unsafe.AsPointer(ref size);
+                var success = input.WriteLengthCallback(input.CallbackContext, 0, 0, sizeRef);
+                if (success != 1 || size > int.MaxValue)
+                {
+                    throw new GarnetException("WriteLengthCallback failed");
+                }
+
+                effectiveWriteDesiredSize = (int)size;
+
+                // Remember requested size for later operations
+                input.WriteDesiredSize = effectiveWriteDesiredSize;
+            }
+            else
+            {
+                effectiveWriteDesiredSize = input.WriteDesiredSize;
+
+                if (effectiveWriteDesiredSize < 0)
+                {
+                    effectiveWriteDesiredSize = -effectiveWriteDesiredSize;
+                }
             }
 
             return new() { KeySize = key.KeyBytes.Length, ValueSize = effectiveWriteDesiredSize, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in key) };

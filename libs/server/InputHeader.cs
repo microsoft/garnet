@@ -704,6 +704,7 @@ namespace Garnet.server
         public int ReadDesiredSize { get; set; }
 
         public int WriteDesiredSize { get; set; }
+        public unsafe delegate* unmanaged[SuppressGCTransition]<nint, nint, nuint, nint, byte> WriteLengthCallback { get; set; }
 
         public int Index { get; set; }
         public nint CallbackContext { get; set; }
