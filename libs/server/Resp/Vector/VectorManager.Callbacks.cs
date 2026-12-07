@@ -738,7 +738,7 @@ namespace Garnet.server
                         // BUT they can request we skip further into the chain by passing something other
                         // than the "highest" context - one the first retry check to see if they did
                         // and skipp all the "known dead"-contexts.
-                        var skippedTo = remainingContexts.IndexOf(context);
+                        var skippedTo = remainingContexts.IndexOf(context & ~(ContextStep - 1));
                         if (skippedTo != -1)
                         {
                             remainingContexts = remainingContexts[(skippedTo + 1)..];
@@ -925,7 +925,7 @@ namespace Garnet.server
                 var remainingContexts = ActiveThreadShallowCopyBackReferences.Span;
 
                 // Check to see if we should skip some contexts in the lookup chain
-                var ixOfFirstContext = remainingContexts.IndexOf(context);
+                var ixOfFirstContext = remainingContexts.IndexOf(context & ~(ContextStep - 1));
                 if (ixOfFirstContext != -1)
                 {
                     // DiskANN has asked that we skip some lookups
