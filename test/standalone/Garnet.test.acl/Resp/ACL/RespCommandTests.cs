@@ -7975,7 +7975,7 @@ namespace Garnet.test.Resp.ACL
             {
                 try
                 {
-                    _ = await client.ExecuteForStringResultAsync("XVSCOPY", ["a", "b"]).ConfigureAwait(false);
+                    _ = await client.ExecuteForStringResultAsync("XVSCOPY", ["a{0123}", "b{0123}"]).ConfigureAwait(false);
                     ClassicAssert.Fail("Copying a non-existing Vector Set should fail");
                 }
                 catch (Exception exception) when (exception.Message.Equals("ERR vector set does not exist"))
