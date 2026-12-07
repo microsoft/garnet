@@ -102,6 +102,7 @@ namespace Garnet.server
                 if (!disposed.TryWriteLock()) return;
                 foreach (var replayContext in aofReplayContext)
                     replayContext.Dispose();
+                leaderBarriers.Clear();
                 coordinatedTransactions.Clear();
             }
 
@@ -459,23 +460,30 @@ namespace Garnet.server
                         SaveTransactionGroupKeysToLock(txnManager, txnGroup);
                         _ = txnManager.Run(internal_txn: true);
 
-                        // Process transaction group operations
-                        ProcessTransactionGroupOperations(
-                            aofProcessor,
-                            txnManager.StringTransactionalContext,
-                            txnManager.ObjectTransactionalContext,
-                            txnManager.UnifiedTransactionalContext,
-                            txnGroup,
-                            asReplica,
-                            entryAddress);
+                        try
+                        {
+                            // Process transaction group operations
+                            ProcessTransactionGroupOperations(
+                                aofProcessor,
+                                txnManager.StringTransactionalContext,
+                                txnManager.ObjectTransactionalContext,
+                                txnManager.UnifiedTransactionalContext,
+                                txnGroup,
+                                asReplica,
+                                entryAddress);
 
-                        // Release-barrier: synchronize all participants before committing using TxnCommit sequence number
-                        ProcessSynchronizedOperation(
-                            sublogIdx,
-                            commitSeqNum,
-                            partCount,
-                            sessionId,
-                            null);
+                            // Release-barrier: synchronize all participants before committing using TxnCommit sequence number
+                            ProcessSynchronizedOperation(
+                                sublogIdx,
+                                commitSeqNum,
+                                partCount,
+                                sessionId,
+                                null);
+                        }
+                        finally
+                        {
+                            txnManager.Commit(true);
+                        }
 
                         Task ReplayOrderedTransactionAsync()
                         {
@@ -532,10 +540,10 @@ namespace Garnet.server
                             txnGroup,
                             asReplica,
                             entryAddress);
-                    }
 
-                    // Commit (NOTE: need to ensure that we do not write to log here)
-                    txnManager.Commit(true);
+                        // Commit (NOTE: need to ensure that we do not write to log here)
+                        txnManager.Commit(true);
+                    }
                 }
 
                 static bool RequiresOrderedReplay(ReplayOperation operation)
@@ -727,23 +735,17 @@ namespace Garnet.server
 
                 // Synchronize execution across sublogs
                 var leaderBarrier = GetBarrier(barrierId, sequenceNumber, participantCount);
-                var isLeader = leaderBarrier.TrySignalOrWait(out var signalException, serverOptions.ReplicaSyncTimeout);
-                Exception removeBarrierException = null;
+                var isLeader = leaderBarrier.TrySignalOrWait(out var signalException, serverOptions.ReplicaSyncTimeout, aofProcessor.replayCancellationToken);
+                if (signalException != null)
+                    ExceptionUtils.ThrowException(signalException);
 
-                // We execute the synchronized operation iff
-                // 1. Task is the first that joined and
-                // 2. No exception was triggered or we allow data loss (see cref serverOptions.AllowDataLoss).
-                // In the event of an exception with the possibility of data loss we follow a best effort approach to guarantee
-                // the integrity of the replication stream
-                var execute = isLeader && (signalException == null || serverOptions.AllowDataLoss);
-                // Here either all participants joined or timeout exception happened
-                // We can guarantee only one leader since at least one replay task has entered this method.
-
-                try
+                if (isLeader)
                 {
-                    if (execute)
+                    try
                     {
-                        // Only one replay task will win and execute the following operation
+                        if (leaderBarrier.HasFailed())
+                            ExceptionUtils.ThrowException(leaderBarrier.GetException());
+
                         if (operation != null)
                         {
                             var opTask = operation();
@@ -751,29 +753,21 @@ namespace Garnet.server
                             // No choice but to block here, cannot move off thread
                             AsyncUtils.BlockingWait(opTask);
                         }
-                    }
-                }
-                finally
-                {
-                    // The leader will always perform a cleanup
-                    if (isLeader)
-                    {
-                        if (!TryRemoveBarrier(barrierId, sequenceNumber))
-                            removeBarrierException = new GarnetException($"RemoveBarrier failed when processing {barrierId}");
 
-                        // Release participants if any
                         leaderBarrier.Release();
+                        if (leaderBarrier.HasFailed())
+                            ExceptionUtils.ThrowException(leaderBarrier.GetException());
                     }
+                    catch (Exception ex)
+                    {
+                        // Failed barriers stay registered so late arrivals observe the same failure.
+                        leaderBarrier.Release(ex);
+                        ExceptionUtils.ThrowException(leaderBarrier.GetException());
+                    }
+
+                    if (!TryRemoveBarrier(barrierId, sequenceNumber))
+                        ExceptionUtils.ThrowException(new GarnetException($"RemoveBarrier failed when processing {barrierId}"));
                 }
-
-                // Throw exception if data loss is not allowed and replay failed due to exception (possibly timeout)
-                if (signalException != null && serverOptions.AllowDataLoss)
-                    throw signalException;
-
-                // Need to always fail here otherwise next operations could not create a barrier if the last operation was not
-                // able to remove it.
-                if (removeBarrierException != null)
-                    throw removeBarrierException;
 
                 // Transaction replay consistency invariant:
                 // Updating the sequence number before the operation executes preserves prefix consistency —
