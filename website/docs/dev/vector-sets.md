@@ -39,6 +39,8 @@ The index key (represented by the `Index` struct) contains the following data:
      >
      > Some of these options are aligned with Redis's vector index types, while others are unique to Garnet + DiskANN.
  - `VectorSetFlags` - flags associated with the index
+ - `StartPointId` - the id storing the start point of the Vector Set.  Typically `uint.MaxValue`, but imported Vector Sets may differ
+ - `ShallowCopyOfContext` - Context this Vector Set is a _shallow_ copy of
 
 The index key is in the store alongside other binary values like strings, hyperloglogs, and so on.  It is distinguished for `WRONGTYPE` purposes with `RecordType` field on `ISourceLogRecord` logs set to `VectorManager.RecordType` (which is `1`).
 
@@ -366,7 +368,9 @@ At a high level, migration between the originating primary a destination primary
  6. When the target slots transition back to `STABLE`, we do a delete of the Vector Set index keys, drop the DiskANN indexes, and schedule the original contexts for cleanup on the originating primary
     * Unlike in 4 & 5, we do no synthetic writes here.  The normal replication of `DEL` will cleanup replicas of the originating primary.
 
- `KEYS` migrations differ only in the slot discovery being omitted.  We still have to determine the migrating namespaces, reserve new ones on the destination primary, and schedule cleanup only once migration is completed.  This does mean that, if any of the keys being migrated is a Vector Set, `MIGRATE ... KEYS` causes a scan of the store.
+The existance of shallow copies imposes additional ordering requirements - all sources must be migrated before any Vector Set which has copied them - but is otherwise identical.
+
+ `KEYS` migrations differ in the slot discovery being omitted, and the migration of shallow copies and shallow copy sources being forbidden.  We still have to determine the migrating namespaces, reserve new ones on the destination primary, and schedule cleanup only once migration is completed.  This does mean that, if any of the keys being migrated is a Vector Set, `MIGRATE ... KEYS` causes a scan of the store.
 
 > [!NOTE]
 > This approach prevents the Vector Set from being visible when it is partially migrated, which has the desirable property of not returning weird results during a migration.
@@ -381,6 +385,8 @@ At a high level, migration between the originating primary a destination primary
 Deleting a Vector Set only drops the DiskANN index and removes the top-level keys (ie. the index key).  This leaves all element, attribute, neighbor lists, etc. still in the Tsavorite store.
 
 To clean up the remaining data we record the deleted index context value in `ContextMetadata` and then schedule a full sweep of the Tsavorite store looking for any keys under namespaces related to that context.  When we find those keys we delete them, see `VectorManager.RunCleanupTaskAsync()` and `VectorManager.PostDropCleanupFunctions` for details.
+
+This is modified for Vector Sets which are _sources_ of shallow copies.  In that case, we copy elements to the least derived shallow copy's context which has survived the current cleanup.
 
 > [!NOTE]
 > There isn't really an elegant way to avoid scanning the whole keyspace which can take awhile to free everything up.
@@ -402,6 +408,14 @@ While reading out [`Index`](#indexes) before performing a DiskANN function call,
 To recreate, we acquire exclusive locks (in the same way we would for `VADD` or `DEL`) and invoke `create_index` again.  From DiskANN's perspective, there's no difference between creating a new empty index and recreating an old one which has existing data.
 
 This means we recreate indexes lazily after recovery.  Consequently the _first_ command (regardless of if it's a `VADD`, a `VSIM`, or whatever) against an index after recovery will be slower since it needs to do extra work, and will block other commands since it needs exclusive locking.
+
+## Shallow Copies
+
+`XVSCOPY` makes a shallow copy of an existing Vector Set.
+
+Once copied, a Vector Set cannot be modified (this is done with the `VectorSetFlags.ShallowCopySource` flag).  Copies must share the same hash slot, so they can migrate as a unit.
+
+During reads and RMWs, operations are retried with the contexts of the copied Vector Set.  This back reference list is prepared as part of acquiring appropriate locks and is stored in the `[ThreadLocal]` `ActiveThreadShallowCopyBackReferences` field.
 
 ## DiskANN Integration
 
