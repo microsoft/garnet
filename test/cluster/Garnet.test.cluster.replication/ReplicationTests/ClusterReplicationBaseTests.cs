@@ -1332,7 +1332,7 @@ namespace Garnet.test.cluster
                 var clusterNode = context.clusterTestUtils.ClusterNodes(replicaIndex, context.logger).GetBySlot(0);
                 if (clusterNode != null && clusterNode.NodeId.Equals(newPrimaryId))
                     break;
-                _ = Thread.Yield();
+                ClusterTestUtils.BackOff(cancellationToken: context.cts.Token, msg: "The replica never saw the new primary take the slots");
             }
 
             var resp = context.clusterTestUtils.ReplicaOf(replicaIndex, newPrimaryIndex, failEx: false, logger: context.logger);
@@ -1343,10 +1343,19 @@ namespace Garnet.test.cluster
             }
             context.clusterTestUtils.WaitForReplicaRecovery(replicaIndex, context.logger);
 
+            // Each read must succeed, so that a redirection or error cannot hide a key the replica holds
             foreach (var key in oldPrimaryOnlyKeys.Keys)
             {
-                var value = context.clusterTestUtils.GetKey(replicaIndex, Encoding.ASCII.GetBytes(key), out _, out _, out var state, logger: context.logger);
-                ClassicAssert.IsTrue(state != ResponseState.OK || value == null,
+                string value;
+                ResponseState state;
+                while (true)
+                {
+                    value = context.clusterTestUtils.GetKey(replicaIndex, Encoding.ASCII.GetBytes(key), out _, out _, out state, logger: context.logger);
+                    if (state == ResponseState.OK)
+                        break;
+                    ClusterTestUtils.BackOff(cancellationToken: context.cts.Token, msg: $"Reading {key} from the replica kept returning {state}");
+                }
+                ClassicAssert.IsNull(value,
                     $"The replica replayed the old primary's write of {key}, which follows the point where the new primary's history splits from it");
             }
 
