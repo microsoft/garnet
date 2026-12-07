@@ -212,46 +212,46 @@ namespace Garnet.test
         /// </summary>
         private static async Task<RedisResult> RunInTransactionAsync(string mutateKey, Func<IDatabase, Task<RedisResult>> queueCommand)
         {
-            var canRetry = true;
-
-        retry:
             var config = TestUtils.GetConfig(allowAdmin: true);
             config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
-            using (var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false))
+
+            while (true)
             {
-                try
+                using (var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false))
                 {
-                    var db = redis.GetDatabase(0);
+                    try
+                    {
+                        var db = redis.GetDatabase(0);
 
-                    var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
-                    ClassicAssert.AreEqual("OK", startTran);
-                    var setTran = (string)await db.ExecuteAsync("SET", [mutateKey, "x"]).ConfigureAwait(false);
-                    ClassicAssert.AreEqual("QUEUED", setTran);
+                        var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+                        ClassicAssert.AreEqual("OK", startTran);
+                        var setTran = (string)await db.ExecuteAsync("SET", [mutateKey, "x"]).ConfigureAwait(false);
+                        ClassicAssert.AreEqual("QUEUED", setTran);
 
-                    var commandTran = (string)await queueCommand(db).ConfigureAwait(false);
-                    ClassicAssert.AreEqual("QUEUED", commandTran);
+                        var commandTran = (string)await queueCommand(db).ConfigureAwait(false);
+                        ClassicAssert.AreEqual("QUEUED", commandTran);
 
-                    var execTask = db.ExecuteAsync("EXEC");
-                    var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
+                        var execTask = db.ExecuteAsync("EXEC");
+                        var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
 
-                    _ = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
-                    ClassicAssert.IsTrue(execTask.IsCompletedSuccessfully, "Transaction deadlocked, EXEC did not complete in time");
+                        _ = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
+                        ClassicAssert.IsTrue(execTask.IsCompletedSuccessfully, "Transaction deadlocked, EXEC did not complete in time");
 
-                    var execTran = (RedisResult[])await execTask.ConfigureAwait(false);
-                    ClassicAssert.AreEqual(2, execTran.Length);
-                    ClassicAssert.AreEqual("OK", (string)execTran[0]);
+                        var execTran = (RedisResult[])await execTask.ConfigureAwait(false);
+                        ClassicAssert.AreEqual(2, execTran.Length);
+                        ClassicAssert.AreEqual("OK", (string)execTran[0]);
 
-                    return execTran[1];
-                }
-                catch (RedisConnectionException e) when (canRetry && (e.InnerException?.Message?.Contains("PING: SimpleString: QUEUED") ?? false))
-                {
-                    // SE.Redis fights us a bit here by injecting PINGs - give us one clean retry
-                    canRetry = false;
-                    goto retry;
-                }
-                finally
-                {
-                    redis.Close(allowCommandsToComplete: false);
+                        return execTran[1];
+                    }
+                    catch (RedisConnectionException e) when (e.InnerException?.Message?.Contains("PING: SimpleString: QUEUED") ?? false)
+                    {
+                        // SE.Redis fights us a bit here by injecting PINGs - give us one clean retry
+                        continue;
+                    }
+                    finally
+                    {
+                        redis.Close(allowCommandsToComplete: false);
+                    }
                 }
             }
         }
