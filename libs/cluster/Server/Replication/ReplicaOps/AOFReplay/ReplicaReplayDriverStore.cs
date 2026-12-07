@@ -46,6 +46,8 @@ namespace Garnet.cluster
         /// </summary>
         readonly CancellationTokenSource cts = new();
 
+        internal CancellationToken ReplayCancellationToken => cts.Token;
+
         /// <summary>
         /// Add replica replay driver to this store
         /// </summary>
