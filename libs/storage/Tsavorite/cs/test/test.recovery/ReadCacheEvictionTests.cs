@@ -98,12 +98,18 @@ namespace Tsavorite.test.recovery
             return status;
         }
 
-        private void ReadAll(IEnumerable<long> keys)
+        /// <summary>Read each of <paramref name="keys"/> and check its value. With <paramref name="expectCopiedToReadCache"/>, also check that
+        /// each read copied its record into the read cache.</summary>
+        private void ReadAll(IEnumerable<long> keys, bool expectCopiedToReadCache = false)
         {
             using var session = NewSession();
             var context = session.BasicContext;
             foreach (var key in keys)
-                _ = Read(context, key);
+            {
+                var status = Read(context, key);
+                if (expectCopiedToReadCache)
+                    ClassicAssert.IsTrue(status.Record.CopiedToReadCache, $"key {key} was not copied to the read cache: {status}");
+            }
         }
 
         /// <summary>Read random <paramref name="keys"/> until <paramref name="stop"/> is set, checking each value. Every read of a key that is not
@@ -147,6 +153,25 @@ namespace Tsavorite.test.recovery
 
         private Task[] StartReaders(long[] keys, int count, CancellationToken stop, ReadCopyOptions readCopyOptions = default)
             => [.. Enumerable.Range(0, count).Select(i => Task.Factory.StartNew(() => ReadUntilStopped(keys, i, readCopyOptions, stop), TaskCreationOptions.LongRunning))];
+
+        /// <summary>
+        /// Wait for <paramref name="task"/>, failing after <see cref="HangTimeout"/>. After a timeout, threads may still be running in the store,
+        /// so the store and its log device are abandoned rather than disposed: disposing them would free memory under those threads. OnTearDown
+        /// still resets the abandoned store's epoch, so later tests are unaffected.
+        /// </summary>
+        private async Task WaitWithinHangTimeout(Task task, string what)
+        {
+            try
+            {
+                await task.WaitAsync(HangTimeout).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                store = null;
+                log = null;
+                throw new TimeoutException($"{what} did not finish within {HangTimeout}; the store was abandoned rather than disposed");
+            }
+        }
 
         private long GetEntryWord(long key)
         {
@@ -350,7 +375,7 @@ namespace Tsavorite.test.recovery
                 stop.Cancel();
 
                 // A reader that reaches an evicted read-cache record through a live chain waits for its eviction, then retries, forever.
-                await Task.WhenAll(readers).WaitAsync(HangTimeout).ConfigureAwait(false);
+                await WaitWithinHangTimeout(Task.WhenAll(readers), "readers").ConfigureAwait(false);
             }
 
             ClassicAssert.IsEmpty(mismatches, string.Join(Environment.NewLine, mismatches));
@@ -393,7 +418,8 @@ namespace Tsavorite.test.recovery
             ClassicAssert.IsTrue(store.GrowIndexAsync().GetAwaiter().GetResult());
             AssertReadCacheChainsAreValid();
 
-            ReadAll(Enumerable.Reverse(keys));
+            // The grow emptied the read cache and resumed promotions when it finished, so each of these reads goes to disk and refills the read cache.
+            ReadAll(Enumerable.Reverse(keys), expectCopiedToReadCache: true);
             AssertReadCacheChainsAreValid();
             store.ReadCache.FlushAndEvict(wait: true);
             AssertReadCacheChainsAreValid();
@@ -421,17 +447,24 @@ namespace Tsavorite.test.recovery
             try
             {
                 // A bucket split that fails partway leaves its chunk claimed, and every later lookup in that chunk waits for the claimed chunk forever.
+                // GrowIndexAsync runs its first phase synchronously, so start each grow on a worker for the timeout to cover that phase too.
                 for (var grow = 0; grow < NumGrows; grow++)
                 {
                     await Task.Delay(50).ConfigureAwait(false);
-                    ClassicAssert.IsTrue(await store.GrowIndexAsync().WaitAsync(HangTimeout).ConfigureAwait(false), $"grow {grow}");
+                    var kv = store;
+                    var grown = Task.Run(() => kv.GrowIndexAsync());
+                    await WaitWithinHangTimeout(grown, $"grow {grow}").ConfigureAwait(false);
+                    ClassicAssert.IsTrue(await grown.ConfigureAwait(false), $"grow {grow}");
                 }
                 await Task.Delay(50).ConfigureAwait(false);
             }
             finally
             {
                 stop.Cancel();
-                await Task.WhenAll(readers).WaitAsync(HangTimeout).ConfigureAwait(false);
+
+                // After a timeout the store is abandoned with threads still running in it, so there is nothing to wait for.
+                if (store is not null)
+                    await WaitWithinHangTimeout(Task.WhenAll(readers), "readers").ConfigureAwait(false);
             }
 
             AssertReadCacheChainsAreValid();
