@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
-using Tsavorite.core;
 
 namespace Garnet.cluster
 {
@@ -192,6 +191,8 @@ namespace Garnet.cluster
         {
             // Parameters for sync operation
             var syncInProgressAcquired = false;
+            var database = ClusterProvider.storeWrapper.DefaultDatabase;
+            var flushLockAcquired = false;
             try
             {
                 // Lock to avoid the addition of new replica sync sessions while sync is in progress
@@ -224,6 +225,10 @@ namespace Garnet.cluster
                 while (!ClusterProvider.storeWrapper.TryPauseCheckpoints())
                     await Task.Yield();
 
+                // Provisional drivers can stall AOF appends before shipping starts, so exclude flushes first.
+                database.FlushLock.WriteLock(cts.Token);
+                flushLockAcquired = true;
+
                 // Choose to perform a full sync or not
                 var fullSync = await PrepareForSyncAsync().ConfigureAwait(false);
 
@@ -247,6 +252,9 @@ namespace Garnet.cluster
             }
             finally
             {
+                if (flushLockAcquired)
+                    database.FlushLock.WriteUnlock();
+
                 // Clear array of sync sessions
                 GetSessionStore.Clear();
 
@@ -281,6 +289,11 @@ namespace Garnet.cluster
                     await Task.Yield();
                 }
                 #endregion
+
+#if DEBUG
+                await ExceptionInjectionHelper.ResetAndWaitAsync(
+                    ExceptionInjectionType.Replication_Pause_After_Diskless_Driver_Registration).ConfigureAwait(false);
+#endif
 
                 #region chooseBetweenFullAndPartialSync
                 var fullSync = false;
@@ -332,29 +345,13 @@ namespace Garnet.cluster
                 // Store snapshot iterator manager
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
-                // Cancellation reaches the registered state machine, but completion is awaited without that token so the
-                // caller cannot outrun checkpoint abort cleanup.
-                var store = ClusterProvider.storeWrapper.store;
-                if (!store.TryInitiateFullCheckpoint(
-                    out var checkpointToken,
-                    CheckpointType.StreamingSnapshot,
-                    streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator,
-                    cancellationToken: cts.Token))
-                {
-                    throw new GarnetException("Failed to initiate main store checkpoint stream!");
-                }
-
-                var mainStoreCheckpointTask = CompleteCheckpointAsync();
+                // Iterate through store
+                var mainStoreCheckpointTask = database.
+                    TakeStreamingCheckpointUnderFlushLockAsync(manager.StoreSnapshotIterator, cts.Token);
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)
                     throw new GarnetException("Main store checkpoint stream failed!");
-
-                async ValueTask<(bool success, Guid token)> CompleteCheckpointAsync()
-                {
-                    await store.CompleteCheckpointAsync().ConfigureAwait(false);
-                    return (true, checkpointToken);
-                }
 
                 // Note: We do not truncate the AOF here as this was just a "virtual" checkpoint
                 // WaitOrDie is needed here to check if streaming checkpoint is making progress.
