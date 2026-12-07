@@ -81,7 +81,7 @@ namespace Garnet.server
             private readonly ReadOnlySpan<byte> namespaceBytes;
             private readonly PinnedSpanByte lengthPrefixedKeys;
 
-            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void> callback;
+            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void> callback;
             public readonly nint callbackContext;
 
             private int currentIndex;
@@ -96,7 +96,7 @@ namespace Garnet.server
                 this.namespaceBytes = namespaceBytes;
                 this.lengthPrefixedKeys = lengthPrefixedKeys;
 
-                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>)callback;
+                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>)callback;
                 this.callbackContext = callbackContext;
 
                 currentIndex = 0;
@@ -285,7 +285,7 @@ namespace Garnet.server
             private readonly Span<ulong> foundBitmap;
             private readonly Span<ulong> pendingBitmapUpdates;
 
-            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void> callback;
+            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void> callback;
             public readonly nint callbackContext;
 
             /// <summary>
@@ -321,7 +321,7 @@ namespace Garnet.server
                 this.foundBitmap.Clear();
                 pendingBitmapUpdates[..this.foundBitmap.Length].Clear();
 
-                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>)callback;
+                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>)callback;
                 this.callbackContext = callbackContext;
 
                 ReadCopyOptions = readOpts;
@@ -679,7 +679,7 @@ namespace Garnet.server
             nint dataCallbackContext
         )
         {
-            // dataCallback takes: index, dataCallbackContext, data pointer, data length, and returns nothing
+            // dataCallback takes: index, active context, dataCallbackContext, data pointer, data length, and returns nothing
             Span<byte> nsBytesRaw = stackalloc byte[sizeof(uint)];
             Span<byte> nsBytes = nsBytesRaw;
             StoreContextInNamespace(context, ref nsBytes);

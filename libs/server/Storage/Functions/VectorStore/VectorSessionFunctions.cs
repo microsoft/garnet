@@ -88,17 +88,19 @@ namespace Garnet.server
                             return false;
                         }
 
+                        ExtractRecordRootContext(in srcLogRecord, out var recordContext);
+
                         if (isAttribute)
                         {
                             // Attribute reads _may_ reverse p/invoke back into Garnet for filtering, so DO NOT suppress GC transition
-                            var callback = (delegate* unmanaged[Cdecl]<int, nint, nint, nuint, void>)input.Callback;
-                            callback(input.Index, input.CallbackContext, dataPtr, dataLen);
+                            var callback = (delegate* unmanaged[Cdecl]<int, ulong, nint, nint, nuint, void>)input.Callback;
+                            callback(input.Index, recordContext, input.CallbackContext, dataPtr, dataLen);
                         }
                         else
                         {
                             // All other read types are entirely serviced on the DiskANN side, so suppress GC transition
-                            var callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>)input.Callback;
-                            callback(input.Index, input.CallbackContext, dataPtr, dataLen);
+                            var callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>)input.Callback;
+                            callback(input.Index, recordContext, input.CallbackContext, dataPtr, dataLen);
                         }
 
                         return true;
@@ -570,6 +572,33 @@ namespace Garnet.server
         /// <inheritdoc />
         public bool PostBatchKeyConsistentReadCallback(int keyCount)
             => readSessionState != null && readSessionState.PostBatchKeyConsistentReadCallback(keyCount);
+
+        /// <summary>
+        /// Extract the root context (that is, with no namespace bits) for the given record.
+        /// </summary>
+        private static void ExtractRecordRootContext<TSourceLogRecord>(in TSourceLogRecord srcRecord, out ulong context)
+            where TSourceLogRecord : ISourceLogRecord
+        {
+            Debug.Assert(srcRecord.HasNamespace, "Should only be called with namespace records");
+
+            var nsBytes = srcRecord.NamespaceBytes;
+
+            if (nsBytes.Length == 1)
+            {
+                context = nsBytes[0];
+            }
+            else if (nsBytes.Length == 4)
+            {
+                context = BinaryPrimitives.ReadUInt32LittleEndian(nsBytes);
+            }
+            else
+            {
+                context = BinaryPrimitives.ReadUInt64LittleEndian(nsBytes);
+            }
+
+            // Mask off the namespace bits
+            context &= ~(VectorManager.ContextStep - 1);
+        }
 
         [Conditional("DEBUG")]
         private static void AssertAlignment<TSourceLogRecord>(in TSourceLogRecord record, nint dataPtr)
