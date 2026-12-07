@@ -5454,6 +5454,32 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task ShallowCopiesCannotBeRenamedAsync()
+        {
+            const string SourceKey = nameof(ShallowCopiesCannotBeRenamedAsync) + "_Source{123}";
+            const string CopyKey = nameof(ShallowCopiesCannotBeRenamedAsync) + "_Copy{123}";
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            ClassicAssert.IsTrue(await db.VectorSetAddAsync(SourceKey, VectorSetAddRequest.Member("foo", new[] { 1f, 2f, 3f })).ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("OK", (string)await db.ExecuteAsync("XVSCOPY", [SourceKey, CopyKey]).ConfigureAwait(false));
+
+            var exc0 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.KeyRenameAsync(SourceKey, "foo"));
+            ClassicAssert.AreEqual("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied", exc0.Message);
+
+            var exc1 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.KeyRenameAsync(CopyKey, "foo"));
+            ClassicAssert.AreEqual("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied", exc1.Message);
+
+            var exc2 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.KeyRenameAsync(SourceKey, "foo", When.NotExists));
+            ClassicAssert.AreEqual("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied", exc2.Message);
+
+            var exc3 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.KeyRenameAsync(CopyKey, "foo", When.NotExists));
+            ClassicAssert.AreEqual("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied", exc3.Message);
+        }
+
+        [Test]
         public async Task LotsOfVectorSetsAsync()
         {
             const int NumVectorSets = 1_000;

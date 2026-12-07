@@ -264,7 +264,7 @@ namespace Garnet.server
         /// <param name="oldKeySlice">The key to rename</param>
         /// <param name="newKeySlice">The new key name</param>
         /// <returns></returns>
-        public unsafe GarnetStatus RENAME(PinnedSpanByte oldKeySlice, PinnedSpanByte newKeySlice)
+        public GarnetStatus RENAME(PinnedSpanByte oldKeySlice, PinnedSpanByte newKeySlice)
             => RENAME(oldKeySlice, newKeySlice, false, out _);
 
         /// <summary>
@@ -274,7 +274,7 @@ namespace Garnet.server
         /// <param name="newKeySlice">The new key name</param>
         /// <param name="result">Number of renamed records</param>
         /// <returns></returns>
-        public unsafe GarnetStatus RENAMENX(PinnedSpanByte oldKeySlice, PinnedSpanByte newKeySlice, out int result)
+        public GarnetStatus RENAMENX(PinnedSpanByte oldKeySlice, PinnedSpanByte newKeySlice, out int result)
             => RENAME(oldKeySlice, newKeySlice, true, out result);
 
         /// <summary>
@@ -379,6 +379,16 @@ namespace Garnet.server
                     var logRecord = new LogRecord(recordPtr, functionsState.transientObjectIdMap);
 
                     var oldIsVectorSet = logRecord.RecordType == VectorManager.RecordType;
+
+                    if (oldIsVectorSet)
+                    {
+                        VectorManager.ReadIndex(logRecord.ValueSpan, out _, out _, out _, out _, out _, out _, out _, out var flags, out var shallowCopy, out _);
+                        if (flags.HasFlag(VectorSetFlags.ShallowCopySource) || shallowCopy != 0)
+                        {
+                            result = -1;
+                            return GarnetStatus.WRONGTYPE;
+                        }
+                    }
 
                     var needDeleteNewKey =
                         newIsVectorSet ||
