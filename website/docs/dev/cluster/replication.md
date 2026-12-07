@@ -47,34 +47,108 @@ The most important options are shown below:
 
 ## Diskbased Attach/Sync Details
 
-The diskbased attach sync workflow is implemented in ```ReplicaDiskBasedSync.cs``` and is used both for attaching through CLUSTER REPLICATE, REPLICAOF and on startup recovery of a given node.
-Before signaling the primary to start the attach/sync workflow, the node resets its state to prepare for synchronization.
-This includes the following
-1. Reset replay tasks if the node was already a replica and now is being assigned to a new primary
-2. Reset replication offset value
-3. Reset any active AOF sync tasks, if the node was a primary before being turned to a replica.
-4. Reset/flush database to empty to avoid any synchronization conflicts
-Every replica transmits its persistence data to the corresponding primary and waits for the attach process to complete.
-If the connection breaks or an error is returned from the primary, the process releases any locks, resets the replica back to being a primary and responds to the caller with an error message.
+The disk-based attach is implemented on the replica in `ReplicaDiskbasedSync.cs`, and on the primary in `ReplicaSyncSession.cs`: the primary creates one sync session per attaching replica.
+It runs for `CLUSTER REPLICATE` and `REPLICAOF`, when a replica restarts, and when a replica resyncs with its primary.
+Below, R is the attaching replica and P its primary.
 
-When using diskbased replication, every replica attaching to a given primary transmits its latest checkpoint information and the begin and end addresses of its own AOF log.
-A checkpoint is identified by its version number, a replication-id and the minimum AOF address it covers.
-The primary uses that information to decide if the replica requires partial or full synchronization by comparing it to the latest available valid checkpoint.
-From the primary's perspective a valid checkpoint is one for which the current begin AOF address is less or equal to the checkpoint covered AOF address.
-In addition to that, the checkpoint must be of the same version and history for the nodes involved.
-When the OnDemandCheckpoint flag is used the primary might initiate the process of taking a new checkpoint.
-Any on-demand checkpoint can be shared across attaching replicas if it is still valid at the moment those replicas attach.
-When a new checkpoint is created, we make a best effort approach to delete older checkpoints at the primary.
-This approach requires a locking mechanism to ensure that actively read checkpoints (those part of the full synchronization) will not be deleted
-The locking logic is for checkpoints is implemented in ```CheckpointStore.cs```.
-The attaching replica communicates to the corresponding primary which creates a ```ReplicaSyncSession.cs``` for every attaching replica.
-By examining the metadata of the replica the primary decides if a full or partial synchronization is needed
-If full synchronization is necessary the primary will send the latest checkpoint files to the replica in chunks; see [Disk-Based Checkpoint File Transfer](#disk-based-checkpoint-file-transfer).
-It will then signal the replica to recover its latest checkpoint and replay the AOF log if necessary.
-For partial synchronization, the primary signals the replica to recover from its local checkpoint skipping the step for sending the latest checkpoint
-When the recovery is complete, the primary will initiate a permanent background AofSyncTask by establishing an iterator over its own AOF, starting from the checkpoint covered AOF address.
-At startup of the AOF sync task, we validate the AOF integrity unless the nodes are configured in such a way where data loss is inevitable (see AllowDataLoss).
-Integrity validation is required to ensure that the start address requested by the replica has not been truncated and the AOF sync task can start streaming the AOF records to the replica from.
+### Terms
+
+- **Checkpoint:** a snapshot of a node's store, saved on disk. A checkpoint has a **version**, which increases with every checkpoint; the **replication ID** of the history it belongs to; and a **covered address**, the AOF address up to which every write is in the snapshot.
+- **AOF address:** a record's byte position in a node's AOF. A replica's AOF is a copy of its primary's, with every record at the same address.
+- **Replication offset:** an address in the primary's AOF. A replica's offset is the end of what it has applied.
+- **Recovery lock:** a lock on a node, held by one operation at a time. It keeps out checkpoints, failovers and other attaches. `INFO replication` shows its state as `recover_status`.
+- **Attach:** one run of steps 1 to 8 below, from R's request to P's final reply. A **reattach** is a later attach by the same replica, after a failed one or after R has lost P's stream.
+
+### Becoming a replica
+
+`CLUSTER REPLICATE <P's node ID>` accepts R only if R is a primary that owns no slots. Then:
+
+- **A.** R takes its recovery lock, or fails with `ERR Recovery in progress, could not acquire recoverLock` if another operation holds it.
+- **B.** R changes its configuration: its role becomes replica and its primary becomes P. It saves and gossips the change.
+- R then runs the attach, steps 1 to 8 below. By default (`ASYNC`), the command replies `OK` as soon as the attach has started; with `SYNC`, it replies when the attach ends, with its error if it failed.
+
+`REPLICAOF <P's address> <P's port>` does the same without checking R's role or slots, and always waits for the attach. A failover uses it to make other nodes replicas of the new primary.
+
+If the attach fails, either command reverses step B: R becomes a primary that owns no slots.
+
+### The attach, step by step
+
+1. R connects to P. It then stops the AOF replay it ran as a replica, removes any AOF sync tasks it ran as a primary, resets its replication offset and empties its store. It reloads its AOF's state from its AOF file, and notes two things on its disk: its newest checkpoint, and its AOF's range.
+2. R sends P `CLUSTER INITIATE_REPLICA_SYNC` with a description of that checkpoint, and its AOF's range. The description is the checkpoint's version, replication ID, covered address and the IDs of its files; none of the checkpoint's data is sent. R's attach then waits for P's final reply, for at most `repl-attach-timeout` (R's value).
+3. P creates a sync session for R, or refuses with `PRIMARY-ERR Failed creating replica sync session task` if it still has one for R. P picks its newest valid checkpoint: one whose covered address P's AOF still holds, that is, at or after the AOF's begin address. With `OnDemandCheckpoint` (on by default), P takes a new checkpoint if it has no valid one; replicas attaching at about the same time can share it. P protects that checkpoint from deletion, and keeps its own AOF from the checkpoint's covered address onward. Older checkpoints are deleted on a best-effort basis; `CheckpointStore.cs` locks the ones being read.
+4. P compares R's newest checkpoint with its own.
+   - If they differ (another version or replication ID, or R has none), P sends its checkpoint's files: a **full synchronization**, described in [Disk-Based Checkpoint File Transfer](#disk-based-checkpoint-file-transfer). R writes the hybrid-log data into its own main log files, at the same addresses as in P's log, and the other files into a new checkpoint directory.
+   - If they are the same, P skips this step: a **partial synchronization**. R loads its own copy in step 6.
+5. P decides whether R must replay part of its own AOF. It does so only if it skipped step 4, R's AOF starts at or before the checkpoint's covered address, and R's AOF goes past it. The replay runs from that address to the end of R's AOF, but no further than:
+   - the end of P's committed AOF;
+   - after a failover, the point where P's history split from the old primary's, if R's data comes from the old primary. That point is P's committed AOF address when it was promoted, which `INFO replication` shows as `second_repl_offset`; the old primary's replication ID is `master_replid2`.
+
+   With more than one AOF sublog, each sublog's replay is limited separately. P then sends `CLUSTER BEGIN_REPLICA_RECOVER`, which says which checkpoint R loads (the one just sent, or R's own matching one) and whether, and how far, R replays. P waits for R's reply for at most `repl-sync-timeout` (P's value).
+6. R runs that request as it arrives, on the connection P sent it on, while R's attach is still waiting in step 2:
+   - **6a.** It always loads a checkpoint into its empty store: the one received in step 4, or its own matching one.
+   - **6b.** Only if step 5 asked for it, it replays its own AOF: it reads its AOF file, skips records the checkpoint already contains, and applies the rest to its store, up to the agreed address. This only reads R's AOF; nothing is appended to it.
+   - **6c.** It sets its AOF to continue where the replay stopped, or at the checkpoint's covered address if there was no replay, discarding any records after that address. It replies with that address as its replication offset.
+7. P checks that its AOF still holds that address, unless `AllowDataLoss` applies (see [Replication Options](#replication-options)). It then starts the **live stream**, a background AOF sync task that sends R every record from that address on, including new ones as P writes them (`CLUSTER APPENDLOG`). P then replies OK to step 2. From then on, for each record P sends, R checks that its own AOF ends exactly at the record's address in P's AOF, appends the record unchanged, and applies it to its store. When the stream brings the marker P writes at the end of each of its checkpoints, R takes its own checkpoint, with the same version.
+8. R's attach receives the OK and releases the recovery lock. R is now **attached**: in sync, and following P's stream.
+
+```mermaid
+sequenceDiagram
+    accTitle: Disk-based replica attach
+    accDescr: A replica asks its primary for a sync, receives the primary's checkpoint if it lacks it, recovers when the primary asks, then receives the primary's AOF stream
+    participant R as Replica R
+    participant P as Primary P
+    Note over R: 1. Connect, empty store,<br/>note newest checkpoint and AOF range
+    R->>P: 2. INITIATE_REPLICA_SYNC
+    Note over R: waits up to repl-attach-timeout
+    Note over P: 3. Protect newest checkpoint<br/>and the AOF after it
+    P->>R: 4. Checkpoint files (only if R's newest differs)
+    P->>R: 5. BEGIN_REPLICA_RECOVER
+    Note over P: waits up to repl-sync-timeout
+    Note over R: 6. Load checkpoint, then replay own AOF<br/>if asked, set AOF and offset
+    R-->>P: 6. R's replication offset
+    P->>R: 7. Live stream of P's AOF from that address (APPENDLOG), ongoing
+    P-->>R: 7. OK (reply to step 2)
+    Note over R: 8. Release recovery lock (attached)
+```
+
+### Other ways an attach starts
+
+- **Restart:** R restarts with `--recover`, and its saved configuration says it is a replica of P, so it runs steps 1 to 8 at startup. If the attach fails, R stays a replica of P.
+- **Resync:** P's stream has stopped, or never started because an attach failed: for example, the network dropped, or P restarted. If `cluster-replication-reestablishment-timeout` is set (default 0, off), R starts a new attach when P next gossips with it, at most once every that many seconds, and not during a failover. If the attach fails, R stays a replica of P.
+- **Failover:** the new primary sends `REPLICAOF` to the old primary's other replicas, and to the old primary too when the failover was coordinated with it (no `FORCE` or `TAKEOVER`), so that each attaches to the new primary.
+
+### When an attach fails, and how the replica recovers
+
+An attach either completes or fails as a whole; a failed attach is never resumed. Each side gives up only at its own limit:
+
+- R waits for P's final reply to step 2 for at most `repl-attach-timeout`. That wait covers the whole attach, including any checkpoint transfer and all of step 6.
+- P waits for each of its own requests for at most `repl-sync-timeout`: connecting to R, each checkpoint chunk in step 4, and R's reply in step 6, which covers R's whole recovery. If P gives up, it sends the error as its reply to step 2, and R's attach fails.
+
+R's log shows which limit expired. A failed attach logs `An error occurred at ReplicationManager.RetrieveStoreCheckpoint` with the exception: `System.TimeoutException: The operation has timed out.` is R's own limit, while `System.Exception: The operation has timed out.` is P's, relayed in its reply.
+
+What follows depends on how the attach started:
+
+- After `CLUSTER REPLICATE` or `REPLICAOF`, R is a primary that owns no slots again, and only an operator retries. With `CLUSTER REPLICATE`'s default `ASYNC`, check R's role (`ROLE` or `INFO replication`) to see whether the attach succeeded.
+- After a restart or a resync, R stays a replica of P, and retries by resync if `cluster-replication-reestablishment-timeout` is set. Otherwise it stays detached until it restarts, or until an operator runs `REPLICAOF` on it; `CLUSTER REPLICATE` refuses a node that is already a replica.
+
+Each retry, a reattach, starts again at step 1: R empties its store again, and the whole exchange repeats. What carries over is on R's disk: its checkpoints and its AOF. Step 4 then decides what the reattach costs:
+
+- **A local replay,** if R's newest checkpoint matches P's newest: R loads it and replays its own AOF from the checkpoint's covered address. That is the AOF R received after the checkpoint, so it grows with the time between P's checkpoints.
+- **A full transfer** otherwise, for example if P took a checkpoint while R was detached: P sends its checkpoint, and R loads it and replays nothing of its own.
+
+While an attach runs, R redirects reads to P with `MOVED`, even on `READONLY` connections. If the attach fails and R stays a replica, R serves `READONLY` reads from its own store, which may be empty or incomplete, until a later attach completes.
+
+Some failures, and how the replica recovers from them:
+
+| What fails | Effect | Recovery |
+| --- | --- | --- |
+| R's recovery outlasts P's `repl-sync-timeout`, for example a long local replay after R was detached for a while, or a slow disk | P fails the attach during step 6 | Every reattach repeats the same replay and fails the same way, until P's `repl-sync-timeout` covers R's recovery, or until P takes a newer checkpoint, after which a reattach gets a full transfer instead. |
+| The attach outlasts R's `repl-attach-timeout`, for example a full transfer of a large checkpoint | R's attach fails | P may still have a sync session for that attach; until it ends, P refuses R's next attach in step 3. A later reattach repeats the transfer, so raise R's `repl-attach-timeout` first. `CONFIG SET` applies it from the next attach. |
+| The checkpoint transfer is interrupted: a network failure, either node restarting, or a chunk not acknowledged within P's `repl-sync-timeout` | The attach fails | A reattach transfers the checkpoint again from the start. |
+| P's stream stops after an attach: a network failure, or P or R restarting | R stops receiving P's writes | R reattaches at startup if it restarted with `--recover`, and otherwise by resync. The reattach costs a local replay or a full transfer, as step 4 decides. |
+| A failover promotes another node | R's AOF may hold writes from the old primary that the new primary never received | R attaches to the new primary when it sends R `REPLICAOF`. A local replay stops where the new primary's history split from the old primary's (step 5); otherwise R gets a full transfer. Either way R ends up with the new primary's data. Writes the new primary never received are lost, as with any asynchronous replication. |
+
+How to size these limits is covered in the operator guide's [Replication Timeouts](../../cluster/replication.md#replication-timeouts).
 
 ## Disk-Based Checkpoint File Transfer
 
