@@ -16,7 +16,8 @@ namespace Garnet.server
         public void SaveKeyEntryToLock(PinnedSpanByte key, LockType type)
         {
             // Indicate whether transaction has to perform a write operation (used to skip writing to AOF otherwise)
-            PerformWrites |= type == LockType.Exclusive;
+            if (type == LockType.Exclusive)
+                commandFlags |= TransactionCommandFlags.Writes;
             keyEntries.AddKey(key, type);
         }
 
