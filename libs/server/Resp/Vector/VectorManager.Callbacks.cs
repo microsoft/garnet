@@ -711,6 +711,8 @@ namespace Garnet.server
                 Span<ulong> notFoundBitmap = stackalloc ulong[(int)(keysLength / 64) + (keysLength % 64 == 0 ? 0 : 1)];
                 Span<ulong> scratchBitmap = stackalloc ulong[notFoundBitmap.Length];
 
+                var firstLookup = true;
+
                 var enumerable = new VectorReadBatchWithContextChain(dataCallback, dataCallbackContext, notFoundBitmap, scratchBitmap, numKeys, PinnedSpanByte.FromPinnedPointer((byte*)keysData, (int)keysLength), nsBytes, readCopyOptions, (int)valueLengthHintWithOverhead);
 
                 ref var ctx = ref ActiveThreadSession.vectorBasicContext;
@@ -729,6 +731,27 @@ namespace Garnet.server
                     }
 
                     // Move to next context in the COW
+                    if (firstLookup)
+                    {
+                        // We use whatever DiskANN gave us for the first lookup
+                        //
+                        // BUT they can request we skip further into the chain by passing something other
+                        // than the "highest" context - one the first retry check to see if they did
+                        // and skipp all the "known dead"-contexts.
+                        var skippedTo = remainingContexts.IndexOf(context);
+                        if (skippedTo != -1)
+                        {
+                            remainingContexts = remainingContexts[(skippedTo + 1)..];
+
+                            if (remainingContexts.IsEmpty)
+                            {
+                                break;
+                            }
+                        }
+
+                        firstLookup = false;
+                    }
+
                     var nextRootContext = remainingContexts[0];
                     remainingContexts = remainingContexts[1..];
 
@@ -901,6 +924,14 @@ namespace Garnet.server
 
                 var remainingContexts = ActiveThreadShallowCopyBackReferences.Span;
 
+                // Check to see if we should skip some contexts in the lookup chain
+                var ixOfFirstContext = remainingContexts.IndexOf(context);
+                if (ixOfFirstContext != -1)
+                {
+                    // DiskANN has asked that we skip some lookups
+                    remainingContexts = remainingContexts[(ixOfFirstContext + 1)..];
+                }
+
                 while (!remainingContexts.IsEmpty)
                 {
                     // Attempt to copy the value from a prior context
@@ -1004,6 +1035,10 @@ namespace Garnet.server
             ref var ctx = ref ActiveThreadSession.vectorBasicContext;
 
             var remainingContexts = allowContextTraveral ? ActiveThreadShallowCopyBackReferences.Span : default;
+
+            // We only ever use this from the managed side, so we can't safely skip contexts in the lookup chain
+            //
+            // Only DiskANN has the knowledge to do that safely
 
             // Skip some number of contexts if configured
             // 
