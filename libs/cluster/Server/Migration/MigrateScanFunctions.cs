@@ -14,8 +14,6 @@ namespace Garnet.cluster
         internal sealed class StoreScan<TFilter> : IScanIteratorFunctions
             where TFilter : struct, IBloomFilter
         {
-            bool IScanIteratorFunctions.IncludeValues => false;
-
             readonly MigrateOperation<TFilter> migrateOperation;
             readonly ArgSliceVector destination;
             readonly bool keysOnly;
