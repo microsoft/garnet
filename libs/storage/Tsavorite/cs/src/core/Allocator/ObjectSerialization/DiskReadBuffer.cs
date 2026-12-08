@@ -98,6 +98,7 @@ namespace Tsavorite.core
 
         internal static void IncrementOrResetCountdown(ref CountdownEvent countdownEvent) => DiskWriteBuffer.IncrementOrResetCountdown(ref countdownEvent);
 
+        /// <summary>Whether the buffer holds bytes to read; valid only once its read has completed (see <see cref="WaitForDataAvailable"/>).</summary>
         internal bool HasData => endPosition > 0;
 
         internal bool WaitForDataAvailable()
@@ -105,8 +106,10 @@ namespace Tsavorite.core
             // Because we have issued reads ahead of the buffer wrap, if the currentPosition is NoPosition, we're done.
             if (currentPosition == NoPosition)
                 return false;
-            if (!HasData)
-                countdownEvent.Wait();
+
+            // The read callback records the bytes read before it completes the read, so wait for the completion, not for a byte count: the buffer
+            // must not be consumed, and then released or reused, while the callback is still running.
+            countdownEvent.Wait();
             return true;
         }
 

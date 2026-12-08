@@ -171,7 +171,8 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Waits for the reads issued into the buffers to complete. Reading can stop before the end of the range, such as when an object fails to
-        /// deserialize, leaving reads that were issued ahead in flight; the buffers must not be released or reused until those complete.
+        /// deserialize or a read fails to submit, leaving reads that were issued ahead in flight; the buffers must not be released or reused until those
+        /// complete. Whoever stops reading early calls this at that point, before it releases the buffers or hands them back for reuse.
         /// </summary>
         internal void WaitForInFlightReads()
         {
@@ -187,7 +188,7 @@ namespace Tsavorite.core
             // written by a later flush starts up to a sector further on. A record that is not read leaves a larger gap: recovery's undo of the checkpoint's
             // v+1 records invalidates them but leaves their objects in place, and the record after them can follow those objects. The read covers the whole
             // range from the first record read to the end of the last one, so skip forward to the record, across buffers and segments if the gap spans them.
-            if (!buffer.HasData && !buffer.WaitForDataAvailable())
+            if (!buffer.WaitForDataAvailable())
                 return false;
 
             while (true)
@@ -266,6 +267,10 @@ namespace Tsavorite.core
             _ = buffer.countdownEvent.Signal();
         }
 
+        /// <summary>
+        /// Releases the buffers. No read may be in flight into them: whoever stops reading before the end of the range drains them first (see
+        /// <see cref="WaitForInFlightReads"/>), because buffers are also reused without being disposed, so draining here alone would not suffice.
+        /// </summary>
         public void Dispose()
         {
             disposed = true;

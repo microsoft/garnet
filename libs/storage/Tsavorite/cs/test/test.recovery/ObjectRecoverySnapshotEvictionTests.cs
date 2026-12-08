@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -333,8 +335,102 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
+        // Recovery that evicts a snapshot page first copies the page's objects from the snapshot object log, reading them ahead into several buffers when
+        // they fill more than one. When the snapshot object log rejects the submission of a read after accepting an earlier one, the copy, and so recovery,
+        // fails, but only once the accepted read completes, since the copy releases the buffers it reads into as it fails.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task SnapshotRecoveryCopyFailureWaitsForReadAhead()
+        {
+            const int numInlineRecordsAfter = 30;
+            const int bigObjectKey = 1_000_000;
+            const int bigObjectSize = 6 << 20;
+            var logMemorySize = 32L * MinKvLogPageSize;
+            var inlineValue = new byte[200];
+
+            Prepare(logMemorySize, out var log, out var objlog, out var store, () => new TestLargeObjectValue.Serializer());
+            var faults = new SnapshotObjectLogReadFaults();
+            DeviceLogCommitCheckpointManager checkpointManager = null;
+            try
+            {
+                Guid token;
+                using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+                {
+                    // The big object's bytes fill more than one read buffer.
+                    var bContext = session.BasicContext;
+                    _ = bContext.Upsert(new TestObjectKey { key = bigObjectKey }, new TestLargeObjectValue(bigObjectSize), Empty.Default);
+                    for (var key = 0; key < numInlineRecordsAfter; key++)
+                        _ = bContext.Upsert(new TestObjectKey { key = key }, inlineValue, Empty.Default);
+                }
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.Snapshot));
+                await store.CompleteCheckpointAsync().AsTask().ConfigureAwait(false);
+                Destroy(log, objlog, store);
+
+                // Recover into a budget that evicts the big object's page, through a snapshot object log that holds its first read and rejects its second.
+                checkpointManager = new(faults, new DefaultCheckpointNamingScheme(new DirectoryInfo(CheckpointDir).FullName));
+                Prepare(logMemorySize, out log, out objlog, out store, () => new TestLargeObjectValue.Serializer(), checkpointManager);
+                var targetSize = 8L * MinKvLogPageSize;
+                store.Log.SetLogSizeTracker(new LogSizeTracker<ClassStoreFunctions, ClassAllocator>(store.Log, targetSize, targetSize / 8, targetSize / 16, logger: null));
+                var recovery = Task.Run(async () => await store.RecoverAsync(default, token).ConfigureAwait(false));
+
+                var spinWait = new SpinWait();
+                while ((faults.HeldReads is null || faults.HeldReads.PendingCount == 0) && !recovery.IsCompleted)
+                    spinWait.SpinOnce();
+                ClassicAssert.AreEqual(-1, Task.WaitAny([recovery], TimeSpan.FromSeconds(1)),
+                    "Recovery failed while a read into the snapshot copy's buffers was in flight");
+                faults.HeldReads.Release(0);
+
+                var ex = Assert.CatchAsync(async () => await recovery.ConfigureAwait(false), "Recovery did not fail");
+                Assert.That(ex, Is.InstanceOf<IOException>());
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+                checkpointManager?.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Creates local-storage checkpoint devices, and the snapshot object log's device holds its first read until <see cref="HeldReads"/> releases
+        /// it and rejects the submission of its second.
+        /// </summary>
+        private sealed class SnapshotObjectLogReadFaults : INamedDeviceFactoryCreator
+        {
+            private static readonly string SnapshotObjectLogFileName = new DefaultCheckpointNamingScheme(".").ObjectLogSnapshot(Guid.Empty).fileName;
+            private readonly LocalStorageNamedDeviceFactoryCreator localStorage = new();
+
+            /// <summary>The reads of the snapshot object log, once its device is created.</summary>
+            internal volatile GatedCompletionDevice HeldReads;
+
+            public INamedDeviceFactory Create(string baseName) => new Factory(localStorage.Create(baseName), this);
+
+            private sealed class Factory(INamedDeviceFactory underlying, SnapshotObjectLogReadFaults owner) : INamedDeviceFactory
+            {
+                public IDevice Get(FileDescriptor fileInfo)
+                {
+                    var device = underlying.Get(fileInfo);
+                    if (fileInfo.fileName != SnapshotObjectLogFileName)
+                        return device;
+                    owner.HeldReads = new GatedCompletionDevice(device) { Gate = true };
+                    return new ThrowOnNthReadDevice(owner.HeldReads) { ThrowReadsAfter = 1 };
+                }
+
+                public Stream OpenRead(FileDescriptor fileInfo) => underlying.OpenRead(fileInfo);
+
+                public bool IsFileNotFound(Exception exception) => underlying.IsFileNotFound(exception);
+
+                public void Delete(FileDescriptor fileInfo) => underlying.Delete(fileInfo);
+
+                public IEnumerable<FileDescriptor> ListContents(string path) => underlying.ListContents(path);
+
+                public uint GetSectorSize(FileDescriptor fileInfo) => underlying.GetSectorSize(fileInfo);
+            }
+        }
+
+        private static string CheckpointDir => Path.Combine(MethodTestDir, "check-points");
+
         private static void Prepare(long logMemorySize, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store,
-            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator = null)
+            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator = null, ICheckpointManager checkpointManager = null)
         {
             log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "snapevict.log"));
             objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "snapevict.obj.log"));
@@ -346,7 +442,8 @@ namespace Tsavorite.test.recovery.objects
                 SegmentSize = 1L << 20,
                 LogMemorySize = logMemorySize,
                 PageSize = MinKvLogPageSize,
-                CheckpointDir = Path.Combine(MethodTestDir, "check-points")
+                CheckpointDir = checkpointManager is null ? CheckpointDir : null,
+                CheckpointManager = checkpointManager
             }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator ?? (() => new TestObjectValue.Serializer()))
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );

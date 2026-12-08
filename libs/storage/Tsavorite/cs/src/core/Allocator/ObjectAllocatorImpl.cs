@@ -1108,6 +1108,13 @@ namespace Tsavorite.core
                     asyncResult.snapshotDeviceWriteIssued = true;
                 }
             }
+            catch
+            {
+                // Copying snapshot objects stopped before the end of the range read ahead for them, so reads already issued may still be in flight
+                // into the buffers released below.
+                snapshotObjectReadBuffers?.WaitForInFlightReads();
+                throw;
+            }
             finally
             {
                 if (protectEpochWhenDone)
