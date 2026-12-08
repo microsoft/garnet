@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -109,7 +110,11 @@ namespace Tsavorite.test.recovery
             DeleteDirectory(MethodTestDir, wait: true);
             log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "SharedObj.log"), deleteOnClose: true);
             objlog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "SharedObj.obj.log"), deleteOnClose: true);
-            store = new(new()
+            CreateStore();
+        }
+
+        private void CreateStore()
+            => store = new(new()
             {
                 IndexSize = 1L << 13,
                 LogDevice = log,
@@ -120,7 +125,6 @@ namespace Tsavorite.test.recovery
                 CheckpointDir = MethodTestDir
             }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new SharedListSerializer())
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
-        }
 
         [TearDown]
         public void TearDown()
@@ -215,6 +219,95 @@ namespace Tsavorite.test.recovery
             });
 
             _ = sourceAddress;
+        }
+
+        /// <summary>
+        /// A read-only flush copies a page, then resolves the copy's object ids against the live <see cref="ObjectIdMap"/> as it serializes
+        /// each record. An RMW that copy-updates a record of that page before the flush reaches it supersedes the record and releases its
+        /// object, so the flush finds no object for it. The record must then be written with no object bytes, and read back as a null object:
+        /// recovery, which reads the objects of the page's records in one pass, must still find every record's object where it was written,
+        /// and a read of the superseded record alone has no object bytes to read.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task RecordSupersededDuringReadOnlyFlushRecovers()
+        {
+            // The first object serializes to exactly one sector (a count and 127 items), so the second record's object starts on a sector boundary.
+            var first = new SharedListHeapObject([.. Enumerable.Range(0, 127)]);
+            var firstKey = new TestObjectKey { key = 1 };
+            var secondKey = new TestObjectKey { key = 2 };
+            long secondAddress;
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+            {
+                _ = session.BasicContext.Upsert(firstKey, first, Empty.Default);
+                secondAddress = store.Log.TailAddress;
+                _ = session.BasicContext.Upsert(secondKey, new SharedListHeapObject([1]), Empty.Default);
+            }
+
+            // Flush the page, holding the flush inside the first record's serialization.
+            first.PauseDuringSerialize = new ManualResetEventSlim(false);
+            var flushTask = Task.Run(() => store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true));
+            Assert.That(first.ReachedSerialize.Wait(TimeSpan.FromSeconds(10)), Is.True, "The flush did not reach the first record");
+
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+            {
+                TestObjectInput rmwInput = new() { value = 2 };
+                TestObjectOutput rmwOutput = new();
+                var rmwStatus = session.BasicContext.RMW(secondKey, ref rmwInput, ref rmwOutput);
+                Assert.That(rmwStatus.Record.CopyUpdated, Is.True, $"The RMW did not copy-update the read-only record: {rmwStatus}");
+            }
+
+            first.PauseDuringSerialize.Set();
+            await flushTask.ConfigureAwait(false);
+
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.FoldOver), Is.True);
+            await store.CompleteCheckpointAsync().ConfigureAwait(false);
+
+            store.Dispose();
+            CreateStore();
+            _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions>(new ListCountFunctions()))
+            {
+                Assert.That(ReadListCount(session, firstKey), Is.EqualTo(127), "The first record's object was not recovered");
+                Assert.That(ReadListCount(session, secondKey), Is.EqualTo(2), "The second key's copy-updated object was not recovered");
+            }
+
+            // Disposing a session waits for its pending reads, which a failed completion leaves outstanding, so this session is disposed only on success.
+            store.Log.FlushAndEvict(wait: true);
+            var readSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions>(new ListCountFunctions());
+            var bContext = readSession.BasicContext;
+            TestObjectInput input = new();
+            TestObjectOutput output = new();
+            ReadOptions readOptions = default;
+            var status = bContext.ReadAtAddress(secondAddress, secondKey, ref input, ref output, ref readOptions, out _);
+            Assert.That(status.IsPending, Is.True, $"The superseded record was not read from disk: {status}");
+            Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+            (status, output) = GetSinglePendingResult(completedOutputs);
+            Assert.That(status.Found, Is.True, $"The superseded record was not read back: {status}");
+            Assert.That(output.value.value, Is.EqualTo(-1), "The superseded record did not read back as a null object");
+            readSession.Dispose();
+
+            static int ReadListCount(ClientSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions, ClassStoreFunctions, ClassAllocator> session,
+                TestObjectKey key)
+            {
+                TestObjectInput input = new();
+                TestObjectOutput output = new();
+                var status = session.BasicContext.Read(key, ref input, ref output);
+                Assert.That(status.Found, Is.True, $"Key {key.key} not found: {status}");
+                return output.value.value;
+            }
+        }
+
+        /// <summary>Reads the number of items in a <see cref="SharedListHeapObject"/>, or -1 for a null object.</summary>
+        internal sealed class ListCountFunctions : SessionFunctionsBase<TestObjectInput, TestObjectOutput, Empty>
+        {
+            public override bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref TestObjectInput input, ref TestObjectOutput output, ref ReadInfo readInfo)
+            {
+                output.value = new() { value = srcLogRecord.ValueObject is SharedListHeapObject list ? list.Items.Count : -1 };
+                return true;
+            }
         }
 
         internal class SharedListFunctions : SessionFunctionsBase<TestObjectInput, TestObjectOutput, Empty>

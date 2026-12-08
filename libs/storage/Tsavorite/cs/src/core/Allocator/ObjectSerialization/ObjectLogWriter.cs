@@ -104,9 +104,12 @@ namespace Tsavorite.core
         /// <para>R11: no length prefix is written. The on-disk length is encoded in the disk-image record's RDH KeyLength/ValueLength
         /// field (low 12/22 bits) + the int* slot at keyAddress/valueAddress (next 32 bits) — see
         /// <see cref="LogRecord.SetObjectLogRecordStartPositionAndLength"/>. The reader reconstructs the length from those fields.</para></remarks>
-        /// <returns>The number of bytes written for the value object, if any.</returns>
+        /// <returns>The number of bytes written for the value object; 0 if there is none, such as a value object that is null.</returns>
         public ulong WriteRecordObjects(in OverflowByteArray keyOverflow, in OverflowByteArray valueOverflow, in IHeapObject valueObject)
         {
+            // A null value object writes no bytes, so the length must not carry over from the previous record's object.
+            valueObjectBytesWritten = 0;
+
             // If the key is overflow, start with that.
             if (!keyOverflow.IsEmpty)
                 WriteDirect(keyOverflow);

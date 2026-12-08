@@ -121,13 +121,12 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="startFilePosition">The initial file position to read</param>
         /// <param name="totalLength">The cumulative length of all object-log entries for the span of records to be read. We read ahead for all record
-        ///     in the ReadAsync call.</param>
+        ///     in the ReadAsync call. It is 0 if no record in the span has object-log bytes, such as one whose value object was null when it was flushed.</param>
         internal void OnBeginReadRecords(ObjectLogFilePositionInfo startFilePosition, ulong totalLength)
         {
             if (disposed)
                 throw new ObjectDisposedException(nameof(CircularDiskReadBuffer));
 
-            Debug.Assert(totalLength > 0, "TotalLength cannot be 0");
             nextFileReadPosition = startFilePosition;
             unreadLengthRemaining = totalLength;
 

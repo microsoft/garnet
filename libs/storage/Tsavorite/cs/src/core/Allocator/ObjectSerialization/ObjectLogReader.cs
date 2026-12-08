@@ -98,7 +98,9 @@ namespace Tsavorite.core
             // R11 encoding: lengths returned by GetObjectLogRecordStartPositionAndLengths combine the RDH low bits with the next 32 bits
             // from the int* slot at keyAddress/valueAddress. No length prefix is in the object stream.
             var positionWord = logRecord.GetObjectLogRecordStartPositionAndLengths(out var keyLength, out var valueLength);
-            if (!readBuffers.OnBeginRecord(new ObjectLogFilePositionInfo(positionWord, segmentSizeBits)))
+
+            // A value object that was null when its record was flushed has no bytes in the object log; if the key is inline there is nothing to read.
+            if ((keyLength > 0 || valueLength > 0) && !readBuffers.OnBeginRecord(new ObjectLogFilePositionInfo(positionWord, segmentSizeBits)))
                 throw new TsavoriteException("ReadRecordObjects found no data available in ReadBuffers");
 
             // TODO: Optimize the reading of large internal sector-aligned parts of Overflow Keys and Values to read directly into the overflow, similar to how ObjectLogWriter writes
@@ -132,7 +134,10 @@ namespace Tsavorite.core
                 }
                 else if (logRecord.DataHeader.ValueIsObject)
                 {
-                    DoDeserialize(ref logRecord);
+                    if (valueLength == 0)
+                        logRecord.SetDeserializedValueObject(null, deserializedLength: 0);
+                    else
+                        DoDeserialize(ref logRecord);
                 }
 
                 // Restore non-inline length fields to ObjectIdSize for in-memory record length correctness.
