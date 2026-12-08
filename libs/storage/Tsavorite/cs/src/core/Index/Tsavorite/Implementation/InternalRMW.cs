@@ -416,7 +416,7 @@ namespace Tsavorite.core
                     }
                     else if (rmwInfo.Action == RMWAction.ExpireAndStop)
                     {
-                        if (allocOptions.elideSourceRecord)
+                        if (CanDeleteSourceInPlace(ref stackCtx, allocOptions))
                         {
                             // Delete the source in place: tombstone it and dispose its resources. An elidable record is never frozen.
                             OnDisposeExpiredSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord.AsMemoryLogRecordRef());
@@ -429,7 +429,7 @@ namespace Tsavorite.core
                             // no new record created and hash entry is empty now
                             return OperationStatusUtils.AdvancedOpCode(OperationStatus.SUCCESS, StatusCode.Expired);
                         }
-                        // Non-elidable: create tombstone record. The source is disposed once that record supersedes it.
+                        // Otherwise create a tombstone record, which may still elide the source. The source is disposed once that record supersedes it.
                         addTombstone = true;
                     }
                     else if (rmwInfo.Action == RMWAction.WrongType)
@@ -449,7 +449,7 @@ namespace Tsavorite.core
                         return OperationStatus.NOTFOUND;
 
                     // The expired source was disposed and nothing replaces it, so delete it as for ExpireAndStop
-                    if (allocOptions.elideSourceRecord)
+                    if (CanDeleteSourceInPlace(ref stackCtx, allocOptions))
                     {
                         srcLogRecord.InfoRef.SetTombstone();
                         srcLogRecord.InfoRef.SetModified();
@@ -472,8 +472,6 @@ namespace Tsavorite.core
             }
             else
             {
-                Debug.Assert(!allocOptions.elideSourceRecord, "Elidable records going down the deletion via RMW path from NCU should have already been handled." +
-                    "This block only handles NCU requested deletion, or expiration without an initial update, for unelidable src records.");
                 sizeInfo = hlog.GetDeleteRecordSize(key);
             }
 
@@ -581,7 +579,7 @@ namespace Tsavorite.core
             }
             else
             {
-                Debug.Assert(addTombstone, "This block should only be handling tombstoning requests by NCU, or expiration without an initial update, where the previous record was not elidable.");
+                Debug.Assert(addTombstone, "This block should only be handling tombstoning requests by NCU, or expiration without an initial update, where the source could not be deleted in place.");
                 newLogRecord.InfoRef.SetModified();
                 newLogRecord.InfoRef.SetTombstone();
 
@@ -721,6 +719,18 @@ namespace Tsavorite.core
             SaveAllocationForRetry(ref operationState, newLogicalAddress, newPhysicalAddress);
             return OperationStatus.RETRY_NOW;   // CAS failure does not require epoch refresh
         }
+
+        /// <summary>
+        /// Whether an RMW that deletes its elidable source can tombstone the source in place instead of appending a tombstone record.
+        /// </summary>
+        /// <remarks>
+        /// Only a mutable source can be: a read-only source may already be on disk, or being written there, and changing it in memory does not
+        /// change that copy, which stays live and is found again after recovery. A source at or above ReadOnlyAddress, observed while this
+        /// operation holds the epoch, is not flushed before the operation releases or refreshes the epoch, so the flush writes the tombstone.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool CanDeleteSourceInPlace(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, AllocateOptions allocOptions)
+            => allocOptions.elideSourceRecord && stackCtx.recSrc.LogicalAddress >= hlogBase.ReadOnlyAddress;
 
         internal bool ReinitializeExpiredRecord<TInput, TOutput, TContext, TSessionFunctionsWrapper>(ref LogRecord logRecord, ref TInput input, ref TOutput output, ref RMWInfo rmwInfo,
                                                                                        long logicalAddress, TSessionFunctionsWrapper sessionFunctions, bool isIpu, out OperationStatus status)
