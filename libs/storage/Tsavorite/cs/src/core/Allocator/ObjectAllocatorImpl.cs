@@ -625,6 +625,7 @@ namespace Tsavorite.core
         internal override int LowestObjectLogSegmentInUse => lowestObjectLogSegmentInUse;
         /// <inheritdoc/>
         internal override ObjectLogFilePositionInfo GetObjectLogTail() => objectLogTail;
+
         /// <inheritdoc/>
         internal override void SetObjectLogTail(ObjectLogFilePositionInfo tail)
         {
@@ -1324,8 +1325,18 @@ namespace Tsavorite.core
             {
                 var recovering = result.recoveryPhase != RecoveryPhase.None;
                 var objectIdMapToUse = recovering ? objectPages[result.page % BufferSize].objectIdMap : result.objectFrame?.objectIdMap ?? transientObjectIdMap;
-                DeserializeObjectsOnPage((long)result.destinationPtr, PageHeader.Size, result.maxAddressOffsetOnPage, objectIdMapToUse, result.readBuffers,
-                    trackHeapSize: recovering, result.objectFrame);
+                try
+                {
+                    DeserializeObjectsOnPage((long)result.destinationPtr, PageHeader.Size, result.maxAddressOffsetOnPage, objectIdMapToUse, result.readBuffers,
+                        trackHeapSize: recovering, result.objectFrame);
+                }
+                catch (Exception ex)
+                {
+                    // An exception thrown here goes to the device's completion path, not to whoever waits for the page, which would then wait
+                    // forever. Report it as a failed read instead.
+                    result.callback(uint.MaxValue, numBytes, context, ioException: ex);
+                    return;
+                }
             }
 
             // Call the "real" page read callback
