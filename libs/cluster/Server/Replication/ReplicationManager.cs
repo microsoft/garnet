@@ -21,7 +21,7 @@ namespace Garnet.cluster
         readonly ClusterProvider clusterProvider;
         readonly StoreWrapper storeWrapper;
         public AofProcessor AofProcessor => aofProcessor;
-        readonly AofProcessor aofProcessor;
+        AofProcessor aofProcessor;
         readonly CheckpointStore checkpointStore;
         readonly ReplicationSyncManager replicationSyncManager;
         readonly CancellationTokenSource ctsRepManager = new();
@@ -499,7 +499,10 @@ namespace Garnet.cluster
 
             checkpointStore.WaitForReplicas();
             replicaSyncSessionTaskStore.Dispose();
-            ReplicaReplayDriverStore?.Dispose();
+            lock (replicaReplayLifecycleLock)
+            {
+                ReplicaReplayDriverStore?.Dispose();
+            }
             ctsRepManager.Dispose();
             aofSyncDriverStore.Dispose();
 
