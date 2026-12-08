@@ -30,6 +30,7 @@ namespace Tsavorite.test.recovery.objects
     {
         const int FirstKey = 1, SupersededKey = 2;
         const int FirstValue = 101, SupersededValue = 102;
+        const int NoValue = -1;
 
         public enum SupersedingOperation { RMW, Delete }
 
@@ -104,6 +105,152 @@ namespace Tsavorite.test.recovery.objects
             Assert.That(found.ContainsValue((FirstKey, FirstValue)), Is.True);
             if (operation == SupersedingOperation.RMW)
                 Assert.That(found.ContainsValue((SupersededKey, SupersededValue + 1)), Is.True);
+        }
+
+        /// <summary>
+        /// An update or delete of the only record of a key that cannot change the record in place writes a new record and elides the source
+        /// from its tag chain, releasing the source's object. Allocating the new record may turn the page, which moves ReadOnlyAddress past
+        /// the source and refreshes the epoch, so another thread may start flushing the source's page before this operation elides the source.
+        /// The source must keep its object until that flush has written it.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void FlushWritesObjectOfRecordElidedAfterPageTurn([Values] ElidingOperation operation)
+        {
+            HookingSerializer.Reset();
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "elide.log"), deleteOnClose: true);
+            using var objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "elide.obj.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                LogMemorySize = 32L * MinKvLogPageSize,
+                PageSize = MinKvLogPageSize,
+                MutableFraction = 0.1,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new HookingSerializer(), DefaultRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+
+            // Put the source on the first page, then fill the second page so the operation's new record turns to the third page,
+            // which makes the first page read-only.
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+            var bContext = session.BasicContext;
+            _ = bContext.Upsert(new TestObjectKey { key = FirstKey }, new TestObjectValue { value = FirstValue }, Empty.Default);
+            var supersededAddress = store.Log.TailAddress;
+            _ = bContext.Upsert(new TestObjectKey { key = SupersededKey }, new TestObjectValue { value = SupersededValue }, Empty.Default);
+            var recordSize = store.Log.TailAddress - supersededAddress;
+            for (var key = SupersededKey + 1; store.Log.TailAddress + recordSize <= 2 * MinKvLogPageSize; key++)
+                _ = bContext.Upsert(new TestObjectKey { key = key }, new TestObjectValue { value = key }, Empty.Default);
+            Assert.That(store.Log.TailAddress, Is.GreaterThan(MinKvLogPageSize));
+            Assert.That(store.Log.ReadOnlyAddress, Is.LessThanOrEqualTo(supersededAddress));
+
+            // Another thread holds the epoch, so the flush of the first page waits for it rather than running on the page-turning thread. Once the
+            // new record is allocated, that thread flushes the page; its flush pauses while writing the first record's object, after copying the page.
+            using var drain = new ManualResetEventSlim();
+            using var flushPaused = new ManualResetEventSlim();
+            using var resumeFlush = new ManualResetEventSlim();
+            using var epochHeld = new ManualResetEventSlim();
+            HookingSerializer.OnSerialize = value =>
+            {
+                if (value != FirstValue)
+                    return;
+                flushPaused.Set();
+                _ = resumeFlush.Wait(TimeSpan.FromSeconds(30));
+            };
+            var flusher = Task.Factory.StartNew(() =>
+            {
+                store.epoch.Resume();
+                try
+                {
+                    epochHeld.Set();
+                    _ = drain.Wait(TimeSpan.FromSeconds(30));
+                    store.epoch.ProtectAndDrain();
+                }
+                finally
+                {
+                    store.epoch.Suspend();
+                }
+            }, TaskCreationOptions.LongRunning);
+            Assert.That(epochHeld.Wait(TimeSpan.FromSeconds(30)), Is.True);
+
+            var functions = new NoInPlaceUpdateFunctions
+            {
+                OnNewRecord = () =>
+                {
+                    drain.Set();
+                    HookingSerializer.Superseded = flushPaused.Wait(TimeSpan.FromSeconds(30));
+                }
+            };
+            Status status;
+            using (var updateSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, NoInPlaceUpdateFunctions>(functions))
+            {
+                var key = new TestObjectKey { key = SupersededKey };
+                var input = new TestObjectInput { value = 1 };
+                status = operation switch
+                {
+                    ElidingOperation.Upsert => updateSession.BasicContext.Upsert(key, new TestObjectValue { value = SupersededValue + 1 }, Empty.Default),
+                    ElidingOperation.RMW => updateSession.BasicContext.RMW(key, ref input),
+                    _ => updateSession.BasicContext.Delete(key),
+                };
+            }
+            resumeFlush.Set();
+            drain.Set();
+            flusher.GetAwaiter().GetResult();
+            HookingSerializer.OnSerialize = null;
+            Assert.That(HookingSerializer.Superseded, Is.True, "The source's page was not being flushed when the operation completed");
+            Assert.That(status.IsCompletedSuccessfully, Is.True, $"The operation returned {status}");
+            Assert.That(store.Log.ReadOnlyAddress, Is.GreaterThan(supersededAddress));
+
+            // Read the flushed page back from disk; the source must carry its own object.
+            store.Log.FlushAndEvict(wait: true);
+            var found = new Dictionary<long, (int key, int value)>();
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    if (!iter.Info.Tombstone)
+                        found[iter.CurrentAddress] = (iter.Key.AsRef<TestObjectKey>().key, (iter.ValueObject as TestObjectValue)?.value ?? NoValue);
+                }
+            }
+
+            Assert.That(found.TryGetValue(supersededAddress, out var superseded), Is.True, "The source record was not scanned");
+            Assert.That(superseded, Is.EqualTo((SupersededKey, SupersededValue)));
+            Assert.That(found.ContainsValue((FirstKey, FirstValue)), Is.True);
+            if (operation != ElidingOperation.Delete)
+                Assert.That(found.ContainsValue((SupersededKey, SupersededValue + 1)), Is.True);
+        }
+
+        public enum ElidingOperation { Upsert, RMW, Delete }
+
+        /// <summary>Declines every in-place update, so each update writes a new record, and calls <see cref="OnNewRecord"/> before writing it.</summary>
+        sealed class NoInPlaceUpdateFunctions : TestObjectFunctions
+        {
+            internal Action OnNewRecord;
+
+            public override bool InPlaceWriter(ref LogRecord logRecord, ref TestObjectInput input, IHeapObject srcValue, ref TestObjectOutput output, ref UpsertInfo upsertInfo) => false;
+
+            public override bool InPlaceUpdater(ref LogRecord logRecord, ref TestObjectInput input, ref TestObjectOutput output, ref RMWInfo rmwInfo) => false;
+
+            public override bool InPlaceDeleter(ref LogRecord logRecord, ref DeleteInfo deleteInfo) => false;
+
+            public override bool InitialWriter(ref LogRecord logRecord, in RecordSizeInfo sizeInfo, ref TestObjectInput input, IHeapObject srcValue, ref TestObjectOutput output, ref UpsertInfo upsertInfo)
+            {
+                OnNewRecord?.Invoke();
+                return base.InitialWriter(ref logRecord, in sizeInfo, ref input, srcValue, ref output, ref upsertInfo);
+            }
+
+            public override bool CopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref TestObjectInput input, ref TestObjectOutput output, ref RMWInfo rmwInfo)
+            {
+                OnNewRecord?.Invoke();
+                return base.CopyUpdater(in srcLogRecord, ref dstLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
+            }
+
+            public override bool InitialDeleter(ref LogRecord logRecord, ref DeleteInfo deleteInfo)
+            {
+                OnNewRecord?.Invoke();
+                return base.InitialDeleter(ref logRecord, ref deleteInfo);
+            }
         }
 
         /// <summary>

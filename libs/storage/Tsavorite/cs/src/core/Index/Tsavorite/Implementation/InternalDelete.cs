@@ -223,9 +223,11 @@ namespace Tsavorite.core
             };
 
             // If the source record is elidable we will detach it from the tag chain below, after the CAS, by carrying its
-            // PreviousAddress on the new tombstone. CanElide() excludes checkpoint-frozen records.
+            // PreviousAddress on the new tombstone. CanElide() and CanStillElide() exclude frozen records.
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
+            if (allocOptions.elideSourceRecord)
+                allocOptions.elideSourceRecord = CanStillElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcLogRecord.Info, newLogicalAddress);
 
             var newLogRecord = WriteNewRecordInfo(key, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
             if (allocOptions.elideSourceRecord)
@@ -271,7 +273,7 @@ namespace Tsavorite.core
                     // Fire the Deleted disposal first so triggers keyed on deletion (e.g. range-index file cleanup and
                     // Vector Set deletion) still run; that releases and un-accounts the value. The elide/freelist disposal
                     // below then releases the key, which eviction would otherwise have accounted for.
-                    // CanElide() already excluded checkpoint-frozen records, so no IsFrozen check is needed here.
+                    // CanElide() and CanStillElide() already excluded frozen records, so no IsFrozen check is needed here.
                     OnDispose(ref srcLogRecord, DisposeReason.Deleted);
 
                     srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate

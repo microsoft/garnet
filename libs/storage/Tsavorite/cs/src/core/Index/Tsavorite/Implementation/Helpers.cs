@@ -86,6 +86,22 @@ namespace Tsavorite.core
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
+        /// <summary>
+        /// Re-check, once the new record is allocated, a decision to elide the source record.
+        /// </summary>
+        /// <remarks>
+        /// Allocating at the tail may refresh the epoch while it waits to turn the page. ReadOnlyAddress may then have moved past the source,
+        /// letting another thread start flushing its page, or a checkpoint may have frozen it, after <see cref="CanElide"/> was checked; eliding
+        /// the source would release heap fields that the flush or checkpoint has yet to write. A record allocated at the tail lies above the
+        /// source, so the new record can be linked behind the source instead. A free or retried record may lie below the source, which only
+        /// elision allows, but taking it does not refresh the epoch.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool CanStillElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo, long newLogicalAddress)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+            => newLogicalAddress <= stackCtx.hei.Address || CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
+
         // If the record is in a checkpoint range, it must not be modified. If it is in the fuzzy region, it can only be modified
         // if it is a new record. A record whose heap fields a flush may still be reading must not be modified either (see IsFlushPending).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
