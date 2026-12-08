@@ -401,18 +401,19 @@ namespace Tsavorite.core
                     return;
                 }
 
-                // A record that may be reused is disposed before it is offered to the free list, whether or not the free list takes it.
+                // A record that may be reused is disposed before it is offered to the free list, whether or not the free list takes it. That clears
+                // an overflow key, so such a record no longer holds its key and must not go back into its chain.
                 var disposed = stackCtx.recSrc.LogicalAddress >= GetMinFreeRecordAddress();
+                var keyIsOverflow = srcLogRecord.DataHeader.KeyIsOverflow;
                 if (disposed && DisposeAndTryAddToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord))
                     return;
 
-                if (RevivificationManager.restoreDeletedRecordsIfBinIsFull)
+                if (RevivificationManager.restoreDeletedRecordsIfBinIsFull && !(disposed && keyIsOverflow))
                 {
                     // The record was not added to the freelist, but was elided. See if we can put it back in as a normal Tombstone. Since we just
                     // elided it and the elision criteria is that it is the only above-BeginAddress record in the chain, and elision sets the
                     // HashBucketEntry.word to 0, it means we do not expect any records for this key's tag to exist after the elision. Therefore,
                     // we can re-insert the record iff the HashBucketEntry's address is <= kTempInvalidAddress.
-                    // TODO: If the key was Overflow, it was cleared if the record was disposed
                     stackCtx.hei = new(stackCtx.hei.hash);
                     FindOrCreateTag(ref stackCtx.hei, hlogBase.BeginAddress);
 

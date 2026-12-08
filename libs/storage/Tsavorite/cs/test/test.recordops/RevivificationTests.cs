@@ -1763,6 +1763,9 @@ namespace Tsavorite.test.Revivification
 
             /// <summary>No free-list bin holds a record of its size, so it is disposed for the free list but not added.</summary>
             NoFreeListBin,
+
+            /// <summary>As <see cref="NoFreeListBin"/>, and the store restores to its chain a deleted record that the free list declines.</summary>
+            NoFreeListBinWithRestore,
         }
 
         const int MaxInlineKeyBytes = 16;
@@ -1809,7 +1812,7 @@ namespace Tsavorite.test.Revivification
                     _ => new RevivificationSettings()
                     {
                         FreeRecordBins = [new RevivificationBin() { RecordSize = RevivificationBin.MinRecordSize }],
-                        RestoreDeletedRecordsIfBinIsFull = false
+                        RestoreDeletedRecordsIfBinIsFull = elisionCase == ElisionCase.NoFreeListBinWithRestore
                     },
                 },
             }, StoreFunctions.Create(new SpanByteComparer(), () => new TestObjectValue.Serializer(), DefaultRecordTriggers.Instance)
@@ -1838,6 +1841,16 @@ namespace Tsavorite.test.Revivification
             SpanByteAndMemory output = default;
             Assert.That(bContext.Read(TestSpanByteKey.FromArray(key), ref output).NotFound, Is.True);
             output.Dispose();
+
+            // Disposing the record for the free list cleared its overflow key, so it must not go back into its chain: it would be a tombstone
+            // for a different key. No valid record remains.
+            var scanned = new List<string>();
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress))
+            {
+                while (iter.GetNext())
+                    scanned.Add($"{(iter.Info.Tombstone ? "Tombstone" : "Record")} at {iter.CurrentAddress} with key {Convert.ToHexString(iter.Key)}");
+            }
+            Assert.That(scanned, Is.Empty);
 
             store.Log.FlushAndEvict(wait: true);
             Assert.That(store.Log.HeapSizeBytes, Is.Zero);
