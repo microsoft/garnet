@@ -244,14 +244,14 @@ namespace Tsavorite.core
         protected readonly int sectorSize;
 
         /// <summary>
-        /// The number of times <see cref="Reset"/> has reset the device. A truncation records it when requested, and is skipped if
-        /// it has changed by the time the truncation runs: the reset device truncates from segment 0, so the truncation would remove
+        /// The number of times <see cref="Reset"/> has reset the devices. A truncation records it when requested, and is skipped if
+        /// it has changed by the time the truncation runs: the reset devices truncate from segment 0, so the truncation would remove
         /// the new log's segments.
         /// </summary>
         long resetCount;
 
         /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation, and by
-        /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation</summary>
+        /// <see cref="ResetCore"/> while it resets the devices, so a device cannot be reset between the check and the truncation</summary>
         readonly object truncationLock = new();
         #endregion
 
@@ -400,8 +400,9 @@ namespace Tsavorite.core
         ///            drained — close pages (advancing SafeHeadAddress and ClosedUntilAddress)
         ///            and free pages. Mirrors OnPagesClosed's invariant.
         ///
-        ///   Device:  reset the device, which forgets its open handles and truncated range,
-        ///            and skip any truncation requested before this (see <see cref="resetCount"/>).
+        ///   Devices: reset the log's devices (see <see cref="ResetDevices"/>), which forget their
+        ///            open handles and truncated range, and skip any truncation requested before
+        ///            this (see <see cref="resetCount"/>).
         ///
         ///   Final:   publish new BeginAddress synchronously. Publishing it last (rather than
         ///            up front) means an iterator with a stale nextAddress sees
@@ -512,13 +513,13 @@ namespace Tsavorite.core
                 phase2Done.Wait();
             }
 
-            // -------- Device: forget open handles and the truncated range --------
-            // The device then truncates from segment 0, so a truncation requested before this would remove the new log's segments.
+            // -------- Devices: forget open handles and the truncated range --------
+            // The devices then truncate from segment 0, so a truncation requested before this would remove the new log's segments.
             // Advancing resetCount makes such a truncation skip, and taking the lock waits for one already past that check. The
             // lock is taken with the epoch released: a truncation in progress waits for an epoch drain.
             _ = Interlocked.Increment(ref resetCount);
             lock (truncationLock)
-                device.Reset();
+                ResetDevices();
 
             // Restore caller's epoch state if they were protected on entry.
             if (wasProtected)
@@ -538,6 +539,13 @@ namespace Tsavorite.core
                     PendingFlush[i]?.list?.Clear();
             }
         }
+
+        /// <summary>
+        /// Reset the devices the log is written to (see <see cref="IDevice.Reset"/>), as <see cref="Reset"/> rewinds the log to their start.
+        /// Called under <see cref="truncationLock"/>, so no truncation of any of them runs meanwhile. Overridden when an allocator writes to
+        /// more than one device.
+        /// </summary>
+        private protected virtual void ResetDevices() => device.Reset();
 
         /// <summary>
         /// Free any pages still allocated after <see cref="OnPagesClosed"/> has run. Subclasses

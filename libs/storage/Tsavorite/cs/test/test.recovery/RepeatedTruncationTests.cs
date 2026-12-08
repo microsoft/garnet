@@ -101,6 +101,45 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
+        // Reset restarts both logs from their beginning, as each replica attach does, so the object log is written again in the segments that a
+        // truncation before the reset removed; truncating the new log removes them again.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public void TruncationAfterResetRemovesObjectLogSegmentsWrittenAgain()
+        {
+            const long beginAddress = 6 * SegmentSize;
+
+            var events = new RecordTriggersExtTests.TriggerEvents { CallOnTruncateFlag = true };
+            Prepare(events, out var log, out var objlog, out var store);
+            try
+            {
+                using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+                var bContext = session.BasicContext;
+                for (var key = 0; key < NumRecords; key++)
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(1000), Empty.Default);
+                store.Log.Flush(wait: true);
+                store.Log.ShiftBeginAddress(beginAddress, truncateLog: true);
+                WaitForTruncations(events, 1);
+                ClassicAssert.IsFalse(SegmentExists("obj.log", 1), "the truncation must remove more than one object-log segment");
+
+                store.Reset();
+                for (var key = 0; key < NumRecords; key++)
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(1000), Empty.Default);
+                store.Log.Flush(wait: true);
+                ClassicAssert.IsTrue(SegmentExists("obj.log", 0), "the log written after the reset must write object-log segment 0 again");
+
+                store.Log.ShiftBeginAddress(beginAddress, truncateLog: true);
+                WaitForTruncations(events, 2);
+                VerifySegmentsRemovedBelow(5);
+                for (var segment = 0; segment < 2; segment++)
+                    ClassicAssert.IsFalse(SegmentExists("obj.log", segment), $"object-log segment {segment} of the log written after the reset must be removed");
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
         // OnTruncate fires once a truncation completes, and not if it throws.
         private static void WaitForTruncations(RecordTriggersExtTests.TriggerEvents events, int count)
             => ClassicAssert.IsTrue(SpinWait.SpinUntil(() => events.TruncateCount >= count, WaitTimeout), $"truncation {count} did not complete");

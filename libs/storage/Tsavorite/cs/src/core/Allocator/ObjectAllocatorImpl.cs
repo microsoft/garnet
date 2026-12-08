@@ -115,6 +115,17 @@ namespace Tsavorite.core
 
         internal int OverflowPageCount => freePagePool.Count;
 
+        /// <inheritdoc/>
+        /// <remarks>
+        /// The object log also restarts from its beginning (see <see cref="Initialize"/>), and is truncated with the main log, so its device must
+        /// also forget which segments have been truncated: otherwise the segments it writes again below those are never removed.
+        /// </remarks>
+        private protected override void ResetDevices()
+        {
+            base.ResetDevices();
+            objectLogDevice?.Reset();
+        }
+
         /// <inheritdoc />
         protected override void FreeAllAllocatedPages()
         {
