@@ -255,6 +255,9 @@ namespace Garnet.server
                     while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_NOSUCHKEY, ref dcurr, dend))
                         SendAndReset();
                     break;
+                case GarnetStatus.WRONGTYPE:
+                    WriteError("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied"u8);
+                    break;
             }
             return true;
         }
@@ -280,10 +283,14 @@ namespace Garnet.server
                 while (!RespWriteUtils.TryWriteInt32(result, ref dcurr, dend))
                     SendAndReset();
             }
-            else
+            else if (status == GarnetStatus.NOTFOUND)
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_NOSUCHKEY, ref dcurr, dend))
                     SendAndReset();
+            }
+            else if (status == GarnetStatus.WRONGTYPE)
+            {
+                WriteError("ERR Cannot rename Vector Set which is a shallow copy or has been shallow copied"u8);
             }
 
             return true;
