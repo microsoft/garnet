@@ -420,11 +420,11 @@ namespace Tsavorite.core
         }
 
         /// <summary>Remove every record from the bin; no operation may add or take records meanwhile</summary>
-        internal void Clear()
-        {
-            new Span<FreeRecord>(records, recordCount).Clear();
-            isEmpty = true;
-        }
+        /// <remarks>
+        /// This leaves <see cref="isEmpty"/> to <see cref="ScanForEmpty"/>, the only writer that sets it, which the background worker may be running
+        /// now. Until that next runs, an operation may search the empty bin to no effect.
+        /// </remarks>
+        internal void Clear() => new Span<FreeRecord>(records, recordCount).Clear();
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void ScanForEmpty<TStoreFunctions, TAllocator>(FreeRecordPool<TStoreFunctions, TAllocator> recordPool, CancellationToken cancellationToken)
