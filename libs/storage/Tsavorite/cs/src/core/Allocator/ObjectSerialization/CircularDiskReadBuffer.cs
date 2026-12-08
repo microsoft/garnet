@@ -135,6 +135,11 @@ namespace Tsavorite.core
                 buffers[ii]?.Initialize();
             currentIndex = 0;
 
+            // With no object bytes there is nothing to read; the sector-aligning read below would read only the bytes before the start position, and
+            // no record would wait for it.
+            if (totalLength == 0)
+                return;
+
             // Do an initial read to fill the buffers, at least as much as we have. Again, totalLength applies to all records in the ReadAsync range,
             // whether one or many. First align the initial read. recordStartPosition is the padding between rounded-down-to-align-readStart and recordStart.
             var alignedReadPosition = RoundDown(nextFileReadPosition.Offset, (int)objectLogDevice.SectorSize);
