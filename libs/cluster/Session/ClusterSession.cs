@@ -318,9 +318,9 @@ namespace Garnet.cluster
             // will reach.
             chunkedRecordReassembler?.Dispose();
 
-            // Call dispose on ref of this session if this session is a replication task
+            // Drain replay before the network handler releases this session's receive buffer.
             if (IsReplicating)
-                replicaReplayDriverStore?.Dispose();
+                clusterProvider.replicationManager.DisposeReplicaReplayDriverStore(replicaReplayDriverStore);
         }
     }
 }
