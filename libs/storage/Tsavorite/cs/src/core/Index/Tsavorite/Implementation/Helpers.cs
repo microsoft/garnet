@@ -87,17 +87,31 @@ namespace Tsavorite.core
         }
 
         // If the record is in a checkpoint range, it must not be modified. If it is in the fuzzy region, it can only be modified
-        // if it is a new record.
+        // if it is a new record. A record that a flush may still be writing must not be modified either (see IsFlushPending).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call IsFrozen() for readcache records");
-            return sessionFunctions.Ctx.IsInV1
+            return (sessionFunctions.Ctx.IsInV1
                         && (stackCtx.recSrc.LogicalAddress <= _hybridLogCheckpoint.info.startLogicalAddress     // In checkpoint range
-                            || !srcRecordInfo.IsInNewVersion);                                                  // In fuzzy region and an old version
+                            || !srcRecordInfo.IsInNewVersion))                                                  // In fuzzy region and an old version
+                   || IsFlushPending(stackCtx.recSrc.LogicalAddress);
         }
+
+        /// <summary>
+        /// Whether a read-only flush may still be reading the heap fields of the main-log record at <paramref name="logicalAddress"/>.
+        /// </summary>
+        /// <remarks>
+        /// The flush copies a range of records and then looks up each copied record's objects in the live <see cref="ObjectIdMap"/>, so such a
+        /// record must keep its heap fields until the flush has done so. Releasing them in between makes the flush write no object for a record
+        /// whose copy says it has one, which corrupts the page's objects when it is read back. A record at or above ReadOnlyAddress is not being
+        /// flushed: a flush that covers it starts only once this operation releases or refreshes the epoch, and so copies the record after any
+        /// change made here.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool IsFlushPending(long logicalAddress) => hlogBase.IsFlushReadingHeapFields(logicalAddress);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetMinRevivifiableAddress()
@@ -118,14 +132,14 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Dispose the resources of an in-memory source record that a newly-CAS'd record has just superseded, unless an
-        /// ongoing checkpoint has frozen it.
+        /// ongoing checkpoint or flush has frozen it.
         /// </summary>
         /// <remarks>
         /// Disposal clears the record's heap fields, which returns the value's <see cref="ObjectIdMap"/> slot to that page's
-        /// free list for reuse by another record. The snapshot flush reads object ids from its page copy but resolves them
-        /// against the live map, so disposing a frozen record lets the flush serialize a freed - or recycled, and therefore
-        /// unrelated - object in its place. A frozen record must keep its value until the checkpoint has captured it; the
-        /// value is then accounted for and released when the page is evicted.
+        /// free list for reuse by another record. Snapshot and read-only flushes read object ids from their page copy but resolve
+        /// them against the live map, so disposing a frozen record lets the flush serialize a freed - or recycled, and therefore
+        /// unrelated - object in its place, or none at all. A frozen record must keep its value until the checkpoint or flush has
+        /// captured it; the value is then accounted for and released when the page is evicted.
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void OnDisposeSupersededSource<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,

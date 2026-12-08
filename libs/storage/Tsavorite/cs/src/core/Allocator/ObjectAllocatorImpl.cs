@@ -627,6 +627,13 @@ namespace Tsavorite.core
         internal override ObjectLogFilePositionInfo GetObjectLogTail() => objectLogTail;
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// A read-only flush copies a range of records and then looks up their objects by the ids in its copy. It finishes doing so before it
+        /// advances <see cref="LastIssuedFlushedUntilAddress"/> past the range; a record at or above ReadOnlyAddress is not being flushed.
+        /// </remarks>
+        internal override bool IsFlushReadingHeapFields(long logicalAddress)
+            => logicalAddress >= Volatile.Read(ref LastIssuedFlushedUntilAddress) && logicalAddress < ReadOnlyAddress;
+        /// <inheritdoc/>
         internal override void SetObjectLogTail(ObjectLogFilePositionInfo tail)
         {
             Debug.Assert(!objectLogTail.HasData, $"SetObjectLogTail should be called only when we have not already set objectLogTail, such as in Recovery");

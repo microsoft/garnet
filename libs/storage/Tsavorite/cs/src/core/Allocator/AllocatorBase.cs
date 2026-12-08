@@ -48,6 +48,10 @@ namespace Tsavorite.core
         /// <param name="snapshotObjectLogDevice">The object-log device for records at or above <paramref name="snapshotFromAddress"/></param>
         /// <param name="snapshotFromAddress">The lowest address whose record is the snapshot file's copy; long.MaxValue when no record is</param>
         internal virtual void LoadObjectsForRecoveryPass2(long page, long fromAddress, long untilAddress, IDevice snapshotObjectLogDevice, long snapshotFromAddress) { }
+        /// <summary>Whether a read-only flush may still look up the heap fields of the record at <paramref name="logicalAddress"/> in the live
+        ///     <see cref="ObjectIdMap"/>. Only implemented by ObjectAllocator.</summary>
+        /// <param name="logicalAddress">The address of a main-log record</param>
+        internal virtual bool IsFlushReadingHeapFields(long logicalAddress) => false;
     }
 
     /// <summary>

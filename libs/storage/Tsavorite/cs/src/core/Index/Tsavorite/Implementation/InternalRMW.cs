@@ -637,7 +637,9 @@ namespace Tsavorite.core
                                     hlogBase.logSizeTracker?.IncrementSize(newValueHeap);
                             }
 
-                            if (rmwInfo.ClearSourceValueObject && isMemoryLogRecord)
+                            // A main-log source that a flush may still be writing keeps its value until the page is evicted (see IsFlushPending).
+                            if (rmwInfo.ClearSourceValueObject && isMemoryLogRecord
+                                && !(stackCtx.recSrc.HasMainLogSrc && IsFlushPending(stackCtx.recSrc.LogicalAddress)))
                             {
                                 ref var srcMemLogRecord = ref srcLogRecord.AsMemoryLogRecordRef();
 
