@@ -169,6 +169,16 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>
+        /// Waits for the reads issued into the buffers to complete. Reading can stop before the end of the range, such as when an object fails to
+        /// deserialize, leaving reads that were issued ahead in flight; the buffers must not be released or reused until those complete.
+        /// </summary>
+        internal void WaitForInFlightReads()
+        {
+            for (var ii = 0; ii < buffers.Length; ii++)
+                buffers[ii]?.countdownEvent.Wait();
+        }
+
         internal bool OnBeginRecord(ObjectLogFilePositionInfo recordFilePosition)
         {
             var buffer = buffers[currentIndex] ?? throw new TsavoriteException($"Internal error in read buffer sequencing; empty buffer[{currentIndex}] encountered with unreadLengthRemaining {unreadLengthRemaining}");
@@ -264,7 +274,10 @@ namespace Tsavorite.core
                 return;
 
             for (var ii = 0; ii < localBuffers.Length; ii++)
+            {
+                Debug.Assert(localBuffers[ii] is null || !localBuffers[ii].HasInFlightRead, "A read buffer must not be released while a read into it is in flight");
                 localBuffers[ii]?.Dispose();
+            }
 
             // Restore the now-cleared buffers array.
             //buffers = localBuffers;

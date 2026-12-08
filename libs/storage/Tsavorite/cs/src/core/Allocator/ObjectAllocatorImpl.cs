@@ -1470,6 +1470,12 @@ namespace Tsavorite.core
                         objectFrame.initializedUntilAddress = recordAddress;
                 }
             }
+            catch
+            {
+                // Reads issued ahead of the failed record may still be in flight into the buffers, which the caller releases or reuses once this returns.
+                readBuffers.WaitForInFlightReads();
+                throw;
+            }
             finally
             {
                 logReader.OnEndReadRecords();

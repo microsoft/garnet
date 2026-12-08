@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
 using Tsavorite.core;
@@ -22,6 +23,9 @@ namespace Tsavorite.test.recovery.objects
     {
         const int NumRecords = 10;
         const int UnreadableValue = -1;
+        const int UnreadableSize = 7;
+        const int NumLargeObjects = 2;
+        const int LargeObjectSize = 3 << 20;
 
         [SetUp]
         public void Setup() => RecreateDirectory(MethodTestDir);
@@ -68,6 +72,63 @@ namespace Tsavorite.test.recovery.objects
             Assert.That(ex.InnerException, Is.InstanceOf<OperationCanceledException>());
         }
 
+        /// <summary>
+        /// A page's objects are read ahead into several buffers. When an object fails to deserialize, reads issued ahead of it can still be in flight,
+        /// and whoever waits for the page releases or reuses the buffers once the failure is reported, so the failure is reported only when they complete.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void ScanReportsPageObjectDeserializationFailureAfterReadAhead()
+        {
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.log"), deleteOnClose: true);
+            using var objlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.obj.log"), deleteOnClose: true));
+            using var deserializationFailed = new ManualResetEventSlim(false);
+            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                LogMemorySize = 32L * MinKvLogPageSize,
+                PageSize = MinKvLogPageSize,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(deserializationFailed), DefaultRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+
+            // The unreadable object is first, and the objects after it on the page fill more than the first read buffer.
+            using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+            {
+                var bContext = session.BasicContext;
+                _ = bContext.Upsert(new TestObjectKey { key = 0 }, new TestLargeObjectValue(UnreadableSize), Empty.Default);
+                for (var key = 1; key <= NumLargeObjects; key++)
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(LargeObjectSize), Empty.Default);
+            }
+            store.Log.FlushAndEvict(wait: true);
+            Assert.That((store.Log.TailAddress - 1) / MinKvLogPageSize, Is.EqualTo(store.Log.BeginAddress / MinKvLogPageSize), "The records must be on one page");
+
+            // Hold the scan's object-log reads: the first fills the buffer holding the unreadable object, the second is read ahead into the next buffer.
+            objlog.Gate = true;
+            var scan = Task.Run(() =>
+            {
+                using var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress);
+                while (iter.GetNext())
+                {
+                }
+            });
+            objlog.WaitForPending(2, TimeSpan.FromSeconds(30));
+            objlog.Release(0);
+
+            // The deserialization fails while the read ahead is held, and its page read must not be reported failed until that read completes.
+            Assert.That(deserializationFailed.Wait(TimeSpan.FromSeconds(30)), Is.True, "The unreadable object was not deserialized");
+            Assert.That(Task.WaitAny([scan], TimeSpan.FromSeconds(1)), Is.EqualTo(-1),
+                "The page read failure was reported while a read into the page's object buffers was in flight");
+            objlog.Release(1);
+
+            // A failed page read ends the scan, which reports it as a cancellation of the page's load.
+            var ex = Assert.Catch<AggregateException>(() => scan.Wait(TimeSpan.FromSeconds(30)),
+                "The scan did not finish after the page's objects failed to deserialize");
+            Assert.That(ex.InnerException, Is.InstanceOf<OperationCanceledException>());
+        }
+
         /// <summary>Serializes <see cref="TestObjectValue"/>, and fails to deserialize <see cref="UnreadableValue"/>.</summary>
         sealed class FailingSerializer : BinaryObjectSerializer<IHeapObject>
         {
@@ -80,6 +141,28 @@ namespace Tsavorite.test.recovery.objects
             }
 
             public override void Serialize(IHeapObject obj) => writer.Write(((TestObjectValue)obj).value);
+        }
+
+        /// <summary>Serializes <see cref="TestLargeObjectValue"/>, and fails to deserialize one of <see cref="UnreadableSize"/> bytes.</summary>
+        sealed class FailingLargeObjectSerializer(ManualResetEventSlim failed) : BinaryObjectSerializer<IHeapObject>
+        {
+            public override void Deserialize(out IHeapObject obj)
+            {
+                var size = reader.ReadInt32();
+                if (size == UnreadableSize)
+                {
+                    failed.Set();
+                    throw new InvalidDataException("Injected object deserialization failure");
+                }
+                obj = new TestLargeObjectValue { value = reader.ReadBytes(size) };
+            }
+
+            public override void Serialize(IHeapObject obj)
+            {
+                var value = ((TestLargeObjectValue)obj).value;
+                writer.Write(value.Length);
+                writer.Write(value);
+            }
         }
     }
 }
