@@ -67,8 +67,8 @@ namespace Tsavorite.core
         public long beginAddress;
 
         /// <summary>
-        /// The objectLog segment for hlog's BeginAddress (<see cref="ObjectAllocatorImpl{TStoreFunctions}.lowestObjectLogSegmentInUse"/>) at PREPARE;
-        /// corresponds to <see cref="beginAddress"/>. Will be zero unless the log has been truncated.
+        /// The object-log segment that holds the objects of the records at or after <see cref="beginAddress"/>, taken at PREPARE
+        /// (see <see cref="ObjectAllocatorImpl{TStoreFunctions}.GetObjectLogSegmentFrom(long)"/>).
         /// </summary>
         internal int beginAddressObjectLogSegment;
 

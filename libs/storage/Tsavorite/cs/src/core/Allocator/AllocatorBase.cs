@@ -27,8 +27,8 @@ namespace Tsavorite.core
         /// <summary>Create the circular flush buffers for object deserialization from device. Only implemented by ObjectAllocator.</summary>
         internal virtual CircularDiskReadBuffer CreateCircularReadBuffers() => default;
 
-        /// <summary>Returns the lowest segment in use in the object log; will be zero unless the database has been truncated.</summary>
-        internal virtual int LowestObjectLogSegmentInUse => 0;
+        /// <summary>Returns the object-log segment that holds the objects of the records at or after <paramref name="beginAddress"/>, if this is ObjectAllocator.</summary>
+        internal virtual int GetObjectLogSegmentFrom(long beginAddress) => 0;
         /// <summary>Get the ObjectLog tail position, if this is ObjectAllocator.</summary>
         internal virtual ObjectLogFilePositionInfo GetObjectLogTail() => new();  // This marks it as "unset"
         /// <summary>Set the ObjectLog tail position, if this is ObjectAllocator.</summary>

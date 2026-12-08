@@ -33,6 +33,14 @@ namespace Tsavorite.test.recovery.objects
         const string ObjectLogBaseName = "xfer.obj.log";
         const string CheckpointDirName = "check-points";
 
+        /// <summary>The smallest object-log segment size, so that a few MB of objects fill several segments</summary>
+        const long SmallObjectLogSegmentSize = 1L << LogSettings.kMinObjectLogSegmentSizeBits;
+        const int NumLargeRecords = 400;
+        const int LargeObjectSize = 64 << 10;
+
+        /// <summary>The first key the checkpoint keeps; the main-log pages before it hold more than an object-log segment of objects</summary>
+        const int FirstKeptKey = 300;
+
         string sourceDir;
         string targetDir;
 
@@ -189,8 +197,122 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
+        // A checkpoint records the object-log segment that the objects of the records it keeps start in. Once it completes, the log is truncated to its
+        // BeginAddress (in a cluster, when it is the oldest checkpoint kept), which removes the object-log segments below that segment; the checkpoint's
+        // object-log range must not start below it, or transferring the checkpoint reads segments that no longer exist.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task TransferredCheckpointAfterTruncationToItsBeginAddressRecovers()
+        {
+            Prepare(sourceDir, out var log, out var objlog, out var store, SmallObjectLogSegmentSize);
+            Guid token;
+            LogFileInfo logFileInfo;
+            try
+            {
+                var keptFromAddress = 0L;
+                using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+                {
+                    for (var key = 0; key < NumLargeRecords; key++)
+                    {
+                        if (key == FirstKeptKey)
+                            keptFromAddress = store.Log.TailAddress;
+                        _ = session.BasicContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(LargeObjectSize));
+                    }
+                }
+
+                // Flush the records, then discard those before FirstKeptKey without truncating the log, as compaction does before a checkpoint.
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+                store.Log.ShiftBeginAddress(keptFromAddress, truncateLog: false);
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.Snapshot));
+                await store.CompleteCheckpointAsync().ConfigureAwait(false);
+
+                // Truncate to the start of the checkpoint's main-log range, as cluster checkpoint cleanup does. Truncation runs in the background.
+                store.Log.ShiftBeginAddress(store.GetLogFileSize(token).hybridLogFileStartAddress, truncateLog: true);
+                var firstObjectLogSegment = Path.Combine(sourceDir, ObjectLogBaseName) + ".0";
+                for (var ii = 0; ii < 1000 && File.Exists(firstObjectLogSegment); ii++)
+                    Thread.Sleep(10);
+                ClassicAssert.IsFalse(File.Exists(firstObjectLogSegment), "Truncation did not remove the first object-log segment");
+
+                logFileInfo = store.GetLogFileSize(token);
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+
+            TransferCheckpoint(token, logFileInfo, SmallObjectLogSegmentSize);
+
+            Prepare(targetDir, out log, out objlog, out store, SmallObjectLogSegmentSize);
+            try
+            {
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+
+                using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+                var bContext = session.BasicContext;
+                for (var key = FirstKeptKey; key < NumLargeRecords; key++)
+                {
+                    TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+                    TestLargeObjectOutput output = new();
+                    var status = bContext.Read(new TestObjectKey { key = key }, ref input, ref output);
+                    if (status.IsPending)
+                    {
+                        Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+                        (status, output) = GetSinglePendingResult(completedOutputs);
+                    }
+
+                    ClassicAssert.IsTrue(status.Found, $"key {key} not found on the transfer target");
+                    ClassicAssert.AreEqual(LargeObjectSize, output.valueObject.value.Length, $"key {key} has the wrong value on the transfer target");
+                }
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
+        // A replica resets its store and recovers a checkpoint in the same process each time it attaches. Recovery starts from an empty object log, as when the
+        // process starts, and then sets the object-log tail of the log it recovers; the tail the store had before the reset must not carry over into it.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task RecoveryAfterResetStartsFromEmptyObjectLog()
+        {
+            Prepare(sourceDir, out var log, out var objlog, out var store, SmallObjectLogSegmentSize);
+            try
+            {
+                using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+                var bContext = session.BasicContext;
+                for (var key = 0; key < NumLargeRecords; key++)
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(LargeObjectSize));
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.Snapshot));
+                await store.CompleteCheckpointAsync().ConfigureAwait(false);
+
+                store.Reset();
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+
+                for (var key = 0; key < NumLargeRecords; key++)
+                {
+                    TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+                    TestLargeObjectOutput output = new();
+                    var status = bContext.Read(new TestObjectKey { key = key }, ref input, ref output);
+                    if (status.IsPending)
+                    {
+                        Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+                        (status, output) = GetSinglePendingResult(completedOutputs);
+                    }
+
+                    ClassicAssert.IsTrue(status.Found, $"key {key} not found after recovery");
+                    ClassicAssert.AreEqual(LargeObjectSize, output.valueObject.value.Length, $"key {key} has the wrong value after recovery");
+                }
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
         // Copies exactly the file ranges that TsavoriteSnapshotReader sends to a replica during full sync.
-        private void TransferCheckpoint(Guid token, LogFileInfo logFileInfo)
+        private void TransferCheckpoint(Guid token, LogFileInfo logFileInfo, long objectLogSegmentSize = ObjectLogSegmentSize)
         {
             var sourceCheckpointDir = Path.Combine(sourceDir, CheckpointDirName, "cpr-checkpoints", token.ToString());
             var targetCheckpointDir = Path.Combine(targetDir, CheckpointDirName, "cpr-checkpoints", token.ToString());
@@ -205,7 +327,7 @@ namespace Tsavorite.test.recovery.objects
                     logFileInfo.hybridLogFileStartAddress, logFileInfo.hybridLogFileEndAddress, MainLogSegmentSize);
                 if (logFileInfo.hasHybridLogObjects)
                     CopyRange(Path.Combine(sourceDir, ObjectLogBaseName), Path.Combine(targetDir, ObjectLogBaseName),
-                        logFileInfo.hybridLogObjectFileStartAddress, logFileInfo.hybridLogObjectFileEndAddress, ObjectLogSegmentSize);
+                        logFileInfo.hybridLogObjectFileStartAddress, logFileInfo.hybridLogObjectFileEndAddress, objectLogSegmentSize);
             }
 
             if (logFileInfo.snapshotFileStartAddress < logFileInfo.snapshotFileEndAddress)
@@ -217,7 +339,7 @@ namespace Tsavorite.test.recovery.objects
             if (logFileInfo.hasSnapshotObjects)
             {
                 CopyRange(Path.Combine(sourceCheckpointDir, "snapshot.obj.dat"), Path.Combine(targetCheckpointDir, "snapshot.obj.dat"),
-                    0, logFileInfo.snapshotObjectFileEndAddress, ObjectLogSegmentSize);
+                    0, logFileInfo.snapshotObjectFileEndAddress, objectLogSegmentSize);
             }
         }
 
@@ -243,6 +365,13 @@ namespace Tsavorite.test.recovery.objects
         }
 
         private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store)
+            => Prepare(dir, out log, out objlog, out store, ObjectLogSegmentSize, () => new TestObjectValue.Serializer());
+
+        private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store, long objectLogSegmentSize)
+            => Prepare(dir, out log, out objlog, out store, objectLogSegmentSize, () => new TestLargeObjectValue.Serializer());
+
+        private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store, long objectLogSegmentSize,
+            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator)
         {
             _ = Directory.CreateDirectory(dir);
             log = Devices.CreateLogDevice(Path.Combine(dir, LogBaseName));
@@ -253,12 +382,12 @@ namespace Tsavorite.test.recovery.objects
                 LogDevice = log,
                 ObjectLogDevice = objlog,
                 SegmentSize = MainLogSegmentSize,
-                ObjectLogSegmentSize = ObjectLogSegmentSize,
+                ObjectLogSegmentSize = objectLogSegmentSize,
                 LogMemorySize = 32 * MinKvLogPageSize,
                 PageSize = MinKvLogPageSize,
                 ThrottleCheckpointFlushDelayMs = ThrottleCheckpointFlushDelayMs,
                 CheckpointDir = Path.Combine(dir, CheckpointDirName)
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new TestObjectValue.Serializer())
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator)
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );
         }

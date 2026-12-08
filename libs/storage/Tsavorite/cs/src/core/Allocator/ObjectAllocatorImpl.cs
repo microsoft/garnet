@@ -52,9 +52,6 @@ namespace Tsavorite.core
         /// </summary>
         long NoFlushUntilAddress;
 
-        /// <summary>The lowest object-log segment in use; adjusted with Truncate to remain consistent with BeginAddress.</summary>
-        internal int lowestObjectLogSegmentInUse = 0;
-
         // Default to max sizes so testing a size as "greater than" will always be false
         readonly int maxInlineKeySize;
         readonly int maxInlineValueSize;
@@ -108,6 +105,9 @@ namespace Tsavorite.core
         protected internal override void Initialize()
         {
             base.Initialize();
+
+            // The log is empty, so its objects start at the beginning of the object log; recovery sets the tail of the log it recovers.
+            objectLogTail = new(0, objectLogTail.SegmentSizeBits);
             LastIssuedFlushedUntilAddress = FlushedUntilAddress;
             OngoingFlushedUntilAddress = 0;
             NoFlushUntilAddress = 0;
@@ -526,10 +526,21 @@ namespace Tsavorite.core
             // Now do the actual truncations.
             base.TruncateUntilAddressBlocking(toAddress);
             if (objectLogSegment >= 0)
-            {
                 objectLogDevice.TruncateUntilSegment(objectLogSegment);
-                _ = MonotonicUpdate(ref lowestObjectLogSegmentInUse, objectLogSegment, out _);
-            }
+        }
+
+        /// <inheritdoc/>
+        /// <remarks>
+        /// The records at or after <paramref name="beginAddress"/> that have been flushed have their objects at or after the lowest object-log position of the page
+        /// holding <paramref name="beginAddress"/>, which the page's first flush records in its <see cref="PageHeader"/>; truncation to any address up to
+        /// <paramref name="beginAddress"/> keeps that segment. The objects of records not yet flushed will be written at or after the object-log tail.
+        /// </remarks>
+        internal override int GetObjectLogSegmentFrom(long beginAddress)
+        {
+            if (objectLogDevice is null || FlushedUntilAddress <= beginAddress)
+                return objectLogTail.SegmentId;
+            var objectLogSegment = GetLowestObjectLogSegmentInUse(GetAddressOfStartOfPageOfAddress(beginAddress));
+            return objectLogSegment >= 0 ? objectLogSegment : 0;
         }
 
         /// <inheritdoc/>
@@ -616,8 +627,6 @@ namespace Tsavorite.core
         internal override CircularDiskReadBuffer CreateCircularReadBuffers()
             => new(bufferPool, IStreamBuffer.BufferSize, numberOfDeserializationBuffers, objectLogDevice, logger);
 
-        /// <inheritdoc/>
-        internal override int LowestObjectLogSegmentInUse => lowestObjectLogSegmentInUse;
         /// <inheritdoc/>
         internal override ObjectLogFilePositionInfo GetObjectLogTail() => objectLogTail;
 

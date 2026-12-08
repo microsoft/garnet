@@ -76,8 +76,9 @@ namespace Tsavorite.core
 
         protected void ObjectLog_OnPrepare()
         {
-            // This will be zero unless Truncate() has removed enough main-log segments to allow freeing one or more object-log segments.
-            store._hybridLogCheckpoint.info.beginAddressObjectLogSegment = store.hlogBase.LowestObjectLogSegmentInUse;
+            // The object-log segment that the records the checkpoint keeps start in. Truncation up to the checkpoint's BeginAddress, such as when it
+            // completes, keeps that segment, so the object log can be sent with the checkpoint from there.
+            store._hybridLogCheckpoint.info.beginAddressObjectLogSegment = store.hlogBase.GetObjectLogSegmentFrom(store._hybridLogCheckpoint.info.beginAddress);
         }
 
         protected CircularDiskWriteBuffer ObjectLog_OnWaitFlush()

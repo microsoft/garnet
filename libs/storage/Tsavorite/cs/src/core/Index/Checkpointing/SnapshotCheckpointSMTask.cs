@@ -28,8 +28,8 @@ namespace Tsavorite.core
                     store._hybridLogCheckpointToken = guid;
                     store.InitializeHybridLogCheckpoint(store._hybridLogCheckpointToken, next.Version);
                     store._hybridLogCheckpoint.info.useSnapshotFile = 1;
-                    ObjectLog_OnPrepare();
                     base.GlobalBeforeEnteringState(next, stateMachineDriver);
+                    ObjectLog_OnPrepare();
                     break;
 
                 case Phase.WAIT_FLUSH:

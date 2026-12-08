@@ -190,8 +190,8 @@ namespace Tsavorite.core
         /// <see cref="hybridLogObjectFileEndAddress"/> are 0</summary>
         public bool hasHybridLogObjects;
 
-        /// <summary>Address of <see cref="HybridLogRecoveryInfo.beginAddressObjectLogSegment"/>; the start of the lowest object log segment
-        /// in use by the hybrid log at snapshot PREPARE time</summary>
+        /// <summary>Address of <see cref="HybridLogRecoveryInfo.beginAddressObjectLogSegment"/>; the start of the object log segment that holds
+        /// the objects of the records at or after the checkpoint's BeginAddress</summary>
         public long hybridLogObjectFileStartAddress;
         /// <summary>The hlogEndObjectLogTail taken at PERSISTENCE_CALLBACK, corresponding to the hlog's FlushedUntilAddress at that point</summary>
         public long hybridLogObjectFileEndAddress;
