@@ -14,16 +14,30 @@ namespace Garnet.cluster
     {
         readonly SemaphoreSlim replicaRecoveryLock = new(1, 1);
         bool replicaRecoveryAdmissionOpen;
+        Guid replicaAttachId;
 
-        void OpenReplicaRecovery() => Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
+        internal Guid OpenReplicaRecovery()
+        {
+            replicaRecoveryLock.Wait();
+            try
+            {
+                replicaAttachId = Guid.NewGuid();
+                Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
+                return replicaAttachId;
+            }
+            finally
+            {
+                replicaRecoveryLock.Release();
+            }
+        }
 
-        internal bool TryBeginReplicaRecovery(out ReplicaRecoveryGuard guard)
+        internal bool TryBeginReplicaRecovery(Guid? attachId, out ReplicaRecoveryGuard guard)
         {
             guard = default;
             if (!replicaRecoveryLock.Wait(0))
                 return false;
 
-            if (!Volatile.Read(ref replicaRecoveryAdmissionOpen))
+            if (!Volatile.Read(ref replicaRecoveryAdmissionOpen) || (attachId.HasValue && attachId != replicaAttachId))
             {
                 replicaRecoveryLock.Release();
                 return false;
@@ -34,7 +48,7 @@ namespace Garnet.cluster
             return true;
         }
 
-        async ValueTask DrainReplicaRecoveryAsync()
+        internal async ValueTask DrainReplicaRecoveryAsync()
         {
             // Close admission before waiting for a handler that already acquired the semaphore.
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);

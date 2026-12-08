@@ -2,13 +2,13 @@
 // Licensed under the MIT license.
 
 using System;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
+using Garnet.client;
 using Garnet.cluster;
-#if DEBUG
 using Garnet.common;
-#endif
 using Garnet.server;
 using NUnit.Framework;
 using StackExchange.Redis;
@@ -749,7 +749,7 @@ namespace Garnet.test.cluster
                 Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.ClusterReplicate),
                     "The replica's own attach timeout must not release recovery exclusion while BEGIN_RECOVERY is executing.");
                 Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.False);
-                Assert.That(manager.TryBeginReplicaRecovery(out _), Is.False, "A duplicate recovery must fail without waiting.");
+                Assert.That(manager.TryBeginReplicaRecovery(Guid.Empty, out _), Is.False, "Additional recovery must fail without waiting.");
                 ExceptionInjectionHelper.EnableException(cleanup);
                 await ExceptionInjectionHelper.WaitOnClearAsync(draining).WaitAsync(cancellationToken);
                 Assert.That(attachTask.IsCompleted, Is.False, "A synchronous attach must wait for the recovery handler.");
@@ -783,7 +783,7 @@ namespace Garnet.test.cluster
 
             Assert.That(await attachTask, Does.Contain("timed out"));
             Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.NoRecovery));
-            Assert.That(manager.TryBeginReplicaRecovery(out _), Is.False, "Cleanup must reject late recovery.");
+            Assert.That(manager.TryBeginReplicaRecovery(Guid.Empty, out _), Is.False, "Cleanup must reject late recovery.");
 
             async Task<string> AttachAsync()
             {
@@ -902,6 +902,184 @@ namespace Garnet.test.cluster
                 manager.DisposeReplicaReplayDriverStore(generation);
                 Assert.That(replacement.ReplayCancellationToken.IsCancellationRequested, Is.False,
                     "A late disconnect must retire only its cached generation.");
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task StaleRecoveryDoesNotConsumeNewAttachAdmission([Values] bool diskless, CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1, enableAOF: true, enableDisklessSync: diskless);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            var manager = provider.replicationManager;
+            using var client = new GarnetClientSession(context.endpoints[0], new NetworkBufferSettings(1 << 20, 1 << 17));
+            await client.ConnectAsync(token: cancellationToken);
+            var address = AofAddress.Create(1, 64);
+            try
+            {
+                Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+                var previousAttachId = manager.OpenReplicaRecovery();
+                await manager.DrainReplicaRecoveryAsync();
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+
+                Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+                var currentAttachId = manager.OpenReplicaRecovery();
+                Assert.That(currentAttachId, Is.Not.EqualTo(previousAttachId));
+
+                var malformed = Assert.CatchAsync(async () => await RecoverAsync(currentAttachId, invalidVersion: true).WaitAsync(cancellationToken));
+                Assert.That(malformed.Message, Does.Contain("Invalid replication metadata"));
+
+                // A delayed request from the previous attach must not consume the current attach's admission.
+                var stale = Assert.CatchAsync(async () => await RecoverAsync(previousAttachId).WaitAsync(cancellationToken));
+                Assert.That(stale.Message, Does.Contain("Replica recovery rejected"));
+                Assert.That(manager.TryBeginReplicaRecovery(currentAttachId, out var guard), Is.True);
+                using (guard)
+                {
+                    Assert.That(manager.TryBeginReplicaRecovery(currentAttachId, out _), Is.False);
+                }
+
+                var duplicate = Assert.CatchAsync(async () => await RecoverAsync(currentAttachId).WaitAsync(cancellationToken));
+                Assert.That(duplicate.Message, Does.Contain("Replica recovery rejected"));
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync();
+                if (manager.currentRecoveryStatus != RecoveryStatus.NoRecovery)
+                    manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+
+            Task<string> RecoverAsync(Guid attachId, bool invalidVersion = false)
+            {
+                var payload = diskless
+                    ? new SyncMetadata(
+                        attachId,
+                        fullSync: false,
+                        originNodeRole: Garnet.cluster.NodeRole.PRIMARY,
+                        originNodeId: provider.clusterManager.CurrentConfig.LocalNodeId,
+                        currentPrimaryReplId: manager.PrimaryReplId,
+                        currentStoreVersion: 0,
+                        currentAofBeginAddress: address,
+                        currentAofTailAddress: address,
+                        currentReplicationOffset: address,
+                        checkpointEntry: null).ToByteArray()
+                    : new CheckpointEntry(1).ToByteArray(attachId);
+                if (invalidVersion)
+                    payload[^17] = 3;
+                return diskless
+                    ? client.ExecuteClusterAttachSync(payload)
+                    : client.ExecuteClusterBeginReplicaRecover(false, 0, manager.PrimaryReplId, payload, address.Span, address.Span);
+            }
+        }
+
+        [Test]
+        public void CheckpointAttachIdentityBelongsToSerializedPayload()
+        {
+            var entry = new CheckpointEntry(1);
+            entry.metadata.storeVersion = 42;
+            entry.metadata.storeHlogToken = Guid.NewGuid();
+            entry.metadata.storePrimaryReplId = "primary";
+            var firstAttachId = Guid.NewGuid();
+            var secondAttachId = Guid.NewGuid();
+            var firstPayload = entry.ToByteArray(firstAttachId);
+            var secondPayload = entry.ToByteArray(secondAttachId);
+
+            var first = CheckpointEntry.FromByteArray(firstPayload, out var firstId);
+            var second = CheckpointEntry.FromByteArray(secondPayload, out var secondId);
+            Assert.That(firstId, Is.EqualTo(firstAttachId));
+            Assert.That(secondId, Is.EqualTo(secondAttachId));
+            Assert.That(first.metadata.storeVersion, Is.EqualTo(entry.metadata.storeVersion));
+            Assert.That(second.metadata.storeHlogToken, Is.EqualTo(entry.metadata.storeHlogToken));
+            Assert.That(second.metadata.storePrimaryReplId, Is.EqualTo(entry.metadata.storePrimaryReplId));
+            var legacyPayload = entry.ToByteArray();
+            Assert.That(firstPayload.AsSpan(0, legacyPayload.Length).SequenceEqual(legacyPayload), Is.True,
+                "The versioned format must preserve all legacy fields and offsets.");
+            var legacy = CheckpointEntry.FromByteArray(legacyPayload, out var legacyId);
+            Assert.That(legacyId, Is.Null);
+            Assert.That(legacy.metadata.storeVersion, Is.EqualTo(entry.metadata.storeVersion));
+            var plain = CheckpointEntry.FromByteArray(firstPayload);
+            Assert.That(plain.metadata.storeHlogToken, Is.EqualTo(entry.metadata.storeHlogToken),
+                "The legacy reader must ignore the new suffix.");
+        }
+
+        [Test]
+        public void DisklessAttachMetadataSupportsLegacyPayloads([Values] bool hasCheckpoint)
+        {
+            var address = AofAddress.Create(1, 64);
+            var checkpoint = hasCheckpoint ? new CheckpointEntry(1) : null;
+            var attachId = Guid.NewGuid();
+            var legacyPayload = CreateMetadata(null).ToByteArray();
+            var versionedPayload = CreateMetadata(attachId).ToByteArray();
+            Assert.That(versionedPayload.AsSpan(0, legacyPayload.Length).SequenceEqual(legacyPayload), Is.True,
+                "The outer suffix must not change legacy metadata or the nested checkpoint.");
+
+            var legacy = SyncMetadata.FromByteArray(legacyPayload);
+            var versioned = SyncMetadata.FromByteArray(versionedPayload);
+            Assert.That(legacy.attachId, Is.Null);
+            Assert.That(versioned.attachId, Is.EqualTo(attachId));
+            Assert.That(versioned.currentPrimaryReplId, Is.EqualTo(legacy.currentPrimaryReplId));
+            Assert.That(versioned.currentStoreVersion, Is.EqualTo(legacy.currentStoreVersion));
+            Assert.That(versioned.checkpointEntry == null, Is.EqualTo(!hasCheckpoint));
+            Assert.That(legacy.ToByteArray(), Is.EqualTo(legacyPayload),
+                "A primary receiving legacy metadata must echo the legacy format.");
+            Assert.That(versioned.ToByteArray(), Is.EqualTo(versionedPayload),
+                "A primary receiving versioned metadata must echo its attach identity.");
+
+            SyncMetadata CreateMetadata(Guid? id) => new(
+                id, false, Garnet.cluster.NodeRole.REPLICA, "replica", "primary", 42, address, address, address, checkpoint);
+        }
+
+        [TestCase(false, 1)]
+        [TestCase(false, 16)]
+        [TestCase(false, 17)]
+        [TestCase(false, 18)]
+        [TestCase(true, 1)]
+        [TestCase(true, 16)]
+        [TestCase(true, 17)]
+        [TestCase(true, 18)]
+        public void InvalidAttachMetadataDoesNotFallBackToLegacy(bool diskless, int suffixLength)
+        {
+            var address = AofAddress.Create(1, 64);
+            var legacyPayload = diskless
+                ? new SyncMetadata(null, false, Garnet.cluster.NodeRole.REPLICA, "replica", "primary", 0, address, address, address, null).ToByteArray()
+                : new CheckpointEntry(1).ToByteArray();
+            var payload = new byte[legacyPayload.Length + suffixLength];
+            legacyPayload.CopyTo(payload, 0);
+            payload[legacyPayload.Length] = suffixLength == 17 ? (byte)3 : (byte)2;
+
+            var error = Assert.Throws<InvalidDataException>(() =>
+            {
+                if (diskless)
+                    SyncMetadata.FromByteArray(payload);
+                else
+                    CheckpointEntry.FromByteArray(payload, out _);
+            });
+            Assert.That(error.Message, Does.Contain(suffixLength == 17 ? "version" : "length"));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task LegacyRecoveryStillUsesRecoveryGuard(CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            try
+            {
+                manager.OpenReplicaRecovery();
+                Assert.That(manager.TryBeginReplicaRecovery(null, out var guard), Is.True);
+                ValueTask drain;
+                using (guard)
+                {
+                    Assert.That(manager.TryBeginReplicaRecovery(null, out _), Is.False);
+                    drain = manager.DrainReplicaRecoveryAsync();
+                    Assert.That(drain.IsCompleted, Is.False, "Legacy recovery must still be joined before cleanup.");
+                }
+                await drain;
+                cancellationToken.ThrowIfCancellationRequested();
+                Assert.That(manager.TryBeginReplicaRecovery(null, out _), Is.False);
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync();
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
             }
         }
 

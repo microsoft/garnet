@@ -164,6 +164,7 @@ namespace Garnet.cluster
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
                     SyncMetadata syncMetadata = new(
+                        attachId: OpenReplicaRecovery(),
                         fullSync: false,
                         originNodeRole: current.LocalNodeRole,
                         originNodeId: current.LocalNodeId,
@@ -175,7 +176,6 @@ namespace Garnet.cluster
                         checkpointEntry: checkpointEntry);
 
                     // Exception injection point for testing cluster reset during diskless replication
-                    OpenReplicaRecovery();
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_InProgress_During_Diskless_Replica_Attach_Sync).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
 
                     var resp = await gcs.ExecuteClusterAttachSync(syncMetadata.ToByteArray()).

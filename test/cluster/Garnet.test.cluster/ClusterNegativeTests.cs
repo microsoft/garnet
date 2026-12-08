@@ -118,6 +118,21 @@ namespace Garnet.test.cluster
             }
         }
 
+        [TestCase("INITIATE_REPLICA_SYNC", 5)]
+        [TestCase("BEGIN_REPLICA_RECOVER", 6)]
+        [TestCase("ATTACH_SYNC", 1)]
+        public async Task ClusterRecoveryRejectsMalformedMetadata(string subcommand, int argumentCount)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var arguments = Enumerable.Repeat<object>("invalid", argumentCount).Prepend(subcommand).ToArray();
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await client.GetServer(endpoint).ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
+            await client.GetServer(endpoint).PingAsync();
+        }
+
         [Test, Order(2)]
         [Category("CLUSTER")]
         [TestCase(1024)]

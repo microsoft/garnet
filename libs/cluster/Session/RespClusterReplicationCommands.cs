@@ -3,6 +3,7 @@
 
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using Garnet.client;
 using Garnet.cluster.Server.Replication;
@@ -266,16 +267,16 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!TryReadReplicaCheckpoint(2, out var replicaCheckpointEntry, out var attachId))
+                return true;
+
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
-            var checkpointEntryBytes = parseState.GetArgSliceByRef(2).ToArray();
 
             var replicaAofBeginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(3).Span);
             var replicaAofTailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
 
-            var replicaCheckpointEntry = CheckpointEntry.FromByteArray(checkpointEntryBytes);
-
-            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress);
+            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, attachId);
 
             // No choice but to block here, we're on the network thread
             var (success, errorMessage) = AsyncUtils.BlockingWait(beginPrimarySyncTask);
@@ -432,9 +433,12 @@ namespace Garnet.cluster
                 return true;
             }
 
-            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(out var recovery))
+            if (!TryReadReplicaCheckpoint(3, out var entry, out var attachId))
+                return true;
+
+            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(attachId, out var recovery))
             {
-                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_CANNOT_ACQUIRE_RECOVERY_LOCK, ref dcurr, dend))
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
@@ -451,12 +455,9 @@ namespace Garnet.cluster
             }
 
             var primaryReplicaId = parseState.GetString(2);
-            var checkpointEntryBytes = parseState.GetArgSliceByRef(3).ToArray();
-
             var beginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
             var tailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(5).Span);
 
-            var entry = CheckpointEntry.FromByteArray(checkpointEntryBytes);
             var replicationOffset = clusterProvider.replicationManager.TryReplicaDiskbasedRecovery(
                 recoverStoreFromToken,
                 (ulong)replayAOFMap,
@@ -501,13 +502,22 @@ namespace Garnet.cluster
             }
 
             var checkpointEntryBytes = parseState.GetArgSliceByRef(0).ToArray();
-            var syncMetadata = SyncMetadata.FromByteArray(checkpointEntryBytes);
+            SyncMetadata syncMetadata;
+            try
+            {
+                syncMetadata = SyncMetadata.FromByteArray(checkpointEntryBytes);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException or FormatException or OverflowException)
+            {
+                WriteInvalidReplicationMetadata(ex);
+                return true;
+            }
 
             ReplicationManager.ReplicaRecoveryGuard recovery = default;
             if (syncMetadata.originNodeRole != NodeRole.REPLICA &&
-                !clusterProvider.replicationManager.TryBeginReplicaRecovery(out recovery))
+                !clusterProvider.replicationManager.TryBeginReplicaRecovery(syncMetadata.attachId, out recovery))
             {
-                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_CANNOT_ACQUIRE_RECOVERY_LOCK, ref dcurr, dend))
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
@@ -546,6 +556,29 @@ namespace Garnet.cluster
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
 #endif
             return true;
+        }
+
+        bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry, out Guid? attachId)
+        {
+            try
+            {
+                entry = CheckpointEntry.FromByteArray(parseState.GetArgSliceByRef(index).ToArray(), out attachId);
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException or FormatException or OverflowException)
+            {
+                entry = null;
+                attachId = null;
+                WriteInvalidReplicationMetadata(ex);
+                return false;
+            }
+        }
+
+        void WriteInvalidReplicationMetadata(Exception exception)
+        {
+            logger?.LogWarning(exception, "Invalid replication metadata");
+            while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_INVALID_REPLICATION_METADATA, ref dcurr, dend))
+                SendAndReset();
         }
 
         /// <summary>

@@ -18,6 +18,7 @@ namespace Garnet.cluster
         ClusterProvider clusterProvider,
         AofAddress replicaAofBeginAddress,
         AofAddress replicaAofTailAddress,
+        Guid? attachId = null,
         SyncMetadata replicaSyncMetadata = null,
         CancellationToken token = default,
         string replicaNodeId = null,
@@ -27,6 +28,7 @@ namespace Garnet.cluster
     {
         readonly StoreWrapper storeWrapper = storeWrapper;
         readonly ClusterProvider clusterProvider = clusterProvider;
+        readonly Guid? attachId = attachId;
         public readonly SyncMetadata replicaSyncMetadata = replicaSyncMetadata;
         readonly CancellationToken token = token;
         readonly CancellationTokenSource cts = new();
@@ -183,7 +185,7 @@ namespace Garnet.cluster
                     !skipLocalMainStoreCheckpoint,
                     replayAOFMap,
                     clusterProvider.replicationManager.PrimaryReplId,
-                    localEntry.ToByteArray(),
+                    localEntry.ToByteArray(attachId),
                     beginAddress.Span,
                     checkpointAofBeginAddress.Span).WaitAsync(storeWrapper.serverOptions.ReplicaSyncTimeout, cts.Token).ConfigureAwait(false);
                 var syncFromAofAddress = AofAddress.FromString(resp);

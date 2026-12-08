@@ -230,6 +230,7 @@ namespace Garnet.cluster
                 var currentAofTailAddress = clusterProvider.storeWrapper.appendOnlyFile.Log.TailAddress;
 
                 var recoverSyncMetadata = new SyncMetadata(
+                    attachId: replicaSyncMetadata.attachId,
                     fullSync: fullSync,
                     originNodeRole: clusterProvider.clusterManager.CurrentConfig.LocalNodeRole,
                     originNodeId: clusterProvider.clusterManager.CurrentConfig.LocalNodeId,

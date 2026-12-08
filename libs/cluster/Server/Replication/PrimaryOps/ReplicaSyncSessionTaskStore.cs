@@ -117,10 +117,11 @@ namespace Garnet.cluster
         /// <param name="replicaCheckpointEntry"></param>
         /// <param name="replicaAofBeginAddress"></param>
         /// <param name="replicaAofTailAddress"></param>
+        /// <param name="attachId">Identity received from the replica's attach request.</param>
         /// <returns></returns>
-        public bool TryAddReplicaSyncSession(string replicaNodeId, string replicaAssignedPrimaryId, CheckpointEntry replicaCheckpointEntry, AofAddress replicaAofBeginAddress, AofAddress replicaAofTailAddress)
+        public bool TryAddReplicaSyncSession(string replicaNodeId, string replicaAssignedPrimaryId, CheckpointEntry replicaCheckpointEntry, AofAddress replicaAofBeginAddress, AofAddress replicaAofTailAddress, Guid? attachId)
         {
-            var retSession = new ReplicaSyncSession(storeWrapper, clusterProvider, replicaAofBeginAddress, replicaAofTailAddress, replicaSyncMetadata: null, token: default, replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, logger);
+            var retSession = new ReplicaSyncSession(storeWrapper, clusterProvider, replicaAofBeginAddress, replicaAofTailAddress, attachId, replicaSyncMetadata: null, token: default, replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, logger);
             var success = false;
             try
             {

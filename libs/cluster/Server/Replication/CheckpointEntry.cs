@@ -98,10 +98,11 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Serialize CheckpointEntry
+        /// Serialize a checkpoint entry with its attach identity.
         /// </summary>
-        /// <returns></returns>
-        public byte[] ToByteArray()
+        /// <param name="attachId">Identity of the attach attempt, or null for the legacy format.</param>
+        /// <returns>The serialized checkpoint followed by optional versioned attach metadata.</returns>
+        public byte[] ToByteArray(Guid? attachId = null)
         {
             var ms = new MemoryStream();
             var writer = new BinaryWriter(ms, Encoding.ASCII);
@@ -113,6 +114,7 @@ namespace Garnet.cluster
             metadata.storeCheckpointCoveredAofAddress.Serialize(writer);
             writer.Write(metadata.storePrimaryReplId == null ? 0 : 1);
             if (metadata.storePrimaryReplId != null) writer.Write(metadata.storePrimaryReplId);
+            new ReplicaAttachMetadata(attachId).Write(writer);
 
             var byteArray = ms.ToArray();
             writer.Dispose();
@@ -130,6 +132,28 @@ namespace Garnet.cluster
             if (serialized.Length == 0) return null;
             using var ms = new MemoryStream(serialized);
             using var reader = new BinaryReader(ms);
+            return Read(reader);
+        }
+
+        /// <summary>
+        /// Deserialize a checkpoint entry and its attach identity.
+        /// </summary>
+        /// <param name="serialized">The serialized checkpoint and optional versioned attach metadata.</param>
+        /// <param name="attachId">Identity of the attach attempt, or null for the legacy format.</param>
+        /// <returns>The checkpoint entry, or null if its payload is empty.</returns>
+        public static CheckpointEntry FromByteArray(byte[] serialized, out Guid? attachId)
+        {
+            attachId = null;
+            if (serialized.Length == 0) return null;
+            using var ms = new MemoryStream(serialized);
+            using var reader = new BinaryReader(ms);
+            var entry = Read(reader);
+            attachId = ReplicaAttachMetadata.Read(reader).AttachId;
+            return entry;
+        }
+
+        static CheckpointEntry Read(BinaryReader reader)
+        {
             var cEntry = new CheckpointEntry()
             {
                 metadata = new()

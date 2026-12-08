@@ -54,17 +54,19 @@ namespace Garnet.cluster
         /// <param name="replicaCheckpointEntry">Most recent checkpoint entry at replica</param>
         /// <param name="replicaAofBeginAddress">AOF begin address at replica</param>
         /// <param name="replicaAofTailAddress">AOF tail address at replica</param>
+        /// <param name="attachId">Replica-generated identity of this attach attempt.</param>
         /// <returns></returns>
         public Task<(bool Success, ReadOnlyMemory<byte> ErrorMessage)> TryBeginDiskbasedSyncAsync(
             string replicaNodeId,
             string replicaAssignedPrimaryId,
             CheckpointEntry replicaCheckpointEntry,
             AofAddress replicaAofBeginAddress,
-            AofAddress replicaAofTailAddress)
+            AofAddress replicaAofTailAddress,
+            Guid? attachId)
         {
             ReadOnlyMemory<byte> errorMessage = default;
 
-            if (!replicaSyncSessionTaskStore.TryAddReplicaSyncSession(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress))
+            if (!replicaSyncSessionTaskStore.TryAddReplicaSyncSession(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, attachId))
             {
                 errorMessage = CmdStrings.RESP_ERR_CREATE_SYNC_SESSION_ERROR.ToArray();
                 logger?.LogError("{errorMessage}", Encoding.ASCII.GetString(errorMessage.Span));

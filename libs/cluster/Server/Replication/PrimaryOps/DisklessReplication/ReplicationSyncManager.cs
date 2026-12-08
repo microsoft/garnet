@@ -114,8 +114,8 @@ namespace Garnet.cluster
                 ClusterProvider,
                 replicaAofBeginAddress: default,
                 replicaAofTailAddress: default,
-                replicaSyncMetadata,
-                cts.Token,
+                replicaSyncMetadata: replicaSyncMetadata,
+                token: cts.Token,
                 logger: logger);
             replicaSyncSession.SetStatus(SyncStatus.INITIALIZING);
             try
