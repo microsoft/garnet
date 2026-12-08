@@ -2935,10 +2935,18 @@ namespace Tsavorite.core
 
         RereadCurrent:
             // Either we didn't have the full record size, or we didn't have enough bytes to even read the full record size. Either way, prevLengthToRead
-            // is set for a re-read of the same record.
+            // is set for a re-read of the same record. That only helps if it asks for more than this read did; otherwise the device has already
+            // returned all it holds for the record, as when a failed read or a missing or truncated log segment yields a short transfer.
+            if (prevLengthToRead <= ctx.record.required_bytes)
+                ThrowRecordUnreadable(ctx.logicalAddress, ctx.record.required_bytes, currentLength);
             prevAddressToRead = ctx.logicalAddress;
             return false;
         }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowRecordUnreadable(long logicalAddress, int requestedBytes, int availableBytes)
+            => throw new TsavoriteIOException($"Unable to read the record at log address {logicalAddress} from the device: " +
+                $"{requestedBytes} bytes were requested but only {availableBytes} could be read", innerException: null);
 
         /// <summary>
         /// Verify a pending read's record and, on an incomplete record or key mismatch, re-issue the next disk
@@ -2989,11 +2997,11 @@ namespace Tsavorite.core
 
             // available_bytes is the count of valid bytes starting at GetValidPointer() (= aligned_pointer + valid_offset),
             // so subtract valid_offset from the device's reported transfer count (total bytes written from aligned_pointer).
+            // A failed read delivers no usable bytes, and a short read may end before the record starts; both leave the
+            // record incomplete, which VerifyRecordFromDiskCallback reports.
             Debug.Assert(numBytes <= (uint)(ctx.record.available_bytes + ctx.record.valid_offset),
                 $"Expected numBytes ({numBytes}) <= (available_bytes ({ctx.record.available_bytes}) + valid_offset ({ctx.record.valid_offset})), per {nameof(GetAndPopulateReadBuffer)}()");
-            Debug.Assert(numBytes >= (uint)ctx.record.valid_offset,
-                $"Short read: {numBytes} bytes were read, which is below the valid_offset ({ctx.record.valid_offset}); the record start was not delivered by the device");
-            ctx.record.available_bytes = (int)numBytes - ctx.record.valid_offset;
+            ctx.record.available_bytes = errorCode == 0 ? Math.Max((int)numBytes - ctx.record.valid_offset, 0) : 0;
 
             if (ctx.record.available_bytes >= RecordInfo.Size)
             {

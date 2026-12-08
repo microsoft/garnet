@@ -305,7 +305,7 @@ namespace Garnet
         public LogCompactionType CompactionType { get; set; }
 
         [OptionValidation]
-        [Option("compaction-force-delete", Required = false, HelpText = "Forcefully delete the inactive segments immediately after the compaction strategy (type) is applied. If false, take a checkpoint to actually delete the older data files from disk.")]
+        [Option("compaction-force-delete", Required = false, HelpText = "Forcefully delete the inactive segments immediately after background compaction (compaction-freq) is applied; unsafe if checkpoints are used for recovery. Compaction run by a checkpoint leaves deletion to that checkpoint. If false, take a checkpoint to actually delete the older data files from disk.")]
         public bool? CompactionForceDelete { get; set; }
 
         [IntRangeValidation(0, int.MaxValue)]

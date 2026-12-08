@@ -5,6 +5,7 @@ using System;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using Tsavorite.core;
@@ -198,6 +199,142 @@ namespace Tsavorite.test
                     ClassicAssert.AreEqual(filename + ".0", segmentFilename);
                 omit = true;
             }
+        }
+
+        /// <summary>
+        /// A pending read that the device cannot satisfy - a read past the end of a missing or truncated log segment, or
+        /// a failed read - must fail the operation. Re-issuing the same read returns the same result, so retrying it
+        /// never completes and hangs the caller.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        public void PendingReadOfUndeliverableRecordFails([Values] bool deviceError)
+        {
+            using var device = new UndeliverableReadDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "Undeliverable.log"), deleteOnClose: true));
+            using var store = new TsavoriteKV<StructStoreFunctions, StructAllocator>(
+                new()
+                {
+                    IndexSize = 1L << 26,
+                    LogDevice = device,
+                    LogMemorySize = 1L << 15,
+                    PageSize = MinKvLogPageSize,
+                }, StoreFunctions.Create(KeyStruct.Comparer.Instance, SpanByteRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+            var session = store.NewSession<KeyStruct, InputStruct, OutputStruct, Empty, Functions>(new Functions());
+            var bContext = session.BasicContext;
+
+            // Disposing a session completes its pending operations, so a read that never completes would hang the test
+            // in Dispose instead of failing it.
+            var pendingReadCompleted = false;
+            try
+            {
+                for (var i = 0; i < 2000; i++)
+                {
+                    var key = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                    var value = new ValueStruct { vfield1 = i, vfield2 = i + 1 };
+                    _ = bContext.Upsert(key, SpanByte.FromPinnedVariable(ref value), Empty.Default);
+                }
+
+                var diskKey = new KeyStruct { kfield1 = 0, kfield2 = 1 };
+                InputStruct input = default;
+                OutputStruct output = default;
+
+                device.FailReads(deviceError);
+                ClassicAssert.IsTrue(bContext.Read(diskKey, ref input, ref output, Empty.Default).IsPending, "The record should be read from the device");
+
+                var completePending = Task.Run(() => bContext.CompletePending(wait: true));
+                Exception failure = null;
+                try
+                {
+                    pendingReadCompleted = completePending.Wait(TimeSpan.FromSeconds(30));
+                }
+                catch (AggregateException ex)
+                {
+                    pendingReadCompleted = true;
+                    failure = ex.InnerException;
+                }
+
+                device.HealReads();
+                ClassicAssert.IsTrue(pendingReadCompleted, $"The pending read did not complete; the device was read {device.FailedReadCount} times");
+                ClassicAssert.IsInstanceOf<TsavoriteIOException>(failure, "The unreadable record should fail the pending read");
+                ClassicAssert.AreEqual(1, device.FailedReadCount, "The read that could not be satisfied should not be retried");
+
+                // The failed operation must be fully retired, leaving the session able to complete further reads.
+                ClassicAssert.IsTrue(bContext.Read(diskKey, ref input, ref output, Empty.Default).IsPending);
+                ClassicAssert.IsTrue(bContext.CompletePendingWithOutputs(out var outputs, wait: true));
+                using (outputs)
+                {
+                    ClassicAssert.IsTrue(outputs.Next());
+                    ClassicAssert.IsTrue(outputs.Current.Status.Found);
+                    ClassicAssert.AreEqual(0, outputs.Current.Output.value.vfield1);
+                }
+            }
+            finally
+            {
+                if (pendingReadCompleted)
+                    session.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Device whose reads, while failing, complete asynchronously without delivering any bytes: either cleanly, as
+        /// a read past the end of a missing segment file does, or with an error code.
+        /// </summary>
+        private sealed class UndeliverableReadDevice : StorageDeviceBase
+        {
+            private readonly IDevice underlying;
+            private volatile int failureErrorCode = -1;
+            private int failedReadCount;
+
+            internal int FailedReadCount => Volatile.Read(ref failedReadCount);
+
+            internal UndeliverableReadDevice(IDevice underlying)
+                : base(underlying.FileName, underlying.SectorSize, underlying.Capacity)
+                => this.underlying = underlying;
+
+            internal void FailReads(bool withErrorCode) => failureErrorCode = withErrorCode ? 5 : 0;
+
+            internal void HealReads() => failureErrorCode = -1;
+
+            public override void Initialize(long segmentSize, LightEpoch epoch = null, bool omitSegmentIdFromFilename = false)
+            {
+                base.Initialize(segmentSize, epoch, omitSegmentIdFromFilename);
+                underlying.Initialize(segmentSize, epoch, omitSegmentIdFromFilename);
+            }
+
+            public override void RemoveSegmentAsync(int segment, AsyncCallback callback, IAsyncResult result)
+                => underlying.RemoveSegmentAsync(segment, callback, result);
+
+            public override void WriteAsync(IntPtr sourceAddress, int segmentId, ulong destinationAddress, uint numBytesToWrite,
+                DeviceIOCompletionCallback callback, object context)
+                => underlying.WriteAsync(sourceAddress, segmentId, destinationAddress, numBytesToWrite, callback, context);
+
+            public override void ReadAsync(int segmentId, ulong sourceAddress, IntPtr destinationAddress, uint readLength,
+                DeviceIOCompletionCallback callback, object context)
+            {
+                var errorCode = failureErrorCode;
+                if (errorCode < 0)
+                {
+                    underlying.ReadAsync(segmentId, sourceAddress, destinationAddress, readLength, callback, context);
+                    return;
+                }
+
+                _ = Interlocked.Increment(ref failedReadCount);
+                _ = ThreadPool.UnsafeQueueUserWorkItem(_ =>
+                {
+                    // Like a real device's completion thread, an exception from the callback must not take down the process.
+                    try
+                    {
+                        callback((uint)errorCode, 0, context, ioException: null);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }, null);
+            }
+
+            public override void Dispose() => underlying.Dispose();
         }
 
         static void TestDeviceWriteRead(IDevice log)

@@ -541,9 +541,13 @@ namespace Garnet.server
                 // If periodic compaction is enabled and this is called from checkpointing, skip compaction
                 if (isFromCheckpoint && StoreWrapper.serverOptions.CompactionFrequencySecs > 0) return;
 
+                // A checkpoint that runs compaction deletes the compacted segments itself, once its metadata is durable.
+                // Deleting them earlier strips the previous checkpoint - the one recovery uses if this checkpoint does not
+                // complete - of segments it still needs.
+                var forceDelete = !isFromCheckpoint && StoreWrapper.runtimeConfig.GetBool(ServerConfigType.COMPACTION_FORCE_DELETE);
+
                 await DoCompactionAsync(db, StoreWrapper.runtimeConfig.GetInt(ServerConfigType.COMPACTION_MAX_SEGMENTS), 1,
-                    StoreWrapper.runtimeConfig.GetEnum<LogCompactionType>(ServerConfigType.COMPACTION_TYPE),
-                    StoreWrapper.runtimeConfig.GetBool(ServerConfigType.COMPACTION_FORCE_DELETE));
+                    StoreWrapper.runtimeConfig.GetEnum<LogCompactionType>(ServerConfigType.COMPACTION_TYPE), forceDelete);
             }
             catch (Exception ex)
             {

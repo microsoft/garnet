@@ -44,6 +44,10 @@ namespace Garnet.test
         // so it only has to outlast the return of an abort that does not wait, which does no blocking work at all.
         static readonly TimeSpan AbortBlockedGracePeriod = TimeSpan.FromSeconds(1);
 
+        // Small segments let a test grow the log past the compaction threshold with little data.
+        const string CompactionSegmentSize = "16k";
+        const int CompactionMaxSegments = 2;
+
         GarnetServer server;
         GarnetServerOptions options;
         FailingCheckpointDeviceFactoryCreator deviceFactoryCreator;
@@ -66,7 +70,7 @@ namespace Garnet.test
 
         GarnetServer CreateServer(bool tryRecover) => CreateServer(tryRecover, enableAof: false);
 
-        GarnetServer CreateServer(bool tryRecover, bool enableAof)
+        GarnetServer CreateServer(bool tryRecover, bool enableAof, bool forceDeleteCompaction = false)
         {
             // Built through GetGarnetServerOptions rather than CreateGarnetServer because only the options object
             // exposes DeviceFactoryCreator, which is how the checkpoint failure is injected.
@@ -76,7 +80,16 @@ namespace Garnet.test
                 endpoint: TestUtils.EndPoint,
                 enableCluster: false,
                 enableAOF: enableAof,
-                tryRecover: tryRecover);
+                tryRecover: tryRecover,
+                lowMemory: forceDeleteCompaction,
+                segmentSize: forceDeleteCompaction ? CompactionSegmentSize : "1g",
+                compactionType: forceDeleteCompaction ? LogCompactionType.Lookup : LogCompactionType.Scan);
+
+            if (forceDeleteCompaction)
+            {
+                options.CompactionMaxSegments = CompactionMaxSegments;
+                options.CompactionForceDelete = true;
+            }
 
             deviceFactoryCreator = new FailingCheckpointDeviceFactoryCreator(options.StoreCheckpointBaseDirectory);
             options.DeviceFactoryCreator = deviceFactoryCreator;
@@ -287,6 +300,68 @@ namespace Garnet.test
             }
 
             ClassicAssert.IsTrue(blocking.Completed.Wait(CheckpointTimeout), "Blocking state machine never finished");
+        }
+
+        /// <summary>
+        /// Compaction run by a checkpoint with force delete set must not delete the compacted log segments before that
+        /// checkpoint is durable. Until then recovery uses the previous checkpoint - after a failed checkpoint as here,
+        /// or a crash mid-checkpoint - and that checkpoint still needs those segments.
+        /// </summary>
+        [Test]
+        public void ForceDeleteCompactionKeepsSegmentsThePreviousCheckpointNeeds()
+        {
+            server.Dispose();
+            server = CreateServer(tryRecover: false, enableAof: true, forceDeleteCompaction: true);
+            server.Start();
+
+            const int KeyCount = 64;
+            var value = new string('v', 512);
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < KeyCount; i++)
+                    db.StringSet($"{TestKey}{i}", value);
+
+                // The log is still below the compaction threshold, so this checkpoint covers the log from its start.
+                ClassicAssert.AreEqual("OK", db.Execute("SAVE").ToString());
+                var log = server.Provider.StoreWrapper.store.Log;
+                var checkpointBeginAddress = log.BeginAddress;
+
+                // Grow the log past the threshold with records that compaction discards.
+                for (var i = 0; i < 256; i++)
+                    db.StringSet($"filler{i}", value);
+                for (var i = 0; i < 256; i++)
+                    db.KeyDelete($"filler{i}");
+
+                // This checkpoint compacts and then fails, so the first checkpoint remains the latest durable one.
+                deviceFactoryCreator.FailureMode = CheckpointDeviceFailure.SnapshotLogDevicesOnly;
+                _ = Assert.Throws<RedisServerException>(() => db.Execute("SAVE"));
+                ClassicAssert.Greater(log.BeginAddress, checkpointBeginAddress, "The failed checkpoint should have compacted the log");
+            }
+
+            server.Dispose(false);
+            server = CreateServer(tryRecover: true, enableAof: true, forceDeleteCompaction: true);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < KeyCount; i++)
+                    ClassicAssert.AreEqual(value, db.StringGet($"{TestKey}{i}").ToString(), $"{TestKey}{i} was not recovered");
+
+                // A checkpoint that completes deletes the segments its compaction released, in the background.
+                ClassicAssert.AreEqual("OK", db.Execute("SAVE").ToString());
+                var firstLiveSegment = server.Provider.StoreWrapper.store.Log.BeginAddress >> options.SegmentSizeBits(isObj: false);
+                ClassicAssert.Greater(firstLiveSegment, 0, "The checkpoint should have compacted the log");
+
+                long[] segments;
+                var deadline = DateTime.UtcNow + CheckpointTimeout;
+                while ((segments = GetLogSegments()).Any(s => s < firstLiveSegment) && DateTime.UtcNow < deadline)
+                    Thread.Sleep(10);
+                ClassicAssert.IsFalse(segments.Any(s => s < firstLiveSegment),
+                    $"Segments below {firstLiveSegment} survived a completed checkpoint: {string.Join(",", segments)}");
+            }
         }
 
         [Test]
@@ -514,6 +589,13 @@ namespace Garnet.test
                 Assert.That(store._indexCheckpoint.main_ht_device, Is.Null, "Index hash table device was leaked");
             });
         }
+
+        /// <summary>
+        /// Numbers of the main log segments on disk.
+        /// </summary>
+        static long[] GetLogSegments()
+            => [.. Directory.GetFiles(TestUtils.MethodTestDir, "hlog.*", SearchOption.AllDirectories)
+                .Select(f => long.Parse(Path.GetExtension(f).AsSpan(1))).Order()];
 
         /// <summary>
         /// Number of files written under the given database's log checkpoint directory.

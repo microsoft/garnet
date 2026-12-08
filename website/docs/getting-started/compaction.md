@@ -32,6 +32,10 @@ After the compaction strategy is applied on the candidate segments, they are ina
 immediately deleted from disk by default, since doing so can cause data loss in case the server crashes before taking the next checkpoint (and the AOF is disabled).
 Instead, the next checkpoint will automatically cause the deletion of the inactive segments.
 
-In case you are not taking checkpoints and want to force the physical deletion of inactive segments immediately after the compaction strategy is applied, you can specify
-the override `CompactionForceDelete` or `--compaction-force-delete` switch. Note that this option can cause data loss when we recover to the previous 
-checkpoint, in case the AOF is disabled.
+When compaction runs as part of a checkpoint (`CompactionFrequencySecs` is 0), that checkpoint deletes the inactive segments as soon as it completes. They are kept
+until then because the previous checkpoint, which recovery uses if this one does not complete, still needs them.
+
+In case you run background compaction (`--compaction-freq`), are not taking checkpoints, and want to force the physical deletion of inactive segments immediately after
+the compaction strategy is applied, you can specify the override `CompactionForceDelete` or `--compaction-force-delete` switch. Do not combine this with checkpoints:
+recovering from a checkpoint taken before the compaction needs the deleted segments, and the AOF cannot stand in for them because each checkpoint truncates it.
+The switch has no effect on compaction that runs as part of a checkpoint.
