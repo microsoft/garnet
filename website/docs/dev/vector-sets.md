@@ -432,13 +432,13 @@ The most complicated of our callbacks, the signature is:
 void ReadCallbackUnmanaged(ulong context, uint numKeys, uint valueLengthHint, nint keysData, nuint keysLength, nint dataCallback, nint dataCallbackContext)
 ```
 
-`context` identifies which Vector Set is being operated on AND the associated namespace, `numKeys` tells us how many keys have been encoded into `keysData`, `keysData` and `keysLength` define a `Span<byte>` of length prefixied keys, `dataCallback` is a `delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>` used to push found keys back into DiskANN, and `dataCallbackContext` is passed back unaltered to `dataCallback`.
+`context` identifies which Vector Set is being operated on AND the associated namespace, `numKeys` tells us how many keys have been encoded into `keysData`, `keysData` and `keysLength` define a `Span<byte>` of length prefixied keys, `dataCallback` is a `delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>` used to push found keys back into DiskANN, and `dataCallbackContext` is passed back unaltered to `dataCallback`.
 
 `valueLengthHint` is the number of bytes DiskANN expects _each_ record to be if found.  This value is just a hint, it's OK if it's wrong.  It is better to be too large than too small, within reason.
 
 In the `Span<byte>` defined by `keysData` and `keysLength` the keys are length prefixed with a 4-byte little endian `int`.
 
-As we find keys, we invoke `dataCallback(index, dataCallbackContext, dataPointer, dataLengthLength)`.  Invocations may be out of order, so `index` must be used to correlate data with keys.  If a key is not found, its index is simply skipped.  The benefits of this is that we don't copy data out of the Tsavorite log as part of reads, DiskANN is able to do distance calculations and traversal over in-place data.
+As we find keys, we invoke `dataCallback(index, context, dataCallbackContext, dataPointer, dataLengthLength)`.  Invocations may be out of order, so `index` must be used to correlate data with keys.  If a key is not found, its index is simply skipped.  The benefits of this is that we don't copy data out of the Tsavorite log as part of reads, DiskANN is able to do distance calculations and traversal over in-place data.
 
 > [!NOTE]
 > Each invocation of `dataCallback` is a managed -&gt; native transition, which can add up very quickly.  We've reduced that as much as possible with function points and `SuppressGCTransition`, but that comes with risks.
@@ -480,12 +480,16 @@ This callback returns 1 if the key was found and removed, and 0 otherwise.
 
 A more complicated callback, the signature is:
 ```csharp
-byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint dataCallback, nint dataCallbackContext)
+byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint writeLengthCallback, nint dataCallback, nint dataCallbackContext)
 ```
 
 `context` identifies which Vector Set is being operated on AND the associated namespace,  and `keyData` and `keyLength` represent a `Span<byte>` of the key to create, read, or update.
 
 `writeLength` is the desired number of bytes, this is only used used if we are creating a new key-value pair.
+
+`writeLengthCallback` is `delegate* unmanaged[CDecl, SuppressGCTransition]<nint, nint, nuint, nint, byte>` which takes `dataCallbackContext`, `dataPointer`, `dataLength`, `ref desiredSize` and returns a boolean value of `0` or `1`.  It is invoked for new values with a null `dataPointer` and for an existing value with the current data.  It may be invoked multiple times if concurrent updates are happening to the same key.
+
+Only one of `writeLength` or `writeLengthCallback` may be non-zero.
 
 As with the write and delete callbacks, DiskANN guarantees an extra 4-bytes BEFORE `keyData`.
 

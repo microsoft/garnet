@@ -81,7 +81,7 @@ namespace Garnet.server
             private readonly ReadOnlySpan<byte> namespaceBytes;
             private readonly PinnedSpanByte lengthPrefixedKeys;
 
-            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void> callback;
+            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void> callback;
             public readonly nint callbackContext;
 
             private int currentIndex;
@@ -96,7 +96,7 @@ namespace Garnet.server
                 this.namespaceBytes = namespaceBytes;
                 this.lengthPrefixedKeys = lengthPrefixedKeys;
 
-                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>)callback;
+                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>)callback;
                 this.callbackContext = callbackContext;
 
                 currentIndex = 0;
@@ -285,7 +285,7 @@ namespace Garnet.server
             private readonly Span<ulong> foundBitmap;
             private readonly Span<ulong> pendingBitmapUpdates;
 
-            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void> callback;
+            public readonly delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void> callback;
             public readonly nint callbackContext;
 
             /// <summary>
@@ -321,7 +321,7 @@ namespace Garnet.server
                 this.foundBitmap.Clear();
                 pendingBitmapUpdates[..this.foundBitmap.Length].Clear();
 
-                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, nint, nint, nuint, void>)callback;
+                this.callback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<int, ulong, nint, nint, nuint, void>)callback;
                 this.callbackContext = callbackContext;
 
                 ReadCopyOptions = readOpts;
@@ -568,7 +568,7 @@ namespace Garnet.server
         private unsafe delegate* unmanaged[Cdecl]<ulong, uint, uint, nint, nuint, nint, nint, void> ReadCallbackPtr { get; } = &ReadCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nint, nuint, byte> WriteCallbackPtr { get; } = &WriteCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, byte> DeleteCallbackPtr { get; } = &DeleteCallbackUnmanaged;
-        private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nuint, nint, nint, byte> ReadModifyWriteCallbackPtr { get; } = &ReadModifyWriteCallbackUnmanaged;
+        private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, nuint, nint, nint, nint, byte> ReadModifyWriteCallbackPtr { get; } = &ReadModifyWriteCallbackUnmanaged;
         private unsafe delegate* unmanaged[Cdecl]<ulong, nint, nuint, void> LogCallbackPtr { get; } = &LogCallbackUnmanaged;
 
         private static readonly FilterCallbackDelegate FilterCallbackObject = FilterCallbackManaged;
@@ -679,7 +679,7 @@ namespace Garnet.server
             nint dataCallbackContext
         )
         {
-            // dataCallback takes: index, dataCallbackContext, data pointer, data length, and returns nothing
+            // dataCallback takes: index, active context, dataCallbackContext, data pointer, data length, and returns nothing
             Span<byte> nsBytesRaw = stackalloc byte[sizeof(uint)];
             Span<byte> nsBytes = nsBytesRaw;
             StoreContextInNamespace(context, ref nsBytes);
@@ -711,6 +711,8 @@ namespace Garnet.server
                 Span<ulong> notFoundBitmap = stackalloc ulong[(int)(keysLength / 64) + (keysLength % 64 == 0 ? 0 : 1)];
                 Span<ulong> scratchBitmap = stackalloc ulong[notFoundBitmap.Length];
 
+                var firstLookup = true;
+
                 var enumerable = new VectorReadBatchWithContextChain(dataCallback, dataCallbackContext, notFoundBitmap, scratchBitmap, numKeys, PinnedSpanByte.FromPinnedPointer((byte*)keysData, (int)keysLength), nsBytes, readCopyOptions, (int)valueLengthHintWithOverhead);
 
                 ref var ctx = ref ActiveThreadSession.vectorBasicContext;
@@ -729,6 +731,27 @@ namespace Garnet.server
                     }
 
                     // Move to next context in the COW
+                    if (firstLookup)
+                    {
+                        // We use whatever DiskANN gave us for the first lookup
+                        //
+                        // BUT they can request we skip further into the chain by passing something other
+                        // than the "highest" context - one the first retry check to see if they did
+                        // and skipp all the "known dead"-contexts.
+                        var skippedTo = remainingContexts.IndexOf(context & ~(ContextStep - 1));
+                        if (skippedTo != -1)
+                        {
+                            remainingContexts = remainingContexts[(skippedTo + 1)..];
+
+                            if (remainingContexts.IsEmpty)
+                            {
+                                break;
+                            }
+                        }
+
+                        firstLookup = false;
+                    }
+
                     var nextRootContext = remainingContexts[0];
                     remainingContexts = remainingContexts[1..];
 
@@ -862,18 +885,24 @@ namespace Garnet.server
         }
 
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
-        private static byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint dataCallback, nint dataCallbackContext)
+        private static byte ReadModifyWriteCallbackUnmanaged(ulong context, nint keyData, nuint keyLength, nuint writeLength, nint writeLengthCallback, nint dataCallback, nint callbackContext)
         {
             const int MaximumOnStackAllocationBytes = 1_024;
 
             Debug.Assert(((context & (ContextStep - 1)) is DiskANNService.InternalIdMap or DiskANNService.Attributes) || (keyLength % 4) == 0, "Unaligned key provided by DiskANN");
+            Debug.Assert((writeLength != 0 && writeLengthCallback == 0) || (writeLength == 0 && writeLengthCallback != 0), "Only one of writeLength and writeLengthCallback can be set");
 
             ref var ctx = ref ActiveThreadSession.vectorBasicContext;
 
             VectorInput input = default;
             input.Callback = dataCallback;
-            input.CallbackContext = dataCallbackContext;
+            input.CallbackContext = callbackContext;
             input.WriteDesiredSize = (int)writeLength;
+            unsafe
+            {
+                // WriteLengthCallback is: data callback, data pointer (maybe null), data length (may be 0), out nuint size and returns a bool (0 == false, 1 == true)
+                input.WriteLengthCallback = (delegate* unmanaged[Cdecl, SuppressGCTransition]<nint, nint, nuint, nint, byte>)writeLengthCallback;
+            }
 
             // If we're modifying a shallow copy, the RMW should _fail_ to create a new record until we consult the (already immutable) chain of contexts
             input.CopyOnWrite = !ActiveThreadShallowCopyBackReferences.IsEmpty ? VectorInput.CopyOnWriteOperation.DisallowCreate : default;
@@ -894,6 +923,14 @@ namespace Garnet.server
                 var copyDataSpan = writeLength <= MaximumOnStackAllocationBytes ? stackalloc byte[MaximumOnStackAllocationBytes] : default;
 
                 var remainingContexts = ActiveThreadShallowCopyBackReferences.Span;
+
+                // Check to see if we should skip some contexts in the lookup chain
+                var ixOfFirstContext = remainingContexts.IndexOf(context & ~(ContextStep - 1));
+                if (ixOfFirstContext != -1)
+                {
+                    // DiskANN has asked that we skip some lookups
+                    remainingContexts = remainingContexts[(ixOfFirstContext + 1)..];
+                }
 
                 while (!remainingContexts.IsEmpty)
                 {
@@ -998,6 +1035,10 @@ namespace Garnet.server
             ref var ctx = ref ActiveThreadSession.vectorBasicContext;
 
             var remainingContexts = allowContextTraveral ? ActiveThreadShallowCopyBackReferences.Span : default;
+
+            // We only ever use this from the managed side, so we can't safely skip contexts in the lookup chain
+            //
+            // Only DiskANN has the knowledge to do that safely
 
             // Skip some number of contexts if configured
             // 

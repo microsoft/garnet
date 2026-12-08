@@ -316,6 +316,12 @@ namespace Garnet.server
                         contextMetadatas[contextIndex].MarkMigrationComplete(contextIndex != 0, contextValue, hashSlot);
 
                         _ = dirtyContextMetadatas.Add(contextIndex);
+
+                        // Update shallow copy back refs once the index is created
+                        if (shallowCopyOfContext != 0)
+                        {
+                            shallowCopyBackReferences[context] = shallowCopyOfContext;
+                        }
                     }
 
                     UpdateContextMetadata(ref ActiveThreadSession.vectorBasicContext);
@@ -423,6 +429,7 @@ namespace Garnet.server
                     namespaces ??= [];
 
                     ReadIndex(indexSpan, out var context, out _, out _, out _, out _, out _, out _, out var flags, out var shallowCopyOfContext, out _);
+
                     for (var i = 0UL; i < ContextStep; i++)
                     {
                         _ = namespaces.Add(context + i);
