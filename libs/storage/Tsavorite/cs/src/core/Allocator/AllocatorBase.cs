@@ -2461,6 +2461,15 @@ namespace Tsavorite.core
                 numPages++;
         }
 
+        /// <summary>
+        /// Returns the start of the page holding the last address below <paramref name="beginAddress"/>. Flushes do not write ranges wholly below this
+        /// page, as they hold no live records, but do write this page up to <paramref name="beginAddress"/> so that it is on disk from its start:
+        /// a later flush of the rest of the page reads back its partial first sector, truncation to <paramref name="beginAddress"/> reads its
+        /// <see cref="PageHeader"/>, and recovery and scans read the page holding <paramref name="beginAddress"/> from its start.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long GetLowestWrittenPageAddress(long beginAddress) => GetAddressOfStartOfPageOfAddress(beginAddress - 1);
+
         private protected bool PrepareFlushAsyncResult(long fromAddress, long untilAddress, bool noFlush, long flushPage, out PageAsyncFlushResult<Empty> asyncResult)
         {
             // Default to writing the full page.
@@ -2489,10 +2498,11 @@ namespace Tsavorite.core
 
             // We skip if either of the following, and need to check both.
             var skip = false;
-            if (asyncResult.untilAddress <= BeginAddress)
+            if (asyncResult.untilAddress <= GetLowestWrittenPageAddress(BeginAddress))
             {
-                // Short circuit as no flush needed; just advance the flushed until address to BeginAddress.
-                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, BeginAddress, out _);
+                // Short circuit as no flush needed; just mark the range flushed. Marking no further than untilAddress means FlushedUntilAddress
+                // passes the lowest written page only once its write completes.
+                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, asyncResult.untilAddress, out _);
                 ShiftFlushedUntilAddress();
                 skip = true;
             }

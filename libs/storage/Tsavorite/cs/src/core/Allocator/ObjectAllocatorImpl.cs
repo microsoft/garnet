@@ -516,17 +516,12 @@ namespace Tsavorite.core
         protected override void TruncateUntilAddressBlocking(long toAddress)
         {
             // First get the segment of the object log to remove. We've put the lowest object log position used by a page into its PageHeader.
-            // If toAddress is in the middle of a main log page, we must limit objectlog truncation to the lowest segment used by the that page.
-            // If toAddress is not past the PageHeader, then assume it is the start of the page and its PageHeader hasn't been written, so use
-            // the previous page.
+            // Read it from the page holding the last address below toAddress: if toAddress is in the middle of a page, that page's records at
+            // and above toAddress may use the lowest segment, and if toAddress is at the start of a page, that page may not have been written yet.
+            // Flushes write this page even when BeginAddress is shifted to toAddress above FlushedUntilAddress (see GetLowestWrittenPageAddress).
             var objectLogSegment = -1;
             if (objectLogDevice is not null)
-            {
-                var addressOfStartOfMainLogPage = GetAddressOfStartOfPageOfAddress(toAddress);
-                if (GetOffsetOnPage(toAddress) <= PageHeader.Size && addressOfStartOfMainLogPage >= PageSize)
-                    addressOfStartOfMainLogPage -= PageSize;
-                objectLogSegment = GetLowestObjectLogSegmentInUse(addressOfStartOfMainLogPage);
-            }
+                objectLogSegment = GetLowestObjectLogSegmentInUse(GetLowestWrittenPageAddress(toAddress));
 
             // Now do the actual truncations.
             base.TruncateUntilAddressBlocking(toAddress);

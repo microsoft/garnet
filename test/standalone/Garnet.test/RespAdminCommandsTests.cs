@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -613,6 +614,92 @@ namespace Garnet.test
 
             retValue = db.StringGet("mykey");
             ClassicAssert.AreEqual(null, retValue);
+        }
+
+        // Flushing shifts the store's BeginAddress to its tail, above pages not yet written to disk. The checkpoint that follows must remove
+        // the store-log segments below BeginAddress, writes after the flush must be able to flush the page holding BeginAddress, and recovery
+        // must restore exactly those writes.
+        [Test]
+        public void SeFlushThenSaveTruncatesStoreLogAndRecovers([Values(RespCommand.FLUSHALL, RespCommand.FLUSHDB)] RespCommand cmd)
+        {
+            const int numKeys = 2000;
+            const string segmentSize = "64k";
+            var waitTimeout = TimeSpan.FromSeconds(30);
+
+            server.Dispose();
+            server = CreateServer(tryRecover: false, memorySize: "256k", out var storeLogDir);
+            server.Start();
+
+            using (var redis = ConnectionMultiplexer.Connect(GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                Load(db, "before");
+
+                var log = server.Provider.StoreWrapper.store.Log;
+                _ = db.Execute(cmd.ToString());
+                var beginAddress = log.BeginAddress;
+                ClassicAssert.AreEqual(log.TailAddress, beginAddress);
+                _ = db.Execute("SAVE");
+
+                // The checkpoint removes every main-log segment below the one holding BeginAddress, and the object-log segments holding only
+                // the objects of flushed keys.
+                var beginSegment = beginAddress / ServerOptions.ParseSize(segmentSize, out _);
+                ClassicAssert.Greater(beginSegment, 1);
+                ClassicAssert.IsTrue(SpinWait.SpinUntil(() => Enumerable.Range(0, (int)beginSegment).All(segment => !File.Exists(Path.Combine(storeLogDir, $"hlog.{segment}")))
+                    && !File.Exists(Path.Combine(storeLogDir, "hlog_objs.0")), waitTimeout),
+                    $"store log not truncated below BeginAddress {beginAddress}; remaining: "
+                    + string.Join(", ", Directory.GetFiles(storeLogDir, "hlog*").Select(Path.GetFileName).Order()));
+
+                // Enough writes that the page holding BeginAddress is flushed and evicted.
+                Load(db, "after");
+                ClassicAssert.Greater(log.HeadAddress, beginAddress);
+                _ = db.Execute("SAVE");
+            }
+
+            // Recovery holds every page from BeginAddress in memory, so it reads the page holding BeginAddress from disk, from its start.
+            server.Dispose(false);
+            var recovered = CreateServer(tryRecover: true, memorySize: "8m", out _);
+            var start = Task.Run(recovered.Start);
+            ClassicAssert.IsTrue(start.Wait(waitTimeout), "recovery did not complete");
+            start.GetAwaiter().GetResult();
+            server = recovered;
+
+            using (var redis = ConnectionMultiplexer.Connect(GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                for (var i = 0; i < numKeys; i++)
+                {
+                    ClassicAssert.AreEqual(StringValue("after", i), (string)db.StringGet(StringKey("after", i)), $"string {i}");
+                    ClassicAssert.AreEqual(HashValue("after", i), (string)db.HashGet(HashKey("after", i), "field"), $"hash {i}");
+                    ClassicAssert.IsFalse(db.KeyExists(StringKey("before", i)), $"flushed string {i}");
+                    ClassicAssert.IsFalse(db.KeyExists(HashKey("before", i)), $"flushed hash {i}");
+                }
+            }
+
+            static GarnetServer CreateServer(bool tryRecover, string memorySize, out string storeLogDir)
+            {
+                var options = GetGarnetServerOptions(MethodTestDir, MethodTestDir, EndPoint, enableCluster: false, tryRecover: tryRecover, lowMemory: true,
+                    memorySize: memorySize, segmentSize: segmentSize, compactionType: LogCompactionType.None);
+                options.ObjectLogSegmentSize = "4m";
+                storeLogDir = Path.Combine(options.LogDir, "Store");
+                return new GarnetServer(options);
+            }
+
+            static void Load(IDatabase db, string prefix)
+            {
+                var writes = new Task[2 * numKeys];
+                for (var i = 0; i < numKeys; i++)
+                {
+                    writes[2 * i] = db.StringSetAsync(StringKey(prefix, i), StringValue(prefix, i));
+                    writes[2 * i + 1] = db.HashSetAsync(HashKey(prefix, i), "field", HashValue(prefix, i));
+                }
+                Task.WaitAll(writes);
+            }
+
+            static string StringKey(string prefix, int i) => $"{prefix}:s:{i}";
+            static string HashKey(string prefix, int i) => $"{prefix}:h:{i}";
+            static string StringValue(string prefix, int i) => $"{prefix}:{i}:" + new string('s', 1000);
+            static string HashValue(string prefix, int i) => $"{prefix}:{i}:" + new string('h', 3000);
         }
 
         [Test]
