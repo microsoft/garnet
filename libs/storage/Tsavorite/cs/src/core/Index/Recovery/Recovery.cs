@@ -569,6 +569,9 @@ namespace Tsavorite.core
             hlogBase.Reset();
             lastIndexCheckpointStartAddress = 0;
 
+            // The free records are in the discarded log: their addresses are above the new log's tail, or will hold the records of a checkpoint recovered next
+            RevivificationManager.Reset();
+
             // Reset system state
             stateMachineDriver.SetSystemState(SystemState.Make(Phase.REST, 1));
             lastVersion = 0;

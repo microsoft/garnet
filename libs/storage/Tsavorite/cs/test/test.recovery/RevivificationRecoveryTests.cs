@@ -211,6 +211,45 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
+        /// Resetting the store discards its log, so the records freed before the reset must not be reused: their addresses lie above the
+        /// tail of the new log, or hold the records of the checkpoint that the store then recovers.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task RecordFreedBeforeResetIsNotReused([Values] bool recover)
+        {
+            const int NumKeys = 10;
+            const long InsertedKey = 1_000;
+            using var store = CreateStore();
+            using (var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions()))
+            {
+                var context = session.BasicContext;
+                for (var key = 0; key < NumKeys; key++)
+                    Upsert(context, key, key);
+                if (recover)
+                    await TakeCheckpointAsync(store, full: false);
+                for (var key = 0; key < NumKeys; key++)
+                    Assert.That(Delete(context, key).Record.InPlaceUpdated, Is.True);
+            }
+
+            store.Reset();
+            if (recover)
+                _ = await store.RecoverAsync();
+
+            using (var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions()))
+            {
+                var tailAddress = store.Log.TailAddress;
+                Upsert(session.BasicContext, InsertedKey, 20);
+                Assert.That(store.Log.TailAddress, Is.GreaterThan(tailAddress), "the inserted key took a record freed before the reset");
+            }
+
+            Assert.That(Read(store, InsertedKey), Is.EqualTo((true, 20L)), "the inserted key was lost");
+            for (var key = 0; key < NumKeys; key++)
+                Assert.That(Read(store, key), Is.EqualTo((recover, recover ? key : 0L)), $"key {key} does not have its recovered value");
+        }
+
+        /// <summary>
         /// A delete whose tombstone goes into a freed record below the index checkpoint's start address must survive recovery of a
         /// later hybrid-log checkpoint, rather than leave the key's earlier record reachable.
         /// </summary>

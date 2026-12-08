@@ -419,6 +419,13 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>Remove every record from the bin; no operation may add or take records meanwhile</summary>
+        internal void Clear()
+        {
+            new Span<FreeRecord>(records, recordCount).Clear();
+            isEmpty = true;
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void ScanForEmpty<TStoreFunctions, TAllocator>(FreeRecordPool<TStoreFunctions, TAllocator> recordPool, CancellationToken cancellationToken)
             where TStoreFunctions : IStoreFunctions
@@ -568,6 +575,13 @@ namespace Tsavorite.core
                 if (!bin.isEmpty)
                     bin.ScanForEmpty(this, cancellationToken);
             }
+        }
+
+        /// <summary>Remove every free record; no operation may add or take records meanwhile</summary>
+        internal void Clear()
+        {
+            foreach (var bin in bins)
+                bin.Clear();
         }
 
         public void Dispose()

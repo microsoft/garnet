@@ -67,6 +67,13 @@ namespace Tsavorite.core
             return false;
         }
 
+        /// <summary>Remove every free record, as the log they are in is discarded; no operation may run meanwhile</summary>
+        public readonly void Reset()
+        {
+            if (UseFreeRecordPool)
+                freeRecordPool.Clear();
+        }
+
         public void Dispose()
         {
             if (UseFreeRecordPool)
