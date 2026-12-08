@@ -172,6 +172,16 @@ public:
     virtual FASTER::core::Status WriteAsync(const void* source, uint64_t dest, uint32_t length,
                                             FASTER::core::AsyncIOCallback callback, void* context) = 0;
 
+    /// Single-attempt variants of ReadAsync / WriteAsync, for a caller that must not wait for room in a kernel ring: one of the
+    /// device's completion threads, which may be the only thread that reaps that ring. Each attempts the submission once and
+    /// returns Status::Pending, having submitted nothing and with no callback to follow, when the ring stays full through the
+    /// file layer's brief yield budget; the caller keeps the operation and retries it later. Every other status is as for
+    /// ReadAsync / WriteAsync. Only the Linux backends return Pending.
+    virtual FASTER::core::Status TryReadAsync(uint64_t source, void* dest, uint32_t length,
+                                              FASTER::core::AsyncIOCallback callback, void* context) = 0;
+    virtual FASTER::core::Status TryWriteAsync(const void* source, uint64_t dest, uint32_t length,
+                                               FASTER::core::AsyncIOCallback callback, void* context) = 0;
+
     virtual int CreateDir(const std::string& dir, bool delete_existing) = 0;
     virtual bool TryComplete() = 0;
     /// Drain only the calling thread's affine context/ring (see QueueIoHandler::TryCompleteMine).
@@ -277,8 +287,10 @@ private:
     /// on Pending we drop the EpochGuard (releasing the slot + protection), back off, then
     /// re-acquire and retry the whole op — which safely re-resolves the bundle under fresh
     /// protection. Status::Pending is fully contained here and never surfaces to the managed
-    /// caller. With the ring depth sized to the throttle limit this retry path is effectively
-    /// never taken; it remains a correctness safety net for genuine kernel-side EAGAIN.
+    /// caller of ReadAsync / WriteAsync. With the ring depth sized to the throttle limit this retry
+    /// path is effectively never taken; it remains a correctness safety net for genuine kernel-side
+    /// EAGAIN. The retry waits for completions to free room, so a thread that reaps the ring itself
+    /// must not take it: TryReadAsync / TryWriteAsync use SubmitOnceWithEpoch instead.
     template <typename SubmitFn>
     FASTER::core::Status SubmitWithEpoch(SubmitFn&& submit) {
         // Outside-epoch retry backoff: yield this many times (cheap) before falling back to a
@@ -305,6 +317,36 @@ private:
             }
             ++retries;
         }
+    }
+
+    /// Runs an IO submission once under epoch protection and returns its status, including the Status::Pending that
+    /// SubmitWithEpoch retries. Pending means nothing was submitted (the file layer's RAII guards have freed the per-op
+    /// io_context), so the caller may retry the whole operation later. Used by TryReadAsync / TryWriteAsync.
+    template <typename SubmitFn>
+    FASTER::core::Status SubmitOnceWithEpoch(SubmitFn&& submit) {
+        EpochGuard guard{ epoch_ };
+        return submit();
+    }
+
+    /// Forwards a file-layer completion to the managed caller's callback, with its context, both carried in the AsyncIoContext.
+    static void ForwardCompletion(FASTER::core::IAsyncContext* ctxt, FASTER::core::Status result, size_t bytes_transferred) {
+        FASTER::core::CallbackContext<AsyncIoContext> context{ ctxt };
+        context->callback((FASTER::core::IAsyncContext*)context->context, result, bytes_transferred);
+    }
+
+    /// Makes one read submission through the file layer; the caller holds the epoch. Status::Pending means the kernel ring
+    /// stayed full through the file layer's yield budget and nothing was submitted.
+    FASTER::core::Status SubmitRead(uint64_t source, void* dest, uint32_t length,
+                                    FASTER::core::AsyncIOCallback callback, void* context) {
+        AsyncIoContext io_context{ context, callback };
+        return log_.ReadAsync(source, dest, length, ForwardCompletion, io_context);
+    }
+
+    /// Makes one write submission through the file layer; see SubmitRead.
+    FASTER::core::Status SubmitWrite(const void* source, uint64_t dest, uint32_t length,
+                                     FASTER::core::AsyncIOCallback callback, void* context) {
+        AsyncIoContext io_context{ context, callback };
+        return log_.WriteAsync(source, dest, length, ForwardCompletion, io_context);
     }
 
     /// Waits until `done` is set by a segment removal's deferred close and delete, so that the files are gone when the removal
@@ -510,25 +552,29 @@ public:
 
     FASTER::core::Status ReadAsync(uint64_t source, void* dest, uint32_t length,
                                    FASTER::core::AsyncIOCallback callback, void* context) override {
-        AsyncIoContext io_context{ context, callback };
-        auto callback_ = [](FASTER::core::IAsyncContext* ctxt, FASTER::core::Status result, size_t bytes_transferred) {
-            FASTER::core::CallbackContext<AsyncIoContext> context{ ctxt };
-            context->callback((FASTER::core::IAsyncContext*)context->context, result, bytes_transferred);
-            };
         return SubmitWithEpoch([&]() {
-            return log_.ReadAsync(source, dest, length, callback_, io_context);
+            return SubmitRead(source, dest, length, callback, context);
         });
     }
 
     FASTER::core::Status WriteAsync(const void* source, uint64_t dest, uint32_t length,
                                     FASTER::core::AsyncIOCallback callback, void* context) override {
-        AsyncIoContext io_context{ context, callback };
-        auto callback_ = [](FASTER::core::IAsyncContext* ctxt, FASTER::core::Status result, size_t bytes_transferred) {
-            FASTER::core::CallbackContext<AsyncIoContext> context{ ctxt };
-            context->callback((FASTER::core::IAsyncContext*)context->context, result, bytes_transferred);
-            };
         return SubmitWithEpoch([&]() {
-            return log_.WriteAsync(source, dest, length, callback_, io_context);
+            return SubmitWrite(source, dest, length, callback, context);
+        });
+    }
+
+    FASTER::core::Status TryReadAsync(uint64_t source, void* dest, uint32_t length,
+                                      FASTER::core::AsyncIOCallback callback, void* context) override {
+        return SubmitOnceWithEpoch([&]() {
+            return SubmitRead(source, dest, length, callback, context);
+        });
+    }
+
+    FASTER::core::Status TryWriteAsync(const void* source, uint64_t dest, uint32_t length,
+                                       FASTER::core::AsyncIOCallback callback, void* context) override {
+        return SubmitOnceWithEpoch([&]() {
+            return SubmitWrite(source, dest, length, callback, context);
         });
     }
 
