@@ -367,7 +367,8 @@ namespace Garnet
                 return;
             }
 
-            var unresolved = new List<(string user, string name)>();
+            // Diagnostics report each unresolved command name once; ACL user names are not included.
+            var unresolved = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in acl.GetUserHandles())
             {
                 var u = kv.Value.User;
@@ -375,14 +376,14 @@ namespace Garnet
                 {
                     if (!customCommandManager.IsCustomCommandRegistered(name))
                     {
-                        unresolved.Add((kv.Key, name));
+                        _ = unresolved.Add(name);
                     }
                 }
                 foreach (var name in u.CustomCommandsDenied)
                 {
                     if (!customCommandManager.IsCustomCommandRegistered(name))
                     {
-                        unresolved.Add((kv.Key, name));
+                        _ = unresolved.Add(name);
                     }
                 }
             }
@@ -392,17 +393,16 @@ namespace Garnet
                 return;
             }
 
-            foreach (var (user, name) in unresolved)
+            foreach (var name in unresolved)
             {
-                logger?.LogWarning("ACL rule references custom command '{name}' for user '{user}' which is not registered with any loaded module", name, user);
+                logger?.LogWarning("ACL rules reference custom command '{name}' which is not registered with any loaded module", name);
             }
 
             if (opts.AclStrictCustomCommands)
             {
                 // Strict mode: fail closed so operators can't accidentally ship an ACL with typos
                 // that would silently match no command (and therefore deny by default at dispatch).
-                var entries = string.Join(", ", unresolved.Select(t => $"({t.user},{t.name})"));
-                throw new GarnetException($"ACL strict mode: {unresolved.Count} unresolved (user, custom-command) entries in ACL rules: {entries}. Disable acl-strict-custom-commands or load the appropriate module(s).");
+                throw new GarnetException($"ACL strict mode: {unresolved.Count} unresolved custom command name(s) in ACL rules: {string.Join(", ", unresolved)}. Disable acl-strict-custom-commands or load the appropriate module(s).");
             }
         }
 
