@@ -107,7 +107,7 @@ namespace Tsavorite.test.recovery
 
         /// <summary>The read-cache variant of the checkpoint rewrites each bucket before writing it; this test does
         /// not exercise read-cache eviction, so the rewrite is a no-op.</summary>
-        private static unsafe SkipReadCache NoOpSkipReadCache() => static bucket => { };
+        private static unsafe SkipReadCache NoOpSkipReadCache() => static (bucket, sourceBucket) => { };
 
         /// <summary>Assert that <paramref name="requests"/> cover [0, <paramref name="totalBytes"/>) exactly once, in
         /// order, with no request larger than <paramref name="maxBytesPerRequest"/>.</summary>
