@@ -4,7 +4,6 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
-using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -89,6 +88,26 @@ namespace Tsavorite.test.recovery
             public override void Serialize(IHeapObject obj) => ((SharedListHeapObject)obj).DoSerialize(writer);
         }
 
+        /// <summary>Serializes through <see cref="HeapObjectBase.Serialize"/>, as Garnet does, so a released superseded object is written as a null object.</summary>
+        internal sealed class NullableSharedListSerializer : BinaryObjectSerializer<IHeapObject>
+        {
+            public override void Deserialize(out IHeapObject obj)
+            {
+                if (reader.ReadBoolean())
+                {
+                    obj = null;
+                    return;
+                }
+                var count = reader.ReadInt32();
+                var items = new List<int>(count);
+                for (var i = 0; i < count; i++)
+                    items.Add(reader.ReadInt32());
+                obj = new SharedListHeapObject(items);
+            }
+
+            public override void Serialize(IHeapObject obj) => ((SharedListHeapObject)obj).Serialize(writer);
+        }
+
         /// <summary>Pauses the checkpoint state machine on entry to a chosen phase so the test can act in that window.</summary>
         private sealed class PauseAtPhase(Phase pauseAt) : IStateMachineCallback
         {
@@ -110,10 +129,10 @@ namespace Tsavorite.test.recovery
             DeleteDirectory(MethodTestDir, wait: true);
             log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "SharedObj.log"), deleteOnClose: true);
             objlog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "SharedObj.obj.log"), deleteOnClose: true);
-            CreateStore();
+            CreateStore(() => new SharedListSerializer());
         }
 
-        private void CreateStore()
+        private void CreateStore(Func<IObjectSerializer<IHeapObject>> valueSerializerCreator)
             => store = new(new()
             {
                 IndexSize = 1L << 13,
@@ -123,7 +142,7 @@ namespace Tsavorite.test.recovery
                 LogMemorySize = 1L << 16,
                 PageSize = 1L << 13,
                 CheckpointDir = MethodTestDir
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new SharedListSerializer())
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator)
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
 
         [TearDown]
@@ -222,71 +241,83 @@ namespace Tsavorite.test.recovery
         }
 
         /// <summary>
-        /// A read-only flush copies a page, then resolves the copy's object ids against the live <see cref="ObjectIdMap"/> as it serializes
-        /// each record. An RMW that copy-updates a record of that page before the flush reaches it supersedes the record and releases its
-        /// object, so the flush finds no object for it. The record must then be written with no object bytes, and read back as a null object:
-        /// recovery, which reads the objects of the page's records in one pass, must still find every record's object where it was written,
-        /// and a read of the superseded record alone has no object bytes to read.
+        /// A record superseded during a checkpoint keeps its object for the checkpoint, which caches its serialized form; the cleanup after the checkpoint
+        /// releases that cache, so a later flush writes the record with a null object (<see cref="HeapObjectBase.Serialize"/>), and recovering that flush
+        /// gives the record a null value object. When a flush then writes the record again it has no object bytes, so it must be written with none and read
+        /// back as a null object, or the objects of the records after it on the page are read from the wrong place; read alone, it has nothing to read.
         /// </summary>
         [Test]
         [Category("TsavoriteKV")]
         [Category("CheckpointRestore")]
-        public async Task RecordSupersededDuringReadOnlyFlushRecovers()
+        public async Task RecoveredNullObjectIsFlushedWithoutObjectBytes()
         {
-            // The first object serializes to exactly one sector (a count and 127 items), so the second record's object starts on a sector boundary.
-            var first = new SharedListHeapObject([.. Enumerable.Range(0, 127)]);
-            var firstKey = new TestObjectKey { key = 1 };
-            var secondKey = new TestObjectKey { key = 2 };
-            long secondAddress;
-            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
-            {
-                _ = session.BasicContext.Upsert(firstKey, first, Empty.Default);
-                secondAddress = store.Log.TailAddress;
-                _ = session.BasicContext.Upsert(secondKey, new SharedListHeapObject([1]), Empty.Default);
-            }
-
-            // Flush the page, holding the flush inside the first record's serialization.
-            first.PauseDuringSerialize = new ManualResetEventSlim(false);
-            var flushTask = Task.Run(() => store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true));
-            Assert.That(first.ReachedSerialize.Wait(TimeSpan.FromSeconds(10)), Is.True, "The flush did not reach the first record");
-
-            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
-            {
-                TestObjectInput rmwInput = new() { value = 2 };
-                TestObjectOutput rmwOutput = new();
-                var rmwStatus = session.BasicContext.RMW(secondKey, ref rmwInput, ref rmwOutput);
-                Assert.That(rmwStatus.Record.CopyUpdated, Is.True, $"The RMW did not copy-update the read-only record: {rmwStatus}");
-            }
-
-            first.PauseDuringSerialize.Set();
-            await flushTask.ConfigureAwait(false);
-
-            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.FoldOver), Is.True);
-            await store.CompleteCheckpointAsync().ConfigureAwait(false);
-
             store.Dispose();
-            CreateStore();
+            CreateStore(() => new NullableSharedListSerializer());
+
+            var firstKey = new TestObjectKey { key = 1 };
+            var supersededKey = new TestObjectKey { key = 2 };
+            var lastKey = new TestObjectKey { key = 3 };
+            long supersededAddress;
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+            {
+                _ = session.BasicContext.Upsert(firstKey, new SharedListHeapObject([1, 2, 3]), Empty.Default);
+                supersededAddress = store.Log.TailAddress;
+                _ = session.BasicContext.Upsert(supersededKey, new SharedListHeapObject([5]), Empty.Default);
+                _ = session.BasicContext.Upsert(lastKey, new SharedListHeapObject([7, 8]), Empty.Default);
+            }
+
+            // Supersede the middle record during a checkpoint, then release the serialized form the checkpoint cached, as Garnet's post-checkpoint cleanup does.
+            var pause = new PauseAtPhase(Phase.WAIT_FLUSH);
+            store.stateMachineDriver.UnsafeRegisterCallback(pause);
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out _, CheckpointType.Snapshot), Is.True);
+            Assert.That(pause.Reached.Wait(TimeSpan.FromSeconds(30)), Is.True, "Checkpoint did not reach WAIT_FLUSH");
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+            {
+                TestObjectInput input = new() { value = 6 };
+                TestObjectOutput output = new();
+                var status = session.BasicContext.RMW(supersededKey, ref input, ref output);
+                Assert.That(status.Record.CopyUpdated, Is.True, $"The RMW did not copy-update the record: {status}");
+            }
+            pause.Release.Set();
+            await store.CompleteCheckpointAsync().ConfigureAwait(false);
+            store.Log.ClearSerializedObjectData(store.Log.BeginAddress, store.Log.TailAddress);
+
+            // The next checkpoint's snapshot writes the superseded record with a null object. Recovering it reads the records from the snapshot, so
+            // they are resident and not yet flushed to the main log, and the superseded record has a null value object.
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.Snapshot), Is.True);
+            await store.CompleteCheckpointAsync().ConfigureAwait(false);
+            store.Dispose();
+            CreateStore(() => new NullableSharedListSerializer());
+            _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+
+            // Flush the records to the main log and recover them from it.
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.FoldOver), Is.True);
+            await store.CompleteCheckpointAsync().ConfigureAwait(false);
+            store.Dispose();
+            CreateStore(() => new NullableSharedListSerializer());
             _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
 
             using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions>(new ListCountFunctions()))
             {
-                Assert.That(ReadListCount(session, firstKey), Is.EqualTo(127), "The first record's object was not recovered");
-                Assert.That(ReadListCount(session, secondKey), Is.EqualTo(2), "The second key's copy-updated object was not recovered");
+                Assert.That(ReadListCount(session, firstKey), Is.EqualTo(3), "The first record's object was not recovered");
+                Assert.That(ReadListCount(session, supersededKey), Is.EqualTo(2), "The copy-updated record's object was not recovered");
+                Assert.That(ReadListCount(session, lastKey), Is.EqualTo(2), "The last record's object was not recovered");
             }
 
             // Disposing a session waits for its pending reads, which a failed completion leaves outstanding, so this session is disposed only on success.
             store.Log.FlushAndEvict(wait: true);
             var readSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions>(new ListCountFunctions());
             var bContext = readSession.BasicContext;
-            TestObjectInput input = new();
-            TestObjectOutput output = new();
+            TestObjectInput readInput = new();
+            TestObjectOutput readOutput = new();
             ReadOptions readOptions = default;
-            var status = bContext.ReadAtAddress(secondAddress, secondKey, ref input, ref output, ref readOptions, out _);
-            Assert.That(status.IsPending, Is.True, $"The superseded record was not read from disk: {status}");
+            var readStatus = bContext.ReadAtAddress(supersededAddress, supersededKey, ref readInput, ref readOutput, ref readOptions, out _);
+            Assert.That(readStatus.IsPending, Is.True, $"The superseded record was not read from disk: {readStatus}");
             Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
-            (status, output) = GetSinglePendingResult(completedOutputs);
-            Assert.That(status.Found, Is.True, $"The superseded record was not read back: {status}");
-            Assert.That(output.value.value, Is.EqualTo(-1), "The superseded record did not read back as a null object");
+            (readStatus, readOutput) = GetSinglePendingResult(completedOutputs);
+            Assert.That(readStatus.Found, Is.True, $"The superseded record was not read back: {readStatus}");
+            Assert.That(readOutput.value.value, Is.EqualTo(-1), "The superseded record did not read back as a null object");
             readSession.Dispose();
 
             static int ReadListCount(ClientSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions, ClassStoreFunctions, ClassAllocator> session,
