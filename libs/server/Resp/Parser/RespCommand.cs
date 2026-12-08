@@ -477,6 +477,7 @@ namespace Garnet.server
             RespCommand.INFO,
             RespCommand.TIME,
             RespCommand.LASTSAVE,
+            RespCommand.CLUSTER_GOSSIP,
             // ACL
             RespCommand.ACL_CAT,
             RespCommand.ACL_DELUSER,

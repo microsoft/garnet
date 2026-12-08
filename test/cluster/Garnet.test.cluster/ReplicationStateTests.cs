@@ -646,6 +646,133 @@ namespace Garnet.test.cluster
 #endif
 
         [Test, CancelAfter(30_000)]
+        public async Task ReplayLifecycleWaitsForActiveGeneration([Values] bool disconnectFirst, [Values] bool shutdown)
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            var processor = manager.AofProcessor;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
+            var driver = generation.GetReplayDriver(0);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());
+            Assert.That(driver.ResumeReplay(), Is.True);
+
+            void RetireGeneration()
+            {
+                if (shutdown)
+                    context.ShutdownNode(0);
+                else
+                    manager.ResetReplicaReplayDriverStore();
+            }
+
+            var first = Task.Run(() =>
+            {
+                if (disconnectFirst)
+                    manager.DisposeReplicaReplayDriverStore(generation);
+                else
+                    RetireGeneration();
+            });
+            Task second = null;
+            try
+            {
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                second = Task.Run(() =>
+                {
+                    started.SetResult();
+                    if (disconnectFirst)
+                        RetireGeneration();
+                    else
+                        manager.DisposeReplicaReplayDriverStore(generation);
+                });
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.That(await Task.WhenAny(second, Task.Delay(200)), Is.Not.SameAs(second),
+                    "A competing lifecycle operation must wait for the owner to finish draining replay.");
+                Assert.That(first.IsCompleted, Is.False);
+                Assert.That(manager.AofProcessor, Is.SameAs(processor),
+                    "The processor must remain alive while the old generation has an active replay lease.");
+            }
+            finally
+            {
+                driver.SuspendReplay();
+                await Task.WhenAll(first, second ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            if (shutdown)
+            {
+                Assert.Throws<ObjectDisposedException>(manager.ResetReplicaReplayDriverStore);
+            }
+            else
+            {
+                Assert.That(manager.AofProcessor, Is.Not.SameAs(processor));
+                var replacement = manager.ReplicaReplayDriverStore;
+                Assert.That(replacement, Is.Not.SameAs(generation));
+                manager.DisposeReplicaReplayDriverStore(generation);
+                Assert.That(replacement.ReplayCancellationToken.IsCancellationRequested, Is.False,
+                    "A late disconnect must retire only its cached generation.");
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task ReplayDisconnectCleanupCanReenterWithoutReconnect()
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
+            using var registration = generation.ReplayCancellationToken.Register(
+                () => manager.DisposeReplicaReplayDriverStore(generation));
+
+            await Task.Run(() => manager.DisposeReplicaReplayDriverStore(generation)).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Throws<ObjectDisposedException>(() => _ = generation.ReplayCancellationToken,
+                "Disconnect must finish cleanup without waiting for another reset or reconnect.");
+            Assert.DoesNotThrow(() => manager.DisposeReplicaReplayDriverStore(generation));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task ReplayShutdownRetiresGenerationPublishedByAnInFlightReset()
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
+            var driver = generation.GetReplayDriver(0);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());
+            Assert.That(driver.ResumeReplay(), Is.True);
+
+            var reset = Task.Run(manager.ResetReplicaReplayDriverStore);
+            Task shutdown = null;
+            try
+            {
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                shutdown = Task.Run(() =>
+                {
+                    started.SetResult();
+                    context.ShutdownNode(0);
+                });
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(await Task.WhenAny(shutdown, Task.Delay(200)), Is.Not.SameAs(shutdown));
+            }
+            finally
+            {
+                driver.SuspendReplay();
+                await Task.WhenAll(reset, shutdown ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            Assert.That(manager.ReplicaReplayDriverStore, Is.Not.SameAs(generation));
+            Assert.Throws<ObjectDisposedException>(() => _ = manager.ReplicaReplayDriverStore.ReplayCancellationToken,
+                "Shutdown must retire the generation current after it joins the in-flight reset.");
+        }
+
+        [Test, CancelAfter(30_000)]
         public async Task AofStreamingDoesNotRejectCompletedRecovery([Values] bool downgrade)
         {
             context.CreateInstances(1, enableAOF: true);
