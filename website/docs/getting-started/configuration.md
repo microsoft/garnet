@@ -323,6 +323,11 @@ These cases are **not** treated as recovery failures and continue to start norma
 With `--fail-on-recovery-error` set to `false` (the default) the server still starts on whatever it managed
 to recover, and the incomplete recovery is logged as an error.
 
+An error while replaying the AOF, such as reaching the hash index overflow ceiling (see
+[Auto-Resizing Index](memory#auto-resizing-index)), is handled the same way: with `--fail-on-recovery-error`
+startup fails, and otherwise replay stops at the failed record and the server starts without the updates in the
+rest of the AOF.
+
 In cluster mode a primary refuses under the same conditions. A replica reports the same error but continues,
 because a full sync from its primary will reconcile it. Cluster startup never purges checkpoint artifacts
 when no valid checkpoint could be selected.

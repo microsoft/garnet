@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics;
 using System.Linq;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.common;
@@ -25,6 +26,7 @@ namespace Garnet.server
     /// <param name="startAddress">Start address in the append-only file for recovery.</param>
     /// <param name="untilAddress">End address in the append-only file for recovery.</param>
     /// <param name="untilSequenceNumber">Replay all records with sequence number to ensure prefix consistent recovery.</param>
+    /// <param name="indexGrowth">Grows the hash index between pages, or null if this driver cannot pause all replay.</param>
     /// <param name="logger">Optional logger for diagnostic output.</param>
     internal sealed partial class RecoverLogDriver(
         AofProcessor aofProcessor,
@@ -36,6 +38,7 @@ namespace Garnet.server
         long startAddress,
         long untilAddress,
         long untilSequenceNumber,
+        ReplayIndexGrowth indexGrowth,
         ILogger logger = null) : IBulkLogEntryConsumer, IDisposable
     {
         readonly int physicalSublogIdx = physicalSublogIdx;
@@ -51,6 +54,7 @@ namespace Garnet.server
         readonly long untilAddress = untilAddress;
         readonly long untilSequenceNumber = untilSequenceNumber;
         readonly int dbId = dbId;
+        readonly ReplayIndexGrowth indexGrowth = indexGrowth;
         readonly ReplayBatchContext replayBatchContext = new(serverOptions.AofReplayTaskCount);
         Task[] replayTasks = null;
 
@@ -70,6 +74,12 @@ namespace Garnet.server
         /// avoiding wasted scans and, importantly, avoiding committing log metadata beyond the intended prefix.
         /// </summary>
         volatile bool prefixConsistencyBoundaryReached = false;
+
+        /// <summary>
+        /// First exception that stopped a replay task. The task cancels replay to release the leader from the barrier,
+        /// so <see cref="RunAsync"/> rethrows it rather than completing as though replay had been stopped on purpose.
+        /// </summary>
+        ExceptionDispatchInfo replayTaskFailure = null;
 
         /// <summary>
         /// Gets the total number of records that have been replayed.
@@ -177,6 +187,9 @@ namespace Garnet.server
                     return;
                 }
 
+                // Every replay task is between pages, so none holds epoch protection or an open transaction.
+                indexGrowth?.GrowIfNeeded();
+
                 // After the last batch, cancel to exit BulkConsumeAllAsync.
                 if (nextAddress == untilAddress)
                     cts.Cancel();
@@ -195,6 +208,16 @@ namespace Garnet.server
 
         // Stop between chunks once replay is cancelled, so nothing past the sequence limit is applied
         public void Throttle() => cts.Token.ThrowIfCancellationRequested();
+
+        /// <summary>
+        /// Record the exception that stopped a replay task, keeping the first, and cancel replay.
+        /// </summary>
+        /// <param name="ex">Exception that stopped the replay task.</param>
+        private Task FailReplayAsync(Exception ex)
+        {
+            _ = Interlocked.CompareExchange(ref replayTaskFailure, ExceptionDispatchInfo.Capture(ex), null);
+            return cts.CancelAsync();
+        }
 
         /// <summary>
         /// Starts a background task to replay and recover data until a specified address or when cancellation is requested.
@@ -224,6 +247,8 @@ namespace Garnet.server
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested)
                 { }
+
+                Volatile.Read(ref replayTaskFailure)?.Throw();
             });
         }
     }

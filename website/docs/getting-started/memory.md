@@ -102,6 +102,15 @@ of the total number of hash buckets. This threshold is specified using `IndexRes
 We also support `IndexMaxMemorySize` (`--index-max-size`) which identifies the maximum size until which the index
 will grow in size. We do not support index size shrinking at this point.
 
+The AOF does not record the index size. Recovering a checkpoint restores the index size of the last full checkpoint,
+and recovering from the AOF alone starts the index at `IndexMemorySize`. Recovery replays the AOF faster than the resize
+check runs, so replay applies the resize rule itself, after every record (or after every AOF page when
+`AofReplayTaskCount` is greater than 1), and grows the index up to `IndexMaxMemorySize` as live traffic would. With more
+than one physical AOF sublog (`AofPhysicalSublogCount`), replay cannot pause every sublog at once to resize, so it does
+not grow the index: size `IndexMemorySize` for the expected number of keys, or checkpoint regularly. If replay reaches
+the `IndexOverflowThreshold` ceiling, it stops at that record and logs an error. With `--fail-on-recovery-error` recovery
+then fails; otherwise the server starts without the updates in the rest of the AOF.
+
 Because a resize is the only event that reclaims overflow buckets, reaching `IndexMaxMemorySize` is significant beyond
 the main array: growth stops permanently, and from that point overflow memory only climbs for the lifetime of the
 process. `IndexOverflowThreshold` (`--index-overflow-threshold`) bounds that growth.

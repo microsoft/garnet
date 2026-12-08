@@ -60,9 +60,10 @@ namespace Garnet.server
                     // Set the tail address for replay recovery to the tail address of the AOF if none specified
                     untilAddress.SetValueIf(appendOnlyFile.Log.TailAddress, -1);
 
+                    var indexGrowth = new ReplayIndexGrowth(db, storeWrapper.serverOptions, logger);
                     var recoveredUntil = storeWrapper.serverOptions.MultiLogEnabled
-                        ? MultiLogRecover(appendOnlyFile, db.Id, untilAddress, out var recordsReplayed)
-                        : SingleLogRecover(appendOnlyFile, db.Id, 0, untilAddress, out recordsReplayed);
+                        ? MultiLogRecover(appendOnlyFile, db.Id, untilAddress, indexGrowth, out var recordsReplayed)
+                        : SingleLogRecover(appendOnlyFile, db.Id, 0, untilAddress, indexGrowth, out recordsReplayed);
 
                     _ = Interlocked.Add(ref total_number_of_replayed_records, recordsReplayed);
 
@@ -75,7 +76,7 @@ namespace Garnet.server
                 }
                 catch (Exception ex)
                 {
-                    logger?.LogError(ex, "An error occurred AofProcessor.RecoverReplay");
+                    logger?.LogError(ex, "An error occurred AofProcessor.RecoverReplay; replay stopped at the failed record, so updates from there to the end of the AOF were not applied (DB ID: {id})", db.Id);
 
                     if (storeWrapper.serverOptions.FailOnRecoveryError)
                         throw;
@@ -93,9 +94,10 @@ namespace Garnet.server
         /// <param name="dbId">The identifier of the database for which the sublog is being replayed.</param>
         /// <param name="physicalSublogIdx">The index of the physical sublog to process.</param>
         /// <param name="untilAddress">The address up to which records should be replayed in the sublog.</param>
+        /// <param name="indexGrowth">Grows the database's hash index as records are replayed.</param>
         /// <param name="recordsReplayed">The number of records replayed.</param>
         /// <returns>The address the replay reached in each sublog, which is below the requested address when the scan ended early.</returns>
-        private AofAddress SingleLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, int physicalSublogIdx, AofAddress untilAddress, out long recordsReplayed)
+        private AofAddress SingleLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, int physicalSublogIdx, AofAddress untilAddress, ReplayIndexGrowth indexGrowth, out long recordsReplayed)
         {
             var count = 0L;
             var beginAddress = appendOnlyFile.Log.BeginAddress;
@@ -112,6 +114,9 @@ namespace Garnet.server
                         ProcessAofRecordInternal(physicalSublogIdx, ptr, length, asReplica: false, out _);
                     entry.Dispose();
                 }
+
+                // This is the only replay thread, and between records it holds no epoch protection or open transaction
+                indexGrowth.GrowIfNeeded();
 
                 if (count % 100_000 == 0)
                 {
@@ -136,9 +141,10 @@ namespace Garnet.server
         /// valid database context.</param>
         /// <param name="untilAddress">An address indicating the point up to which log records should be recovered. This must be within the valid
         /// range of the log.</param>
+        /// <param name="indexGrowth">Grows the database's hash index as records are replayed.</param>
         /// <param name="recordsReplayed">The total number of log records that were successfully replayed during the recovery process.</param>
         /// <returns>The address the recovery reached in each sublog, which is below the requested address when a scan ended early.</returns>
-        private AofAddress MultiLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, AofAddress untilAddress, out long recordsReplayed)
+        private AofAddress MultiLogRecover(GarnetAppendOnlyFile appendOnlyFile, int dbId, AofAddress untilAddress, ReplayIndexGrowth indexGrowth, out long recordsReplayed)
         {
             recordsReplayed = 0L;
             var recoveredUntil = untilAddress;
@@ -156,6 +162,11 @@ namespace Garnet.server
             else
             {
                 var recoverDrivers = new RecoverLogDriver[untilAddress.Length];
+
+                // Physical sublogs replay concurrently, and a transaction spanning them holds its locks while it waits for
+                // its participants in other sublogs, so a grow, which waits for transactions to drain, is only safe when a
+                // single driver can pause all replay.
+                var driverIndexGrowth = storeWrapper.serverOptions.AofPhysicalSublogCount == 1 ? indexGrowth : null;
                 for (var physicalSublogIdx = 0; physicalSublogIdx < untilAddress.Length; physicalSublogIdx++)
                 {
                     recoverDrivers[physicalSublogIdx] = new RecoverLogDriver(
@@ -168,6 +179,7 @@ namespace Garnet.server
                         beginAddress[physicalSublogIdx],
                         untilAddress[physicalSublogIdx],
                         recoverUntilSequenceNumber,
+                        driverIndexGrowth,
                         logger);
                 }
 

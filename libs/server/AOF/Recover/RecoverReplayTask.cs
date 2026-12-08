@@ -28,7 +28,7 @@ namespace Garnet.server
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "{method} failed at ready barrier", nameof(RecoverReplayTaskAsync));
-                    await cts.CancelAsync().ConfigureAwait(false);
+                    await FailReplayAsync(ex).ConfigureAwait(false);
                     break;
                 }
 
@@ -56,7 +56,7 @@ namespace Garnet.server
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "{method} failed at replaying", nameof(RecoverReplayTaskAsync));
-                    await cts.CancelAsync().ConfigureAwait(false);
+                    await FailReplayAsync(ex).ConfigureAwait(false);
                     break;
                 }
 
@@ -74,7 +74,7 @@ namespace Garnet.server
                 catch (Exception ex)
                 {
                     logger?.LogError(ex, "{method} failed at completion barrier", nameof(RecoverReplayTaskAsync));
-                    await cts.CancelAsync().ConfigureAwait(false);
+                    await FailReplayAsync(ex).ConfigureAwait(false);
                     break;
                 }
             }
