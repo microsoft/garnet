@@ -213,13 +213,14 @@ namespace Garnet.cluster
                         {
                             clusterProvider.clusterManager.TryResetReplica();
                             await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
-                            storeWrapper.StartPrimaryTasks();
                         }
                     }
                     finally
                     {
                         EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
                     }
+                    if (restoredPrimary)
+                        storeWrapper.StartPrimaryTasks();
                 }
                 return null;
             }
