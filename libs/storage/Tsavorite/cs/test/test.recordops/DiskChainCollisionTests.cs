@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using Tsavorite.core;
@@ -137,11 +138,13 @@ namespace Tsavorite.test.Objects
         const int OverflowKeyBytes = MaxInlineKeyBytes * 4;
         const int InlineValueBytes = 8;
         const int OverflowValueBytes = MaxInlineValueBytes * 4;
+        const int MultiBufferOverflowValueBytes = 6 << 20;
 
         public enum ValueKind { Inline, Overflow, Object }
 
         private TsavoriteKV<ClassStoreFunctions, ClassAllocator> store;
         private IDevice log, objlog;
+        private GatedCompletionDevice gatedObjlog;
         private DiskRecordDisposals disposals;
 
         [SetUp]
@@ -149,7 +152,7 @@ namespace Tsavorite.test.Objects
         {
             DeleteDirectory(MethodTestDir, wait: true);
             log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "test.log"), deleteOnClose: true);
-            objlog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "test.obj.log"), deleteOnClose: true);
+            objlog = gatedObjlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "test.obj.log"), deleteOnClose: true));
             disposals = new DiskRecordDisposals();
 
             store = new(new KVSettings
@@ -288,6 +291,39 @@ namespace Tsavorite.test.Objects
             ClassicAssert.AreEqual(keyExists ? 2 : 1, disposals.recordCount, "Unexpected number of records passed to OnDisposeDiskRecord");
             CollectionAssert.AreEqual(keyExists && valueKind == ValueKind.Object ? [2 * 1000] : Array.Empty<int>(), disposals.objectValues,
                 "Unexpected object values passed to OnDisposeDiskRecord");
+        }
+
+        /// <summary>
+        /// The object-log bytes of a record with an Overflow key are read ahead from the key through the value. When the key does not match, reads issued
+        /// ahead for the value can still be in flight, so the read must not move on, which releases the buffers they read into, until those complete.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory), Category(ReadTestCategory), Category(OverflowFieldCategory)]
+        public void ReadPastMismatchedOverflowKeyWaitsForValueReadAhead()
+        {
+            var functions = new CollisionFunctions();
+            using var session = store.NewSession<TestSpanByteKey, PinnedSpanByte, CollisionOutput, Empty, CollisionFunctions>(functions);
+            var bContext = session.BasicContext;
+
+            // A's value fills more than one read buffer.
+            var keyA = MakeKey(1, overflow: true);
+            var keyB = MakeKey(2, overflow: true);
+            var upsertStatus = bContext.Upsert(TestSpanByteKey.FromArray(keyA), new byte[MultiBufferOverflowValueBytes]);
+            ClassicAssert.IsFalse(upsertStatus.IsPending, $"Upsert should not go pending; {upsertStatus}");
+            store.Log.FlushAndEvict(wait: true);
+
+            // Hold the read's object-log reads: the first holds A's key, the second is read ahead for the rest of A's value.
+            gatedObjlog.Gate = true;
+            var read = Task.Run(() => ReadPending(bContext, keyB).status);
+            gatedObjlog.WaitForPending(2, TimeSpan.FromSeconds(30));
+            gatedObjlog.Release(0);
+            gatedObjlog.WaitForCompletion(0, TimeSpan.FromSeconds(30));
+            ClassicAssert.AreEqual(-1, Task.WaitAny([read], TimeSpan.FromSeconds(1)),
+                "The read moved past the mismatched record while a read into its buffers was in flight");
+
+            gatedObjlog.Release(1);
+            ClassicAssert.IsTrue(read.Wait(TimeSpan.FromSeconds(30)), "The read did not complete");
+            ClassicAssert.IsTrue(read.Result.NotFound, $"Expected NotFound; {read.Result}");
         }
 
         [Test]

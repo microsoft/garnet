@@ -1327,7 +1327,19 @@ namespace Tsavorite.core
 
             var logReader = new ObjectLogReader<TStoreFunctions>(readBuffers, storeFunctions);
             logReader.OnBeginReadRecords(startPosition, totalBytesToRead);
-            if (logReader.ReadRecordObjects(ref diskLogRecord.logRecord, ctx.requestKey, startPosition.SegmentSizeBits))
+            bool keyMatched;
+            try
+            {
+                keyMatched = logReader.ReadRecordObjects(ref diskLogRecord.logRecord, ctx.requestKey, startPosition.SegmentSizeBits);
+            }
+            catch
+            {
+                // Reads issued ahead for the rest of the record may still be in flight into the buffers, which are released on return.
+                readBuffers.WaitForInFlightReads();
+                throw;
+            }
+
+            if (keyMatched)
             {
                 // Success. The deserialized heap object's Dispose() will be invoked when the DiskLogRecord
                 // is disposed (ObjectIdMap.Free → IHeapObject.Dispose), unless the object is transferred out
@@ -1337,7 +1349,8 @@ namespace Tsavorite.core
                 return true;
             }
 
-            // Ensure we have finished all object reads
+            // The Overflow key did not match, so the value was not read; reads issued ahead for it may still be in flight into the buffers.
+            readBuffers.WaitForInFlightReads();
             logReader.OnEndReadRecords();
 
             // ReadRecordObjects returned false because the Overflow key did not match. The base call transferred ctx.record to diskLogRecord,

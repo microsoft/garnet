@@ -16,7 +16,8 @@ namespace Tsavorite.test.recovery.objects
 
     /// <summary>
     /// A page read from disk deserializes the page's objects in the device's completion callback. A failure there must reach whoever waits for the
-    /// page, as a failed read does, rather than leave the wait unsignaled.
+    /// page, as a failed read does, rather than leave the wait unsignaled. Pending reads of single records deserialize their objects too; neither
+    /// reports a failure while a read into the buffers it releases is in flight.
     /// </summary>
     [TestFixture]
     public class ObjectPageDeserializationFailureTests : TestBase
@@ -26,6 +27,7 @@ namespace Tsavorite.test.recovery.objects
         const int UnreadableSize = 7;
         const int NumLargeObjects = 2;
         const int LargeObjectSize = 3 << 20;
+        const int UnreadableMultiBufferSize = 6 << 20;
 
         [SetUp]
         public void Setup() => RecreateDirectory(MethodTestDir);
@@ -90,7 +92,7 @@ namespace Tsavorite.test.recovery.objects
                 ObjectLogDevice = objlog,
                 LogMemorySize = 32L * MinKvLogPageSize,
                 PageSize = MinKvLogPageSize,
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(deserializationFailed), DefaultRecordTriggers.Instance)
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(UnreadableSize, deserializationFailed), DefaultRecordTriggers.Instance)
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );
 
@@ -129,6 +131,59 @@ namespace Tsavorite.test.recovery.objects
             Assert.That(ex.InnerException, Is.InstanceOf<OperationCanceledException>());
         }
 
+        /// <summary>
+        /// A pending read of a record reads its object-log bytes ahead into several buffers when its object fills more than one. When the object fails to
+        /// deserialize, reads issued ahead for the rest of it can still be in flight, so the read must not fail, which releases the buffers they read into,
+        /// until those complete.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void PendingReadReportsObjectDeserializationFailureAfterReadAhead()
+        {
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.log"), deleteOnClose: true);
+            using var objlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.obj.log"), deleteOnClose: true));
+            using var deserializationFailed = new ManualResetEventSlim(false);
+            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                LogMemorySize = 32L * MinKvLogPageSize,
+                PageSize = MinKvLogPageSize,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(UnreadableMultiBufferSize, deserializationFailed),
+                DefaultRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+
+            var key = new TestObjectKey { key = 0 };
+            using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+            var bContext = session.BasicContext;
+            _ = bContext.Upsert(key, new TestLargeObjectValue(UnreadableMultiBufferSize), Empty.Default);
+            store.Log.FlushAndEvict(wait: true);
+
+            // Hold the read's object-log reads: the first fills the buffer holding the start of the object, the second is read ahead into the next buffer.
+            objlog.Gate = true;
+            var read = Task.Run(() =>
+            {
+                TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+                TestLargeObjectOutput output = new();
+                var status = bContext.Read(key, ref input, ref output, Empty.Default);
+                Assert.That(status.IsPending, Is.True, $"The record was not read from disk: {status}");
+                _ = bContext.CompletePending(wait: true);
+            });
+            objlog.WaitForPending(2, TimeSpan.FromSeconds(30));
+            objlog.Release(0);
+
+            // The deserialization fails while the read ahead is held, and the read must not fail until that read completes.
+            Assert.That(deserializationFailed.Wait(TimeSpan.FromSeconds(30)), Is.True, "The unreadable object was not deserialized");
+            Assert.That(Task.WaitAny([read], TimeSpan.FromSeconds(1)), Is.EqualTo(-1),
+                "The read failed while a read into its object buffers was in flight");
+            objlog.Release(1);
+
+            var ex = Assert.Catch<AggregateException>(() => read.Wait(TimeSpan.FromSeconds(30)), "The read did not fail");
+            Assert.That(ex.InnerException, Is.InstanceOf<InvalidDataException>());
+        }
+
         /// <summary>Serializes <see cref="TestObjectValue"/>, and fails to deserialize <see cref="UnreadableValue"/>.</summary>
         sealed class FailingSerializer : BinaryObjectSerializer<IHeapObject>
         {
@@ -143,13 +198,13 @@ namespace Tsavorite.test.recovery.objects
             public override void Serialize(IHeapObject obj) => writer.Write(((TestObjectValue)obj).value);
         }
 
-        /// <summary>Serializes <see cref="TestLargeObjectValue"/>, and fails to deserialize one of <see cref="UnreadableSize"/> bytes.</summary>
-        sealed class FailingLargeObjectSerializer(ManualResetEventSlim failed) : BinaryObjectSerializer<IHeapObject>
+        /// <summary>Serializes <see cref="TestLargeObjectValue"/>, and fails to deserialize one of <paramref name="unreadableSize"/> bytes.</summary>
+        sealed class FailingLargeObjectSerializer(int unreadableSize, ManualResetEventSlim failed) : BinaryObjectSerializer<IHeapObject>
         {
             public override void Deserialize(out IHeapObject obj)
             {
                 var size = reader.ReadInt32();
-                if (size == UnreadableSize)
+                if (size == unreadableSize)
                 {
                     failed.Set();
                     throw new InvalidDataException("Injected object deserialization failure");
