@@ -1,6 +1,6 @@
 <Project>
 	<!-- VersionPrefix property for builds and packages -->
 	<PropertyGroup>
-		<VersionPrefix>2.2.14</VersionPrefix>
+		<VersionPrefix>2.2.15</VersionPrefix>
 	</PropertyGroup>
 </Project>
