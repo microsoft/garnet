@@ -82,8 +82,9 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
+            // Elision releases the record's key as well as its value
             return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.PreviousAddress < hlogBase.BeginAddress
-                        && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
+                        && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo, releasesKey: true);
         }
 
         /// <summary>
@@ -103,33 +104,39 @@ namespace Tsavorite.core
             => newLogicalAddress <= stackCtx.hei.Address || CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
 
         // If the record is in a checkpoint range, it must not be modified. If it is in the fuzzy region, it can only be modified
-        // if it is a new record. A record whose heap fields a flush may still be reading must not be modified either (see IsFlushPending).
+        // if it is a new record. A heap field that a flush may still be reading must not be released either (see IsFlushPending);
+        // releasesKey says whether the caller releases the record's key as well as its value.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
-                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo)
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo, bool releasesKey)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call IsFrozen() for readcache records");
             return (sessionFunctions.Ctx.IsInV1
                         && (stackCtx.recSrc.LogicalAddress <= _hybridLogCheckpoint.info.startLogicalAddress     // In checkpoint range
                             || !srcRecordInfo.IsInNewVersion))                                                  // In fuzzy region and an old version
-                   || IsFlushPending(ref stackCtx);
+                   || IsFlushPending(ref stackCtx, releasesKey);
         }
 
         /// <summary>
-        /// Whether a read-only flush may still be reading the heap fields of the main-log source record of <paramref name="stackCtx"/>.
+        /// Whether a read-only flush may still be reading a heap field that the caller would release from the main-log source record of
+        /// <paramref name="stackCtx"/>: its value, and also its key if <paramref name="releasesKey"/>.
         /// </summary>
         /// <remarks>
         /// The flush copies a range of records and then looks up each copied record's objects in the live <see cref="ObjectIdMap"/>, so such a
         /// record must keep its heap fields until the flush has done so. Releasing them in between makes the flush write no object for a record
-        /// whose copy says it has one, which corrupts the page's objects when it is read back. A record without heap fields is never frozen by a
-        /// flush: the flush reads nothing of it but its page copy, so it is disposed (and its triggers run) as usual. A record at or above
+        /// whose copy says it has one, which corrupts the page's objects when it is read back. Only the fields the caller releases matter: a
+        /// deletion (<see cref="DisposeReason.Deleted"/>) releases only the value, so a record with an inline value is disposed (and its triggers
+        /// run) as usual even if its key is held out of line, while elision also releases the key. A record at or above
         /// ReadOnlyAddress is not being flushed: a flush that covers it starts only once this operation releases or refreshes the epoch, and so
         /// copies the record after any change made here.
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool IsFlushPending(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
-            => new LogRecord(stackCtx.recSrc.PhysicalAddress).DataHeader.RecordHasObjects && hlogBase.IsFlushReadingHeapFields(stackCtx.recSrc.LogicalAddress);
+        private bool IsFlushPending(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, bool releasesKey)
+        {
+            var dataHeader = new LogRecord(stackCtx.recSrc.PhysicalAddress).DataHeader;
+            return (releasesKey ? dataHeader.RecordHasObjects : !dataHeader.ValueIsInline) && hlogBase.IsFlushReadingHeapFields(stackCtx.recSrc.LogicalAddress);
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetMinRevivifiableAddress()
@@ -164,7 +171,7 @@ namespace Tsavorite.core
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref LogRecord logRecord)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info))
+            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info, releasesKey: false))
                 return;
             OnDispose(ref logRecord, DisposeReason.Deleted);
         }
@@ -186,7 +193,7 @@ namespace Tsavorite.core
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref LogRecord logRecord)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info))
+            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info, releasesKey: false))
                 return;
 
             // Tombstone first so the record is never live with its value cleared

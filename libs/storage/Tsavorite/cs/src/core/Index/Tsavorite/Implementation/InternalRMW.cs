@@ -276,7 +276,7 @@ namespace Tsavorite.core
                         TSessionFunctionsWrapper sessionFunctions, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref RMWInfo rmwInfo, out OperationStatus status)
                     where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info))
+            if (IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, logRecord.Info, releasesKey: false))
                 goto NeedNewRecord;
 
             // This record is safe to revivify even if its PreviousAddress points to a valid record, because it is revivified for the same key.
@@ -641,7 +641,7 @@ namespace Tsavorite.core
 
                             // A main-log source that a flush may still be writing keeps its value until the page is evicted (see IsFlushPending).
                             if (rmwInfo.ClearSourceValueObject && isMemoryLogRecord
-                                && !(stackCtx.recSrc.HasMainLogSrc && IsFlushPending(ref stackCtx)))
+                                && !(stackCtx.recSrc.HasMainLogSrc && IsFlushPending(ref stackCtx, releasesKey: false)))
                             {
                                 ref var srcMemLogRecord = ref srcLogRecord.AsMemoryLogRecordRef();
 

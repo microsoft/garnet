@@ -15,8 +15,8 @@ namespace Tsavorite.test.recovery.objects
 {
     using ClassAllocator = ObjectAllocator<StoreFunctions<TestObjectKey.Comparer, DefaultRecordTriggers>>;
     using ClassStoreFunctions = StoreFunctions<TestObjectKey.Comparer, DefaultRecordTriggers>;
-    using CountingAllocator = ObjectAllocator<StoreFunctions<TestObjectKey.Comparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>>;
-    using CountingStoreFunctions = StoreFunctions<TestObjectKey.Comparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>;
+    using CountingAllocator = ObjectAllocator<StoreFunctions<SpanByteComparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>>;
+    using CountingStoreFunctions = StoreFunctions<SpanByteComparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>;
 
     /// <summary>
     /// A read-only flush copies a page's records and then serializes each record's object, which it looks up in the live object map by the id in its
@@ -31,6 +31,9 @@ namespace Tsavorite.test.recovery.objects
         const int FirstKey = 1, SupersededKey = 2;
         const int FirstValue = 101, SupersededValue = 102;
         const int NoValue = -1;
+
+        // Longer than the default maximum inline key size, so the key is held in an overflow allocation
+        const int OverflowKeyLength = 2048;
 
         public enum SupersedingOperation { RMW, Delete }
 
@@ -254,14 +257,17 @@ namespace Tsavorite.test.recovery.objects
         }
 
         /// <summary>
-        /// A flush reads nothing of a record without heap fields but its page copy, so deleting such a record while a flush is serializing its page
-        /// must still dispose it as deleted; applications release resources kept outside the record (such as files named by its value) on that disposal.
+        /// Deleting a record disposes it as deleted, which releases only its value; applications release resources kept outside the record (such as
+        /// files named by its value) on that disposal. A flush reads a record's value only if it is held out of line, so deleting a record with an
+        /// inline value while a flush is serializing its page must still dispose it as deleted, and must leave an overflow key for the flush to write.
         /// </summary>
         [Test]
         [Category(TsavoriteKVTestCategory)]
-        public void DeleteDuringFlushDisposesInlineRecord([Values] bool elidable)
+        public void DeleteDuringFlushDisposesRecordWithInlineValue([Values] bool elidable, [Values] bool overflowKey)
         {
             HookingSerializer.Reset();
+            var firstKey = MakeKey(FirstKey, sizeof(int));
+            var deletedKey = MakeKey(SupersededKey, overflowKey ? OverflowKeyLength : sizeof(int));
             var deletedCount = new StrongBox<int>();
             using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "inline.log"), deleteOnClose: true);
             using var objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "inline.obj.log"), deleteOnClose: true);
@@ -272,21 +278,21 @@ namespace Tsavorite.test.recovery.objects
                 ObjectLogDevice = objlog,
                 LogMemorySize = 32L * MinKvLogPageSize,
                 PageSize = MinKvLogPageSize,
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new HookingSerializer(), new DeleteCountingTriggers(SupersededKey, deletedCount))
+            }, StoreFunctions.Create(SpanByteComparer.Instance, () => new HookingSerializer(), new DeleteCountingTriggers(deletedKey, deletedCount))
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );
 
-            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+            using var session = store.NewSession<TestSpanByteKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
             var bContext = session.BasicContext;
             var inlineValue = BitConverter.GetBytes(SupersededValue);
             if (!elidable)
             {
                 // A read-only earlier record for the key keeps the deleted record from being elided from its tag chain
-                _ = bContext.Upsert(new TestObjectKey { key = SupersededKey }, inlineValue, Empty.Default);
+                _ = bContext.Upsert(TestSpanByteKey.FromArray(deletedKey), inlineValue, Empty.Default);
                 store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             }
-            _ = bContext.Upsert(new TestObjectKey { key = FirstKey }, new TestObjectValue { value = FirstValue }, Empty.Default);
-            _ = bContext.Upsert(new TestObjectKey { key = SupersededKey }, inlineValue, Empty.Default);
+            _ = bContext.Upsert(TestSpanByteKey.FromArray(firstKey), new TestObjectValue { value = FirstValue }, Empty.Default);
+            _ = bContext.Upsert(TestSpanByteKey.FromArray(deletedKey), inlineValue, Empty.Default);
 
             HookingSerializer.OnSerialize = value =>
             {
@@ -294,8 +300,8 @@ namespace Tsavorite.test.recovery.objects
                     return;
                 _ = Task.Run(() =>
                 {
-                    using var otherSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
-                    return otherSession.BasicContext.Delete(new TestObjectKey { key = SupersededKey });
+                    using var otherSession = store.NewSession<TestSpanByteKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+                    return otherSession.BasicContext.Delete(TestSpanByteKey.FromArray(deletedKey));
                 }).GetAwaiter().GetResult();
                 HookingSerializer.Superseded = true;
             };
@@ -307,29 +313,40 @@ namespace Tsavorite.test.recovery.objects
 
             var output = new TestObjectOutput();
             var input = new TestObjectInput();
-            Assert.That(bContext.Read(new TestObjectKey { key = SupersededKey }, ref input, ref output).NotFound, Is.True);
+            Assert.That(bContext.Read(TestSpanByteKey.FromArray(deletedKey), ref input, ref output).NotFound, Is.True);
 
+            // Read the flushed page back from disk; the deleted record must carry its key, and the first record its object.
             store.Log.FlushAndEvict(wait: true);
-            var found = false;
+            int firstFound = 0, deletedFound = 0;
             using var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress);
             while (iter.GetNext())
             {
-                if (iter.Key.AsRef<TestObjectKey>().key == FirstKey)
+                if (iter.Key.SequenceEqual(firstKey))
                 {
                     Assert.That(((TestObjectValue)iter.ValueObject).value, Is.EqualTo(FirstValue));
-                    found = true;
+                    firstFound++;
                 }
+                else if (!iter.Info.Tombstone && iter.Key.SequenceEqual(deletedKey))
+                    deletedFound++;
             }
-            Assert.That(found, Is.True, "The flushed record was not scanned");
+            Assert.That(firstFound, Is.EqualTo(1), "The flushed record was not scanned");
+            Assert.That(deletedFound, Is.EqualTo(elidable ? 1 : 2), "The deleted key's flushed records were not scanned");
+        }
+
+        static byte[] MakeKey(int key, int length)
+        {
+            var bytes = new byte[length];
+            _ = BitConverter.TryWriteBytes(bytes, key);
+            return bytes;
         }
 
         /// <summary>Counts <see cref="DisposeReason.Deleted"/> disposals of the records of one key.</summary>
         internal readonly struct DeleteCountingTriggers : IRecordTriggers
         {
-            readonly int key;
+            readonly byte[] key;
             readonly StrongBox<int> deletedCount;
 
-            public DeleteCountingTriggers(int key, StrongBox<int> deletedCount)
+            public DeleteCountingTriggers(byte[] key, StrongBox<int> deletedCount)
             {
                 this.key = key;
                 this.deletedCount = deletedCount;
@@ -343,7 +360,7 @@ namespace Tsavorite.test.recovery.objects
 
             public void OnDispose(ref LogRecord logRecord, DisposeReason reason)
             {
-                if (reason == DisposeReason.Deleted && logRecord.Key.AsRef<TestObjectKey>().key == key)
+                if (reason == DisposeReason.Deleted && logRecord.Key.SequenceEqual(key))
                     _ = Interlocked.Increment(ref deletedCount.Value);
             }
 
