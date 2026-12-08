@@ -639,7 +639,7 @@ namespace Tsavorite.core
 
                             // A main-log source that a flush may still be writing keeps its value until the page is evicted (see IsFlushPending).
                             if (rmwInfo.ClearSourceValueObject && isMemoryLogRecord
-                                && !(stackCtx.recSrc.HasMainLogSrc && IsFlushPending(stackCtx.recSrc.LogicalAddress)))
+                                && !(stackCtx.recSrc.HasMainLogSrc && IsFlushPending(ref stackCtx)))
                             {
                                 ref var srcMemLogRecord = ref srcLogRecord.AsMemoryLogRecordRef();
 

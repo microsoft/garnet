@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -14,6 +15,8 @@ namespace Tsavorite.test.recovery.objects
 {
     using ClassAllocator = ObjectAllocator<StoreFunctions<TestObjectKey.Comparer, DefaultRecordTriggers>>;
     using ClassStoreFunctions = StoreFunctions<TestObjectKey.Comparer, DefaultRecordTriggers>;
+    using CountingAllocator = ObjectAllocator<StoreFunctions<TestObjectKey.Comparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>>;
+    using CountingStoreFunctions = StoreFunctions<TestObjectKey.Comparer, ObjectFlushSupersededSourceTests.DeleteCountingTriggers>;
 
     /// <summary>
     /// A read-only flush copies a page's records and then serializes each record's object, which it looks up in the live object map by the id in its
@@ -101,6 +104,115 @@ namespace Tsavorite.test.recovery.objects
             Assert.That(found.ContainsValue((FirstKey, FirstValue)), Is.True);
             if (operation == SupersedingOperation.RMW)
                 Assert.That(found.ContainsValue((SupersededKey, SupersededValue + 1)), Is.True);
+        }
+
+        /// <summary>
+        /// A flush reads nothing of a record without heap fields but its page copy, so deleting such a record while a flush is serializing its page
+        /// must still dispose it as deleted; applications release resources kept outside the record (such as files named by its value) on that disposal.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void DeleteDuringFlushDisposesInlineRecord([Values] bool elidable)
+        {
+            HookingSerializer.Reset();
+            var deletedCount = new StrongBox<int>();
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "inline.log"), deleteOnClose: true);
+            using var objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "inline.obj.log"), deleteOnClose: true);
+            using var store = new TsavoriteKV<CountingStoreFunctions, CountingAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                LogMemorySize = 32L * MinKvLogPageSize,
+                PageSize = MinKvLogPageSize,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new HookingSerializer(), new DeleteCountingTriggers(SupersededKey, deletedCount))
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+            var bContext = session.BasicContext;
+            var inlineValue = BitConverter.GetBytes(SupersededValue);
+            if (!elidable)
+            {
+                // A read-only earlier record for the key keeps the deleted record from being elided from its tag chain
+                _ = bContext.Upsert(new TestObjectKey { key = SupersededKey }, inlineValue, Empty.Default);
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            }
+            _ = bContext.Upsert(new TestObjectKey { key = FirstKey }, new TestObjectValue { value = FirstValue }, Empty.Default);
+            _ = bContext.Upsert(new TestObjectKey { key = SupersededKey }, inlineValue, Empty.Default);
+
+            HookingSerializer.OnSerialize = value =>
+            {
+                if (value != FirstValue)
+                    return;
+                _ = Task.Run(() =>
+                {
+                    using var otherSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+                    return otherSession.BasicContext.Delete(new TestObjectKey { key = SupersededKey });
+                }).GetAwaiter().GetResult();
+                HookingSerializer.Superseded = true;
+            };
+
+            store.Log.Flush(wait: true);
+            HookingSerializer.OnSerialize = null;
+            Assert.That(HookingSerializer.Superseded, Is.True, "The record was not deleted during the flush");
+            Assert.That(Volatile.Read(ref deletedCount.Value), Is.EqualTo(1), "The deleted record was not disposed as deleted");
+
+            var output = new TestObjectOutput();
+            var input = new TestObjectInput();
+            Assert.That(bContext.Read(new TestObjectKey { key = SupersededKey }, ref input, ref output).NotFound, Is.True);
+
+            store.Log.FlushAndEvict(wait: true);
+            var found = false;
+            using var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress);
+            while (iter.GetNext())
+            {
+                if (iter.Key.AsRef<TestObjectKey>().key == FirstKey)
+                {
+                    Assert.That(((TestObjectValue)iter.ValueObject).value, Is.EqualTo(FirstValue));
+                    found = true;
+                }
+            }
+            Assert.That(found, Is.True, "The flushed record was not scanned");
+        }
+
+        /// <summary>Counts <see cref="DisposeReason.Deleted"/> disposals of the records of one key.</summary>
+        internal readonly struct DeleteCountingTriggers : IRecordTriggers
+        {
+            readonly int key;
+            readonly StrongBox<int> deletedCount;
+
+            public DeleteCountingTriggers(int key, StrongBox<int> deletedCount)
+            {
+                this.key = key;
+                this.deletedCount = deletedCount;
+            }
+
+            public bool CallOnFlush => false;
+            public bool CallOnEvict => false;
+            public bool CallOnDiskRead => false;
+            public bool CallPostCopyToTail => false;
+            public bool CallOnTruncate => false;
+
+            public void OnDispose(ref LogRecord logRecord, DisposeReason reason)
+            {
+                if (reason == DisposeReason.Deleted && logRecord.Key.AsRef<TestObjectKey>().key == key)
+                    _ = Interlocked.Increment(ref deletedCount.Value);
+            }
+
+            // Explicit no-ops (rather than relying on the IRecordTriggers defaults) so calls through the
+            // TRecordTriggers generic constraint resolve here instead of boxing to dispatch the DIMs.
+            public void OnDisposeDiskRecord(ref DiskLogRecord logRecord, DisposeReason reason) { }
+            public void OnFlush(ref LogRecord logRecord, long logicalAddress) { }
+            public void OnEvict(ref LogRecord logRecord, EvictionSource source) { }
+            public void OnDiskRead(ref LogRecord logRecord) { }
+            public void OnRecovery(Guid checkpointToken) { }
+            public void OnRecoverySnapshotRead(ref LogRecord logRecord) { }
+            public void OnCheckpoint(CheckpointTrigger trigger, Guid checkpointToken) { }
+            public void PostCopyToTail<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long srcLogicalAddress, ref LogRecord dstLogRecord, long dstLogicalAddress)
+                where TSourceLogRecord : ISourceLogRecord, allows ref struct
+            { }
+            public void OnTruncate(long newBeginAddress) { }
         }
 
         /// <summary>Serializes <see cref="TestObjectValue"/>, calling <see cref="OnSerialize"/> before writing each value.</summary>

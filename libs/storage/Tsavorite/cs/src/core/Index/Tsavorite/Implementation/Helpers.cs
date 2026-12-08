@@ -87,7 +87,7 @@ namespace Tsavorite.core
         }
 
         // If the record is in a checkpoint range, it must not be modified. If it is in the fuzzy region, it can only be modified
-        // if it is a new record. A record that a flush may still be writing must not be modified either (see IsFlushPending).
+        // if it is a new record. A record whose heap fields a flush may still be reading must not be modified either (see IsFlushPending).
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo)
@@ -97,21 +97,23 @@ namespace Tsavorite.core
             return (sessionFunctions.Ctx.IsInV1
                         && (stackCtx.recSrc.LogicalAddress <= _hybridLogCheckpoint.info.startLogicalAddress     // In checkpoint range
                             || !srcRecordInfo.IsInNewVersion))                                                  // In fuzzy region and an old version
-                   || IsFlushPending(stackCtx.recSrc.LogicalAddress);
+                   || IsFlushPending(ref stackCtx);
         }
 
         /// <summary>
-        /// Whether a read-only flush may still be reading the heap fields of the main-log record at <paramref name="logicalAddress"/>.
+        /// Whether a read-only flush may still be reading the heap fields of the main-log source record of <paramref name="stackCtx"/>.
         /// </summary>
         /// <remarks>
         /// The flush copies a range of records and then looks up each copied record's objects in the live <see cref="ObjectIdMap"/>, so such a
         /// record must keep its heap fields until the flush has done so. Releasing them in between makes the flush write no object for a record
-        /// whose copy says it has one, which corrupts the page's objects when it is read back. A record at or above ReadOnlyAddress is not being
-        /// flushed: a flush that covers it starts only once this operation releases or refreshes the epoch, and so copies the record after any
-        /// change made here.
+        /// whose copy says it has one, which corrupts the page's objects when it is read back. A record without heap fields is never frozen by a
+        /// flush: the flush reads nothing of it but its page copy, so it is disposed (and its triggers run) as usual. A record at or above
+        /// ReadOnlyAddress is not being flushed: a flush that covers it starts only once this operation releases or refreshes the epoch, and so
+        /// copies the record after any change made here.
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool IsFlushPending(long logicalAddress) => hlogBase.IsFlushReadingHeapFields(logicalAddress);
+        private bool IsFlushPending(ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+            => new LogRecord(stackCtx.recSrc.PhysicalAddress).DataHeader.RecordHasObjects && hlogBase.IsFlushReadingHeapFields(stackCtx.recSrc.LogicalAddress);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetMinRevivifiableAddress()
