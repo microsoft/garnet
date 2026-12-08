@@ -223,6 +223,27 @@ extern "C" {
 			FASTER::core::Status::IOError);
 	}
 
+	/// Single-attempt variant of NativeDevice_ReadAsync for a thread that must not wait for room in a kernel ring, such as one of
+	/// the device's completion (drainer) threads, which may be the only thread that reaps that ring. Where NativeDevice_ReadAsync
+	/// retries a submission that finds the ring full until a completion frees room, this returns Status::Pending (1): nothing was
+	/// submitted and no callback will follow, so the caller keeps the operation and retries it later, after reaping. Every other
+	/// status is as for NativeDevice_ReadAsync. Only the Linux backends return Pending. A null device returns Status::IOError
+	/// without submitting, which lets the managed wrapper probe for this export at device creation.
+	EXPORTED_SYMBOL FASTER::core::Status NativeDevice_TryReadAsync(INativeDevice* device, uint64_t source, void* dest, uint32_t length, FASTER::core::AsyncIOCallback callback, void* context) {
+		if (device == nullptr) return FASTER::core::Status::IOError;
+		return CABIGuard("NativeDevice_TryReadAsync",
+			[&]() { return device->TryReadAsync(source, dest, length, callback, context); },
+			FASTER::core::Status::IOError);
+	}
+
+	/// Single-attempt variant of NativeDevice_WriteAsync; see NativeDevice_TryReadAsync.
+	EXPORTED_SYMBOL FASTER::core::Status NativeDevice_TryWriteAsync(INativeDevice* device, const void* source, uint64_t dest, uint32_t length, FASTER::core::AsyncIOCallback callback, void* context) {
+		if (device == nullptr) return FASTER::core::Status::IOError;
+		return CABIGuard("NativeDevice_TryWriteAsync",
+			[&]() { return device->TryWriteAsync(source, dest, length, callback, context); },
+			FASTER::core::Status::IOError);
+	}
+
 	EXPORTED_SYMBOL int NativeDevice_CreateDir(INativeDevice* device, const char* dir, int delete_existing) {
 		native_device::clear_last_error();
 		if (device == nullptr) {

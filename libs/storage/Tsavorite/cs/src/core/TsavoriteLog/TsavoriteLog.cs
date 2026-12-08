@@ -588,10 +588,15 @@ namespace Tsavorite.core
                 if (committedUntilAddress == 0)
                     committedUntilAddress = beginAddress;
 
+                // Load the tail's page up to the tail so the first flush rewrites the sector holding the tail with the bytes already below it
+                var headAddress = committedUntilAddress - allocator.GetOffsetOnPage(committedUntilAddress);
+                if (beginAddress > headAddress)
+                    headAddress = beginAddress;
+
                 try
                 {
                     allocator.Reset();
-                    allocator.RestoreHybridLog(beginAddress, committedUntilAddress, committedUntilAddress, committedUntilAddress);
+                    allocator.RestoreHybridLog(beginAddress, headAddress, committedUntilAddress, committedUntilAddress);
                 }
                 catch
                 {
@@ -612,6 +617,7 @@ namespace Tsavorite.core
                 // to the restored address, even if that is lower than its current value. Leaving a stale, higher value
                 // (e.g. a replica's pre-restart recovered tail) would let iterators read unwritten (zero) space.
                 Volatile.Write(ref cachedSafeTailAddress, committedUntilAddress);
+
                 NotifyParkedWaiters();
 
                 commitNum = lastCommitNum;

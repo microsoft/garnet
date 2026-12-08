@@ -611,7 +611,7 @@ namespace Garnet.test.Resp.ACL
             server.Dispose();
 
             var aclFile = Path.Join(TestUtils.MethodTestDir, "strict.acl");
-            File.WriteAllText(aclFile, "user alice on >pw +unregistered_probe\n");
+            File.WriteAllText(aclFile, "user alice on >pw +unregistered_probe\nuser bob on >pw -unregistered_probe\n");
 
             var ex = Assert.Throws<GarnetException>(() =>
             {
@@ -620,9 +620,11 @@ namespace Garnet.test.Resp.ACL
                     aclStrictCustomCommands: true, enableLua: false,
                     enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes);
             });
+            var message = ex.Message.ToUpperInvariant();
             StringAssert.Contains("ACL strict mode", ex.Message);
-            StringAssert.Contains("UNREGISTERED_PROBE", ex.Message.ToUpperInvariant());
-            StringAssert.Contains("ALICE", ex.Message.ToUpperInvariant());
+            ClassicAssert.AreEqual(1, CountOccurrences(message, "UNREGISTERED_PROBE"), message);
+            StringAssert.DoesNotContain("ALICE", message);
+            StringAssert.DoesNotContain("BOB", message);
 
             // Constructor threw before assignment; let TearDown's null-safe Dispose no-op.
             server = null;
@@ -635,17 +637,37 @@ namespace Garnet.test.Resp.ACL
             server.Dispose();
 
             var aclFile = Path.Join(TestUtils.MethodTestDir, "lenient.acl");
-            File.WriteAllText(aclFile, "user alice on >pw +unregistered_probe\n");
+            File.WriteAllText(aclFile, "user alice on >pw +unregistered_probe\nuser bob on >pw -unregistered_probe\n");
 
+            var log = new StringWriter();
             Assert.DoesNotThrow(() =>
             {
                 server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
                     defaultPassword: DefaultPassword, useAcl: true, aclFile: aclFile,
                     aclStrictCustomCommands: false, enableLua: false,
-                    enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes);
+                    enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes,
+                    logTo: TextWriter.Synchronized(log));
             });
 
+            // One warning per unresolved command name, without the ACL user names.
+            var warnings = log.ToString().Split('^')
+                .Where(m => m.Contains("not registered with any loaded module", StringComparison.Ordinal))
+                .ToArray();
+            ClassicAssert.AreEqual(1, warnings.Length, string.Join(Environment.NewLine, warnings));
+            var warning = warnings[0].ToUpperInvariant();
+            StringAssert.Contains("UNREGISTERED_PROBE", warning);
+            StringAssert.DoesNotContain("ALICE", warning);
+            StringAssert.DoesNotContain("BOB", warning);
+
             Assert.DoesNotThrow(() => server.Start());
+        }
+
+        private static int CountOccurrences(string text, string value)
+        {
+            var count = 0;
+            for (var i = text.IndexOf(value, StringComparison.Ordinal); i >= 0; i = text.IndexOf(value, i + value.Length, StringComparison.Ordinal))
+                count++;
+            return count;
         }
     }
 
