@@ -131,7 +131,7 @@ namespace Tsavorite.core
         /// flush, which copies a record's object bytes without deserialize/reserialize. The <paramref name="reader"/> must already be
         /// positioned at the record (via <see cref="CircularDiskReadBuffer.OnBeginRecord"/>).
         /// </summary>
-        /// <param name="reader">The reader over the snapshot object-log, positioned at the record to copy.</param>
+        /// <param name="reader">The reader over the snapshot object-log, positioned at the record to copy; unused, and may be null, if <paramref name="totalLength"/> is 0.</param>
         /// <param name="totalLength">The total number of object-log bytes for the record (key plus value).</param>
         public void CopyRecoveredObjectBytes(ObjectLogReader<TStoreFunctions> reader, ulong totalLength)
         {

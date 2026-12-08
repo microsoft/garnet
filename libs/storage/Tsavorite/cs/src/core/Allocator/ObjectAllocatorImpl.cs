@@ -1051,18 +1051,23 @@ namespace Tsavorite.core
                                     // RepointObjectLogPosition, which preserves the unchanged lengths.
                                     var snapshotPositionWord = logRecord.GetObjectLogRecordStartPositionAndLengths(out var copyKeyLength, out var copyValueLength);
                                     var copyObjectLength = (ulong)copyKeyLength + copyValueLength;
-
-                                    // Demand-load the snapshot object reader on the first valid record with objects, so pages with few or no object
-                                    // records avoid an up-front full-page pre-pass. The read-ahead range is sized by scanning forward from here.
-                                    snapshotObjectReader ??= CreateSnapshotObjectReader(physicalAddress + logRecordSize, endPhysicalAddress, snapshotPositionWord,
-                                        copyKeyLength, copyValueLength, asyncResult.recoverySnapshotObjectLogDevice, out snapshotObjectReadBuffers);
-
                                     var mainRecordPosition = logWriter.GetNextRecordStartPosition();
 
-                                    // Position/await the snapshot read buffers at this record (skips sector padding and waits for the read-ahead IO),
-                                    // then stream the record's bytes verbatim into the main object-log.
-                                    if (!snapshotObjectReadBuffers.OnBeginRecord(new ObjectLogFilePositionInfo(snapshotPositionWord, objectLogTail.SegmentSizeBits)))
-                                        throw new TsavoriteException("No snapshot object-log data available while copying objects during recovery");
+                                    // A record with no object bytes, such as one whose value object was null when the snapshot was written, has nothing
+                                    // to read from the snapshot object-log.
+                                    if (copyObjectLength > 0)
+                                    {
+                                        // Demand-load the snapshot object reader on the first valid record with object bytes, so pages with few or no object
+                                        // records avoid an up-front full-page pre-pass. The read-ahead range is sized by scanning forward from here.
+                                        snapshotObjectReader ??= CreateSnapshotObjectReader(physicalAddress + logRecordSize, endPhysicalAddress, snapshotPositionWord,
+                                            copyKeyLength, copyValueLength, asyncResult.recoverySnapshotObjectLogDevice, out snapshotObjectReadBuffers);
+
+                                        // Position/await the snapshot read buffers at this record (skips sector padding and waits for the read-ahead IO).
+                                        if (!snapshotObjectReadBuffers.OnBeginRecord(new ObjectLogFilePositionInfo(snapshotPositionWord, objectLogTail.SegmentSizeBits)))
+                                            throw new TsavoriteException("No snapshot object-log data available while copying objects during recovery");
+                                    }
+
+                                    // Stream the record's bytes verbatim into the main object-log.
                                     logWriter.CopyRecoveredObjectBytes(snapshotObjectReader, copyObjectLength);
                                     logRecord.RepointObjectLogPosition(mainRecordPosition);
                                 }
@@ -1115,8 +1120,9 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Demand-loads (creates and seeds) the reader over the snapshot object-log for a snapshot-region recovery flush, on the first valid record
-        /// with objects on the page. The read-ahead range is sized by scanning forward from <paramref name="nextRecordAddress"/> to the last object
-        /// record on the page, so pages with few or no object records avoid an up-front full-page pre-pass.
+        /// with object bytes on the page. The read-ahead range is sized by scanning forward from <paramref name="nextRecordAddress"/> to the last object
+        /// record on the page, so pages with few or no object records avoid an up-front full-page pre-pass. A later record with no object bytes ends
+        /// where the bytes of the record before it end, as the snapshot wrote the page's objects in record order.
         /// </summary>
         /// <param name="nextRecordAddress">The (disk-image) address of the record just after the first object record.</param>
         /// <param name="endPhysicalAddress">The end of the page's records in the disk image.</param>

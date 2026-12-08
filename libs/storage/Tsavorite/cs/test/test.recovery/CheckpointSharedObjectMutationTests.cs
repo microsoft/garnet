@@ -132,15 +132,15 @@ namespace Tsavorite.test.recovery
             CreateStore(() => new SharedListSerializer());
         }
 
-        private void CreateStore(Func<IObjectSerializer<IHeapObject>> valueSerializerCreator)
+        private void CreateStore(Func<IObjectSerializer<IHeapObject>> valueSerializerCreator, long pageSize = 1L << 13, double mutableFraction = 0.1)
             => store = new(new()
             {
                 IndexSize = 1L << 13,
                 LogDevice = log,
                 ObjectLogDevice = objlog,
-                MutableFraction = 0.1,
+                MutableFraction = mutableFraction,
                 LogMemorySize = 1L << 16,
-                PageSize = 1L << 13,
+                PageSize = pageSize,
                 CheckpointDir = MethodTestDir
             }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator)
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
@@ -353,6 +353,82 @@ namespace Tsavorite.test.recovery
             Assert.That(readOutput.value.value, Is.EqualTo(-1), "The superseded record did not read back as a null object");
             Assert.That(gatedObjlog.PendingCount, Is.Zero, "Reading a record with no object-log bytes issued an object-log read");
             readSession.Dispose();
+        }
+
+        /// <summary>
+        /// Recovering a snapshot under a small memory budget flushes each snapshot page it evicts to the main log, copying the page's objects from the
+        /// snapshot object log. A record whose value object was null when the snapshot was written has no object bytes, so there is nothing to copy for it,
+        /// even when no record with object bytes follows it on its page.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("CheckpointRestore")]
+        public async Task SnapshotRecoveryFlushesPageWhoseOnlyObjectIsNull()
+        {
+            const int NumInlineRecordsAfter = 150;
+            var inlineValue = new byte[200];
+            void CreateRecoveryStore() => CreateStore(() => new NullableSharedListSerializer(), pageSize: MinKvLogPageSize, mutableFraction: 0.9);
+            store.Dispose();
+            CreateRecoveryStore();
+
+            // The superseded record is the only record with objects on its page; the next page starts with a record with objects.
+            var supersededKey = new TestObjectKey { key = 0 };
+            var nextPageKey = new TestObjectKey { key = 1 };
+            var inlineKey = 2;
+            long supersededAddress;
+            using (var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, SharedListFunctions>(new SharedListFunctions()))
+            {
+                var writeContext = session.BasicContext;
+                supersededAddress = store.Log.TailAddress;
+                _ = writeContext.Upsert(supersededKey, new SharedListHeapObject([5]), Empty.Default);
+                while (store.Log.TailAddress / MinKvLogPageSize == supersededAddress / MinKvLogPageSize)
+                    _ = writeContext.Upsert(new TestObjectKey { key = inlineKey++ }, inlineValue, Empty.Default);
+                _ = writeContext.Upsert(nextPageKey, new SharedListHeapObject([7, 8]), Empty.Default);
+                for (var ii = 0; ii < NumInlineRecordsAfter; ii++)
+                    _ = writeContext.Upsert(new TestObjectKey { key = inlineKey++ }, inlineValue, Empty.Default);
+            }
+            await RecoverSupersededRecordWithNullObjectAsync(supersededKey, CreateRecoveryStore).ConfigureAwait(false);
+
+            // This snapshot writes the superseded record with no object bytes. Recover it into a budget that evicts the superseded record's page.
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.Snapshot), Is.True);
+            await store.CompleteCheckpointAsync().ConfigureAwait(false);
+            store.Dispose();
+            CreateRecoveryStore();
+            var targetSize = 4L * MinKvLogPageSize;
+            store.Log.SetLogSizeTracker(new LogSizeTracker<ClassStoreFunctions, ClassAllocator>(store.Log, targetSize, targetSize / 8, targetSize / 16, logger: null));
+            _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+            Assert.That(store.Log.HeadAddress, Is.GreaterThan(supersededAddress), "Recovery did not evict the superseded record's page");
+
+            // Disposing a session waits for its pending reads, which a failed completion leaves outstanding, so this session is disposed only on success.
+            var readSession = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, ListCountFunctions>(new ListCountFunctions());
+            var bContext = readSession.BasicContext;
+            Assert.That(ReadListCount(supersededKey), Is.EqualTo(2), "The copy-updated record's object was not recovered");
+            Assert.That(ReadListCount(nextPageKey), Is.EqualTo(2), "The object on the next page was not recovered");
+
+            TestObjectInput readInput = new();
+            TestObjectOutput readOutput = new();
+            ReadOptions readOptions = default;
+            var readStatus = bContext.ReadAtAddress(supersededAddress, supersededKey, ref readInput, ref readOutput, ref readOptions, out _);
+            Assert.That(readStatus.IsPending, Is.True, $"The superseded record was not read from disk: {readStatus}");
+            Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+            (readStatus, readOutput) = GetSinglePendingResult(completedOutputs);
+            Assert.That(readStatus.Found, Is.True, $"The superseded record was not read back: {readStatus}");
+            Assert.That(readOutput.value.value, Is.EqualTo(-1), "The superseded record did not read back as a null object");
+            readSession.Dispose();
+
+            int ReadListCount(TestObjectKey key)
+            {
+                TestObjectInput input = new();
+                TestObjectOutput output = new();
+                var status = bContext.Read(key, ref input, ref output);
+                if (status.IsPending)
+                {
+                    Assert.That(bContext.CompletePendingWithOutputs(out var outputs, wait: true), Is.True);
+                    (status, output) = GetSinglePendingResult(outputs);
+                }
+                Assert.That(status.Found, Is.True, $"Key {key.key} not found: {status}");
+                return output.value.value;
+            }
         }
 
         /// <summary>
