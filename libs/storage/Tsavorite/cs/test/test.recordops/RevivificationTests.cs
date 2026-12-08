@@ -49,6 +49,9 @@ namespace Tsavorite.test.Revivification
     using LongAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparer, SpanByteRecordTriggers>>;
     using LongStoreFunctions = StoreFunctions<LongKeyComparer, SpanByteRecordTriggers>;
 
+    using OverflowKeyAllocator = ObjectAllocator<StoreFunctions<SpanByteComparer, DefaultRecordTriggers>>;
+    using OverflowKeyStoreFunctions = StoreFunctions<SpanByteComparer, DefaultRecordTriggers>;
+
     using SpanByteStoreFunctions = StoreFunctions<RevivificationSpanByteComparer, SpanByteRecordTriggers>;
 
     public enum DeleteDest { FreeList, InChain }
@@ -1742,6 +1745,105 @@ namespace Tsavorite.test.Revivification
             ClassicAssert.AreEqual(tailAddress, store.Log.TailAddress, "Expected tail address not to grow (recordPtr was revivified)");
         }
     }
+
+    /// <summary>
+    /// An elided record is out of its tag chain and Invalid, so eviction does not visit it. Deleting the only record of a key must
+    /// therefore release all the heap the record still holds (here, its overflow key) whether or not the record goes to the free list.
+    /// </summary>
+    [TestFixture]
+    class RevivificationElidedRecordHeapTests : TestBase
+    {
+        public enum ElisionCase
+        {
+            /// <summary>Revivification is disabled, so the record is elided without a free list.</summary>
+            NoRevivification,
+
+            /// <summary>The record is below the latest index checkpoint's start address, so it is not added to the free list.</summary>
+            BelowIndexCheckpoint,
+
+            /// <summary>No free-list bin holds a record of its size, so it is disposed for the free list but not added.</summary>
+            NoFreeListBin,
+        }
+
+        const int MaxInlineKeyBytes = 16;
+        const int OverflowKeyBytes = 64;
+
+        IDevice log, objlog;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "test.log"), deleteOnClose: true);
+            objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "test.obj.log"), deleteOnClose: true);
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            log?.Dispose();
+            log = null;
+            objlog?.Dispose();
+            objlog = null;
+            OnTearDown();
+        }
+
+        [Test]
+        [Category(RevivificationCategory)]
+        public async Task DeletingOnlyRecordOfKeyReleasesOverflowKey([Values] ElisionCase elisionCase)
+        {
+            using var store = new TsavoriteKV<OverflowKeyStoreFunctions, OverflowKeyAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                MutableFraction = 1,
+                PageSize = MinKvLogPageSize,
+                LogMemorySize = 1L << 20,
+                MaxInlineKeySize = MaxInlineKeyBytes,
+                CheckpointDir = MethodTestDir,
+                RevivificationSettings = elisionCase switch
+                {
+                    ElisionCase.NoRevivification => null,
+                    ElisionCase.BelowIndexCheckpoint => new PowerOf2BinsRevivificationSettings() { RestoreDeletedRecordsIfBinIsFull = false },
+                    _ => new RevivificationSettings()
+                    {
+                        FreeRecordBins = [new RevivificationBin() { RecordSize = RevivificationBin.MinRecordSize }],
+                        RestoreDeletedRecordsIfBinIsFull = false
+                    },
+                },
+            }, StoreFunctions.Create(new SpanByteComparer(), () => new TestObjectValue.Serializer(), DefaultRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+            store.Log.SetLogSizeTracker(new(store.Log, targetSize: 1L << 30, highDelta: 1L << 20, lowDelta: 1L << 19, logger: null));
+
+            using var session = store.NewSession<TestSpanByteKey, PinnedSpanByte, SpanByteAndMemory, Empty, SpanByteFunctions<Empty>>(new SpanByteFunctions<Empty>());
+            var bContext = session.BasicContext;
+            var key = new byte[OverflowKeyBytes];
+            key.AsSpan().Fill(42);
+
+            Assert.That(store.Log.HeapSizeBytes, Is.Zero);
+            Assert.That(bContext.Upsert(TestSpanByteKey.FromArray(key), BitConverter.GetBytes(42L)).Record.Created, Is.True);
+            Assert.That(store.Log.HeapSizeBytes, Is.GreaterThan(0), "The overflow key was not tracked");
+
+            if (elisionCase == ElisionCase.BelowIndexCheckpoint)
+            {
+                while (!store.TryInitiateFullCheckpoint(out _, CheckpointType.Snapshot))
+                    await Task.Yield();
+                await store.CompleteCheckpointAsync();
+            }
+
+            Assert.That(bContext.Delete(TestSpanByteKey.FromArray(key)).Record.InPlaceUpdated, Is.True);
+            Assert.That(store.Log.HeapSizeBytes, Is.Zero, "The elided record's overflow key is still tracked");
+            SpanByteAndMemory output = default;
+            Assert.That(bContext.Read(TestSpanByteKey.FromArray(key), ref output).NotFound, Is.True);
+            output.Dispose();
+
+            store.Log.FlushAndEvict(wait: true);
+            Assert.That(store.Log.HeapSizeBytes, Is.Zero);
+        }
+    }
+
     [TestFixture]
     class RevivificationSpanByteStressTests : TestBase
     {

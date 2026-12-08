@@ -696,11 +696,7 @@ namespace Tsavorite.core
                         srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 
                         // If we're here we have MainLogSrc so AsLogRecord is a simple reassignment guaranteed to succeed.
-                        ref var inMemoryLogRecord = ref srcLogRecord.AsMemoryLogRecordRef();
-                        if (stackCtx.recSrc.LogicalAddress >= GetMinFreeRecordAddress())
-                            _ = TryTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref inMemoryLogRecord);
-                        else
-                            OnDispose(ref inMemoryLogRecord, DisposeReason.Elided);
+                        FreeElidedRecord<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord.AsMemoryLogRecordRef());
                     }
                     else
                     {

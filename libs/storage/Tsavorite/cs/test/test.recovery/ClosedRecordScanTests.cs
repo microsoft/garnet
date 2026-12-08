@@ -32,8 +32,8 @@ namespace Tsavorite.test
         public void TearDown() => OnTearDown();
 
         /// <summary>
-        /// A scan that includes closed records reads an evicted page that holds an elided record with an overflow key, then a live record with
-        /// an overflow key. It must return only the live record, intact. Returning the elided record would read its stale key id, which can
+        /// A scan that includes closed records reads an evicted page that holds an invalid record with an overflow key, then a live record with
+        /// an overflow key. It must return only the live record, intact. Returning the invalid record would read its stale key id, which can
         /// name the live record's key in the scan's map; moving past it would then dispose that id, clearing the live record's key before the
         /// scan reaches it.
         /// </summary>
@@ -55,22 +55,25 @@ namespace Tsavorite.test
             var basic = session.BasicContext;
 
             // Keys of 2048 bytes, which the object allocator keeps in overflow allocations; their first eight bytes tell them apart.
-            var deletedKey = new byte[2048];
-            BitConverter.TryWriteBytes(deletedKey, 1L);
+            var abandonedKey = new byte[2048];
+            BitConverter.TryWriteBytes(abandonedKey, 1L);
             var liveKey = new byte[2048];
             BitConverter.TryWriteBytes(liveKey, 2L);
 
-            // Deleting key 1's only record in place makes it a tombstone and elides it: the record becomes invalid but keeps its overflow
-            // key. Key 2's record follows it on the same page.
-            var deletedAddress = store.Log.TailAddress;
-            _ = basic.Upsert(TestSpanByteKey.FromArray(deletedKey), BitConverter.GetBytes(10L));
-            _ = basic.Delete(TestSpanByteKey.FromArray(deletedKey));
+            // An insert of key 1 whose writer throws leaves its new record invalid, still holding its overflow key. Key 2's record follows it
+            // on the same page.
+            var abandonedAddress = store.Log.TailAddress;
+            using (var abandoningSession = store.NewSession<TestSpanByteKey, PinnedSpanByte, SpanByteAndMemory, Empty, ThrowingInitialWriterFunctions>(new()))
+            {
+                var abandoningContext = abandoningSession.BasicContext;
+                _ = Assert.Throws<InvalidOperationException>(() => abandoningContext.Upsert(TestSpanByteKey.FromArray(abandonedKey), BitConverter.GetBytes(10L)));
+            }
             var liveAddress = store.Log.TailAddress;
             _ = basic.Upsert(TestSpanByteKey.FromArray(liveKey), BitConverter.GetBytes(20L));
 
-            var deletedRecord = store.hlogBase._wrapper.CreateLogRecord(deletedAddress);
-            Assert.That(deletedRecord.Info.Invalid && deletedRecord.DataHeader.KeyIsOverflow, Is.True,
-                "Key 1's record must be elided and keep its overflow key.");
+            var abandonedRecord = store.hlogBase._wrapper.CreateLogRecord(abandonedAddress);
+            Assert.That(abandonedRecord.Info.Invalid && abandonedRecord.DataHeader.KeyIsOverflow, Is.True,
+                "Key 1's record must be invalid and keep its overflow key.");
             Assert.That(store.hlogBase._wrapper.CreateLogRecord(liveAddress).DataHeader.KeyIsOverflow, Is.True, "Key 2 must be an overflow key.");
 
             // Write both records to disk and evict them, so that the scan reads them through a frame.
@@ -86,6 +89,16 @@ namespace Tsavorite.test
             }
             (long address, long key, long value)[] expected = [(liveAddress, 2L, 20L)];
             Assert.That(returned, Is.EqualTo(expected));
+        }
+
+        /// <summary>Writes a new record's value and then throws, as an application callback may; the operation leaves the record invalid.</summary>
+        sealed class ThrowingInitialWriterFunctions : SpanByteFunctions<Empty>
+        {
+            public override bool InitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref PinnedSpanByte input, ReadOnlySpan<byte> srcValue, ref SpanByteAndMemory output, ref UpsertInfo upsertInfo)
+            {
+                _ = base.InitialWriter(ref dstLogRecord, in sizeInfo, ref input, srcValue, ref output, ref upsertInfo);
+                throw new InvalidOperationException("The writer abandons the insert");
+            }
         }
     }
 }

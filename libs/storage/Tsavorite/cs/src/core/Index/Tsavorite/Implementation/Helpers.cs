@@ -178,20 +178,6 @@ namespace Tsavorite.core
             OnDispose(ref logRecord, DisposeReason.Deleted);
         }
 
-        [MethodImpl(MethodImplOptions.NoInlining)]
-        private (bool elided, bool added) TryElideAndTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
-                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref LogRecord logRecord)
-            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
-        {
-            // Try to CAS out of the hashtable and if successful, add it to the free list.
-            Debug.Assert(logRecord.Info.IsSealed, "Expected a Sealed record in TryElideAndTransferToFreeList");
-
-            if (!stackCtx.hei.TryElide())
-                return (false, false);
-
-            return (true, TryTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref logRecord));
-        }
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool TryTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, long logicalAddress, ref LogRecord logRecord)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
@@ -199,16 +185,44 @@ namespace Tsavorite.core
             // The record has been CAS'd out of the hashtable or elided from the chain, so add it to the free list.
             Debug.Assert(logRecord.Info.IsClosed, "Expected a Closed record in TryTransferToFreeList");
 
-            // If its address is not revivifiable, just leave it orphaned and invalid.
+            // If its address is not revivifiable, leave it undisposed for the caller.
             if (logicalAddress < GetMinFreeRecordAddress())
                 return false;
 
+            return DisposeAndTryAddToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, logicalAddress, ref logRecord);
+        }
+
+        /// <summary>
+        /// Dispose a record that is out of its tag chain for reuse and try to add it to the free list. The record is disposed whether or not
+        /// the free list takes it.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool DisposeAndTryAddToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, long logicalAddress, ref LogRecord logRecord)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
             // Application-level dispose (storeFunctions.OnDispose) was already called at the delete site.
             // Call hlog.OnDispose with RevivificationFreeList to clear the key for freelist reuse
             // (Deleted reason passes clearKey=false, but freelist reuse needs the key space cleared).
             OnDispose(ref logRecord, DisposeReason.RevivificationFreeList);
 
             return RevivificationManager.TryAdd(logicalAddress, ref logRecord, ref sessionFunctions.Ctx.RevivificationStats);
+        }
+
+        /// <summary>
+        /// Release a source record that a new record has elided from its tag chain and that has been Sealed and Invalidated.
+        /// </summary>
+        /// <remarks>
+        /// Eviction skips Invalid records, so this releases all the heap the record still holds, exactly once: for reuse if it may go to the
+        /// free list, else as <see cref="DisposeReason.Elided"/>.
+        /// </remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void FreeElidedRecord<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, long logicalAddress, ref LogRecord logRecord)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            if (RevivificationManager.UseFreeRecordPool && logicalAddress >= GetMinFreeRecordAddress())
+                _ = DisposeAndTryAddToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, logicalAddress, ref logRecord);
+            else
+                OnDispose(ref logRecord, DisposeReason.Elided);
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]      // Do not try to inline this, to keep TryAllocateRecord lean
@@ -328,15 +342,18 @@ namespace Tsavorite.core
             TSessionFunctionsWrapper sessionFunctions, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref LogRecord srcLogRecord)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            // Record was already disposed at the delete site (OnDispose with DisposeReason.Deleted).
-            // Heap fields and optionals are already cleared. This method only handles chain management.
+            // The record was already disposed at the delete site (OnDispose with DisposeReason.Deleted), which released its value and optionals.
+            // Its key, which may be overflow, is released here if the record leaves the chain for good; eviction skips Invalid records.
 
             if (!RevivificationManager.IsEnabled)
             {
                 // We are not doing revivification, so we just want to remove the record from the tag chain so we don't potentially do an IO later for key 
                 // traceback. If we succeed, we need to SealAndInvalidate. It's fine if we don't succeed here; this is just tidying up the HashBucket. 
                 if (stackCtx.hei.TryElide())
+                {
                     srcLogRecord.InfoRef.SealAndInvalidate();
+                    OnDispose(ref srcLogRecord, DisposeReason.Elided);
+                }
                 return;
             }
 
@@ -352,26 +369,40 @@ namespace Tsavorite.core
 
                 // TODO: Reviv stats are added to SessionFunction's stats and not revivification manager - check why
                 Debug.Assert(stackCtx.recSrc.LogicalAddress < hlogBase.ReadOnlyAddress || srcLogRecord.Info.Tombstone, $"Unexpected loss of Tombstone; Record should have been XLocked or SealInvalidated. RecordInfo: {srcLogRecord.Info.ToString()}");
-                var (isElided, isAdded) = TryElideAndTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, ref srcLogRecord);
 
-                if (!isElided)
+                // Try to CAS the record out of the hashtable.
+                if (!stackCtx.hei.TryElide())
                 {
                     // Leave this in the chain as a normal Tombstone; we aren't going to add a new record so we can't leave this one sealed.
                     srcLogRecord.InfoRef.UnsealAndValidate();
+                    return;
                 }
-                else if (!isAdded && RevivificationManager.restoreDeletedRecordsIfBinIsFull)
+
+                // A record that may be reused is disposed before it is offered to the free list, whether or not the free list takes it.
+                var disposed = stackCtx.recSrc.LogicalAddress >= GetMinFreeRecordAddress();
+                if (disposed && DisposeAndTryAddToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord))
+                    return;
+
+                if (RevivificationManager.restoreDeletedRecordsIfBinIsFull)
                 {
                     // The record was not added to the freelist, but was elided. See if we can put it back in as a normal Tombstone. Since we just
                     // elided it and the elision criteria is that it is the only above-BeginAddress record in the chain, and elision sets the
                     // HashBucketEntry.word to 0, it means we do not expect any records for this key's tag to exist after the elision. Therefore,
                     // we can re-insert the record iff the HashBucketEntry's address is <= kTempInvalidAddress.
-                    // TODO: If the key was Overflow, it was cleared if isElided
+                    // TODO: If the key was Overflow, it was cleared if the record was disposed
                     stackCtx.hei = new(stackCtx.hei.hash);
                     FindOrCreateTag(ref stackCtx.hei, hlogBase.BeginAddress);
 
                     if (stackCtx.hei.entry.Address <= kTempInvalidAddress && stackCtx.hei.TryCAS(stackCtx.recSrc.LogicalAddress))
+                    {
                         srcLogRecord.InfoRef.UnsealAndValidate();
+                        return;
+                    }
                 }
+
+                // The record stays out of the chain, so release what it still holds.
+                if (!disposed)
+                    OnDispose(ref srcLogRecord, DisposeReason.Elided);
             }
         }
     }

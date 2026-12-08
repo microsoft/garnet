@@ -275,11 +275,7 @@ namespace Tsavorite.core
                     OnDispose(ref srcLogRecord, DisposeReason.Deleted);
 
                     srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
-
-                    if (stackCtx.recSrc.LogicalAddress >= GetMinFreeRecordAddress())
-                        _ = TryTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord);
-                    else
-                        OnDispose(ref srcLogRecord, DisposeReason.Elided);
+                    FreeElidedRecord<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord);
                 }
                 else if (stackCtx.recSrc.HasMainLogSrc)
                 {
