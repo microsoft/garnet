@@ -782,8 +782,13 @@ namespace Tsavorite.core
             // objectIdMap is empty) has nothing to serialize to the object log, so take the cheaper WriteInlinePageAsync path and skip renting
             // an object-log write buffer. This is restricted to ReadOnly flushes: a Recovery flush does not populate objectIdMap (it reuses
             // the on-disk lengths/positions), and a Snapshot flush may still need to invalidate v+1 records in the disk-image copy.
+            // WriteInlinePageAsync writes whole sectors from the page, so it is also restricted to flushes that do not start in the middle of a
+            // sector after the first record: an empty objectIdMap holds only for records whose objects are loaded, and recovery leaves records
+            // below HeadAddress unloaded, holding the object-log positions they were read with rather than those on the main log. Other flushes
+            // read the main log's bytes below the start of their first sector back from the device.
             var objectIdMap = objectPages[flushPage % BufferSize].objectIdMap;
-            var pageHasNoObjectsToFlush = asyncResult.flushRequestState == FlushRequestState.ReadOnly && objectIdMap.Count == 0;
+            var pageHasNoObjectsToFlush = asyncResult.flushRequestState == FlushRequestState.ReadOnly && objectIdMap.Count == 0
+                && (isFirstRecordOnPage || (startOffset & (sectorSize - 1)) == 0);
 
             // Short circuit if we are not using flushBuffers and not in recovery (e.g. using ObjectAllocator for string-only purposes), or if a
             // ReadOnly flush of this page has no out-of-line data to write to the object log.

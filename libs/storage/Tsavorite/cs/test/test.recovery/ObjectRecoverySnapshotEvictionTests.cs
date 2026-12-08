@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.IO;
 using System.Threading.Tasks;
 using NUnit.Framework;
@@ -260,7 +261,80 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
-        private static void Prepare(long logMemorySize, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store)
+        // Recovery under a small budget keeps the page holding the final HeadAddress resident above a mid-page cutoff, after flushing the page so its
+        // snapshot records below the cutoff are on the main log, with their objects copied into the main object log. Their resident bytes still hold
+        // the snapshot object-log positions. Here the cutoff is just past the one object record on its page and the records above it are inline, so the
+        // page has no objects in memory, and the next flush of the page from HeadAddress starts mid-sector: it must keep the main log's bytes below
+        // HeadAddress in that sector, or the object record is left pointing at the snapshot object-log position in the main object log.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task SnapshotRecoveryKeepsRecordsBelowMidSectorHeadAddress()
+        {
+            const int numSmallObjectRecords = 200;
+            const int numInlineRecordsBefore = 800;
+            const int numInlineRecordsAfter = 30;
+            const int bigObjectKey = 1_000_000;
+            const int bigObjectSize = 1 << 20;
+            var logMemorySize = 32L * MinKvLogPageSize;
+            var inlineValue = new byte[200];
+
+            Prepare(logMemorySize, out var log, out var objlog, out var store, () => new TestLargeObjectValue.Serializer());
+            try
+            {
+                long bigObjectRecordEnd;
+                Guid token;
+                using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+                {
+                    // Objects in the hybrid-log region, so the main object log holds other objects where the snapshot object log holds the big one.
+                    var bContext = session.BasicContext;
+                    var key = 0;
+                    for (; key < numSmallObjectRecords; key++)
+                        _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(100), Empty.Default);
+                    for (; key < numSmallObjectRecords + numInlineRecordsBefore; key++)
+                        _ = bContext.Upsert(new TestObjectKey { key = key }, inlineValue, Empty.Default);
+
+                    // The only object record in the snapshot region, followed on its page and later pages by inline records.
+                    _ = bContext.Upsert(new TestObjectKey { key = bigObjectKey }, new TestLargeObjectValue(bigObjectSize), Empty.Default);
+                    bigObjectRecordEnd = store.Log.TailAddress;
+                    for (; key < numSmallObjectRecords + numInlineRecordsBefore + numInlineRecordsAfter; key++)
+                        _ = bContext.Upsert(new TestObjectKey { key = key }, inlineValue, Empty.Default);
+                }
+                ClassicAssert.Less(store.Log.FlushedUntilAddress, bigObjectRecordEnd, "the big object record must be in the snapshot region");
+
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.Snapshot));
+                await store.CompleteCheckpointAsync().AsTask().ConfigureAwait(false);
+                Destroy(log, objlog, store);
+
+                Prepare(logMemorySize, out log, out objlog, out store, () => new TestLargeObjectValue.Serializer());
+                var targetSize = 8L * MinKvLogPageSize;
+                store.Log.SetLogSizeTracker(new LogSizeTracker<ClassStoreFunctions, ClassAllocator>(store.Log, targetSize, targetSize / 8, targetSize / 16, logger: null));
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+                ClassicAssert.AreEqual(bigObjectRecordEnd, store.Log.HeadAddress, "recovery must cut off the page just past the big object record");
+                ClassicAssert.Greater(bigObjectRecordEnd % log.SectorSize, 0, "HeadAddress must be mid-sector");
+
+                // Flush the rest of the page holding HeadAddress, if recovery's read-only shift has not, then read the big object record from the main log.
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+                using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+                {
+                    var bContext = session.BasicContext;
+                    TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+                    TestLargeObjectOutput output = new();
+                    var status = bContext.Read(new TestObjectKey { key = bigObjectKey }, ref input, ref output, Empty.Default);
+                    ClassicAssert.IsTrue(status.IsPending, "the big object record must be read from disk");
+                    (status, output) = bContext.GetSinglePendingResult();
+                    ClassicAssert.IsTrue(status.Found);
+                    ClassicAssert.AreEqual(bigObjectSize, output.valueObject.value.Length);
+                    ClassicAssert.AreEqual(unchecked((byte)(bigObjectSize * 2 - 1)), output.valueObject.value[^1]);
+                }
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
+        private static void Prepare(long logMemorySize, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store,
+            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator = null)
         {
             log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "snapevict.log"));
             objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "snapevict.obj.log"));
@@ -273,7 +347,7 @@ namespace Tsavorite.test.recovery.objects
                 LogMemorySize = logMemorySize,
                 PageSize = MinKvLogPageSize,
                 CheckpointDir = Path.Combine(MethodTestDir, "check-points")
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new TestObjectValue.Serializer())
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator ?? (() => new TestObjectValue.Serializer()))
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );
         }
