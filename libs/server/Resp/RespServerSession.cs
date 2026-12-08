@@ -779,7 +779,15 @@ namespace Garnet.server
                         {
                             if (txnManager.state == TxnState.Running)
                             {
-                                _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                try
+                                {
+                                    _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                }
+                                catch when (txnManager.HasDatabaseFlushLocks)
+                                {
+                                    txnManager.Reset(true);
+                                    throw;
+                                }
                             }
                             else _ = cmd switch
                             {
