@@ -558,6 +558,17 @@ namespace Garnet.server
         bool txnSkip = false;
         bool consistentReadActive = false;
 
+        /// <inheritdoc />
+        public override long GetRequiredReceiveBufferSize(byte* buffer, int bytes)
+        {
+            // While a transaction is queued its commands stay at the head of the buffer, parsed up to readHead; scanning
+            // them on every receive would be quadratic in the size of the transaction.
+            var parsed = txnSkip ? readHead : 0;
+            Debug.Assert(parsed <= bytes);
+            var required = RespReceiveSize.GetRequiredBytes(buffer + parsed, bytes - parsed);
+            return required == 0 ? 0 : parsed + required;
+        }
+
         public override int TryConsumeMessages(byte* reqBuffer, int bytesReceived)
         {
             // Reject new commands when the server is quiescing for shutdown.
@@ -782,7 +793,15 @@ namespace Garnet.server
                         {
                             if (txnManager.state == TxnState.Running)
                             {
-                                _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                try
+                                {
+                                    _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                }
+                                catch when (txnManager.HasDatabaseFlushLocks)
+                                {
+                                    txnManager.Reset(true);
+                                    throw;
+                                }
                             }
                             else _ = cmd switch
                             {
@@ -832,6 +851,12 @@ namespace Garnet.server
 
                         // Track rejected command (ACL or script permission failure)
                         commandStats?.IncrementRejected(cmd);
+
+                        // If we're queuing up a transaction, abort it on error
+                        if (txnManager.state == TxnState.Started)
+                        {
+                            txnManager.Abort();
+                        }
                     }
                 }
                 else
@@ -1288,7 +1313,7 @@ namespace Garnet.server
                 TryTransactionProc(currentCustomTransaction.id,
                     customCommandManagerSession
                         .GetCustomTransactionProcedure(currentCustomTransaction.id, this, txnManager,
-                            scratchBufferAllocator, out _));
+                            scratchBufferAllocator, out _, out _));
                 currentCustomTransaction = null;
                 return true;
             }

@@ -1,16 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.cluster;
-using NUnit.Framework;
-
 #if DEBUG
-using System;
 using Garnet.common;
-using StackExchange.Redis;
 #endif
+using Garnet.server;
+using NUnit.Framework;
+using StackExchange.Redis;
+using Tsavorite.core;
 
 namespace Garnet.test.cluster
 {
@@ -29,7 +31,584 @@ namespace Garnet.test.cluster
         [TearDown]
         public void TearDown() => context.TearDown();
 
+        [Test, CancelAfter(30_000)]
+        public void SafeTruncateReturnsPublishedFrontier([Values(1, 2, 4)] int sublogCount)
+        {
+            context.CreateInstances(1, enableAOF: false, sublogCount: sublogCount);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            var store = provider.replicationManager.AofSyncDriverStore;
+            var published = AofAddress.Create(sublogCount, 100);
+            var requested = AofAddress.Create(sublogCount, 50);
+            for (var i = 0; i < sublogCount; i++)
+            {
+                published[i] += i;
+                if (i % 2 != 0)
+                    requested[i] = 200 + i;
+            }
+            store.UpdateTruncatedUntil(published);
+
+            provider.SafeTruncateAOF(requested, out var truncatedUntil);
+
+            Assert.That(truncatedUntil.Length, Is.EqualTo(sublogCount));
+            for (var i = 0; i < sublogCount; i++)
+                Assert.That(truncatedUntil[i], Is.EqualTo(Math.Max(published[i], requested[i])));
+
+            store.UpdateTruncatedUntil(AofAddress.Create(sublogCount, 300));
+            for (var i = 0; i < sublogCount; i++)
+                Assert.That(truncatedUntil[i], Is.EqualTo(Math.Max(published[i], requested[i])),
+                    "The returned frontier remains a per-call snapshot.");
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task SafeTruncateReturnsConsistentConcurrentSnapshot([Values(2, 4)] int sublogCount)
+        {
+            context.CreateInstances(1, enableAOF: false, sublogCount: sublogCount);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            var store = provider.replicationManager.AofSyncDriverStore;
+            var initial = AofAddress.Create(sublogCount, 100);
+            for (var i = 0; i < sublogCount; i++)
+                initial[i] += i;
+            store.UpdateTruncatedUntil(initial);
+
+            using var start = new Barrier(2);
+            var writer = Task.Run(() =>
+            {
+                start.SignalAndWait();
+                for (var generation = 2; generation <= 10_000; generation++)
+                {
+                    var frontier = AofAddress.Create(sublogCount, generation * 100);
+                    for (var i = 0; i < sublogCount; i++)
+                        frontier[i] += i;
+                    store.UpdateTruncatedUntil(frontier);
+                }
+            });
+            var reader = Task.Run(() =>
+            {
+                var requested = AofAddress.Create(sublogCount, 0);
+                start.SignalAndWait();
+                for (var iteration = 0; iteration < 10_000; iteration++)
+                {
+                    provider.SafeTruncateAOF(requested, out var truncatedUntil);
+                    for (var i = 1; i < sublogCount; i++)
+                        Assert.That(truncatedUntil[i] - truncatedUntil[0], Is.EqualTo(i),
+                            "All sublog addresses must come from the same published frontier.");
+                }
+            });
+
+            await Task.WhenAll(writer, reader);
+        }
+
+        [Test, CancelAfter(30_000)]
+        public void SafeTruncateRejectsDisposedStore()
+        {
+            context.CreateInstances(1, enableAOF: false);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            using var store = new AofSyncDriverStore(provider);
+            store.Dispose();
+            var requested = AofAddress.Create(1, 0);
+
+            Assert.Throws<ObjectDisposedException>(() => store.SafeTruncateAof(Garnet.cluster.NodeRole.PRIMARY, requested, out _));
+            Assert.Throws<ObjectDisposedException>(() => store.SafeTruncateAof(Garnet.cluster.NodeRole.PRIMARY, requested, out _));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public void SafeTruncateReturnsFrontierWithAofEnabled([Values] bool sharded, [Values] bool fastAofTruncate)
+        {
+            context.CreateInstances(1, enableAOF: true, sublogCount: sharded ? 2 : 1,
+                FastAofTruncate: fastAofTruncate, CommitFrequencyMs: -1);
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var requested = wrapper.appendOnlyFile.Log.TailAddress;
+
+            wrapper.clusterProvider.SafeTruncateAOF(requested, out var first);
+            wrapper.clusterProvider.SafeTruncateAOF(AofAddress.Create(requested.Length, 0), out var second);
+
+            Assert.That(first.Equals(requested), Is.True);
+            Assert.That(second.Equals(first), Is.True, "An older request cannot rewind the published frontier.");
+        }
+
+        [Test, CancelAfter(30_000)]
+        public unsafe void LiveFlushRecordsReaderClampedBoundary([Values] bool sharded, [Values] bool fastAofTruncate)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: sharded ? 2 : 1,
+                FastAofTruncate: fastAofTruncate, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            var db = client.GetDatabase();
+            for (var i = 0; i < 8; i++)
+                db.StringSet($"before:{{2}}:{i}", "value");
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var log = wrapper.appendOnlyFile.Log;
+            var boundary = log.TailAddress;
+            var start = boundary;
+            var remoteNodeId = context.clusterTestUtils.GetNodeIdFromNode(1, context.logger);
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(remoteNodeId, ref start, out _),
+                Is.True);
+            for (var i = 0; i < 8; i++)
+                db.StringSet($"later:{{2}}:{i}", "value");
+            var markerStart = log.TailAddress;
+            Assert.That(boundary.AnyLesser(markerStart), Is.True);
+
+            wrapper.FlushAllDatabases(unsafeTruncateLog: false);
+            log.Commit(spinWait: true);
+
+            Assert.That(log.BeginAddress.Equals(boundary), Is.True);
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary), Is.True);
+            for (var i = 0; i < log.Size; i++)
+            {
+                using var scan = log.Scan(i, markerStart[i], log.GetTailAddress(i));
+                Assert.That(scan.GetNext(out var record, out _, out _), Is.True);
+                fixed (byte* ptr = record)
+                {
+                    Assert.That(((AofHeader*)ptr)->aofHeaderVersion, Is.EqualTo(AofHeader.FlushTruncationAddressVersion));
+                    Assert.That(((AofHeader*)ptr)->opType, Is.EqualTo(AofEntryType.FlushAll));
+                    var payload = AofHeader.SkipHeader(ptr);
+                    Assert.That(*(int*)payload, Is.EqualTo(boundary.Length * sizeof(long)));
+                    var addresses = new ReadOnlySpan<long>(payload + sizeof(int), boundary.Length);
+                    for (var j = 0; j < addresses.Length; j++)
+                        Assert.That(addresses[j], Is.EqualTo(boundary[j]), "The marker must use the reader-clamped frontier, not the tail.");
+                }
+                Assert.That(log.GetSubLog(i).CommittedUntilAddress,
+                    Is.GreaterThanOrEqualTo(markerStart[i] + log.HeaderSize + record.Length));
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public void SafeTruncateWithFrontierRejectsReplica()
+        {
+            context.CreateInstances(2, enableAOF: true);
+            context.MeetAndAssignSlotsAllNodes(2);
+            var provider = (ClusterProvider)context.nodes[1].Provider.StoreWrapper.clusterProvider;
+            provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+            var requested = AofAddress.Create(1, 0);
+
+            Assert.Throws<InvalidOperationException>(() => provider.SafeTruncateAOF(requested, out _));
+        }
+
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public void DirectReplicaFlushDoesNotChangeDataOrAof(bool enableAof, bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: enableAof, sublogCount: 2, CommitFrequencyMs: enableAof ? -1 : 0);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "keep:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var replica = client.GetServer(context.endpoints[1]);
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var storeBegin = wrapper.store.Log.BeginAddress;
+            var aofBegin = enableAof ? wrapper.appendOnlyFile.Log.BeginAddress : default;
+            var aofTail = enableAof ? wrapper.appendOnlyFile.Log.TailAddress : default;
+            provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+            Assert.That(provider.IsReplica(), Is.True);
+            Assert.That(context.nodes[1].Store.FlushDB(unsafeTruncateLog: true), Is.False);
+
+            Assert.Throws<InvalidOperationException>(() =>
+            {
+                if (flushAll)
+                    wrapper.FlushAllDatabases(unsafeTruncateLog: true);
+                else
+                    wrapper.FlushDatabase(unsafeTruncateLog: true);
+            });
+
+            Assert.That(wrapper.store.Log.BeginAddress, Is.EqualTo(storeBegin));
+            if (enableAof)
+            {
+                Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(aofBegin), Is.True);
+                Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(aofTail), Is.True);
+            }
+            replica.Execute("READONLY");
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            foreach (var mode in new[] { "SYNC", "ASYNC" })
+            {
+                var error = Assert.Throws<RedisServerException>(() =>
+                    replica.Execute(flushAll ? "FLUSHALL" : "FLUSHDB", [mode]));
+                Assert.That(error.Message, Is.EqualTo("ERR You can't write against a read only replica."));
+            }
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        public void FullSyncResetClearsReplicaWithoutAppendingMarker(int sublogCount)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: sublogCount, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "discard:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var replica = client.GetServer(context.endpoints[1]);
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var storeTail = wrapper.store.Log.TailAddress;
+            var aofTail = wrapper.appendOnlyFile.Log.TailAddress;
+            provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+            Assert.That(provider.IsReplica(), Is.True);
+
+            Assert.That(replica.Execute("CLUSTER", "FLUSHALL").ToString(), Is.EqualTo("OK"));
+
+            Assert.That(wrapper.store.Log.BeginAddress, Is.EqualTo(storeTail));
+            Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(aofTail), Is.True);
+            Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(aofTail), Is.True);
+            replica.Execute("READONLY");
+            Assert.That(replica.Execute("GET", [key], CommandFlags.NoRedirect).IsNull, Is.True);
+            Assert.Throws<InvalidOperationException>(() => wrapper.FlushAllDatabases(unsafeTruncateLog: false));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task RecoveredFlushPublishesRetainedFrontier([Values] bool sharded)
+        {
+            context.CreateInstances(1, enableAOF: true, tryRecover: true, sublogCount: sharded ? 2 : 1, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(1);
+            AofAddress boundary;
+            using (var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]])))
+            {
+                var db = client.GetDatabase();
+                db.StringSet("before", "old");
+                var log = context.nodes[0].Provider.StoreWrapper.appendOnlyFile.Log;
+                boundary = log.TailAddress;
+                log.EnqueueSafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog: false, dbId: 0, boundary);
+                db.StringSet("after", "new");
+                _ = await context.nodes[0].Store.CommitAOFAsync(default);
+            }
+
+            context.RestartNode(0);
+
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            Assert.That(provider.replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary), Is.True,
+                "Replication must reject requests for the prefix discarded by flush replay.");
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            Assert.That(recovered.GetDatabase().KeyExists("before"), Is.False);
+            Assert.That(recovered.GetDatabase().StringGet("after").ToString(), Is.EqualTo("new"));
+        }
+
+        [TestCase(1, 1, false)]
+        [TestCase(1, 2, true)]
+        [TestCase(2, 1, true)]
+        [TestCase(2, 2, false)]
+        [TestCase(4, 1, true)]
+        public async Task LiveFlushReplicatesAndRecoversLaterWrites(int sublogCount, int replayTaskCount, bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: true, tryRecover: true, sublogCount: sublogCount,
+                replayTaskCount: replayTaskCount, CommitFrequencyMs: -1,
+                OnDemandCheckpoint: true, clusterReplicaResumeWithData: true);
+            foreach (var node in context.nodes)
+                node.Provider.StoreWrapper.serverOptions.FailOnRecoveryError = true;
+            context.CreateConnection();
+            _ = context.clusterTestUtils.SimpleSetupCluster(primary_count: 1, replica_count: 1, logger: context.logger);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            AofAddress boundary;
+            using (var client = ConnectionMultiplexer.Connect(
+                TestUtils.GetConfig([context.endpoints[0], context.endpoints[1]], allowAdmin: true)))
+            {
+                var db = client.GetDatabase();
+                for (var i = 0; i < 16; i++)
+                    db.StringSet($"before:{i}", "old");
+                db.HashSet("before:hash", "field", "old");
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                context.clusterTestUtils.Checkpoint(0);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+
+                Assert.That(db.Execute(flushAll ? "FLUSHALL" : "FLUSHDB", "SYNC").ToString(), Is.EqualTo("OK"));
+
+                var wrapper = context.nodes[0].Provider.StoreWrapper;
+                boundary = wrapper.appendOnlyFile.Log.BeginAddress;
+                Assert.That(((ClusterProvider)wrapper.clusterProvider).replicationManager.AofSyncDriverStore.TruncatedUntil.Equals(boundary),
+                    Is.True);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                var replica = client.GetServer(context.endpoints[1]);
+                replica.Execute("READONLY");
+                Assert.That(replica.Execute("GET", ["before:0"], CommandFlags.NoRedirect).IsNull, Is.True);
+                Assert.That(replica.Execute("HGET", ["before:hash", "field"], CommandFlags.NoRedirect).IsNull, Is.True);
+                Assert.That(context.nodes[1].Provider.StoreWrapper.appendOnlyFile.Log.TailAddress.Equals(wrapper.appendOnlyFile.Log.TailAddress),
+                    Is.True, "Applying the primary's marker must not append a replica-local flush marker.");
+
+                for (var i = 0; i < 16; i++)
+                    db.StringSet($"after:{i}", $"new:{i}");
+                db.HashSet("after:hash", "field", "new");
+                _ = await context.nodes[0].Store.CommitAOFAsync(timeout.Token);
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                await context.nodes[1].Provider.StoreWrapper.appendOnlyFile.Log.CommitAsync(token: timeout.Token);
+            }
+
+            for (var restart = 0; restart < 2; restart++)
+            {
+                context.ShutdownNode(1);
+                context.ShutdownNode(0);
+                context.RestartNode(0);
+                context.RestartNode(1);
+                context.CreateConnection();
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: timeout.Token);
+                using var recovered = ConnectionMultiplexer.Connect(
+                    TestUtils.GetConfig([context.endpoints[0], context.endpoints[1]], allowAdmin: true));
+                for (var node = 0; node < 2; node++)
+                {
+                    var endpoint = recovered.GetServer(context.endpoints[node]);
+                    if (node == 1)
+                        endpoint.Execute("READONLY");
+                    for (var i = 0; i < 16; i++)
+                    {
+                        Assert.That(endpoint.Execute("GET", [$"before:{i}"], CommandFlags.NoRedirect).IsNull, Is.True);
+                        Assert.That(endpoint.Execute("GET", [$"after:{i}"], CommandFlags.NoRedirect).ToString(), Is.EqualTo($"new:{i}"));
+                    }
+                    Assert.That(endpoint.Execute("HGET", ["before:hash", "field"], CommandFlags.NoRedirect).IsNull, Is.True);
+                    Assert.That(endpoint.Execute("HGET", ["after:hash", "field"], CommandFlags.NoRedirect).ToString(), Is.EqualTo("new"));
+                    Assert.That(context.nodes[node].Provider.StoreWrapper.appendOnlyFile.Log.BeginAddress.AnyLesser(boundary), Is.False,
+                        "A checkpoint taken for reattachment may retire more AOF, but cannot restore the flushed prefix.");
+                }
+            }
+        }
+
+        [TestCase(AofEntryType.FlushDb, false)]
+        [TestCase(AofEntryType.FlushDb, true)]
+        [TestCase(AofEntryType.FlushAll, false)]
+        [TestCase(AofEntryType.FlushAll, true)]
+        [CancelAfter(60_000)]
+        public async Task FlushReplayKeepsUnreadResidentInput(AofEntryType entryType, bool fastAofTruncate,
+            CancellationToken cancellationToken)
+        {
+            context.CreateInstances(2, enableAOF: true, tryRecover: true, lowMemory: true,
+                FastAofTruncate: fastAofTruncate, AofMemorySize: "256k", AofPageSize: "32k",
+                CommitFrequencyMs: -1, OnDemandCheckpoint: true, asyncReplay: true, replayTaskCount: 1);
+            context.MeetAndAssignSlotsAllNodes(2);
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var log = wrapper.appendOnlyFile.Log.SingleLog;
+            var allocator = GetAofAllocator(log);
+            long retainedBoundary;
+            using (var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]])))
+            {
+                var db = client.GetDatabase();
+                var startAddress = log.TailAddress;
+                var shippingStart = AofAddress.Create(1, startAddress);
+                var remoteNodeId = context.clusterTestUtils.GetNodeIdFromNode(1, context.logger);
+                Assert.That(provider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(
+                    remoteNodeId, ref shippingStart, out _), Is.True);
+                db.StringSet("before", "old");
+                var boundary = wrapper.appendOnlyFile.Log.TailAddress;
+                retainedBoundary = boundary[0];
+                wrapper.appendOnlyFile.Log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog: false, dbId: 0, boundary);
+                var afterAddress = log.TailAddress;
+                db.StringIncrement("after");
+                var untilAddress = log.TailAddress;
+                var pageSize = allocator.GetPageSize();
+                var pageEnd = ((startAddress / pageSize) + 1) * pageSize;
+                Assert.That(untilAddress, Is.LessThan(pageEnd), "The prefix, flush and increment must share one input page.");
+
+                var padding = new string('x', 512);
+                while (log.TailAddress < pageEnd)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    db.StringSet("padding", padding);
+                }
+                allocator.ShiftAddressesWithWait(log.TailAddress, allocator.HeadAddress, waitForEviction: false);
+                db.StringSet("padding", padding);
+                var tailAddress = log.TailAddress;
+                Assert.That(allocator.HeadAddress, Is.LessThanOrEqualTo(startAddress),
+                    "The paused shipping cursor must keep the input resident until replay acquires its epoch.");
+                Assert.That(log.RefreshSafeTailAddress(), Is.GreaterThanOrEqualTo(untilAddress));
+
+                using (var cancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
+                using (var driver = new ReplicaReplayDriver(0, provider, null, cancellation))
+                using (var consumer = new FlushReplayConsumer(driver, log, boundary[0], afterAddress, pageEnd, cancellation))
+                using (var iterator = log.ScanSingle(startAddress, untilAddress, scanUncommitted: true))
+                {
+                    var scan = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await iterator.BulkConsumeAllAsync(consumer, token: cancellation.Token);
+                        }
+                        catch (OperationCanceledException) when (cancellation.IsCancellationRequested)
+                        { }
+                    });
+                    try
+                    {
+                        if (await Task.WhenAny(consumer.Paused, scan).WaitAsync(TimeSpan.FromSeconds(10), cancellationToken) == scan)
+                            await scan;
+                        Assert.That(consumer.Paused.IsCompleted, Is.True);
+
+                        allocator.ShiftAddressesWithWait(pageEnd, pageEnd, waitForEviction: false);
+                        Assert.That(allocator.HeadAddress, Is.EqualTo(pageEnd));
+                        Assert.That(allocator.ClosedUntilAddress, Is.LessThan(pageEnd),
+                            "The replay thread must still protect the borrowed input page before the flush.");
+                        consumer.Release();
+                        await scan.WaitAsync(cancellationToken);
+                        Assert.That(consumer.Finished, Is.True);
+                    }
+                    finally
+                    {
+                        cancellation.Cancel();
+                        consumer.Release();
+                        await scan.WaitAsync(TimeSpan.FromSeconds(10));
+                    }
+                }
+
+                Assert.That(allocator.ClosedUntilAddress, Is.GreaterThanOrEqualTo(pageEnd),
+                    "The queued eviction must finish after replay releases its input.");
+                Assert.That(db.KeyExists("before"), Is.False);
+                Assert.That((long)db.StringGet("after"), Is.EqualTo(1), "The suffix must be applied exactly once.");
+                Assert.That(log.BeginAddress, Is.EqualTo(boundary[0]));
+                Assert.That(log.TailAddress, Is.EqualTo(tailAddress), "Replay must not append another flush marker.");
+                Assert.That(provider.replicationManager.GetSublogReplicationOffset(0), Is.EqualTo(untilAddress));
+                await wrapper.appendOnlyFile.Log.CommitAsync(token: cancellationToken);
+                Assert.That(log.CommittedBeginAddress, Is.EqualTo(boundary[0]));
+                // Fast truncation does not promise AOF-only recovery, so persist the replayed store as well.
+                if (fastAofTruncate)
+                    Assert.That(await wrapper.TakeCheckpointAsync(background: false), Is.EqualTo(CheckpointStatus.Success));
+            }
+
+            context.RestartNode(0);
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]]));
+            Assert.That(recovered.GetDatabase().KeyExists("before"), Is.False);
+            Assert.That((long)recovered.GetDatabase().StringGet("after"), Is.EqualTo(1));
+            Assert.That(context.nodes[0].Provider.StoreWrapper.appendOnlyFile.Log.BeginAddress[0],
+                fastAofTruncate ? Is.GreaterThanOrEqualTo(retainedBoundary) : Is.EqualTo(retainedBoundary));
+        }
+
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "allocator")]
+        static extern ref TsavoriteLogAllocatorImpl GetAofAllocator(TsavoriteLog log);
+
+        sealed class FlushReplayConsumer(ReplicaReplayDriver driver, TsavoriteLog log, long flushAddress,
+            long afterAddress, long pageEnd, CancellationTokenSource cancellation) : IBulkLogEntryConsumer, IDisposable
+        {
+            readonly TaskCompletionSource<bool> paused = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            readonly ManualResetEventSlim resume = new();
+
+            internal Task Paused => paused.Task;
+            internal bool Finished { get; private set; }
+
+            public unsafe void Consume(byte* record, int recordLength, long currentAddress, long nextAddress, bool isProtected)
+            {
+                Assert.That(isProtected, Is.True, "Replay must borrow resident log memory, not a disk frame.");
+                Assert.That(currentAddress, Is.LessThan(flushAddress));
+                Assert.That(nextAddress, Is.GreaterThan(afterAddress), "The suffix must share the flush's borrowed chunk.");
+                var prefixLength = checked((int)(flushAddress - currentAddress));
+                var flushLength = checked((int)(afterAddress - flushAddress));
+                driver.Consume(record, prefixLength, currentAddress, flushAddress, isProtected);
+                paused.SetResult(true);
+                resume.Wait(cancellation.Token);
+
+                // Keep the original pointer and epoch across dispatches, but check lifetime before reading the suffix.
+                driver.Consume(record + prefixLength, flushLength, flushAddress, afterAddress, isProtected);
+                Assert.That(GetAofAllocator(log).ClosedUntilAddress, Is.LessThan(pageEnd),
+                    "Flush replay must not release the input page while the chunk still has unread records.");
+                driver.Consume(record + prefixLength + flushLength, recordLength - prefixLength - flushLength,
+                    afterAddress, nextAddress, isProtected);
+                Finished = true;
+                cancellation.Cancel();
+            }
+
+            public void Throttle() { }
+            internal void Release() => resume.Set();
+            public void Dispose() => resume.Dispose();
+        }
+
 #if DEBUG
+        [TestCase(false, 1)]
+        [TestCase(true, 1)]
+        [TestCase(false, 2)]
+        [TestCase(true, 2)]
+        [CancelAfter(60_000)]
+        public async Task DisklessSyncExcludesFlushBeforeShippingStarts(bool flushAll, int sublogCount)
+        {
+            context.CreateInstances(2, enableAOF: true, enableDisklessSync: true, sublogCount: sublogCount);
+            context.CreateConnection();
+            context.clusterTestUtils.MeetAndAssignSlots(0, 2, context.logger);
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]], allowAdmin: true));
+            var db = client.GetDatabase();
+            db.StringSet("before", new string('v', 4096));
+            var wrapper = context.nodes[0].Provider.StoreWrapper;
+            var backpressure = wrapper.appendOnlyFile.backpressure;
+            backpressure.SetBudget(1);
+            const ExceptionInjectionType pause = ExceptionInjectionType.Replication_Pause_After_Diskless_Driver_Registration;
+            using var started = new ManualResetEventSlim();
+            Task flush = Task.CompletedTask;
+            using (ExceptionInjectionHelper.EnabledScope(pause))
+            {
+                try
+                {
+                    context.clusterTestUtils.ClusterReplicate(1, 0, async: true, logger: context.logger);
+                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(TimeSpan.FromSeconds(10));
+                    Assert.That(backpressure.AnyStalled(), Is.True,
+                        "The provisional driver must retain more AOF than the shipping budget.");
+                    flush = Task.Run(() =>
+                    {
+                        started.Set();
+                        if (flushAll)
+                            wrapper.FlushAllDatabases(unsafeTruncateLog: false);
+                        else
+                            wrapper.FlushDatabase(unsafeTruncateLog: false);
+                    });
+                    Assert.That(started.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                    Assert.That(flush.Wait(TimeSpan.FromMilliseconds(100)), Is.False);
+                    ExceptionInjectionHelper.EnableException(pause);
+                    await flush.WaitAsync(TimeSpan.FromSeconds(20));
+                    context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: context.cts.Token);
+                    Assert.That(db.KeyExists("before"), Is.False);
+                    var replica = client.GetServer(context.endpoints[1]);
+                    replica.Execute("READONLY");
+                    Assert.That(replica.Execute("GET", ["before"], CommandFlags.NoRedirect).IsNull, Is.True);
+                    db.StringSet("after", "value");
+                    context.clusterTestUtils.WaitForReplicaAofSync(0, 1, cancellation: context.cts.Token);
+                    Assert.That(replica.Execute("GET", ["after"], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.EnableException(pause);
+                    backpressure.SetBudget(-1);
+                    await flush.WaitAsync(TimeSpan.FromSeconds(10));
+                }
+            }
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AsyncFlushFailureAfterDemotionIsLogged(bool flushAll)
+        {
+            context.CreateInstances(2, enableAOF: true, sublogCount: 2, CommitFrequencyMs: -1);
+            context.MeetAndAssignSlotsAllNodes(2, primaryIndex: 1);
+            var capture = context.CaptureNodeLogs();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[1]], allowAdmin: true));
+            const string key = "keep:{1}";
+            client.GetDatabase().StringSet(key, "value");
+            var endpoint = client.GetServer(context.endpoints[1]);
+            var wrapper = context.nodes[1].Provider.StoreWrapper;
+            var provider = (ClusterProvider)wrapper.clusterProvider;
+            var begin = wrapper.appendOnlyFile.Log.BeginAddress;
+            var tail = wrapper.appendOnlyFile.Log.TailAddress;
+            var command = flushAll ? "FLUSHALL" : "FLUSHDB";
+            const ExceptionInjectionType pause = ExceptionInjectionType.Flush_Pause_Before_Async_Execution;
+            using (ExceptionInjectionHelper.EnabledScope(pause))
+            {
+                try
+                {
+                    Assert.That((await endpoint.ExecuteAsync(command, "ASYNC")).ToString(), Is.EqualTo("OK"));
+                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(TimeSpan.FromSeconds(10));
+                    provider.clusterManager.TryStopWrites(context.clusterTestUtils.GetNodeIdFromNode(0, context.logger));
+                    Assert.That(provider.IsReplica(), Is.True);
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.EnableException(pause);
+                }
+                Assert.That(() => capture.EntriesWithField("command", command).Count, Is.EqualTo(1).After(10_000, 10));
+            }
+
+            var error = capture.EntriesWithField("command", command)[0];
+            Assert.That(error.Level, Is.EqualTo(Microsoft.Extensions.Logging.LogLevel.Error));
+            Assert.That(error.Exception, Is.TypeOf<InvalidOperationException>());
+            Assert.That(error.Field("databaseId"), Is.EqualTo("0"));
+            Assert.That(wrapper.appendOnlyFile.Log.BeginAddress.Equals(begin), Is.True);
+            Assert.That(wrapper.appendOnlyFile.Log.TailAddress.Equals(tail), Is.True);
+            endpoint.Execute("READONLY");
+            Assert.That(endpoint.Execute("GET", [key], CommandFlags.NoRedirect).ToString(), Is.EqualTo("value"));
+        }
+
         [Test, CancelAfter(30_000)]
         public async Task RoleResponseKeepsItsReplicaSnapshotDuringPromotion([Values] bool sharded)
         {
@@ -65,6 +644,133 @@ namespace Garnet.test.cluster
             Assert.That(current[0].ToString(), Is.EqualTo("master"));
         }
 #endif
+
+        [Test, CancelAfter(30_000)]
+        public async Task ReplayLifecycleWaitsForActiveGeneration([Values] bool disconnectFirst, [Values] bool shutdown)
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            var processor = manager.AofProcessor;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            var driver = generation.GetReplayDriver(0);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());
+            Assert.That(driver.ResumeReplay(), Is.True);
+
+            void RetireGeneration()
+            {
+                if (shutdown)
+                    context.ShutdownNode(0);
+                else
+                    manager.ResetReplicaReplayDriverStore();
+            }
+
+            var first = Task.Run(() =>
+            {
+                if (disconnectFirst)
+                    manager.DisposeReplicaReplayDriverStore(generation);
+                else
+                    RetireGeneration();
+            });
+            Task second = null;
+            try
+            {
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                second = Task.Run(() =>
+                {
+                    started.SetResult();
+                    if (disconnectFirst)
+                        RetireGeneration();
+                    else
+                        manager.DisposeReplicaReplayDriverStore(generation);
+                });
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+                Assert.That(await Task.WhenAny(second, Task.Delay(200)), Is.Not.SameAs(second),
+                    "A competing lifecycle operation must wait for the owner to finish draining replay.");
+                Assert.That(first.IsCompleted, Is.False);
+                Assert.That(manager.AofProcessor, Is.SameAs(processor),
+                    "The processor must remain alive while the old generation has an active replay lease.");
+            }
+            finally
+            {
+                driver.SuspendReplay();
+                await Task.WhenAll(first, second ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            if (shutdown)
+            {
+                Assert.Throws<ObjectDisposedException>(manager.ResetReplicaReplayDriverStore);
+            }
+            else
+            {
+                Assert.That(manager.AofProcessor, Is.Not.SameAs(processor));
+                var replacement = manager.ReplicaReplayDriverStore;
+                Assert.That(replacement, Is.Not.SameAs(generation));
+                manager.DisposeReplicaReplayDriverStore(generation);
+                Assert.That(replacement.ReplayCancellationToken.IsCancellationRequested, Is.False,
+                    "A late disconnect must retire only its cached generation.");
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task ReplayDisconnectCleanupCanReenterWithoutReconnect()
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            using var registration = generation.ReplayCancellationToken.Register(
+                () => manager.DisposeReplicaReplayDriverStore(generation));
+
+            await Task.Run(() => manager.DisposeReplicaReplayDriverStore(generation)).WaitAsync(TimeSpan.FromSeconds(5));
+
+            Assert.Throws<ObjectDisposedException>(() => _ = generation.ReplayCancellationToken,
+                "Disconnect must finish cleanup without waiting for another reset or reconnect.");
+            Assert.DoesNotThrow(() => manager.DisposeReplicaReplayDriverStore(generation));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task ReplayShutdownRetiresGenerationPublishedByAnInFlightReset()
+        {
+            context.CreateInstances(1, enableAOF: true, replayTaskCount: 2);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            var driver = generation.GetReplayDriver(0);
+            var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());
+            Assert.That(driver.ResumeReplay(), Is.True);
+
+            var reset = Task.Run(manager.ResetReplicaReplayDriverStore);
+            Task shutdown = null;
+            try
+            {
+                await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                shutdown = Task.Run(() =>
+                {
+                    started.SetResult();
+                    context.ShutdownNode(0);
+                });
+                await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(await Task.WhenAny(shutdown, Task.Delay(200)), Is.Not.SameAs(shutdown));
+            }
+            finally
+            {
+                driver.SuspendReplay();
+                await Task.WhenAll(reset, shutdown ?? Task.CompletedTask).WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            Assert.That(manager.ReplicaReplayDriverStore, Is.Not.SameAs(generation));
+            Assert.Throws<ObjectDisposedException>(() => _ = manager.ReplicaReplayDriverStore.ReplayCancellationToken,
+                "Shutdown must retire the generation current after it joins the in-flight reset.");
+        }
 
         [Test, CancelAfter(30_000)]
         public async Task AofStreamingDoesNotRejectCompletedRecovery([Values] bool downgrade)

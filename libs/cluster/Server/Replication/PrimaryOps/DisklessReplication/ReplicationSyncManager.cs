@@ -7,7 +7,6 @@ using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
-using Tsavorite.core;
 
 namespace Garnet.cluster
 {
@@ -73,15 +72,33 @@ namespace Garnet.cluster
         /// Wait for network flush to complete for all sessions
         /// </summary>
         /// <returns></returns>
-        public async Task WaitForFlushAsync()
+        public async Task<bool> WaitForFlushAsync()
         {
+            var success = true;
+            var hasActiveSession = false;
             for (var i = 0; i < NumSessions; i++)
             {
-                if (!IsActive(i)) continue;
+                var session = Sessions[i];
+                if (session is null)
+                    continue;
+                if (!IsActive(i))
+                {
+                    success = false;
+                    continue;
+                }
+
+                hasActiveSession = true;
+
                 // Wait for network flush
-                await Sessions[i].WaitForFlushAsync().ConfigureAwait(false);
-                if (Sessions[i].Failed) Sessions[i] = null;
+                session = Sessions[i];
+                await session.WaitForFlushAsync().ConfigureAwait(false);
+                if (session.Failed)
+                {
+                    Sessions[i] = null;
+                    success = false;
+                }
             }
+            return hasActiveSession && success;
         }
 
         /// <summary>
@@ -174,6 +191,8 @@ namespace Garnet.cluster
         {
             // Parameters for sync operation
             var syncInProgressAcquired = false;
+            var database = ClusterProvider.storeWrapper.DefaultDatabase;
+            var flushLockAcquired = false;
             try
             {
                 // Lock to avoid the addition of new replica sync sessions while sync is in progress
@@ -188,13 +207,27 @@ namespace Garnet.cluster
                 // Wait for all replicas to reach InProgress state
                 for (var i = 0; i < NumSessions; i++)
                 {
-                    while (!Sessions[i].InProgress)
+                    var session = Sessions[i];
+                    if (session is null)
+                        continue;
+
+                    while (!session.InProgress && !session.Failed)
+                    {
+                        cts.Token.ThrowIfCancellationRequested();
                         await Task.Yield();
+                    }
+
+                    if (session.Failed)
+                        Sessions[i] = null;
                 }
 
                 // Take lock to ensure no other task will be taking a checkpoint
                 while (!ClusterProvider.storeWrapper.TryPauseCheckpoints())
                     await Task.Yield();
+
+                // Provisional drivers can stall AOF appends before shipping starts, so exclude flushes first.
+                database.FlushLock.WriteLock(cts.Token);
+                flushLockAcquired = true;
 
                 // Choose to perform a full sync or not
                 var fullSync = await PrepareForSyncAsync().ConfigureAwait(false);
@@ -219,6 +252,9 @@ namespace Garnet.cluster
             }
             finally
             {
+                if (flushLockAcquired)
+                    database.FlushLock.WriteUnlock();
+
                 // Clear array of sync sessions
                 GetSessionStore.Clear();
 
@@ -254,35 +290,44 @@ namespace Garnet.cluster
                 }
                 #endregion
 
+#if DEBUG
+                await ExceptionInjectionHelper.ResetAndWaitAsync(
+                    ExceptionInjectionType.Replication_Pause_After_Diskless_Driver_Registration).ConfigureAwait(false);
+#endif
+
                 #region chooseBetweenFullAndPartialSync
                 var fullSync = false;
                 for (var i = 0; i < NumSessions; i++)
                 {
+                    var session = Sessions[i];
+                    if (session is null || session.Failed)
+                        continue;
+
                     try
                     {
                         // Initialize connections
-                        await Sessions[i].ConnectAsync().ConfigureAwait(false);
+                        await session.ConnectAsync().ConfigureAwait(false);
 
                         // Set store version to operate on
-                        Sessions[i].currentStoreVersion = ClusterProvider.storeWrapper.store.CurrentVersion;
+                        session.currentStoreVersion = ClusterProvider.storeWrapper.store.CurrentVersion;
 
                         // If checkpoint is not needed mark this sync session as complete
                         // to avoid waiting for other replicas which may need to receive the latest checkpoint
-                        if (!Sessions[i].NeedToFullSync())
+                        if (!session.NeedToFullSync())
                         {
-                            Sessions[i]?.SetStatus(SyncStatus.SUCCESS);
+                            session.SetStatus(SyncStatus.SUCCESS);
                             Sessions[i] = null;
                         }
                         else
                         {
                             // Reset replica database in preparation for full sync
-                            Sessions[i].SetFlushTask(Sessions[i].IssueFlushAllAsync());
+                            session.SetFlushTask(session.IssueFlushAllAsync());
                             fullSync = true;
                         }
                     }
                     catch (Exception ex)
                     {
-                        Sessions[i]?.SetStatus(SyncStatus.FAILED, ex.Message);
+                        session.SetStatus(SyncStatus.FAILED, ex.Message);
                         Sessions[i] = null;
                     }
                 }
@@ -301,8 +346,8 @@ namespace Garnet.cluster
                 var manager = new SnapshotIteratorManager(this, cts.Token, logger);
 
                 // Iterate through store
-                var mainStoreCheckpointTask = ClusterProvider.storeWrapper.store.
-                    TakeFullCheckpointAsync(CheckpointType.StreamingSnapshot, cancellationToken: cts.Token, streamingSnapshotIteratorFunctions: manager.StoreSnapshotIterator);
+                var mainStoreCheckpointTask = database.
+                    TakeStreamingCheckpointUnderFlushLockAsync(manager.StoreSnapshotIterator, cts.Token);
 
                 var (success, _) = await WaitOrDieAsync(checkpointTask: mainStoreCheckpointTask, iteratorManager: manager).ConfigureAwait(false);
                 if (!success)
@@ -333,7 +378,14 @@ namespace Garnet.cluster
                                 return await checkpointTask.ConfigureAwait(false);
 
                             // Check if we made some progress
-                            timeout = !manager.IsProgressing() ? timeout.Subtract(delay) : replicaSyncTimeout;
+                            var progressing = iteratorManager.IsProgressing(out var progress);
+                            logger?.LogTrace(
+                                "{method} progressing={progressing} progress={progress} remainingTimeoutSeconds={remainingTimeoutSeconds}",
+                                nameof(WaitOrDieAsync),
+                                progressing,
+                                progress,
+                                timeout.TotalSeconds);
+                            timeout = !progressing ? timeout.Subtract(delay) : replicaSyncTimeout;
 
                             // Throw timeout equals to zero
                             if (timeout.TotalSeconds <= 0)
@@ -354,6 +406,10 @@ namespace Garnet.cluster
                     try
                     {
                         _ = await checkpointTask.ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                        // State-machine cancellation reaches the completion task only after abort cleanup finishes.
                     }
                     finally
                     {

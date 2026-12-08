@@ -51,7 +51,8 @@ namespace Garnet.cluster
             this.transferSettings = transferSettings ?? clusterProvider.storeWrapper.runtimeConfig.GetReplicaDiskBasedSyncSettings();
 
             // 1. send hlog file segments
-            if (clusterProvider.serverOptions.EnableStorageTier && logFileInfo.hybridLogFileEndAddress > PageHeader.Size)
+            if (clusterProvider.serverOptions.EnableStorageTier && logFileInfo.hybridLogFileEndAddress > PageHeader.Size &&
+                logFileInfo.hybridLogFileStartAddress < logFileInfo.hybridLogFileEndAddress)
             {
                 fileDataSources.Add(CreateFileDataSource(
                     CheckpointFileType.STORE_HLOG,
