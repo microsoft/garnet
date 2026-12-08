@@ -290,7 +290,7 @@ Garnet checkpoints are not deltas. Each checkpoint writes the portion of the hyb
 
 A scheduled checkpoint covers all active databases. If one database is already being checkpointed, that database is skipped until the next interval and the others are still checkpointed. In cluster mode, only primaries act on the setting; a replica accepts the value and starts using it if it is promoted. A primary checkpoint also causes each replica to checkpoint. While one is running, `SAVE` and `BGSAVE` can return `ERR checkpoint already in progress`, and cluster attach or failover may need to be retried. `CONFIG SET checkpoint-freq` updates the interval without waiting for a running checkpoint; that checkpoint finishes normally, even when the new interval is 0. Changing the interval starts a new wait of the full new interval; setting the current value again has no effect. Shutdown waits for a running checkpoint to finish.
 
-If `--compaction-freq` is 0, checkpointing runs compaction first. With AOF enabled, a completed checkpoint truncates the AOF, so enabling scheduled checkpoints changes how much AOF history is retained. Use `LASTSAVE` for each database and `rdb_last_bgsave_status` in `INFO PERSISTENCE` to confirm completion.
+If `--compaction-freq` is 0, checkpointing runs compaction first. A compaction that fails is logged and leaves the log unchanged, and the checkpoint still proceeds. With AOF enabled, a completed checkpoint truncates the AOF, so enabling scheduled checkpoints changes how much AOF history is retained. Use `LASTSAVE` for each database and `rdb_last_bgsave_status` in `INFO PERSISTENCE` to confirm completion.
 
 ---
 

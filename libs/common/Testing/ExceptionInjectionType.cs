@@ -282,5 +282,9 @@ namespace Garnet.common
         /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
         /// </summary>
         Handler_Signal_After_Dispose,
+        /// <summary>
+        /// Store log compaction: fail the compaction before it compacts anything.
+        /// </summary>
+        Compaction_Fail,
     }
 }

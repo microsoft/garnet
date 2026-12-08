@@ -259,7 +259,18 @@ namespace Garnet.server
             {
                 db.FlushLock.WriteLock(token);
                 flushLockAcquired = true;
-                await DoCompactionAsync(db, isFromCheckpoint: true, logger).ConfigureAwait(false);
+
+                // A compaction that fails leaves the log as it was, because BeginAddress moves only once every live record below the new
+                // address has been copied to the tail. So the checkpoint still runs: it is what truncates the AOF and advances LASTSAVE.
+                try
+                {
+                    await DoCompactionAsync(db, isFromCheckpoint: true, logger).ConfigureAwait(false);
+                }
+                catch (Exception)
+                {
+                    (logger ?? Logger)?.LogWarning("Continuing the checkpoint after a failed compaction, DB ID: {id}", db.Id);
+                }
+
                 var lastSaveStoreTailAddress = db.Store.Log.TailAddress;
 
                 var full = db.LastSaveStoreTailAddress == 0 ||
@@ -553,7 +564,7 @@ namespace Garnet.server
             {
                 logger?.LogError(ex,
                     "Exception raised during compaction. AOF tail address = {tailAddress}; AOF committed until address = {commitAddress}; DB ID = {id}",
-                    db.AppendOnlyFile.Log.TailAddress, db.AppendOnlyFile.Log.CommittedUntilAddress, db.Id);
+                    db.AppendOnlyFile?.Log.TailAddress, db.AppendOnlyFile?.Log.CommittedUntilAddress, db.Id);
                 throw;
             }
         }
@@ -594,6 +605,8 @@ namespace Garnet.server
         private async ValueTask DoCompactionAsync(GarnetDatabase db, int mainStoreMaxSegments, int numSegmentsToCompact, LogCompactionType compactionType, bool compactionForceDelete)
         {
             if (compactionType == LogCompactionType.None) return;
+
+            ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Compaction_Fail);
 
             var storeLog = db.Store.Log;
 
