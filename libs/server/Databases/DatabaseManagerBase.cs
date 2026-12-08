@@ -562,7 +562,7 @@ namespace Garnet.server
             }
             catch (Exception ex)
             {
-                logger?.LogError(ex,
+                (logger ?? Logger)?.LogError(ex,
                     "Exception raised during compaction. AOF tail address = {tailAddress}; AOF committed until address = {commitAddress}; DB ID = {id}",
                     db.AppendOnlyFile?.Log.TailAddress, db.AppendOnlyFile?.Log.CommittedUntilAddress, db.Id);
                 throw;
