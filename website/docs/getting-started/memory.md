@@ -147,6 +147,15 @@ enabled), and AOF buffers once each. A log without a memory target contributes i
 capacity is not added to a target that already covers pages and heap objects. This total is not a process-wide hard
 limit: trimming allows temporary overshoot, and other allocations such as network buffers and runtime overhead are separate.
 
+### Sizing under a container memory limit
+
+`LogMemorySize` defaults to `16g`, and `--storage-tier` keeps up to that much of the log in memory before spilling to disk;
+it does not lower the budget to fit the machine. Under a container memory limit, set `-m` (and `--index`) explicitly so that
+the total configured memory limit, plus network buffers and runtime overhead, fits well inside it. By default the .NET
+runtime caps its managed heap at 75% of the container limit (`GCHeapHardLimitPercent`), and the log, the index and the read
+cache live on that heap unless `--use-native-allocator` is set. A budget above that cap fails allocations with
+`OutOfMemoryException` once enough data is loaded, and the process can be killed.
+
 ## Read Cache
 
 Read cache helps bring in records from disk to memory in a separate read cache region without growing the main log. This helps avoid additional I/O when reading records that are already on the disk. More details on the internals of read cache are available [here](../dev/tsavorite/locking.md#readcache).

@@ -16,6 +16,13 @@ You can configure `CompactionFrequencySecs` or `--compaction-freq`, which create
 of segments on disk exceeds `CompactionMaxSegments` or `--compaction-max-segments`, compaction runs using the specified strategy so that we end up with
 at most `CompactionMaxSegments` active segments. The oldest segments are our chosen candidates for compaction.
 
+If `CompactionFrequencySecs` is 0 (the default) and `CompactionType` is not `None`, compaction instead runs at the start of every checkpoint, whether
+it is periodic (`--checkpoint-freq`), requested (`SAVE`, `BGSAVE`) or triggered by the AOF size limit. A failed compaction is logged and the checkpoint
+still runs.
+
+Deleting keys, or `FLUSHALL`/`FLUSHDB`, does not by itself remove anything from disk: the log is append-only, and space is returned only when its
+segments are deleted, which compaction (or a flush) makes possible and the next checkpoint performs.
+
 
 ## Compaction Strategy
 
