@@ -54,7 +54,7 @@ namespace Tsavorite.core
             status = OperationStatus.SUCCESS;
 
             // MinRevivAddress is also needed for operationState-based record reuse.
-            var minRevivAddress = GetMinRevivifiableAddress();
+            var minRevivAddress = GetMinFreeRecordAddress();
 
             // If are eliding the first record in the tag chain, then there can be no others; we are removing the only record in the chain. Otherwise, the new record must be above hei.Address.
             if ((minRevivAddress <= stackCtx.hei.Address) && (!options.elideSourceRecord || stackCtx.hei.Address != stackCtx.recSrc.LogicalAddress))

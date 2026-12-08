@@ -18,6 +18,12 @@ namespace Tsavorite.core
         // Derived class facing persistence API
         internal IndexCheckpointInfo _indexCheckpoint;
 
+        /// <summary>
+        /// The start address of the latest index checkpoint taken or recovered. Recovery restores hash bucket entries from that
+        /// index checkpoint and re-indexes only the records at or above this address, so a free record below it must not be reused.
+        /// </summary>
+        internal long lastIndexCheckpointStartAddress;
+
         internal unsafe void TakeIndexFuzzyCheckpoint()
         {
             var ht_version = resizeInfo.version;

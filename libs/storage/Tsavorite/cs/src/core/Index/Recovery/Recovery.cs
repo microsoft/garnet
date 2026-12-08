@@ -567,6 +567,7 @@ namespace Tsavorite.core
 
             // Reset the hybrid log
             hlogBase.Reset();
+            lastIndexCheckpointStartAddress = 0;
 
             // Reset system state
             stateMachineDriver.SetSystemState(SystemState.Make(Phase.REST, 1));
@@ -592,7 +593,12 @@ namespace Tsavorite.core
             }
 
             if (!GetInitialRecoveryAddress(recoveredICInfo, recoveredHLCInfo, out long recoverFromAddress))
+            {
                 await RecoverFuzzyIndexAsync(recoveredICInfo, cancellationToken).ConfigureAwait(false);
+
+                // A later hybrid-log checkpoint can pair with this index checkpoint, so free records below its start address must not be reused
+                lastIndexCheckpointStartAddress = recoverFromAddress;
+            }
 
             // The restored index holds memory charged against the log budget, and the resizer that samples it does not
             // run during recovery. Sample here so the page ranges below size the log against the reduced budget.

@@ -276,7 +276,7 @@ namespace Tsavorite.core
 
                     srcLogRecord.InfoRef.SealAndInvalidate();    // The record was elided, so Invalidate
 
-                    if (stackCtx.recSrc.LogicalAddress >= GetMinRevivifiableAddress())
+                    if (stackCtx.recSrc.LogicalAddress >= GetMinFreeRecordAddress())
                         _ = TryTransferToFreeList<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, stackCtx.recSrc.LogicalAddress, ref srcLogRecord);
                     else
                         OnDispose(ref srcLogRecord, DisposeReason.Elided);

@@ -32,6 +32,9 @@ namespace Tsavorite.core
                     store._indexCheckpointToken = guid;
                     store.InitializeIndexCheckpoint(store._indexCheckpointToken);
                     store._indexCheckpoint.info.startLogicalAddress = store.hlogBase.GetTailAddress();
+
+                    // Raise the free-record floor before copying the index, so a free record below the start address is not linked into a chain whose bucket was already copied
+                    _ = Utility.MonotonicUpdate(ref store.lastIndexCheckpointStartAddress, store._indexCheckpoint.info.startLogicalAddress, out _);
                     store.TakeIndexFuzzyCheckpoint();
                     break;
 

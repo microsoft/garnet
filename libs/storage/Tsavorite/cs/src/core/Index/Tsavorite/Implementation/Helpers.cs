@@ -104,6 +104,19 @@ namespace Tsavorite.core
             => RevivificationManager.GetMinRevivifiableAddress(hlogBase.GetTailAddress(), hlogBase.ReadOnlyAddress);
 
         /// <summary>
+        /// The lowest address at which a free record may be added to the free record pool or taken from it. Reusing a free record links
+        /// it into a tag chain without a record at the tail, so it must be at or above <see cref="lastIndexCheckpointStartAddress"/>:
+        /// recovery does not re-index records below that address.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long GetMinFreeRecordAddress()
+        {
+            var minAddress = GetMinRevivifiableAddress();
+            var indexCheckpointStartAddress = lastIndexCheckpointStartAddress;
+            return indexCheckpointStartAddress > minAddress ? indexCheckpointStartAddress : minAddress;
+        }
+
+        /// <summary>
         /// Dispose the resources of an in-memory source record that a newly-CAS'd record has just superseded, unless an
         /// ongoing checkpoint has frozen it.
         /// </summary>
@@ -171,7 +184,7 @@ namespace Tsavorite.core
             Debug.Assert(logRecord.Info.IsClosed, "Expected a Closed record in TryTransferToFreeList");
 
             // If its address is not revivifiable, just leave it orphaned and invalid.
-            if (logicalAddress < GetMinRevivifiableAddress())
+            if (logicalAddress < GetMinFreeRecordAddress())
                 return false;
 
             // Application-level dispose (storeFunctions.OnDispose) was already called at the delete site.

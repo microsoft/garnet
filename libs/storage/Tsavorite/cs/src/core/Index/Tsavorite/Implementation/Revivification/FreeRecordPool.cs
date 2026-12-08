@@ -517,7 +517,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool TryAddToBin(long logicalAddress, ref LogRecord logRecord, ref RevivificationStats revivStats)
         {
-            var minAddress = store.GetMinRevivifiableAddress();
+            var minAddress = store.GetMinFreeRecordAddress();
             var recordSize = logRecord.AllocatedSize;
             if (logicalAddress < minAddress || (!GetBinIndex(recordSize, out var binIndex)))
                 return false;
@@ -532,7 +532,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryAdd(long logicalAddress, ref LogRecord logRecord, ref RevivificationStats revivStats)
         {
-            var minAddress = store.GetMinRevivifiableAddress();
+            var minAddress = store.GetMinFreeRecordAddress();
             if (logicalAddress < minAddress)
             {
                 ++revivStats.failedAdds;
