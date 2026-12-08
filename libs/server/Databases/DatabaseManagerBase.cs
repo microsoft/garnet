@@ -483,9 +483,9 @@ namespace Garnet.server
         {
             var indexesMaxedOut = true;
 
-            if (!DefaultDatabase.StoreIndexMaxedOut)
+            if (!db.StoreIndexMaxedOut)
             {
-                var store = DefaultDatabase.Store;
+                var store = db.Store;
                 if (await GrowIndexIfNeededAsync(StoreWrapper.serverOptions.AdjustedIndexMaxCacheLines, store.OverflowBucketAllocations,
                         () => store.IndexSize, () => store.GrowIndexAsync()).ConfigureAwait(false))
                 {

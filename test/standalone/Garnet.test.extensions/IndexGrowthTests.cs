@@ -68,6 +68,34 @@ namespace Garnet.test
         }
 
         [Test]
+        public void NonDefaultDatabaseIndexGrowthTest()
+        {
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, indexSize: "64", indexMaxSize: "128", indexResizeFrequencySecs: 1);
+            server.Start();
+
+            RedisKey[] keys = ["abcdkey", "bcdekey", "cdefkey", "defgkey", "efghkey", "fghikey", "ghijkey", "hijkkey"];
+            RedisValue[] values = ["abcdval", "bcdeval", "cdefval", "defgval", "efghval", "fghival", "ghijval", "hijkval"];
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(1);
+            for (var i = 0; i < keys.Length; i++)
+                db.StringSet(keys[i], values[i]);
+
+            ClassicAssert.IsTrue(server.Provider.StoreWrapper.TryGetDatabase(1, out var garnetDb1));
+            var store = garnetDb1.Store;
+            ClassicAssert.AreEqual(1, store.IndexSize);
+            ClassicAssert.AreEqual(1, store.OverflowBucketAllocations);
+
+            // The auto-grow task checks every second
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (store.IndexSize == 1 && DateTime.UtcNow < deadline)
+                Thread.Sleep(100);
+
+            ClassicAssert.AreEqual(2, store.IndexSize, "The index of DB 1 must grow");
+            ClassicAssert.AreEqual(values[0], db.StringGet(keys[0]).ToString());
+        }
+
+        [Test]
         public void ObjectStoreIndexGrowthTest()
         {
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, indexSize: "64", indexMaxSize: "128", indexResizeFrequencySecs: indexResizeTaskDelaySeconds);
