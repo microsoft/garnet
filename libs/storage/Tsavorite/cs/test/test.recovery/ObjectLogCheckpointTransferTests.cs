@@ -41,6 +41,8 @@ namespace Tsavorite.test.recovery.objects
         /// <summary>The first key the checkpoint keeps; the main-log pages before it hold more than an object-log segment of objects</summary>
         const int FirstKeptKey = 300;
 
+        static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(30);
+
         string sourceDir;
         string targetDir;
 
@@ -270,6 +272,92 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
+        // A checkpoint can start while the main-log write of the page holding its BeginAddress is in flight, after the page's objects have been written:
+        // the object-log tail has then moved past the segment they start in. The object log sent with the checkpoint must still start in that segment.
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task TransferredCheckpointTakenWhileBeginPageIsWrittenRecovers()
+        {
+            GatedCompletionDevice gatedLog = null;
+            var numReleased = 0;
+            var pause = new PauseBeforeEntering(Phase.PREPARE);
+            var numRecords = 0;
+            Guid token;
+            LogFileInfo logFileInfo;
+            Prepare(sourceDir, out var log, out var objlog, out var store, SmallObjectLogSegmentSize, device => gatedLog = new GatedCompletionDevice(device));
+            try
+            {
+                // Fill the first page, whose objects fill more than an object-log segment
+                using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+                {
+                    while (store.Log.TailAddress < MinKvLogPageSize)
+                        _ = session.BasicContext.Upsert(new TestObjectKey { key = numRecords++ }, new TestLargeObjectValue(LargeObjectSize));
+                }
+
+                // Flush the first page, and hold its main-log write once its objects are written
+                gatedLog.Gate = true;
+                store.Log.ShiftReadOnlyAddress(MinKvLogPageSize, wait: false);
+                gatedLog.WaitForPending(1, WaitTimeout);
+                ClassicAssert.Greater(store.hlogBase.GetObjectLogTail().SegmentId, 0, "the first page's objects must fill more than an object-log segment");
+                ClassicAssert.Less(store.Log.FlushedUntilAddress, MinKvLogPageSize, "the first page must not be flushed yet");
+
+                // Let the checkpoint take its object-log segment while the write is held, then complete the write before the checkpoint goes on,
+                // so the checkpoint sends the page from the main log rather than from its snapshot.
+                store.stateMachineDriver.UnsafeRegisterCallback(pause);
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.Snapshot));
+                ClassicAssert.IsTrue(pause.Reached.Wait(WaitTimeout), "the checkpoint did not reach PREPARE");
+                gatedLog.Gate = false;
+                for (; numReleased < gatedLog.PendingCount; numReleased++)
+                    gatedLog.Release(numReleased);
+                ClassicAssert.IsTrue(SpinWait.SpinUntil(() => store.Log.FlushedUntilAddress >= MinKvLogPageSize, WaitTimeout), "the first page was not flushed");
+                pause.Release.Set();
+                await store.CompleteCheckpointAsync().AsTask().WaitAsync(WaitTimeout).ConfigureAwait(false);
+
+                logFileInfo = store.GetLogFileSize(token);
+                ClassicAssert.AreEqual(0, logFileInfo.hybridLogObjectFileStartAddress, "the object log sent with the checkpoint must start with the first page's objects");
+            }
+            finally
+            {
+                if (gatedLog is not null)
+                {
+                    gatedLog.Gate = false;
+                    for (; numReleased < gatedLog.PendingCount; numReleased++)
+                        gatedLog.Release(numReleased);
+                }
+                pause.Release.Set();
+                Destroy(log, objlog, store);
+            }
+
+            TransferCheckpoint(token, logFileInfo, SmallObjectLogSegmentSize);
+
+            Prepare(targetDir, out log, out objlog, out store, SmallObjectLogSegmentSize);
+            try
+            {
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+
+                using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+                var bContext = session.BasicContext;
+                for (var key = 0; key < numRecords; key++)
+                {
+                    TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+                    TestLargeObjectOutput output = new();
+                    var status = bContext.Read(new TestObjectKey { key = key }, ref input, ref output);
+                    if (status.IsPending)
+                    {
+                        Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+                        (status, output) = GetSinglePendingResult(completedOutputs);
+                    }
+
+                    ClassicAssert.IsTrue(status.Found, $"key {key} not found on the transfer target");
+                    ClassicAssert.AreEqual(LargeObjectSize, output.valueObject.value.Length, $"key {key} has the wrong value on the transfer target");
+                }
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
         // A replica resets its store and recovers a checkpoint in the same process each time it attaches. Recovery starts from an empty object log, as when the
         // process starts, and then sets the object-log tail of the log it recovers; the tail the store had before the reset must not carry over into it.
         [Test]
@@ -367,14 +455,17 @@ namespace Tsavorite.test.recovery.objects
         private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store)
             => Prepare(dir, out log, out objlog, out store, ObjectLogSegmentSize, () => new TestObjectValue.Serializer());
 
-        private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store, long objectLogSegmentSize)
-            => Prepare(dir, out log, out objlog, out store, objectLogSegmentSize, () => new TestLargeObjectValue.Serializer());
+        private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store, long objectLogSegmentSize,
+            Func<IDevice, IDevice> wrapLog = null)
+            => Prepare(dir, out log, out objlog, out store, objectLogSegmentSize, () => new TestLargeObjectValue.Serializer(), wrapLog);
 
         private static void Prepare(string dir, out IDevice log, out IDevice objlog, out TsavoriteKV<ClassStoreFunctions, ClassAllocator> store, long objectLogSegmentSize,
-            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator)
+            Func<IObjectSerializer<IHeapObject>> valueSerializerCreator, Func<IDevice, IDevice> wrapLog = null)
         {
             _ = Directory.CreateDirectory(dir);
             log = Devices.CreateLogDevice(Path.Combine(dir, LogBaseName));
+            if (wrapLog is not null)
+                log = wrapLog(log);
             objlog = Devices.CreateLogDevice(Path.Combine(dir, ObjectLogBaseName));
             store = new(new()
             {
@@ -397,6 +488,24 @@ namespace Tsavorite.test.recovery.objects
             store.Dispose();
             log.Dispose();
             objlog.Dispose();
+        }
+
+        /// <summary>Holds the checkpoint state machine before it enters a phase, after the work for entering it has run, until released</summary>
+        private sealed class PauseBeforeEntering(Phase phase) : IStateMachineCallback
+        {
+            /// <summary>Set when the state machine is about to enter the phase</summary>
+            internal readonly ManualResetEventSlim Reached = new(false);
+
+            /// <summary>Set by the test to let the state machine enter the phase</summary>
+            internal readonly ManualResetEventSlim Release = new(false);
+
+            public void BeforeEnteringState(SystemState next)
+            {
+                if (next.Phase != phase)
+                    return;
+                Reached.Set();
+                _ = Release.Wait(WaitTimeout);
+            }
         }
     }
 }

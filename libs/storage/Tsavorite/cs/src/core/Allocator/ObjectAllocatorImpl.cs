@@ -553,14 +553,38 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         /// <remarks>
         /// The records at or after <paramref name="beginAddress"/> that have been flushed have their objects at or after the lowest object-log position of the page
-        /// holding <paramref name="beginAddress"/>, which the page's first flush records in its <see cref="PageHeader"/>; truncation to any address up to
-        /// <paramref name="beginAddress"/> keeps that segment. The objects of records not yet flushed will be written at or after the object-log tail.
+        /// holding <paramref name="beginAddress"/>, which the page's first flush records in its <see cref="PageHeader"/> before it writes the page's objects;
+        /// truncation to any address up to <paramref name="beginAddress"/> keeps that segment. The objects of records not yet flushed will be written at or after
+        /// the object-log tail. Until the page's write completes, its PageHeader is read from memory: the write may be in flight with the page's objects already
+        /// written, and the tail past them.
         /// </remarks>
         internal override int GetObjectLogSegmentFrom(long beginAddress)
         {
-            if (objectLogDevice is null || FlushedUntilAddress <= beginAddress)
+            if (objectLogDevice is null)
                 return objectLogTail.SegmentId;
-            var objectLogSegment = GetLowestObjectLogSegmentInUse(GetAddressOfStartOfPageOfAddress(beginAddress));
+
+            // Read the tail before the PageHeader: a flush that has not set the PageHeader when it is read sets it to this tail or a later one.
+            var tailSegment = new ObjectLogFilePositionInfo(Volatile.Read(ref objectLogTail.word), objectLogTail.SegmentSizeBits).SegmentId;
+            var pageAddress = GetAddressOfStartOfPageOfAddress(beginAddress);
+            var epochTaken = epoch.ResumeIfNotProtected();
+            try
+            {
+                // HeadAddress does not pass FlushedUntilAddress, so while the page is not flushed it stays in memory until the epoch is released.
+                if (FlushedUntilAddress <= beginAddress)
+                {
+                    var lowestPositionWord = Volatile.Read(ref ((PageHeader*)GetPhysicalAddress(pageAddress))->objectLogLowestPositionWord);
+                    return lowestPositionWord == ObjectLogFilePositionInfo.NotSet
+                        ? tailSegment
+                        : new ObjectLogFilePositionInfo(lowestPositionWord, objectLogTail.SegmentSizeBits).SegmentId;
+                }
+            }
+            finally
+            {
+                if (epochTaken)
+                    epoch.Suspend();
+            }
+
+            var objectLogSegment = GetLowestObjectLogSegmentInUse(pageAddress);
             return objectLogSegment >= 0 ? objectLogSegment : 0;
         }
 
