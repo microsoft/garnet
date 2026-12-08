@@ -1326,15 +1326,18 @@ namespace Tsavorite.core
             using var readBuffers = CreateCircularReadBuffers(objectLogDevice, logger);
 
             var logReader = new ObjectLogReader<TStoreFunctions>(readBuffers, storeFunctions);
-            logReader.OnBeginReadRecords(startPosition, totalBytesToRead);
             bool keyMatched;
             try
             {
+                logReader.OnBeginReadRecords(startPosition, totalBytesToRead);
                 keyMatched = logReader.ReadRecordObjects(ref diskLogRecord.logRecord, ctx.requestKey, startPosition.SegmentSizeBits);
             }
             catch
             {
-                // Reads issued ahead for the rest of the record may still be in flight into the buffers, which are released on return.
+                // A failure to issue the reads leaves the record's out-of-line fields holding their on-disk lengths; clear them, as ReadRecordObjects does
+                // on its own failures (after which this is a no-op), so disposing the record releases nothing it does not own. Reads issued ahead may
+                // still be in flight into the buffers, which are released on return.
+                diskLogRecord.logRecord.OnDeserializationError(keyWasSet: false);
                 readBuffers.WaitForInFlightReads();
                 throw;
             }
@@ -1470,10 +1473,9 @@ namespace Tsavorite.core
             readBuffers.nextFileReadPosition = startPosition;
             recordAddress = pageStartPhysicalAddress + minAddressOffsetOnPage;
             var logReader = new ObjectLogReader<TStoreFunctions>(readBuffers, storeFunctions);
-            logReader.OnBeginReadRecords(startPosition, totalBytesToRead);
-
             try
             {
+                logReader.OnBeginReadRecords(startPosition, totalBytesToRead);
                 while (recordAddress < endAddress)
                 {
                     var logRecord = new LogRecord(recordAddress, objectIdMap);
@@ -1491,7 +1493,7 @@ namespace Tsavorite.core
             }
             catch
             {
-                // Reads issued ahead of the failed record may still be in flight into the buffers, which the caller releases or reuses once this returns.
+                // Reads already issued may still be in flight into the buffers, which the caller releases or reuses once this returns.
                 readBuffers.WaitForInFlightReads();
                 throw;
             }

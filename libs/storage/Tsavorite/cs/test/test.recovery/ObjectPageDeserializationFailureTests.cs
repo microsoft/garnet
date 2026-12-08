@@ -17,7 +17,7 @@ namespace Tsavorite.test.recovery.objects
     /// <summary>
     /// A page read from disk deserializes the page's objects in the device's completion callback. A failure there must reach whoever waits for the
     /// page, as a failed read does, rather than leave the wait unsignaled. Pending reads of single records deserialize their objects too; neither
-    /// reports a failure while a read into the buffers it releases is in flight.
+    /// reports a failure, whether to deserialize an object or to submit an object-log read, while a read into the buffers it releases is in flight.
     /// </summary>
     [TestFixture]
     public class ObjectPageDeserializationFailureTests : TestBase
@@ -27,7 +27,7 @@ namespace Tsavorite.test.recovery.objects
         const int UnreadableSize = 7;
         const int NumLargeObjects = 2;
         const int LargeObjectSize = 3 << 20;
-        const int UnreadableMultiBufferSize = 6 << 20;
+        const int MultiBufferObjectSize = 6 << 20;
 
         [SetUp]
         public void Setup() => RecreateDirectory(MethodTestDir);
@@ -85,16 +85,7 @@ namespace Tsavorite.test.recovery.objects
             using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.log"), deleteOnClose: true);
             using var objlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.obj.log"), deleteOnClose: true));
             using var deserializationFailed = new ManualResetEventSlim(false);
-            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
-            {
-                IndexSize = 1L << 13,
-                LogDevice = log,
-                ObjectLogDevice = objlog,
-                LogMemorySize = 32L * MinKvLogPageSize,
-                PageSize = MinKvLogPageSize,
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(UnreadableSize, deserializationFailed), DefaultRecordTriggers.Instance)
-                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
-            );
+            using var store = CreateLargeObjectStore(log, objlog, () => new FailingLargeObjectSerializer(UnreadableSize, deserializationFailed));
 
             // The unreadable object is first, and the objects after it on the page fill more than the first read buffer.
             using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
@@ -143,34 +134,17 @@ namespace Tsavorite.test.recovery.objects
             using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.log"), deleteOnClose: true);
             using var objlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "deserialize.obj.log"), deleteOnClose: true));
             using var deserializationFailed = new ManualResetEventSlim(false);
-            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
-            {
-                IndexSize = 1L << 13,
-                LogDevice = log,
-                ObjectLogDevice = objlog,
-                LogMemorySize = 32L * MinKvLogPageSize,
-                PageSize = MinKvLogPageSize,
-            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new FailingLargeObjectSerializer(UnreadableMultiBufferSize, deserializationFailed),
-                DefaultRecordTriggers.Instance)
-                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
-            );
+            using var store = CreateLargeObjectStore(log, objlog, () => new FailingLargeObjectSerializer(MultiBufferObjectSize, deserializationFailed));
 
             var key = new TestObjectKey { key = 0 };
             using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
             var bContext = session.BasicContext;
-            _ = bContext.Upsert(key, new TestLargeObjectValue(UnreadableMultiBufferSize), Empty.Default);
+            _ = bContext.Upsert(key, new TestLargeObjectValue(MultiBufferObjectSize), Empty.Default);
             store.Log.FlushAndEvict(wait: true);
 
             // Hold the read's object-log reads: the first fills the buffer holding the start of the object, the second is read ahead into the next buffer.
             objlog.Gate = true;
-            var read = Task.Run(() =>
-            {
-                TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
-                TestLargeObjectOutput output = new();
-                var status = bContext.Read(key, ref input, ref output, Empty.Default);
-                Assert.That(status.IsPending, Is.True, $"The record was not read from disk: {status}");
-                _ = bContext.CompletePending(wait: true);
-            });
+            var read = Task.Run(() => ReadPending(bContext, key));
             objlog.WaitForPending(2, TimeSpan.FromSeconds(30));
             objlog.Release(0);
 
@@ -183,6 +157,134 @@ namespace Tsavorite.test.recovery.objects
             var ex = Assert.Catch<AggregateException>(() => read.Wait(TimeSpan.FromSeconds(30)), "The read did not fail");
             Assert.That(ex.InnerException, Is.InstanceOf<InvalidDataException>());
         }
+
+        /// <summary>
+        /// A page's objects are read ahead into several buffers. When the device rejects the submission of a read after accepting an earlier one, the
+        /// page read fails, and is reported only once the accepted read completes; the rejected read must not leave the buffers waiting for it forever.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void ScanReportsObjectLogReadSubmissionFailureAfterReadAhead()
+        {
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.log"), deleteOnClose: true);
+            var gatedObjlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.obj.log"), deleteOnClose: true));
+            using var objlog = new ThrowOnNthReadDevice(gatedObjlog);
+            using var store = CreateLargeObjectStore(log, objlog, () => new TestLargeObjectValue.Serializer());
+
+            using (var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions()))
+            {
+                var bContext = session.BasicContext;
+                for (var key = 0; key < NumLargeObjects; key++)
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestLargeObjectValue(LargeObjectSize), Empty.Default);
+            }
+            store.Log.FlushAndEvict(wait: true);
+
+            // Hold the scan's first object-log read, and fail the submission of the second, which is read ahead into the next buffer.
+            gatedObjlog.Gate = true;
+            objlog.ThrowReadsAfter = objlog.ForwardedReadCount + 1;
+            var scan = Task.Run(() =>
+            {
+                using var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress);
+                while (iter.GetNext())
+                {
+                }
+            });
+            gatedObjlog.WaitForPending(1, TimeSpan.FromSeconds(30));
+            Assert.That(Task.WaitAny([scan], TimeSpan.FromSeconds(1)), Is.EqualTo(-1),
+                "The page read failure was reported while a read into the page's object buffers was in flight");
+            gatedObjlog.Release(0);
+
+            // A failed page read ends the scan, which reports it as a cancellation of the page's load.
+            var ex = Assert.Catch<AggregateException>(() => scan.Wait(TimeSpan.FromSeconds(30)),
+                "The scan did not finish after an object-log read failed to submit");
+            Assert.That(ex.InnerException, Is.InstanceOf<OperationCanceledException>());
+        }
+
+        /// <summary>
+        /// A pending read of a record whose object fills more than one buffer reads it ahead into several. When the device rejects the submission of a
+        /// read after accepting an earlier one, the read fails, but only once the accepted read completes; the rejected read must not leave the buffers
+        /// waiting for it forever.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void PendingReadReportsObjectLogReadSubmissionFailureAfterReadAhead()
+        {
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.log"), deleteOnClose: true);
+            var gatedObjlog = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.obj.log"), deleteOnClose: true));
+            using var objlog = new ThrowOnNthReadDevice(gatedObjlog);
+            using var store = CreateLargeObjectStore(log, objlog, () => new TestLargeObjectValue.Serializer());
+            using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+            var bContext = session.BasicContext;
+            var key = new TestObjectKey { key = 0 };
+            _ = bContext.Upsert(key, new TestLargeObjectValue(MultiBufferObjectSize), Empty.Default);
+            store.Log.FlushAndEvict(wait: true);
+
+            // Hold the read's first object-log read, and fail the submission of the second, which is read ahead into the next buffer.
+            gatedObjlog.Gate = true;
+            objlog.ThrowReadsAfter = objlog.ForwardedReadCount + 1;
+            var read = Task.Run(() => ReadPending(bContext, key));
+            gatedObjlog.WaitForPending(1, TimeSpan.FromSeconds(30));
+            Assert.That(Task.WaitAny([read], TimeSpan.FromSeconds(1)), Is.EqualTo(-1),
+                "The read failed while a read into its object buffers was in flight");
+            gatedObjlog.Release(0);
+
+            var ex = Assert.Catch<AggregateException>(() => read.Wait(TimeSpan.FromSeconds(30)), "The read did not fail");
+            Assert.That(ex.InnerException, Is.InstanceOf<IOException>());
+        }
+
+        /// <summary>
+        /// A device may complete a read and then throw out of its submission. The read is retired from its buffer once, by its completion, so the
+        /// pending read fails with the submission failure.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void PendingReadRetiresReadCompletedBeforeSubmissionFailureOnce()
+        {
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.log"), deleteOnClose: true);
+            using var objlog = new CallbackThenThrowDevice(Devices.CreateLogDevice(Path.Combine(MethodTestDir, "submit.obj.log"), deleteOnClose: true))
+            {
+                DeferReadsBefore = 1
+            };
+            using var store = CreateLargeObjectStore(log, objlog, () => new TestLargeObjectValue.Serializer());
+            using var session = store.NewSession<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions>(new TestLargeObjectFunctions());
+            var bContext = session.BasicContext;
+            var key = new TestObjectKey { key = 0 };
+            _ = bContext.Upsert(key, new TestLargeObjectValue(MultiBufferObjectSize), Empty.Default);
+            store.Log.FlushAndEvict(wait: true);
+
+            // The first object-log read is held; the second completes and then fails to submit.
+            var read = Task.Run(() => ReadPending(bContext, key));
+            var spinWait = new SpinWait();
+            while (objlog.DeferredCount == 0 && !read.IsCompleted)
+                spinWait.SpinOnce();
+            objlog.CompleteDeferred();
+
+            var ex = Assert.Catch<AggregateException>(() => read.Wait(TimeSpan.FromSeconds(30)), "The read did not fail");
+            Assert.That(ex.InnerException, Is.InstanceOf<IOException>());
+        }
+
+        /// <summary>Reads <paramref name="key"/>, which must go pending, to completion.</summary>
+        static void ReadPending(BasicContext<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions, ClassStoreFunctions, ClassAllocator> bContext,
+            TestObjectKey key)
+        {
+            TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };
+            TestLargeObjectOutput output = new();
+            var status = bContext.Read(key, ref input, ref output, Empty.Default);
+            Assert.That(status.IsPending, Is.True, $"The record was not read from disk: {status}");
+            _ = bContext.CompletePending(wait: true);
+        }
+
+        static TsavoriteKV<ClassStoreFunctions, ClassAllocator> CreateLargeObjectStore(IDevice log, IDevice objlog, Func<IObjectSerializer<IHeapObject>> valueSerializerCreator)
+            => new(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objlog,
+                LogMemorySize = 32L * MinKvLogPageSize,
+                PageSize = MinKvLogPageSize,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), valueSerializerCreator, DefaultRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
 
         /// <summary>Serializes <see cref="TestObjectValue"/>, and fails to deserialize <see cref="UnreadableValue"/>.</summary>
         sealed class FailingSerializer : BinaryObjectSerializer<IHeapObject>

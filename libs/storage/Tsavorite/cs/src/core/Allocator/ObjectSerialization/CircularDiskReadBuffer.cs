@@ -251,8 +251,10 @@ namespace Tsavorite.core
                     logger?.LogError($"{nameof(ReadFromDeviceCallback)} error: {{exception}}", Utility.GetCallbackExceptionDetail(ioException));
             }
 
-            // Finish setting up the buffer
+            // Finish setting up the buffer, unless the failure to submit the read has already retired it.
             var buffer = (DiskReadBuffer)context;
+            if (!buffer.TryRetireRead())
+                return;
 
             buffer.endPosition += (int)numBytes;
             if (buffer.endPosition == 0)

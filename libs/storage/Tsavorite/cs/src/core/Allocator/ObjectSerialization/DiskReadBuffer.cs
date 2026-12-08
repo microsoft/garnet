@@ -41,6 +41,10 @@ namespace Tsavorite.core
         /// </summary>
         internal ObjectLogFilePositionInfo startFilePosition;
 
+        /// <summary>Nonzero once the current read is retired from <see cref="countdownEvent"/>, by its completion or by the failure to submit it. A device
+        ///     can complete a read and then throw from its submission, so each retires the read only if it claims it first.</summary>
+        int readRetired;
+
         internal int AvailableLength => endPosition - currentPosition;
 
         internal ReadOnlySpan<byte> AvailableSpan => new(memory.GetValidPointer() + currentPosition, endPosition - currentPosition);
@@ -75,8 +79,22 @@ namespace Tsavorite.core
 
             currentPosition = startPosition;
             endPosition = 0;
-            device.ReadAsync(filePosition.SegmentId, filePosition.Offset, (IntPtr)memory.aligned_pointer, (uint)alignedReadLength, callback, context: this);
+            readRetired = 0;
+            try
+            {
+                device.ReadAsync(filePosition.SegmentId, filePosition.Offset, (IntPtr)memory.aligned_pointer, (uint)alignedReadLength, callback, context: this);
+            }
+            catch
+            {
+                // A rejected read gets no completion callback, so retire it here, or waiting for it would never end.
+                if (TryRetireRead())
+                    _ = countdownEvent.Signal();
+                throw;
+            }
         }
+
+        /// <summary>Claims the retirement of the current read from <see cref="countdownEvent"/>; true for exactly one caller per read.</summary>
+        internal bool TryRetireRead() => Interlocked.Exchange(ref readRetired, 1) == 0;
 
         internal static void IncrementOrResetCountdown(ref CountdownEvent countdownEvent) => DiskWriteBuffer.IncrementOrResetCountdown(ref countdownEvent);
 
