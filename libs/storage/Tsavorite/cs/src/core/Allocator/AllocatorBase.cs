@@ -2478,6 +2478,32 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetLowestWrittenPageAddress(long beginAddress) => GetAddressOfStartOfPageOfAddress(beginAddress - 1);
 
+        /// <summary>
+        /// Waits until the log is flushed up to <paramref name="address"/>, or until a flush below it has failed, so that it never will be.
+        /// </summary>
+        /// <remarks>
+        /// The caller must not hold the epoch: a flush may need it to complete.
+        /// </remarks>
+        private protected void WaitForFlushedUntil(long address)
+        {
+            var spins = 0;
+            while (true)
+            {
+                // Take the event before checking, so a flush that completes after the check still releases the wait below.
+                var localFlushEvent = flushEvent;
+                if (FlushedUntilAddress >= address || IsDisposed)
+                    return;
+                if (!errorList.Empty && errorList.GetEarliestError().FromAddress < address)
+                    return;
+                if (++spins < Constants.kFlushSpinCount)
+                {
+                    _ = Thread.Yield();
+                    continue;
+                }
+                localFlushEvent.Wait();
+            }
+        }
+
         private protected bool PrepareFlushAsyncResult(long fromAddress, long untilAddress, bool noFlush, long flushPage, out PageAsyncFlushResult<Empty> asyncResult)
         {
             // Default to writing the full page.

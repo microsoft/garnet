@@ -706,14 +706,14 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal override void AsyncFlushPagesForReadOnly(long fromAddress, long untilAddress, bool noFlush = false)
         {
-            // We do not need to ensure page alignment of the ReadOnlyAddres for correctness, and in fact that is impossible since we support setting it to whatever
-            // the current TailAddress is, but for normal flush operations we do set it to page alignment to eliminate concerns about rewriting partial sectors.
+            // ReadOnlyAddress is usually page-aligned, but not always: it can be set to the TailAddress, and the log size tracker can move it within a page.
+            // A page can then be flushed in several ranges. They are not chained through PendingFlush as in the base implementation; instead WriteAsync
+            // waits for the previous range of the page before rewriting the sector the two share.
             GetFlushPageRange(fromAddress, untilAddress, out var startPage, out var numPages);
 
             // Create the buffers we will use for all ranges of the flush. Each page that has out-of-line data rents pooled object-log write
-            // buffers from this instance; pages that are entirely inline skip it (see WriteAsync). ObjectAllocator flushes are page-aligned and
-            // never use the PendingFlush chaining path, so once this loop has issued every page's write, no further writes will reference these
-            // buffers and it is safe to Dispose below.
+            // buffers from this instance; pages that are entirely inline skip it (see WriteAsync). ObjectAllocator flushes never use the PendingFlush
+            // chaining path, so once this loop has issued every page's write, no further writes will reference these buffers and it is safe to Dispose below.
             var flushBuffers = CreateCircularFlushBuffers(objectLogDevice: null, logger);
 
             try
@@ -726,8 +726,7 @@ namespace Tsavorite.core
                     {
                         asyncResult.flushBuffers = flushBuffers;
 
-                        // TsavoriteKV using ObjectAllocator always moves ReadOnlyAddress in page alignment, so if we have a partial first page, it can be written
-                        // in the same loop as full pages, because there are no adjacent fragments. Write the entire page up to asyncResult.untilAddress.
+                        // A partial first page is written in the same loop as full pages; WriteAsync orders it after the previous range of the page.
                         Debug.Assert(PendingFlush[GetPageIndexForAddress(asyncResult.fromAddress)].list.Count == 0,
                             $"Expected PendingFlush count {PendingFlush[GetPageIndexForAddress(asyncResult.fromAddress)].list.Count} to be 0 for ObjectAllocator");
 
@@ -916,7 +915,14 @@ namespace Tsavorite.core
                 // remains zero in the freshly cleared srcBuffer.
                 if (startPadding > 0 && asyncResult.flushRequestState != FlushRequestState.Snapshot)
                 {
-                    // TODO: This will potentially overwrite partial sectors (with the same data) if this is a partial flush; a workaround would be difficult.
+                    // A read-only flush that starts in the middle of a sector shares that sector with the previous flush of the page, which ended
+                    // here and may still be in flight. Device writes are not ordered, so wait for that flush first: reading the sector back before
+                    // its write lands, or letting its write land after this one, leaves the sector with only one flush's records, and a record that
+                    // ends in it keeps its header but loses the rest, such as its object-log length and position. This happens only when
+                    // ReadOnlyAddress is not page-aligned, as when the log size tracker evicts within a page; the epoch is not held here.
+                    if (asyncResult.flushRequestState == FlushRequestState.ReadOnly)
+                        WaitForFlushedUntil(asyncResult.fromAddress);
+
                     // TODO: Cache the last sector flushed in readBuffers so we can avoid this Read.
                     // The earlier flush padded its write to the log device's sector size, as this one does, so read back one such sector;
                     // the allocator's sector size can be larger and would run past the end of what was written.
