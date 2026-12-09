@@ -310,5 +310,17 @@ namespace Garnet.common
         /// Signal that attach cleanup has closed replica recovery admission and is draining active operations.
         /// </summary>
         Replication_Signal_Replica_Recovery_Draining,
+        /// <summary>
+        /// Signal that a primary has finished a sync attempt before writing its attach response.
+        /// </summary>
+        Replication_Signal_After_Primary_Sync,
+        /// <summary>
+        /// Signal that a primary is about to start streaming AOF after recovery.
+        /// </summary>
+        Replication_Signal_Before_Aof_Stream_Start,
+        /// <summary>
+        /// Signal that recovery rejects its success reply because the replica's attach has ended.
+        /// </summary>
+        Replication_Signal_Ended_Attach_Reply,
     }
 }

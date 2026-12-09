@@ -281,6 +281,8 @@ namespace Garnet.cluster
             // No choice but to block here, we're on the network thread
             var (success, errorMessage) = AsyncUtils.BlockingWait(beginPrimarySyncTask);
 
+            ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Primary_Sync);
+
             if (!success)
             {
                 while (!RespWriteUtils.TryWriteError(errorMessage.Span, ref dcurr, dend))
@@ -491,6 +493,12 @@ namespace Garnet.cluster
                 ref tailAddress,
                 out var errorMessage);
 
+            if (errorMessage.IsEmpty && !recoveryGuard.TryAuthorizeReply())
+            {
+                errorMessage = CmdStrings.RESP_ERR_REPLICA_ATTACH_ENDED;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Ended_Attach_Reply);
+            }
+
             if (errorMessage.IsEmpty)
             {
                 while (!RespWriteUtils.TryWriteAsciiBulkString(replicationOffset.ToString(), ref dcurr, dend))
@@ -502,9 +510,7 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
-#if DEBUG
             ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
-#endif
             return true;
         }
 
@@ -560,9 +566,16 @@ namespace Garnet.cluster
                 // Must block here because we're on the network thread
                 var (_, err) = AsyncUtils.BlockingWait(attachTask);
                 errorMessage = err.Span;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Primary_Sync);
             }
             else
                 replicationOffset = clusterProvider.replicationManager.TryReplicaDisklessRecovery(syncMetadata, out errorMessage);
+
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA && errorMessage.IsEmpty && !recoveryGuard.TryAuthorizeReply())
+            {
+                errorMessage = CmdStrings.RESP_ERR_REPLICA_ATTACH_ENDED;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Ended_Attach_Reply);
+            }
 
             if (errorMessage.IsEmpty)
             {
@@ -575,10 +588,8 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
-#if DEBUG
             if (syncMetadata.originNodeRole != NodeRole.REPLICA)
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
-#endif
             return true;
         }
 

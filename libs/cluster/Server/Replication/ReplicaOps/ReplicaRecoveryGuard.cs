@@ -5,18 +5,24 @@ using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-#if DEBUG
 using Garnet.common;
-#endif
 using Microsoft.Extensions.Logging;
 
 namespace Garnet.cluster
 {
     internal sealed partial class ReplicationManager
     {
+        enum ReplicaRecoveryReplyState : byte
+        {
+            Pending,
+            Authorized,
+            AttachEnded
+        }
+
         readonly SemaphoreSlim replicaRecoveryLock = new(1, 1);
         bool replicaRecoveryAdmissionOpen;
         Guid replicaAttachId;
+        ReplicaRecoveryReplyState replicaRecoveryReplyState = ReplicaRecoveryReplyState.AttachEnded;
 
         internal Guid OpenReplicaRecovery()
         {
@@ -24,6 +30,7 @@ namespace Garnet.cluster
             try
             {
                 replicaAttachId = Guid.NewGuid();
+                _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
                 Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
                 return replicaAttachId;
             }
@@ -46,17 +53,16 @@ namespace Garnet.cluster
             }
 
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
-            guard = new ReplicaRecoveryGuard(replicaRecoveryLock);
+            guard = new ReplicaRecoveryGuard(this);
             return true;
         }
 
         internal async ValueTask DrainReplicaRecoveryAsync(Guid? attachId = null, Exception attachFailure = null)
         {
-            // Close admission before waiting for a handler that already acquired the semaphore.
+            // End the attach and close admission before waiting for an admitted handler.
+            _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.AttachEnded);
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
-#if DEBUG
             ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining);
-#endif
             if (!await replicaRecoveryLock.WaitAsync(0).ConfigureAwait(false))
             {
                 if (logger?.IsEnabled(LogLevel.Warning) == true)
@@ -91,9 +97,13 @@ namespace Garnet.cluster
             replicaRecoveryLock.Release();
         }
 
-        internal readonly struct ReplicaRecoveryGuard(SemaphoreSlim semaphore) : IDisposable
+        internal readonly struct ReplicaRecoveryGuard(ReplicationManager manager) : IDisposable
         {
-            public void Dispose() => semaphore?.Release();
+            internal bool TryAuthorizeReply()
+                => manager != null && Interlocked.CompareExchange(ref manager.replicaRecoveryReplyState,
+                    ReplicaRecoveryReplyState.Authorized, ReplicaRecoveryReplyState.Pending) == ReplicaRecoveryReplyState.Pending;
+
+            public void Dispose() => manager?.replicaRecoveryLock.Release();
         }
     }
 }

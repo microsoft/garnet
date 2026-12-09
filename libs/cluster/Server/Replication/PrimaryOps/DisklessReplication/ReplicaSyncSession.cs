@@ -247,6 +247,7 @@ namespace Garnet.cluster
                 logger?.LogSyncMetadata(LogLevel.Trace, "BeginAofSync", replicaSyncMetadata, recoverSyncMetadata);
 
                 // Check what happens if we fail after recovery and start AOF stream
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Before_Aof_Stream_Start);
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Replication_Fail_Before_Background_AOF_Stream_Task_Start);
 
                 // We have already added the iterator for the covered address above but replica might request an address

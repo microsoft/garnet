@@ -46,6 +46,7 @@ namespace Garnet.cluster
         public static ReadOnlySpan<byte> RESP_ERR_GENERIC_CANNOT_MAKE_REPLICA_WITH_ASSIGNED_SLOTS => "ERR Primary has been assigned slots and cannot be a replica"u8;
         public static ReadOnlySpan<byte> RESP_ERR_GENERIC_CANNOT_ACQUIRE_RECOVERY_LOCK => "ERR Recovery in progress, could not acquire recoverLock"u8;
         public static ReadOnlySpan<byte> RESP_ERR_REPLICA_RECOVERY_REJECTED => "ERR Replica recovery rejected: no matching active attach or recovery already in progress"u8;
+        public static ReadOnlySpan<byte> RESP_ERR_REPLICA_ATTACH_ENDED => "ERR Replica recovery rejected: attach has ended"u8;
         public static ReadOnlySpan<byte> RESP_ERR_INVALID_REPLICATION_METADATA => "ERR Invalid replication metadata"u8;
         public static ReadOnlySpan<byte> RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER => "ERR No active checkpoint transfer"u8;
         public static ReadOnlySpan<byte> RESP_ERR_GENERIC_CANNOT_TAKEOVER_FROM_PRIMARY => "ERR Could not take over from primary"u8;

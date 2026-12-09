@@ -4,10 +4,12 @@
 using System;
 using System.IO;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.cluster;
+using Garnet.cluster.Server.Replication;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
@@ -701,13 +703,18 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(30_000)]
-        public async Task ReplicaAttachTimeoutWaitsForEntireBeginRecovery([Values] bool diskless, CancellationToken cancellationToken)
+        public async Task ReplicaAttachTimeoutWaitsForEntireBeginRecovery(
+            [Values] bool diskless, [Values] bool restorePrimary, CancellationToken cancellationToken)
         {
+            TestUtils.IgnoreIfExceptionInjectionDisabled();
             const int primaryIndex = 0, replicaIndex = 1;
             const ExceptionInjectionType begin = ExceptionInjectionType.Replication_Pause_At_Begin_Recovery;
             const ExceptionInjectionType timedOut = ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout;
             const ExceptionInjectionType finished = ExceptionInjectionType.Replication_Signal_After_Begin_Recovery;
             const ExceptionInjectionType draining = ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining;
+            const ExceptionInjectionType primaryFinished = ExceptionInjectionType.Replication_Signal_After_Primary_Sync;
+            const ExceptionInjectionType streamStarting = ExceptionInjectionType.Replication_Signal_Before_Aof_Stream_Start;
+            const ExceptionInjectionType endedReply = ExceptionInjectionType.Replication_Signal_Ended_Attach_Reply;
             var cleanup = diskless
                 ? ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup
                 : ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup;
@@ -733,13 +740,19 @@ namespace Garnet.test.cluster
             var replica = client.GetServer(endpoint);
             var primaryNodeId = context.clusterTestUtils.GetNodeIdFromNode(primaryIndex, context.logger);
             var manager = ((ClusterProvider)context.nodes[replicaIndex].Provider.StoreWrapper.clusterProvider).replicationManager;
+            var primaryManager = ((ClusterProvider)context.nodes[primaryIndex].Provider.StoreWrapper.clusterProvider).replicationManager;
             Task<string> attachTask = null;
             var beginStarted = false;
+            var streamAttempted = false;
+            var replyRejected = false;
             ExceptionInjectionHelper.EnableException(begin);
             ExceptionInjectionHelper.EnableException(timedOut);
             ExceptionInjectionHelper.EnableException(finished);
             ExceptionInjectionHelper.EnableException(cleanup);
             ExceptionInjectionHelper.EnableException(draining);
+            ExceptionInjectionHelper.EnableException(primaryFinished);
+            ExceptionInjectionHelper.EnableException(streamStarting);
+            ExceptionInjectionHelper.EnableException(endedReply);
             try
             {
                 attachTask = AttachAsync();
@@ -776,12 +789,19 @@ namespace Garnet.test.cluster
                         manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
                     if (attachTask != null)
                         await attachTask.WaitAsync(TimeSpan.FromSeconds(15));
+                    if (beginStarted)
+                        await ExceptionInjectionHelper.WaitOnClearAsync(primaryFinished).WaitAsync(TimeSpan.FromSeconds(15));
+                    streamAttempted = !ExceptionInjectionHelper.IsEnabled(streamStarting);
+                    replyRejected = !ExceptionInjectionHelper.IsEnabled(endedReply);
                 }
                 finally
                 {
                     ExceptionInjectionHelper.DisableException(timedOut);
                     ExceptionInjectionHelper.DisableException(finished);
                     ExceptionInjectionHelper.DisableException(draining);
+                    ExceptionInjectionHelper.DisableException(primaryFinished);
+                    ExceptionInjectionHelper.DisableException(streamStarting);
+                    ExceptionInjectionHelper.DisableException(endedReply);
                     ExceptionInjectionHelper.ResumeParking();
                 }
             }
@@ -789,9 +809,27 @@ namespace Garnet.test.cluster
             Assert.That(await attachTask, Does.Contain("timed out"));
             Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.NoRecovery));
             Assert.That(manager.TryBeginReplicaRecovery(Guid.Empty, out _), Is.False, "Cleanup must reject late recovery.");
+            Assert.That(replyRejected, Is.True, "Storage recovery must succeed and then explicitly reject the ended attach's reply.");
+            Assert.That(streamAttempted, Is.False,
+                "The primary must receive an error instead of an offset and must not start AOF streaming.");
+            Assert.That(primaryManager.AofSyncDriverStore.AofSyncDriverCount, Is.Zero,
+                "The primary must remove the failed sync's provisional AOF driver.");
+            var config = ((ClusterProvider)context.nodes[replicaIndex].Provider.StoreWrapper.clusterProvider).clusterManager.CurrentConfig;
+            Assert.That(config.LocalNodeRole, Is.EqualTo(restorePrimary ? Garnet.cluster.NodeRole.PRIMARY : Garnet.cluster.NodeRole.REPLICA));
 
             async Task<string> AttachAsync()
             {
+                if (!restorePrimary)
+                {
+                    // Resync failures retain the replica role, so role checks cannot reject a stale stream.
+                    ReplicateSyncOptions options = new(primaryNodeId, Background: false, Force: false,
+                        TryAddReplica: true, AllowReplicaResetOnFailure: false, UpgradeLock: false);
+                    var (_, error) = await (diskless
+                        ? manager.TryReplicateDisklessSyncAsync(null, options)
+                        : manager.TryReplicateDiskbasedSyncAsync(null, options));
+                    return Encoding.ASCII.GetString(error.Span);
+                }
+
                 try
                 {
                     return (string)await replica.ExecuteAsync("CLUSTER", "REPLICATE", primaryNodeId, "SYNC");
@@ -940,6 +978,7 @@ namespace Garnet.test.cluster
                 using (guard)
                 {
                     Assert.That(manager.TryBeginReplicaRecovery(currentAttachId, out _), Is.False);
+                    Assert.That(guard.TryAuthorizeReply(), Is.True, "A new attach must reset reply authorization after the previous attach ended.");
                 }
 
                 var duplicate = Assert.CatchAsync(async () => await RecoverAsync(currentAttachId).WaitAsync(cancellationToken));
@@ -1061,6 +1100,36 @@ namespace Garnet.test.cluster
         }
 
         [Test, CancelAfter(30_000)]
+        public async Task ReplicaRecoveryReplyRequiresLiveAttach([Values] bool attachEnded)
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            try
+            {
+                var attachId = manager.OpenReplicaRecovery();
+                Assert.That(manager.TryBeginReplicaRecovery(attachId, out var guard), Is.True);
+                ValueTask drain = default;
+                using (guard)
+                {
+                    if (attachEnded)
+                    {
+                        drain = manager.DrainReplicaRecoveryAsync(attachId, new TimeoutException("Attach timed out"));
+                        Assert.That(drain.IsCompleted, Is.False);
+                    }
+                    Assert.That(guard.TryAuthorizeReply(), Is.EqualTo(!attachEnded));
+                    Assert.That(guard.TryAuthorizeReply(), Is.False, "Success can be authorized at most once per attach.");
+                }
+                await drain;
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync();
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
         public async Task ReplicaRecoveryDrainWithoutActiveHandlerCompletesSilently()
         {
             context.CreateInstances(1, enableAOF: true);
@@ -1140,6 +1209,7 @@ namespace Garnet.test.cluster
                     Assert.That(manager.TryBeginReplicaRecovery(null, out _), Is.False);
                     drain = manager.DrainReplicaRecoveryAsync();
                     Assert.That(drain.IsCompleted, Is.False, "Legacy recovery must still be joined before cleanup.");
+                    Assert.That(guard.TryAuthorizeReply(), Is.False, "Legacy recovery must not return success after its attach ends.");
                 }
                 await drain;
                 cancellationToken.ThrowIfCancellationRequested();
