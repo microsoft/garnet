@@ -84,6 +84,8 @@ namespace Garnet.cluster
                 var disklessSync = clusterProvider.serverOptions.ReplicaDisklessSync;
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
+                Guid? attachId = null;
+                Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctsRepManager.Token, resetHandler.Token);
                 try
@@ -163,8 +165,9 @@ namespace Garnet.cluster
 
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
+                    attachId = OpenReplicaRecovery();
                     SyncMetadata syncMetadata = new(
-                        attachId: OpenReplicaRecovery(),
+                        attachId: attachId,
                         fullSync: false,
                         originNodeRole: current.LocalNodeRole,
                         originNodeId: current.LocalNodeId,
@@ -183,6 +186,7 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+                    attachFailure = ex;
 #if DEBUG
                     if (ex is TimeoutException)
                         ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
@@ -198,7 +202,7 @@ namespace Garnet.cluster
 #if DEBUG
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup).ConfigureAwait(false);
 #endif
-                    await DrainReplicaRecoveryAsync().ConfigureAwait(false);
+                    await DrainReplicaRecoveryAsync(attachId, attachFailure).ConfigureAwait(false);
                     try
                     {
                         gcs?.Dispose();

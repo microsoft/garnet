@@ -102,6 +102,8 @@ namespace Garnet.cluster
                 Debug.Assert(IsRecovering);
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
+                Guid? attachId = null;
+                Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 try
                 {
@@ -191,7 +193,7 @@ namespace Garnet.cluster
                     // 5. Primary will initiate aof sync task
                     // 6. Primary releases checkpoint
                     // Exception injection point for testing cluster reset during disk-based replication
-                    var attachId = OpenReplicaRecovery();
+                    attachId = OpenReplicaRecovery();
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_InProgress_During_DiskBased_Replica_Attach_Sync).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
                     var resp = await gcs.ExecuteClusterInitiateReplicaSync(
                         nodeId,
@@ -202,6 +204,7 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+                    attachFailure = ex;
 #if DEBUG
                     if (ex is TimeoutException)
                         ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
@@ -217,7 +220,7 @@ namespace Garnet.cluster
 #if DEBUG
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup).ConfigureAwait(false);
 #endif
-                    await DrainReplicaRecoveryAsync().ConfigureAwait(false);
+                    await DrainReplicaRecoveryAsync(attachId, attachFailure).ConfigureAwait(false);
                     try
                     {
                         recvCheckpointHandler?.Dispose();
