@@ -49,12 +49,15 @@ namespace Tsavorite.core
             this.recordBuffer = recordBuffer;
             logRecord = new((long)recordBuffer.GetValidPointer(), transientObjectIdMap);
 
-            // Assign any out-of-line fields. This will put them into transientObjectIdMap.
-            if (!keyOverflow.IsEmpty)
+            // Give every out-of-line field the record has its own slot in transientObjectIdMap, including a value object that is null, which
+            // still has a slot. The record bytes hold the source record's ids, which belong to another map or to the source record; a field
+            // left as copied would refer to a slot this record does not own, and disposing this record would free it from its owner.
+            var dataHeader = logRecord.DataHeader;
+            if (dataHeader.KeyIsOverflow)
                 logRecord.KeyOverflow = keyOverflow;
-            if (!valueOverflow.IsEmpty)
+            if (dataHeader.ValueIsOverflow)
                 logRecord.ValueOverflow = valueOverflow;
-            else if (valueObject is not null)
+            else if (dataHeader.ValueIsObject)
                 logRecord.ValueObject = valueObject;
         }
 

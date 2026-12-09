@@ -184,6 +184,48 @@ namespace Tsavorite.test.LogRecordTests
             }
         }
 
+        /// <summary>
+        /// A copy of a record whose value object is null must own its own slot. Such a record still holds a slot id: a superseded object is
+        /// flushed as a null marker, and reading it back puts null into a slot. Compaction copies records like this into its pending
+        /// operations and then releases the source's slots.
+        /// </summary>
+        [TestCase(false, Description = "Source slot is in another map, as for a page or scan frame")]
+        [TestCase(true, Description = "Source slot is in the transient map, as for a resident record buffered by a scan")]
+        [Category(LogRecordCategory)]
+        public void CopyOfRecordWithNullValueObjectOwnsItsSlot(bool sourceInTransientMap)
+        {
+            var pool = new SectorAlignedBufferPool(1, 512);
+            var transientMap = new ObjectIdMap();
+            try
+            {
+                _ = CreateSerializedRecord(256, keyLength: 8, valueLength: ObjectIdMap.ObjectIdSize);
+                var source = new LogRecord(nativePointer, sourceInTransientMap ? transientMap : objectIdMap);
+                var header = source.DataHeader;
+                header.SetValueIsObject();
+                header.ValueLength = ObjectIdMap.ObjectIdSize;
+                source.SetDataHeader(header);
+                var (_, valueAddress) = header.GetValueFieldInfo(nativePointer);
+                *(int*)valueAddress = ObjectIdMap.InvalidObjectId;
+                Assert.That(source.TrySetValueObject(null), Is.True);
+
+                var copy = DiskLogRecord.CopyFrom(in source, pool, transientMap);
+                source.Dispose();
+
+                // Another record now takes a slot in the transient map; with the source's slot released, it is the slot the copy would alias.
+                var other = new TestObjectValue { value = 42 };
+                var otherId = transientMap.AllocateAndSet(other);
+
+                Assert.That(copy.ValueObject, Is.Null, "The copy must not see another record's object");
+                copy.Dispose();
+                Assert.That(transientMap.GetHeapObject(otherId), Is.SameAs(other), "Disposing the copy must not free another record's slot");
+            }
+            finally
+            {
+                transientMap.Clear();
+                pool.Free();
+            }
+        }
+
         [Test]
         [Category(LogRecordCategory)]
         public void DeserializeRejectsTruncatedFixedHeaders()
