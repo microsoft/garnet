@@ -75,7 +75,7 @@ namespace Tsavorite.core
 
         // Can only elide the record if it is the tail of the tag chain (i.e. is the record in the hash bucket entry) and its
         // PreviousAddress does not point to a valid record. Otherwise an earlier record for this key could be reachable again.
-        // Also, it cannot be elided if it is frozen due to checkpointing.
+        // Checkpointing freezes records; a revivification pause retains their keys for bounded scans.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions,
                 ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, RecordInfo srcRecordInfo)
@@ -83,6 +83,7 @@ namespace Tsavorite.core
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
             return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.PreviousAddress < hlogBase.BeginAddress
+                        && !RevivificationManager.IsPaused
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
@@ -171,7 +172,7 @@ namespace Tsavorite.core
             Debug.Assert(logRecord.Info.IsClosed, "Expected a Closed record in TryTransferToFreeList");
 
             // If its address is not revivifiable, just leave it orphaned and invalid.
-            if (logicalAddress < GetMinRevivifiableAddress())
+            if (RevivificationManager.IsPaused || logicalAddress < GetMinRevivifiableAddress())
                 return false;
 
             // Application-level dispose (storeFunctions.OnDispose) was already called at the delete site.

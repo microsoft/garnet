@@ -220,7 +220,7 @@ namespace Garnet.server
 
                 if (srcLogRecord.DataHeader.ValueIsOverflow)
                     acc.SetValueOverflowDeepCopy(srcLogRecord.ValueOverflow);
-                else
+                else if (srcLogRecord.DataHeader.ValueIsObject)
                     acc.SerializeObjectValue(srcLogRecord.ValueObject, functionsState.garnetObjectSerializer);
             }
             return true;
