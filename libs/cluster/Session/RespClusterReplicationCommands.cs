@@ -325,7 +325,15 @@ namespace Garnet.cluster
 
             var fileToken = new Guid(fileTokenBytes);
             var fileType = (CheckpointFileType)fileTypeInt;
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessMetadata(fileToken, fileType, checkpointMetadata);
+            var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
+            if (checkpointHandler == null)
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            checkpointHandler.ProcessMetadata(fileToken, fileType, checkpointMetadata);
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
 
@@ -370,7 +378,15 @@ namespace Garnet.cluster
 
             // Commenting due to high verbosity
             // logger?.LogTrace("send_ckpt_file_segment {fileToken} {ckptFileType} {startAddress} {dataLength}", fileToken, ckptFileType, startAddress, data.Length);
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessFileSegment(fileToken, ckptFileType, startAddress, data);
+            var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
+            if (checkpointHandler == null)
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            checkpointHandler.ProcessFileSegment(fileToken, ckptFileType, startAddress, data);
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
 
@@ -408,7 +424,15 @@ namespace Garnet.cluster
             var data = parseState.GetArgSliceByRef(3).ReadOnlySpan;
             var ckptFileType = (CheckpointFileType)ckptFileTypeInt;
 
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessSnapshotData(new Guid(fileTokenBytes), ckptFileType, startAddress, data);
+            var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
+            if (checkpointHandler == null)
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            checkpointHandler.ProcessSnapshotData(new Guid(fileTokenBytes), ckptFileType, startAddress, data);
 
             // Chunks acknowledge acceptance; the empty end marker waits for all writes and closes the sink.
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))

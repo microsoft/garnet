@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using Garnet.cluster;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -131,6 +132,39 @@ namespace Garnet.test.cluster
                 await client.GetServer(endpoint).ExecuteAsync("CLUSTER", arguments));
             Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
             await client.GetServer(endpoint).PingAsync();
+        }
+
+        [TestCase("SEND_CKPT_METADATA")]
+        [TestCase("SEND_CKPT_FILE_SEGMENT")]
+        [TestCase("SNAPSHOT_DATA")]
+        [CancelAfter(30_000)]
+        public async Task ClusterCheckpointMessagesAreRejectedAfterCleanup(string subcommand)
+        {
+            context.CreateInstances(1);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            using (var handler = new ReceiveCheckpointHandler(provider))
+            {
+                provider.replicationManager.recvCheckpointHandler = handler;
+            }
+            provider.replicationManager.recvCheckpointHandler = null;
+
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+            var token = Guid.NewGuid().ToByteArray();
+            const int fileType = (int)CheckpointFileType.STORE_SNAPSHOT;
+            byte[] data = [];
+            object[] arguments = subcommand switch
+            {
+                "SEND_CKPT_METADATA" => [subcommand, token, fileType, data],
+                "SEND_CKPT_FILE_SEGMENT" => [subcommand, token, fileType, 0, data, 0],
+                "SNAPSHOT_DATA" => [subcommand, token, fileType, 0, data],
+                _ => throw new ArgumentOutOfRangeException(nameof(subcommand))
+            };
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await server.ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Is.EqualTo("ERR No active checkpoint transfer"));
+            await server.PingAsync();
         }
 
         [Test, Order(2)]
