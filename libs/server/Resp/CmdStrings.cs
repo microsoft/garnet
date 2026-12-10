@@ -488,8 +488,6 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> failreplicationoffset => "FAILREPLICATIONOFFSET"u8;
         public static ReadOnlySpan<byte> failstopwrites => "FAILSTOPWRITES"u8;
         public static ReadOnlySpan<byte> initiate_replica_sync => "INITIATE_REPLICA_SYNC"u8;
-        public static ReadOnlySpan<byte> send_ckpt_file_segment => "SEND_CKPT_FILE_SEGMENT"u8;
-        public static ReadOnlySpan<byte> send_ckpt_metadata => "SEND_CKPT_METADATA"u8;
         public static ReadOnlySpan<byte> snapshot_data => "SNAPSHOT_DATA"u8;
         public static ReadOnlySpan<byte> mlog_key_time => "MLOG_KEY_TIME"u8;
         public static ReadOnlySpan<byte> cluster_sync => "SYNC"u8;

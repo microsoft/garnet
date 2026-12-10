@@ -81,8 +81,6 @@ namespace Garnet.test.cluster
         [TestCase("replicate", new int[] { 0, 3, 4 })]
         [TestCase("APPENDLOG", new int[] { 0, 1, 2, 3, 4, 6 })]
         [TestCase("INITIATE_REPLICA_SYNC", new int[] { 0, 1, 2, 3, 4, 6 })]
-        [TestCase("SEND_CKPT_METADATA", new int[] { 0, 1, 2, 4, 5, 6 })]
-        [TestCase("SEND_CKPT_FILE_SEGMENT", new int[] { 0, 1, 2, 3, 5, 6 })]
         [TestCase("SNAPSHOT_DATA", new int[] { 0, 1, 2, 3, 5, 6 })]
         [TestCase("BEGIN_REPLICA_RECOVER", new int[] { 0, 1, 2, 3, 4, 5, 6, 8, 9 })]
         [TestCase("FAILSTOPWRITES", new int[] { 0, 2, 3, 4 })]
@@ -136,9 +134,26 @@ namespace Garnet.test.cluster
 
         [TestCase("SEND_CKPT_METADATA")]
         [TestCase("SEND_CKPT_FILE_SEGMENT")]
-        [TestCase("SNAPSHOT_DATA")]
+        public async Task ClusterLegacyCheckpointCommandsAreRejected(string subcommand)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+            var token = Guid.NewGuid().ToByteArray();
+            const int fileType = (int)CheckpointFileType.STORE_INDEX;
+            object[] arguments = subcommand == "SEND_CKPT_METADATA"
+                ? [subcommand, token, fileType, Array.Empty<byte>()]
+                : [subcommand, token, fileType, 0, Array.Empty<byte>(), 0];
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await server.ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Does.Contain("unknown subcommand"));
+            await server.PingAsync();
+        }
+
+        [Test]
         [CancelAfter(30_000)]
-        public async Task ClusterCheckpointMessagesAreRejectedAfterCleanup(string subcommand)
+        public async Task ClusterCheckpointMessagesAreRejectedAfterCleanup()
         {
             context.CreateInstances(1);
             var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
@@ -154,13 +169,7 @@ namespace Garnet.test.cluster
             var token = Guid.NewGuid().ToByteArray();
             const int fileType = (int)CheckpointFileType.STORE_SNAPSHOT;
             byte[] data = [];
-            object[] arguments = subcommand switch
-            {
-                "SEND_CKPT_METADATA" => [subcommand, token, fileType, data],
-                "SEND_CKPT_FILE_SEGMENT" => [subcommand, token, fileType, 0, data, 0],
-                "SNAPSHOT_DATA" => [subcommand, token, fileType, 0, data],
-                _ => throw new ArgumentOutOfRangeException(nameof(subcommand))
-            };
+            object[] arguments = ["SNAPSHOT_DATA", token, fileType, 0, data];
             var error = Assert.ThrowsAsync<RedisServerException>(async () =>
                 await server.ExecuteAsync("CLUSTER", arguments));
             Assert.That(error.Message, Is.EqualTo("ERR No active checkpoint transfer"));

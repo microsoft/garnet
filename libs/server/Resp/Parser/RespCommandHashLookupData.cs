@@ -393,8 +393,6 @@ namespace Garnet.server
             ("REPLICATE", RespCommand.CLUSTER_REPLICATE),
             ("RESERVE", RespCommand.CLUSTER_RESERVE),
             ("RESET", RespCommand.CLUSTER_RESET),
-            ("SEND_CKPT_FILE_SEGMENT", RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT),
-            ("SEND_CKPT_METADATA", RespCommand.CLUSTER_SEND_CKPT_METADATA),
             ("SET-CONFIG-EPOCH", RespCommand.CLUSTER_SETCONFIGEPOCH),
             ("SETSLOT", RespCommand.CLUSTER_SETSLOT),
             ("SETSLOTSRANGE", RespCommand.CLUSTER_SETSLOTSRANGE),
