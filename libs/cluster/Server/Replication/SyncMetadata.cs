@@ -1,7 +1,6 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-using System;
 using System.IO;
 using System.Text;
 using Garnet.server;
@@ -23,7 +22,6 @@ namespace Garnet.cluster
             log.Log(logLevel,
                 "\n" +
                 "[{msg}]\n" +
-                "attachId:{attachId}\n" +
                 "fullSync:{fullSync}\n" +
                 "originNodeRole:{originNodeRole}\n" +
                 "originNodeId:{originNodeId}\n" +
@@ -34,7 +32,6 @@ namespace Garnet.cluster
                 "currentReplicationOffset:{currentReplicationOffset}\n" +
                 "checkpointEntry:{checkpointEntry}",
                 msg,
-                syncMetadata.attachId,
                 syncMetadata.fullSync,
                 syncMetadata.originNodeRole,
                 syncMetadata.originNodeId,
@@ -60,7 +57,6 @@ namespace Garnet.cluster
                 "\n" +
                 "[{msg}]\n" +
                 "<<< SyncMetadataReceivedFromReplicaToPrimary >>>\n" +
-                "attachId:{attachId}\n" +
                 "fullSync:{fullSync}\n" +
                 "originNodeRole:{originNodeRole}\n" +
                 "originNodeId:{originNodeId}\n" +
@@ -71,7 +67,6 @@ namespace Garnet.cluster
                 "currentReplicationOffset:{currentReplicationOffset}\n" +
                 "checkpointEntry:{checkpointEntry}\n" +
                 "\n<<< SyncMetadataSendFromPrimaryToReplica >>\n" +
-                "recoverAttachId:{recoverAttachId}\n" +
                 "recoverFullSync:{fullSync}\n" +
                 "recoverOriginNodeRole:{originNodeRole}\n" +
                 "recoverOriginNodeId:{originNodeId}\n" +
@@ -82,7 +77,6 @@ namespace Garnet.cluster
                 "recoverCurrentReplicationOffset:{currentReplicationOffset}\n" +
                 "recoverCheckpointEntry:{checkpointEntry}",
                 msg,
-                origin.attachId,
                 origin.fullSync,
                 origin.originNodeRole,
                 origin.originNodeId,
@@ -92,7 +86,6 @@ namespace Garnet.cluster
                 origin.currentAofTailAddress,
                 origin.currentReplicationOffset,
                 origin.checkpointEntry,
-                local.attachId,
                 local.fullSync,
                 local.originNodeRole,
                 local.originNodeId,
@@ -106,7 +99,6 @@ namespace Garnet.cluster
     }
 
     internal sealed class SyncMetadata(
-        Guid? attachId,
         bool fullSync,
         NodeRole originNodeRole,
         string originNodeId,
@@ -117,7 +109,6 @@ namespace Garnet.cluster
         AofAddress currentReplicationOffset,
         CheckpointEntry checkpointEntry)
     {
-        public readonly Guid? attachId = attachId;
         public readonly bool fullSync = fullSync;
         public readonly NodeRole originNodeRole = originNodeRole;
         public readonly string originNodeId = originNodeId;
@@ -155,7 +146,6 @@ namespace Garnet.cluster
                 writer.Write(0);
             }
 
-            new ReplicaAttachMetadata(attachId).Write(writer);
             return ms.ToArray();
         }
 
@@ -174,7 +164,6 @@ namespace Garnet.cluster
             var checkpointEntry = CheckpointEntry.FromByteArray(reader.ReadBytes(reader.ReadInt32()));
             var syncMetadata = new SyncMetadata
             (
-                attachId: ReplicaAttachMetadata.Read(reader).AttachId,
                 fullSync,
                 originNodeRole,
                 originNodeId,

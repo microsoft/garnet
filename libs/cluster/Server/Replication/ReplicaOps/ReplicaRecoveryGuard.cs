@@ -24,6 +24,11 @@ namespace Garnet.cluster
         Guid replicaAttachId;
         ReplicaRecoveryReplyState replicaRecoveryReplyState = ReplicaRecoveryReplyState.AttachEnded;
 
+        /// <summary>
+        /// Open admission for a new replica attach.
+        /// </summary>
+        /// <param name="attachId">Identity of this attach; a new one is generated when null.</param>
+        /// <returns>The attach identity in effect.</returns>
         internal Guid OpenReplicaRecovery(Guid? attachId = null)
         {
             replicaRecoveryLock.Wait();
@@ -40,9 +45,20 @@ namespace Garnet.cluster
             }
         }
 
+        /// <summary>
+        /// Check whether the attach identity is the currently admitted attach.
+        /// </summary>
+        /// <param name="attachId">Attach identity to check.</param>
+        /// <returns>True if admission is open for this attach.</returns>
         internal bool IsActiveReplicaAttach(Guid attachId)
             => Volatile.Read(ref replicaRecoveryAdmissionOpen) && attachId == replicaAttachId;
 
+        /// <summary>
+        /// Try to admit one replica recovery handler.
+        /// </summary>
+        /// <param name="attachId">Attach identity of the caller; null skips the identity check.</param>
+        /// <param name="guard">Guard that releases the recovery exclusion when disposed.</param>
+        /// <returns>True if the handler was admitted.</returns>
         internal bool TryBeginReplicaRecovery(Guid? attachId, out ReplicaRecoveryGuard guard)
         {
             guard = default;
@@ -60,6 +76,11 @@ namespace Garnet.cluster
             return true;
         }
 
+        /// <summary>
+        /// End the attach, close admission and wait for any admitted recovery handler.
+        /// </summary>
+        /// <param name="attachId">Attach identity, used for diagnostics.</param>
+        /// <param name="attachFailure">Failure that ended the attach, or null if it completed.</param>
         internal async ValueTask DrainReplicaRecoveryAsync(Guid? attachId = null, Exception attachFailure = null)
         {
             // End the attach and close admission before waiting for an admitted handler.

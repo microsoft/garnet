@@ -28,7 +28,7 @@ namespace Garnet.cluster
     {
         readonly StoreWrapper storeWrapper = storeWrapper;
         readonly ClusterProvider clusterProvider = clusterProvider;
-        readonly Guid? attachId = attachId;
+        public readonly Guid? attachId = attachId;
         public readonly SyncMetadata replicaSyncMetadata = replicaSyncMetadata;
         readonly CancellationToken token = token;
         readonly CancellationTokenSource cts = new();

@@ -92,6 +92,17 @@ namespace Garnet.cluster
         /// <returns>The start address of the specified sublog's sync task.</returns>
         public long GetStartAddress(int physicalSublogIdx) => aofSyncTasks[physicalSublogIdx].StartAddress;
 
+        /// <summary>
+        /// Create an AofSyncDriver that streams the AOF to a replica.
+        /// </summary>
+        /// <param name="clusterProvider">Cluster provider.</param>
+        /// <param name="aofSyncDriverStore">Store that owns this driver.</param>
+        /// <param name="localNodeId">Node id of this primary.</param>
+        /// <param name="remoteNodeId">Node id of the replica.</param>
+        /// <param name="endPoint">Replica endpoint.</param>
+        /// <param name="startAddress">Per-sublog start addresses.</param>
+        /// <param name="attachId">Attach identity tagged onto the connection names, or null for untagged connections.</param>
+        /// <param name="logger">Logger.</param>
         public AofSyncDriver(
             ClusterProvider clusterProvider,
             AofSyncDriverStore aofSyncDriverStore,
@@ -99,6 +110,7 @@ namespace Garnet.cluster
             string remoteNodeId,
             IPEndPoint endPoint,
             ref AofAddress startAddress,
+            Guid? attachId,
             ILogger logger)
         {
             this.clusterProvider = clusterProvider;
@@ -110,7 +122,7 @@ namespace Garnet.cluster
 
             aofSyncTasks = new AofSyncTask[clusterProvider.serverOptions.AofPhysicalSublogCount];
             for (var physicalSublogIdx = 0; physicalSublogIdx < aofSyncTasks.Length; physicalSublogIdx++)
-                aofSyncTasks[physicalSublogIdx] = new AofSyncTask(clusterProvider, aofSyncDriverStore, physicalSublogIdx, endPoint, startAddress[physicalSublogIdx], localNodeId, remoteNodeId, cts, logger);
+                aofSyncTasks[physicalSublogIdx] = new AofSyncTask(clusterProvider, aofSyncDriverStore, physicalSublogIdx, endPoint, startAddress[physicalSublogIdx], localNodeId, remoteNodeId, cts, attachId, logger);
         }
 
         /// <summary>

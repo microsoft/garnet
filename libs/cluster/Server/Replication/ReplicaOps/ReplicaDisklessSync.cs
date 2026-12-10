@@ -84,7 +84,7 @@ namespace Garnet.cluster
                 var disklessSync = clusterProvider.serverOptions.ReplicaDisklessSync;
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
-                Guid? attachId = null;
+                Guid? attachId = Guid.NewGuid();
                 Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctsRepManager.Token, resetHandler.Token);
@@ -157,7 +157,8 @@ namespace Garnet.cluster
                         networkPool: clusterProvider.replicationManager.GetNetworkPool,
                         tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                         authUsername: clusterProvider.ClusterUsername,
-                        authPassword: clusterProvider.ClusterPassword);
+                        authPassword: clusterProvider.ClusterPassword,
+                        clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.ReplicaAttach, attachId));
 
                     // Used only for disk-based replication
                     if (!disklessSync)
@@ -165,9 +166,8 @@ namespace Garnet.cluster
 
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
-                    attachId = OpenReplicaRecovery();
+                    _ = OpenReplicaRecovery(attachId);
                     SyncMetadata syncMetadata = new(
-                        attachId: attachId,
                         fullSync: false,
                         originNodeRole: current.LocalNodeRole,
                         originNodeId: current.LocalNodeId,

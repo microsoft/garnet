@@ -105,15 +105,17 @@ namespace Garnet.cluster
         /// Create and add ReplicaSyncSession to store
         /// </summary>
         /// <param name="replicaSyncMetadata">Replica sync metadata</param>
+        /// <param name="attachId">Attach identity carried by the replica's connection name, if any</param>
         /// <param name="replicaSyncSession">Replica sync session created</param>
         /// <returns></returns>
-        public bool AddReplicaSyncSession(SyncMetadata replicaSyncMetadata, out ReplicaSyncSession replicaSyncSession)
+        public bool AddReplicaSyncSession(SyncMetadata replicaSyncMetadata, Guid? attachId, out ReplicaSyncSession replicaSyncSession)
         {
             replicaSyncSession = new ReplicaSyncSession(
                 ClusterProvider.storeWrapper,
                 ClusterProvider,
                 replicaAofBeginAddress: default,
                 replicaAofTailAddress: default,
+                attachId: attachId,
                 replicaSyncMetadata: replicaSyncMetadata,
                 token: cts.Token,
                 logger: logger);

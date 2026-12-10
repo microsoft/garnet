@@ -21,13 +21,14 @@ namespace Garnet.cluster
         /// Try attach sync session from replica
         /// </summary>
         /// <param name="replicaSyncMetadata"></param>
+        /// <param name="attachId">Attach identity carried by the replica's connection name, if any</param>
         /// <returns></returns>
-        public async Task<(bool Success, ReadOnlyMemory<byte> ErrorMessage)> TryBeginDisklessSyncAsync(SyncMetadata replicaSyncMetadata)
+        public async Task<(bool Success, ReadOnlyMemory<byte> ErrorMessage)> TryBeginDisklessSyncAsync(SyncMetadata replicaSyncMetadata, Guid? attachId)
         {
             ReadOnlyMemory<byte> errorMessage = default;
             if (clusterProvider.serverOptions.ReplicaDisklessSync)
             {
-                if (!replicationSyncManager.AddReplicaSyncSession(replicaSyncMetadata, out var replicaSyncSession))
+                if (!replicationSyncManager.AddReplicaSyncSession(replicaSyncMetadata, attachId, out var replicaSyncSession))
                 {
                     replicaSyncSession?.Dispose();
                     errorMessage = CmdStrings.RESP_ERR_CREATE_SYNC_SESSION_ERROR.ToArray();

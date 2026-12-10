@@ -451,9 +451,12 @@ namespace Garnet.cluster
                 return true;
             }
 
+            // The attach identity is bound to this connection by its name
+            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
+
             ReplicationManager.ReplicaRecoveryGuard recovery = default;
             if (syncMetadata.originNodeRole != NodeRole.REPLICA &&
-                !clusterProvider.replicationManager.TryBeginReplicaRecovery(syncMetadata.attachId, out recovery))
+                !clusterProvider.replicationManager.TryBeginReplicaRecovery(attachId, out recovery))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
@@ -469,7 +472,7 @@ namespace Garnet.cluster
             var replicationOffset = AofAddress.Create(clusterProvider.serverOptions.AofPhysicalSublogCount, -1);
             if (syncMetadata.originNodeRole == NodeRole.REPLICA)
             {
-                var attachTask = clusterProvider.replicationManager.TryBeginDisklessSyncAsync(syncMetadata);
+                var attachTask = clusterProvider.replicationManager.TryBeginDisklessSyncAsync(syncMetadata, attachId);
 
                 // Must block here because we're on the network thread
                 var (_, err) = AsyncUtils.BlockingWait(attachTask);
@@ -543,6 +546,13 @@ namespace Garnet.cluster
             if (parseState.Count != 2)
             {
                 invalidParameters = true;
+                return true;
+            }
+
+            if (!IsConnectionBoundToActiveAttach())
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
                 return true;
             }
 
@@ -657,6 +667,13 @@ namespace Garnet.cluster
             if (parseState.Count != 0)
             {
                 invalidParameters = true;
+                return true;
+            }
+
+            if (!IsConnectionBoundToActiveAttach())
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
                 return true;
             }
 

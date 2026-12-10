@@ -208,6 +208,23 @@ namespace Garnet.test.cluster
             }
         }
 
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterFlushAllRejectsConnectionBoundToUnknownAttach()
+        {
+            context.CreateInstances(1);
+            var name = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, Guid.NewGuid());
+            using var stale = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: name);
+            await stale.ConnectAsync();
+            var error = Assert.ThrowsAsync<Exception>(async () => await stale.ExecuteAsync(["CLUSTER", "FLUSHALL"]));
+            Assert.That(error.Message, Does.Contain("Replica recovery rejected"));
+
+            // An unbound connection is unaffected by the attach check
+            using var unbound = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: "plain");
+            await unbound.ConnectAsync();
+            Assert.That(await unbound.ExecuteAsync(["CLUSTER", "FLUSHALL"]), Is.EqualTo("OK"));
+        }
+
         [Test, Order(2)]
         [Category("CLUSTER")]
         [TestCase(1024)]
