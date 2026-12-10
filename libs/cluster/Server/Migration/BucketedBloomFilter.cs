@@ -19,7 +19,7 @@ namespace Garnet.cluster
     /// SLOTS migration sizes each worker's filter once from its configured maximum batch size, not the
     /// current batch's key count. The batch-size constructor targets 64 keys per bucket with
     /// 16384 bits per bucket and three probes. The key collection's reserved entry is excluded from the batch size.
-    /// Buckets are reused and cleared between batches; scan-ahead does not allocate another bitmap.
+    /// Buckets are reused and cleared between batches.
     /// Empty filters skip clearing, and completed batches can retain their bitmap until the next rebuild.
     /// Explicitly supplied sketches and other users of this class can choose different dimensions.
     /// </para>

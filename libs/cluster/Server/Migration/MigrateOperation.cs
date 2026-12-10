@@ -31,7 +31,7 @@ namespace Garnet.cluster
             readonly MigrateSession session;
             readonly GarnetClientSession gcs;
             readonly LocalServerSession localServerSession;
-            readonly int collectionBatchCapacity;
+            readonly int keySendBatchSize;
             readonly int deleteBatchSize;
             readonly Task<string>[] pendingResponses;
             int responseHead;
@@ -42,7 +42,7 @@ namespace Garnet.cluster
 
             public LocalServerSession LocalSession => localServerSession;
 
-            public int KeySendBatchSize => collectionBatchCapacity - 1;
+            public int KeySendBatchSize => keySendBatchSize;
 
             public IEnumerable<KeyValuePair<byte[], (byte[] Value, DateTime? Expiration)>> VectorSets => vectorSetsIndexKeysToMigrate;
 
@@ -72,9 +72,7 @@ namespace Garnet.cluster
             public MigrateOperation(MigrateSession session, MigrationBatch<TFilter> sketch)
             {
                 this.session = session;
-                var keySendBatchSize = session.clusterProvider.serverOptions.MigrateKeySendBatchSize;
-                // ArgSliceVector reserves one slot beyond the usable key limit.
-                collectionBatchCapacity = keySendBatchSize + 1;
+                keySendBatchSize = session.clusterProvider.serverOptions.MigrateKeySendBatchSize;
                 deleteBatchSize = session.clusterProvider.serverOptions.MigrationDeleteBatchSize;
                 pendingResponses = new Task<string>[session.clusterProvider.serverOptions.MigrationPipelineDepth];
                 gcs = session.GetGarnetClient();

@@ -840,7 +840,7 @@ namespace Garnet.test.cluster
         }
 
         [Test]
-        public void CollectedBatchRebuildsProtection([Values(0, 1, 4)] int namespaceLength, [Values] bool reuseCollection, [Values] bool bucketed)
+        public void CollectedBatchRebuildsProtection([Values(0, 1, 4)] int namespaceLength, [Values] bool bucketed)
         {
             var bucketCount = bucketed ? 1 << 16 : 1;
             var hashCount = bucketed ? 3 : 2;
@@ -848,10 +848,8 @@ namespace Garnet.test.cluster
             Assert.That(sketch.TryHashAndStore("previous-filter-key"u8), Is.True);
             var previousHash = HashUtils.MurmurHash2x64A("previous-filter-key"u8);
             sketch.SetStatus(SketchStatus.MIGRATED);
-            var previous = sketch.argSliceVector;
-            var batch = reuseCollection ? previous : new ArgSliceVector();
-            if (reuseCollection)
-                batch.Clear();
+            var batch = sketch.argSliceVector;
+            batch.Clear();
 
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
             ulong hash;
@@ -868,18 +866,15 @@ namespace Garnet.test.cluster
                 hash = HashUtils.MurmurHash2x64A(key, seed: (uint)VectorManager.ExtractContextFromNamespaces(ns));
             }
 
-            Assert.That(sketch.ReplaceBatch(batch), Is.SameAs(previous));
+            sketch.RebuildMembership();
             Assert.That(sketch.argSliceVector, Is.SameAs(batch));
             Assert.That(batch.Count, Is.EqualTo(1));
-            if (!reuseCollection)
-                Assert.That(previous.IsEmpty, Is.True);
             Assert.That(sketch.Probe(previousHash, out _), Is.False);
             AssertSketchMembership(sketch, hash, hashCount);
         }
 
-        [TestCase(false)]
-        [TestCase(true)]
-        public void RetiredBatchAllowsAccessAndClearsMembershipBeforeReuse(bool reuseCollection)
+        [Test]
+        public void RetiredBatchAllowsAccessAndClearsMembershipBeforeReuse()
         {
             var operations = CreateSlotOperations();
             var sketch = operations[0].sketch;
@@ -897,9 +892,8 @@ namespace Garnet.test.cluster
             Assert.That(session.CanAccessKey(key, 0, readOnly: false), Is.True);
             Assert.That(session.CanAccessKey(key, 0, readOnly: true), Is.True);
 
-            var batch = reuseCollection ? sketch.argSliceVector : new ArgSliceVector();
-            Assert.That(batch.TryAddItem("next-filter-key"u8), Is.True);
-            sketch.ReplaceBatch(batch);
+            Assert.That(sketch.argSliceVector.TryAddItem("next-filter-key"u8), Is.True);
+            sketch.RebuildMembership();
             sketch.SetStatus(SketchStatus.DELETING);
             Assert.That(sketch.Probe(hash, out _), Is.False, "Rebuilding removes retired membership.");
             var nextHash = HashUtils.MurmurHash2x64A("next-filter-key"u8);

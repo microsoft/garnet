@@ -50,7 +50,6 @@ namespace Garnet.cluster
             logger?.LogInformation("NetworkBufferSettings.maxReceiveBufferSize:{maxReceiveBufferSize}", networkBufferSettings.maxReceiveBufferSize);
             logger?.LogInformation("ParallelMigrateTasks:{ParallelMigrateTasks}", clusterProvider.serverOptions.ParallelMigrateTaskCount);
             logger?.LogInformation("MigrateKeySendBatchSize:{MigrateKeySendBatchSize}", clusterProvider.serverOptions.MigrateKeySendBatchSize);
-            logger?.LogInformation("UseScanAheadMigration:{UseScanAheadMigration}", clusterProvider.serverOptions.UseScanAheadMigration);
             logger?.LogInformation("MigrationPipelineDepth:{MigrationPipelineDepth}", clusterProvider.serverOptions.MigrationPipelineDepth);
             logger?.LogInformation("MigrationDeleteBatchSize:{MigrationDeleteBatchSize}", clusterProvider.serverOptions.MigrationDeleteBatchSize);
             logger?.LogInformation("ServerOptions.LoggingFrequency:{LoggingFrequency}", clusterProvider.serverOptions.LoggingFrequency);

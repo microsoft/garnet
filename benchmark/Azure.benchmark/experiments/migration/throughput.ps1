@@ -11,7 +11,6 @@ param(
     [ValidateSet(131072, 262144, 524288, 1048576)][int[]]$SendBuffers = @(131072, 262144, 524288),
     [ValidateSet(1, 8, 16, 32, 64)][int[]]$WorkerCounts = @(1, 8, 64),
     [ValidateSet(1, 2, 8)][int[]]$PipelineDepths = @(1, 8),
-    [Nullable[bool]]$ScanAhead,
     [ValidateRange(0, 2147483647)][int]$DeleteBatchSize = 0,
     [ValidateSet(0, 1, 8, 16, 32, 64)][int]$LoadThreads = 0,
     [ValidateRange(262144, 67108864)][int]$KeyCount = 2097152,
@@ -29,7 +28,7 @@ $ErrorActionPreference = 'Stop'
 
 function New-ThroughputServerConfig([string]$BaseText, [string]$Address, [string]$StateDirectory,
     [int]$Workers, [int]$BufferBytes, [int]$PipelineDepth, [int]$LogMemoryGiB = 16, [int]$IndexMemoryGiB = 1,
-    [int]$LogPageBytes = 524288, [int]$DeleteBatchSize = 0, [bool]$UseScanAheadMigration = $false) {
+    [int]$LogPageBytes = 524288, [int]$DeleteBatchSize = 0) {
     $config = $BaseText.Replace('$port', '7000').Replace('$eth1', $Address).
         Replace('$logMemorySize', "${LogMemoryGiB}g") | ConvertFrom-Json
     $overrides = @{
@@ -44,7 +43,6 @@ function New-ThroughputServerConfig([string]$BaseText, [string]$Address, [string
     }
     if ($DeleteBatchSize -gt 0) {
         $config.PSObject.Properties.Remove('FastMigrate')
-        $config | Add-Member -NotePropertyName UseScanAheadMigration -NotePropertyValue $UseScanAheadMigration -Force
         $config | Add-Member -NotePropertyName MigrationDeleteBatchSize -NotePropertyValue $DeleteBatchSize -Force
     }
     return $config
@@ -85,25 +83,16 @@ function Get-ThroughputTiming([string]$Text) {
 }
 
 function Assert-ThroughputSettings([string]$Text, [int]$Workers, [int]$BufferBytes, [int]$PipelineDepth,
-    [int]$CollectionBatchLimit = 262143, [Nullable[bool]]$ScanAhead = $null, [int]$DeleteBatchSize = 0) {
+    [int]$CollectionBatchLimit = 262143, [int]$DeleteBatchSize = 0) {
     foreach ($pattern in @("NetworkBufferSettings\.sendBufferSize:$BufferBytes\b",
         "ParallelMigrateTasks:$Workers\b", "MigrationPipelineDepth:$PipelineDepth\b")) {
         if ([regex]::Matches($Text, $pattern).Count -ne 1) { throw "Missing unique effective migration setting: $pattern" }
     }
     if ($DeleteBatchSize -gt 0) {
-        if ($null -eq $ScanAhead) { throw 'Modern migration options require an explicit scan-ahead mode.' }
-        foreach ($pattern in @("UseScanAheadMigration:$ScanAhead\b", "MigrationDeleteBatchSize:$DeleteBatchSize\b")) {
-            if ([regex]::Matches($Text, $pattern).Count -ne 1) { throw "Missing unique effective migration setting: $pattern" }
-        }
+        $pattern = "MigrationDeleteBatchSize:$DeleteBatchSize\b"
+        if ([regex]::Matches($Text, $pattern).Count -ne 1) { throw "Missing unique effective migration setting: $pattern" }
     } elseif ([regex]::Matches($Text, 'FastMigrate:Disabled\b').Count -ne 1) {
         throw 'Missing unique effective migration setting: FastMigrate:Disabled'
-    }
-    if ($null -ne $ScanAhead -and $DeleteBatchSize -eq 0) {
-        $mode = if ($ScanAhead) { 'Enabled' } else { 'Disabled' }
-        if ([regex]::Matches($Text, "MigrationScanAhead:$mode\b").Count -ne 1 -or
-            [regex]::Matches($Text, 'MigrationScanAhead:(Enabled|Disabled)\b').Count -ne 1) {
-            throw 'Missing unique effective scan-ahead setting.'
-        }
     }
     $limits = [regex]::Matches($Text, 'MigrationCollectionBatchLimit:(\d+)\b')
     if ($limits.Count -eq 0) {
@@ -296,7 +285,6 @@ if (-not $IsLinux) { throw 'Run this coordinator on the Linux client VM, with sh
 if ($SourceAddress -eq $TargetAddress) { throw 'Source and target must differ.' }
 if ($KeyCount % 4096 -ne 0) { throw 'KeyCount must be divisible by the SET pipeline size (4096).' }
 if ($MaximumPasses -lt $MinimumPasses) { throw 'MaximumPasses must be at least MinimumPasses.' }
-if ($DeleteBatchSize -gt 0 -and $null -eq $ScanAhead) { throw 'Modern migration options require an explicit scan-ahead mode.' }
 foreach ($valueBytes in $ValueLengths) {
     if ([long]$KeyCount * ($valueBytes + 64) -gt 0.75 * $LogMemoryGiB * 1GB) {
         throw 'Dataset exceeds the conservative resident-log budget; increase LogMemoryGiB.'
@@ -358,19 +346,16 @@ Write-Output ('NETWORK_JSON=' + [Convert]::ToBase64String([Text.Encoding]::UTF8.
         foreach ($workers in $WorkerCounts) {
             foreach ($depth in $PipelineDepths) {
                 $group = "b$buffer-w$workers-p$depth"
-                if ($null -ne $ScanAhead) { $group += "-sa$([int]$ScanAhead)" }
                 $preloadWorkers = if ($LoadThreads) { $LoadThreads } else { $workers }
                 Write-Output "START $([datetime]::UtcNow.ToString('o')) $group"
                 foreach ($address in @($SourceAddress, $TargetAddress)) {
-                    $config = New-ThroughputServerConfig $baseText $address "$OutputDirectory/$group-state" $workers $buffer $depth $LogMemoryGiB $IndexMemoryGiB $LogPageBytes $DeleteBatchSize ([bool]$ScanAhead)
+                    $config = New-ThroughputServerConfig $baseText $address "$OutputDirectory/$group-state" $workers $buffer $depth $LogMemoryGiB $IndexMemoryGiB $LogPageBytes $DeleteBatchSize
                     $configText = $config | ConvertTo-Json -Depth 10
                     $configText | Set-Content (Join-Path $OutputDirectory "$group-$address.conf")
                     $encodedConfig = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($configText))
-                    $scanAheadEnvironment = if ($null -ne $ScanAhead -and $DeleteBatchSize -eq 0) { "`$env:GARNET_BENCHMARK_SCAN_AHEAD = '$ScanAhead'" } else { '' }
                     $result = Invoke-Node $address @"
 [IO.File]::WriteAllText('$OutputDirectory/$group.conf', [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('$encodedConfig')))
 if (@(& ss -H -ltn 'sport = :7000').Count -ne 0) { throw 'Previous server still holds port 7000.' }
-$scanAheadEnvironment
 `$process = Start-Process '$ServerDirectory/GarnetServer' -ArgumentList '--config-import-path=$OutputDirectory/$group.conf' -PassThru -RedirectStandardOutput '$OutputDirectory/$group-console.log' -RedirectStandardError '$OutputDirectory/$group-server.err'
 Write-Output "OWNED_PID=`$(`$process.Id)"
 "@
@@ -385,7 +370,7 @@ Write-Output "OWNED_PID=`$(`$process.Id)"
                     }
                     if (-not $ready) { throw "Server failed to start on $address; inspect $group-server.log/err." }
                     $startup = (Invoke-Node $address "Get-Content '$OutputDirectory/$group-state-server.log' -Raw") -join "`n"
-                    Assert-ThroughputSettings $startup $workers $buffer $depth $CollectionBatchLimit $ScanAhead $DeleteBatchSize
+                    Assert-ThroughputSettings $startup $workers $buffer $depth $CollectionBatchLimit $DeleteBatchSize
                 }
                 $null = Redis $SourceAddress @('CLUSTER', 'SET-CONFIG-EPOCH', '1')
                 $null = Redis $TargetAddress @('CLUSTER', 'SET-CONFIG-EPOCH', '2')
@@ -441,7 +426,6 @@ Write-Output "OWNED_PID=`$(`$process.Id)"
                     $row = [pscustomobject]@{
                         Cell = $cell; Workers = $workers; ValueBytes = $valueBytes; SendBufferBytes = $buffer
                         PipelineDepth = $depth; FastMigrate = $false; KeyCount = $KeyCount; Passes = $measured.Count
-                        ScanAhead = $ScanAhead
                         LoadThreads = $preloadWorkers
                         DeleteBatchSize = $DeleteBatchSize
                         CollectionBatchLimit = $CollectionBatchLimit
