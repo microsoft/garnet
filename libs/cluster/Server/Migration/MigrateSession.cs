@@ -154,7 +154,7 @@ namespace Garnet.cluster
             this._copyOption = _copyOption;
             this._replaceOption = _replaceOption;
             this._timeout = TimeSpan.FromMilliseconds(_timeout);
-            this._sslots = new HashSet<int>(_slots);
+            this._sslots = [.. _slots];
             foreach (var slot in _sslots)
             {
                 ArgumentOutOfRangeException.ThrowIfNegative(slot);

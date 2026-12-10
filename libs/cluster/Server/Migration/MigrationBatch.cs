@@ -14,7 +14,7 @@ namespace Garnet.cluster
         where TFilter : struct, IBloomFilter
     {
         TFilter membershipFilter;
-        public ArgSliceVector argSliceVector { get; private set; }
+        public ArgSliceVector argSliceVector { get; }
 
         public List<(PinnedSpanByte, bool)> Keys { private set; get; }
         public SketchStatus Status { private set; get; }
@@ -69,24 +69,18 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Rebuild protection for a collected batch and return the reusable previous collection.
+        /// Rebuild protection from the keys collected in <see cref="argSliceVector"/>, replacing the previous batch's membership.
+        /// Call only while the previous batch is not protected.
         /// </summary>
-        /// <param name="batch">The next batch, activated only after the previous batch finishes.</param>
-        /// <returns>The previous collection, cleared when it differs from the next batch.</returns>
-        public ArgSliceVector ReplaceBatch(ArgSliceVector batch)
+        public void RebuildMembership()
         {
             Debug.Assert(Status is SketchStatus.INITIALIZING or SketchStatus.MIGRATED);
-            var previous = argSliceVector;
-            if (previous != batch)
-                previous.Clear();
-            argSliceVector = batch;
             ClearMembership();
-            foreach (var (ns, key, hasNamespace) in batch)
+            foreach (var (ns, key, hasNamespace) in argSliceVector)
             {
                 var seed = hasNamespace ? (uint)VectorManager.ExtractContextFromNamespaces(ns.ReadOnlySpan) : 0;
                 membershipFilter.Add(key.ReadOnlySpan, seed);
             }
-            return previous;
         }
 
         /// <summary>
@@ -114,7 +108,7 @@ namespace Garnet.cluster
 
         /// <summary>
         /// Release batch protection and collected keys without zeroing the membership bitmap.
-        /// Clear or replace the batch before building protection for another batch.
+        /// Clear the batch, or call <see cref="RebuildMembership"/>, before protecting another batch.
         /// </summary>
         public void RetireBatch()
         {

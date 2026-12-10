@@ -177,7 +177,7 @@ namespace Garnet
         public int MigrateKeySendBatchSize { get; set; }
 
         [OptionValidation]
-        [Option("use-scan-ahead-migration", Required = false, HelpText = "Gather the next slot-migration key batch while the active batch is shipped (default: false). When false, scan only after shipping and deletion complete.")]
+        [Option("use-scan-ahead-migration", Required = false, HelpText = "DEPRECATED: ignored. Slot migration always scans the next batch after the current batch is shipped and deleted.")]
         public bool? UseScanAheadMigration { get; set; }
 
         [MemorySizeValidation(isRequired: false)]
@@ -860,6 +860,9 @@ namespace Garnet
                 DeviceType = DeviceType.Native;
             }
 
+            if (UseScanAheadMigration.GetValueOrDefault())
+                logger?.LogWarning("The --use-scan-ahead-migration option is deprecated and ignored.");
+
             var deviceType = GetDeviceType(logger);
 
             var useAzureStorage = deviceType == DeviceType.AzureStorage;
@@ -998,7 +1001,6 @@ namespace Garnet
                 CleanClusterConfig = CleanClusterConfig.GetValueOrDefault(),
                 ParallelMigrateTaskCount = ParallelMigrateTaskCount,
                 MigrateKeySendBatchSize = MigrateKeySendBatchSize,
-                UseScanAheadMigration = UseScanAheadMigration.GetValueOrDefault(),
                 MigrationSendBufferSize = MigrationSendBufferSize,
                 MigrationPipelineDepth = MigrationPipelineDepth,
                 MigrationDeleteBatchSize = MigrationDeleteBatchSize,

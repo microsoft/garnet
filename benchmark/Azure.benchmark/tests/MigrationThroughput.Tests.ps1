@@ -210,29 +210,14 @@ Describe 'Streamlined migration experiment' {
         { Assert-ThroughputSettings "$text`n$text" 64 131072 8 } | Should Throw 'effective migration setting'
     }
 
-    It 'requires exact startup evidence when scan-ahead is selected' -TestCases @(
-        @{ Enabled = $false; Mode = 'Disabled' }
-        @{ Enabled = $true; Mode = 'Enabled' }
-    ) {
-        param($Enabled, $Mode)
-        $text = "NetworkBufferSettings.sendBufferSize:1048576`nParallelMigrateTasks:32`nMigrationPipelineDepth:2`nFastMigrate:Disabled`nMigrationCollectionBatchLimit:4096"
-        { Assert-ThroughputSettings $text 32 1048576 2 4096 $Enabled } | Should Throw 'scan-ahead setting'
-        Assert-ThroughputSettings "$text`nMigrationScanAhead:$Mode" 32 1048576 2 4096 $Enabled
-        { Assert-ThroughputSettings "$text`nMigrationScanAhead:Enabled`nMigrationScanAhead:Disabled" 32 1048576 2 4096 $Enabled } |
-            Should Throw 'scan-ahead setting'
-    }
-
-    It 'supports native scan-ahead and delete batching without removed FastMigrate configuration' {
+    It 'supports native delete batching without removed FastMigrate configuration' {
         $text = Get-Content (Join-Path $benchmarkDir '02-platform\tools\config\garnet\garnet-cluster-diskless.conf') -Raw
-        $config = New-ThroughputServerConfig $text '10.0.0.1' '/tmp/test' 16 1048576 2 128 4 16777216 256 $false
+        $config = New-ThroughputServerConfig $text '10.0.0.1' '/tmp/test' 16 1048576 2 128 4 16777216 256
         @($config.PSObject.Properties.Name) -contains 'FastMigrate' | Should Be $false
-        $config.UseScanAheadMigration | Should Be $false
         $config.MigrationDeleteBatchSize | Should Be 256
-        $startup = "NetworkBufferSettings.sendBufferSize:1048576`nParallelMigrateTasks:16`nMigrationPipelineDepth:2`nMigrationCollectionBatchLimit:4096`nUseScanAheadMigration:False`nMigrationDeleteBatchSize:256"
-        Assert-ThroughputSettings $startup 16 1048576 2 4096 $false 256
-        { Assert-ThroughputSettings $startup 16 1048576 2 4096 $true 256 } | Should Throw 'effective migration setting'
-        { Assert-ThroughputSettings $startup 16 1048576 2 4096 $false 1 } | Should Throw 'effective migration setting'
-        { Assert-ThroughputSettings $startup 16 1048576 2 4096 $null 256 } | Should Throw 'explicit scan-ahead'
+        $startup = "NetworkBufferSettings.sendBufferSize:1048576`nParallelMigrateTasks:16`nMigrationPipelineDepth:2`nMigrationCollectionBatchLimit:4096`nMigrationDeleteBatchSize:256"
+        Assert-ThroughputSettings $startup 16 1048576 2 4096 256
+        { Assert-ThroughputSettings $startup 16 1048576 2 4096 1 } | Should Throw 'effective migration setting'
     }
 
     It 'requires effective server evidence for a non-default collection limit' {
