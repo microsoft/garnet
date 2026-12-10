@@ -186,6 +186,9 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!IsConnectionBoundToCurrentAttach())
+                ExceptionUtils.ThrowException(new GarnetException("aofsync stream does not belong to the current replica attach", LogLevel.Warning, clientResponse: false));
+
             var nodeId = parseState.GetString(0);
 
             if (!parseState.TryGetInt(1, out var physicalSublogIdx) ||
@@ -508,6 +511,26 @@ namespace Garnet.cluster
             => !ReplicaAttachConnectionName.TryParse(ClientName, out var attachId) ||
                clusterProvider.replicationManager.IsActiveReplicaAttach(attachId);
 
+        // Cached so that the AOF stream path parses the connection name only when it changes
+        string parsedClientName;
+        Guid parsedAttachId;
+        bool parsedHasAttachId;
+
+        /// <summary>
+        /// Check that an AOF stream connection belongs to the current attach. Untagged connections are accepted.
+        /// </summary>
+        bool IsConnectionBoundToCurrentAttach()
+        {
+            var name = ClientName;
+            if (!ReferenceEquals(name, parsedClientName))
+            {
+                parsedHasAttachId = ReplicaAttachConnectionName.TryParse(name, out parsedAttachId);
+                parsedClientName = name;
+            }
+
+            return !parsedHasAttachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(parsedAttachId);
+        }
+
         bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
         {
             try
@@ -713,7 +736,7 @@ namespace Garnet.cluster
 
             if (physicalSublogIdx < 0 || physicalSublogIdx >= clusterProvider.serverOptions.AofPhysicalSublogCount)
                 return true;
-            if (clusterProvider.replicationManager.CannotStreamAOF)
+            if (clusterProvider.replicationManager.CannotStreamAOF || !IsConnectionBoundToCurrentAttach())
                 return true;
 
             // The pulse is meaningful only on the APPENDLOG session that established this driver

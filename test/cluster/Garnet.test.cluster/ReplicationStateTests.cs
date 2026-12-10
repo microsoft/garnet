@@ -1100,6 +1100,36 @@ namespace Garnet.test.cluster
             }
         }
 
+        [Test, CancelAfter(30_000)]
+        public async Task ReplicaStreamAttachIsCurrentUntilReplacedOrFailed()
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            try
+            {
+                var first = manager.OpenReplicaRecovery();
+                await manager.DrainReplicaRecoveryAsync(first);
+
+                // A completed attach keeps accepting its AOF stream
+                Assert.That(manager.IsCurrentReplicaAttach(first), Is.True);
+
+                // A new attach fences the previous stream
+                var second = manager.OpenReplicaRecovery();
+                Assert.That(manager.IsCurrentReplicaAttach(first), Is.False);
+                Assert.That(manager.IsCurrentReplicaAttach(second), Is.True);
+
+                // A failed attach fences its own stream
+                await manager.DrainReplicaRecoveryAsync(second, new TimeoutException("Attach timed out"));
+                Assert.That(manager.IsCurrentReplicaAttach(second), Is.False);
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync();
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
         [Test, CancelAfter(60_000)]
         public async Task ReplicaRecoveryDrainLogsUntilActiveRecoveryCompletes()
         {

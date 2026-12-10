@@ -22,6 +22,9 @@ namespace Garnet.cluster
         readonly SemaphoreSlim replicaRecoveryLock = new(1, 1);
         bool replicaRecoveryAdmissionOpen;
         Guid replicaAttachId;
+
+        // Boxed so that readers on the AOF stream path observe the identity atomically; null when no attach is current
+        object replicaStreamAttachToken;
         ReplicaRecoveryReplyState replicaRecoveryReplyState = ReplicaRecoveryReplyState.AttachEnded;
 
         /// <summary>
@@ -35,6 +38,7 @@ namespace Garnet.cluster
             try
             {
                 replicaAttachId = attachId ?? Guid.NewGuid();
+                Volatile.Write(ref replicaStreamAttachToken, replicaAttachId);
                 _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
                 Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
                 return replicaAttachId;
@@ -44,6 +48,15 @@ namespace Garnet.cluster
                 replicaRecoveryLock.Release();
             }
         }
+
+        /// <summary>
+        /// Check whether the attach identity is the most recent attach that has not failed.
+        /// Unlike <see cref="IsActiveReplicaAttach"/>, this stays true after recovery completes so that the AOF stream of the attach is accepted.
+        /// </summary>
+        /// <param name="attachId">Attach identity to check.</param>
+        /// <returns>True if the identity belongs to the current attach.</returns>
+        internal bool IsCurrentReplicaAttach(Guid attachId)
+            => Volatile.Read(ref replicaStreamAttachToken) is Guid current && current == attachId;
 
         /// <summary>
         /// Check whether the attach identity is the currently admitted attach.
@@ -84,6 +97,9 @@ namespace Garnet.cluster
         internal async ValueTask DrainReplicaRecoveryAsync(Guid? attachId = null, Exception attachFailure = null)
         {
             // End the attach and close admission before waiting for an admitted handler.
+            // A failed attach must not accept further stream traffic from its primary
+            if (attachFailure != null)
+                Volatile.Write(ref replicaStreamAttachToken, null);
             _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.AttachEnded);
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
             ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining);
