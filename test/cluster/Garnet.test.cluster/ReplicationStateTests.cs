@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 using System;
-using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Threading;

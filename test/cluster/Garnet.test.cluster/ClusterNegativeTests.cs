@@ -10,17 +10,13 @@ using System.Text;
 using System.Threading;
 using Garnet.client;
 using Garnet.cluster;
+using Garnet.common;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using System.Threading.Tasks;
 
 using StackExchange.Redis;
-
-
-#if DEBUG
-using Garnet.common;
-#endif
 
 namespace Garnet.test.cluster
 {
