@@ -882,7 +882,7 @@ namespace Garnet.test.cluster
             manager.ResetReplicaReplayDriverStore();
             var generation = manager.ReplicaReplayDriverStore;
             var processor = manager.AofProcessor;
-            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
             var driver = generation.GetReplayDriver(0);
             var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());
@@ -1204,7 +1204,7 @@ namespace Garnet.test.cluster
             var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
             manager.ResetReplicaReplayDriverStore();
             var generation = manager.ReplicaReplayDriverStore;
-            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
             using var registration = generation.ReplayCancellationToken.Register(
                 () => manager.DisposeReplicaReplayDriverStore(generation));
 
@@ -1222,7 +1222,7 @@ namespace Garnet.test.cluster
             var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
             manager.ResetReplicaReplayDriverStore();
             var generation = manager.ReplicaReplayDriverStore;
-            Assert.That(manager.InitializeReplicaReplayDriver(0, null), Is.True);
+            Assert.That(manager.InitializeReplicaReplayDriver(0, null, out _), Is.True);
             var driver = generation.GetReplayDriver(0);
             var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
             using var registration = generation.ReplayCancellationToken.Register(() => cancelled.SetResult());

@@ -347,6 +347,10 @@ namespace Garnet.cluster
                     for (var sublogIdx = 0; sublogIdx < recoveredReplicationOffset.Length; sublogIdx++)
                         replayUntil[sublogIdx] = (((1UL) << sublogIdx) > 0) ? recoveredReplicationOffset[sublogIdx] : beginAddress[sublogIdx];
                     recoveredReplicationOffset = storeWrapper.ReplayAOF(replayUntil);
+
+                    // The primary resumes streaming from the address it asked this replica to recover, so a shorter replay fails the sync
+                    if (!recoveredReplicationOffset.EqualsAll(replayUntil))
+                        ExceptionUtils.ThrowException(new GarnetException($"Local AOF replay reached {recoveredReplicationOffset} instead of the requested {replayUntil}"));
                 }
 
                 logger?.LogInformation("Initializing AOF");

@@ -1104,9 +1104,9 @@ namespace Garnet.test.cluster
 
                 if (dropPrimaryConnection)
                 {
-                    // Simulate losing the replica's failover connection to the primary
+                    // Gossip identifies the new failover connection as a cluster peer, not a normal client.
                     var failoverSessions = GetClientSessions(primaryEndpoint)
-                        .Where(s => s.id > maxSessionIdBeforeFailover && s.flags == "N")
+                        .Where(s => s.id > maxSessionIdBeforeFailover)
                         .Select(s => s.id)
                         .ToArray();
                     ClassicAssert.IsNotEmpty(failoverSessions, "Expected the replica's failover connection on the primary");

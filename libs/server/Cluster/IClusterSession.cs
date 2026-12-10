@@ -101,9 +101,15 @@ namespace Garnet.server
         void SetEpochOwner(IClusterSession owner);
 
         /// <summary>
-        /// Process cluster commands
+        /// Process cluster commands with the commit requirement of buffered RESP replies.
         /// </summary>
-        unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend);
+        /// <param name="command">Command to process.</param>
+        /// <param name="vectorManager">Vector manager for the current database.</param>
+        /// <param name="parseState">Parsed command arguments.</param>
+        /// <param name="dcurr">Current response position.</param>
+        /// <param name="dend">End of the response buffer.</param>
+        /// <param name="waitForAofBlocking">Whether buffered replies require an AOF commit.</param>
+        unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend, bool waitForAofBlocking);
 
         /// <summary>
         /// Reset cached slot verification result

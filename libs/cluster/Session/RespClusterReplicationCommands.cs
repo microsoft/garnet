@@ -215,18 +215,20 @@ namespace Garnet.cluster
             }
             else
             {
-                // Mark this session as the active replication stream so that
-                // EnsureReplication does not trigger spurious resyncs while the
-                // AOF stream is idle (no data APPENDLOG to set the flag later).
-                IsReplicating = true;
-
                 // This is an initialization message
                 if (previousAddress == -1 && currentAddress == -1 && nextAddress == -1)
                 {
-                    if (clusterProvider.replicationManager.InitializeReplicaReplayDriver(physicalSublogIdx, networkSender))
-                        replicaReplayDriverStore = clusterProvider.replicationManager.ReplicaReplayDriverStore;
-                    else
+                    if (IsReplicating || (uint)physicalSublogIdx >= (uint)clusterProvider.serverOptions.AofPhysicalSublogCount)
+                        throw new GarnetException($"Invalid APPENDLOG stream initialization for physical sublog {physicalSublogIdx}", LogLevel.Error, clientResponse: false);
+
+                    // Suppress resync while the stream group initializes, including when no data follows.
+                    IsReplicating = true;
+                    if (!clusterProvider.replicationManager.InitializeReplicaReplayDriver(physicalSublogIdx, networkSender, out replicaReplayDriverStore))
+                    {
+                        IsReplicating = false;
+                        replicaReplayDriverStore = null;
                         throw new GarnetException($"Failed to process {nameof(NetworkClusterAppendLog)}: [physicalSublogIdx: {physicalSublogIdx}] Received initialization message but ReplicaReplayDriver is already initialized!", LogLevel.Error, clientResponse: false);
+                    }
 
                     while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                         SendAndReset();
