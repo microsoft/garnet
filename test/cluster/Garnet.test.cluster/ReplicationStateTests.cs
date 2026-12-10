@@ -3,12 +3,10 @@
 
 using System;
 using System.Runtime.CompilerServices;
-using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.cluster;
-using Garnet.cluster.Server.Replication;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
@@ -821,12 +819,12 @@ namespace Garnet.test.cluster
                 if (!restorePrimary)
                 {
                     // Resync failures retain the replica role, so role checks cannot reject a stale stream.
-                    ReplicateSyncOptions options = new(primaryNodeId, Background: false, Force: false,
+                    Garnet.cluster.Server.Replication.ReplicateSyncOptions options = new(primaryNodeId, Background: false, Force: false,
                         TryAddReplica: true, AllowReplicaResetOnFailure: false, UpgradeLock: false);
                     var (_, error) = await (diskless
                         ? manager.TryReplicateDisklessSyncAsync(null, options)
                         : manager.TryReplicateDiskbasedSyncAsync(null, options));
-                    return Encoding.ASCII.GetString(error.Span);
+                    return global::System.Text.Encoding.ASCII.GetString(error.Span);
                 }
 
                 try

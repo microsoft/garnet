@@ -8,14 +8,13 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.cluster;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
-using System.Threading.Tasks;
-
 using StackExchange.Redis;
 
 namespace Garnet.test.cluster
