@@ -267,8 +267,11 @@ namespace Garnet.cluster
                 return true;
             }
 
-            if (!TryReadReplicaCheckpoint(2, out var replicaCheckpointEntry, out var attachId))
+            if (!TryReadReplicaCheckpoint(2, out var replicaCheckpointEntry))
                 return true;
+
+            // The attach identity is bound to this connection by its name
+            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
 
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
@@ -329,7 +332,7 @@ namespace Garnet.cluster
             var ckptFileType = (CheckpointFileType)ckptFileTypeInt;
 
             var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
-            if (checkpointHandler == null)
+            if (checkpointHandler == null || !IsConnectionBoundToActiveAttach())
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
                     SendAndReset();
@@ -361,8 +364,11 @@ namespace Garnet.cluster
                 return true;
             }
 
-            if (!TryReadReplicaCheckpoint(3, out var entry, out var attachId))
+            if (!TryReadReplicaCheckpoint(3, out var entry))
                 return true;
+
+            // The attach identity is bound to this connection by its name
+            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
 
             if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(attachId, out var recovery))
             {
@@ -495,17 +501,20 @@ namespace Garnet.cluster
             return true;
         }
 
-        bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry, out Guid? attachId)
+        bool IsConnectionBoundToActiveAttach()
+            => !ReplicaAttachConnectionName.TryParse(ClientName, out var attachId) ||
+               clusterProvider.replicationManager.IsActiveReplicaAttach(attachId);
+
+        bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
         {
             try
             {
-                entry = CheckpointEntry.FromByteArray(parseState.GetArgSliceByRef(index).ToArray(), out attachId);
+                entry = CheckpointEntry.FromByteArray(parseState.GetArgSliceByRef(index).ToArray());
                 return true;
             }
             catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException or FormatException or OverflowException)
             {
                 entry = null;
-                attachId = null;
                 WriteInvalidReplicationMetadata(ex);
                 return false;
             }

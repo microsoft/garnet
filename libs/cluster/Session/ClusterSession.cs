@@ -83,6 +83,9 @@ namespace Garnet.cluster
         /// <inheritdoc/>
         public IGarnetServer Server { get; set; }
 
+        /// <inheritdoc/>
+        public string ClientName { get; set; }
+
         private StringBasicContext stringBasicContext;
         private VectorBasicContext vectorBasicContext;
 

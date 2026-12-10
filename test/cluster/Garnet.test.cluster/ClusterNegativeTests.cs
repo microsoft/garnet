@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using Garnet.client;
 using Garnet.cluster;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
@@ -174,6 +175,37 @@ namespace Garnet.test.cluster
                 await server.ExecuteAsync("CLUSTER", arguments));
             Assert.That(error.Message, Is.EqualTo("ERR No active checkpoint transfer"));
             await server.PingAsync();
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSnapshotDataRejectsConnectionBoundToUnknownAttach()
+        {
+            context.CreateInstances(1);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            using var handler = new ReceiveCheckpointHandler(provider);
+            provider.replicationManager.recvCheckpointHandler = handler;
+            try
+            {
+                var staleName = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, Guid.NewGuid());
+                Assert.That(ReplicaAttachConnectionName.TryParse(staleName, out _), Is.True);
+                Assert.That(ReplicaAttachConnectionName.TryParse("SendCheckpoint:nonsense", out _), Is.False);
+
+                using var stale = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: staleName);
+                await stale.ConnectAsync();
+                var error = Assert.ThrowsAsync<Exception>(async () =>
+                    await stale.ExecuteClusterSnapshotData(Guid.NewGuid().ToByteArray(), (int)CheckpointFileType.STORE_SNAPSHOT, 0, []));
+                Assert.That(error.Message, Does.Contain("No active checkpoint transfer"));
+
+                // An unbound connection is unaffected by the attach check
+                using var unbound = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: "plain");
+                await unbound.ConnectAsync();
+                Assert.That(await unbound.ExecuteClusterSnapshotData(Guid.NewGuid().ToByteArray(), (int)CheckpointFileType.STORE_SNAPSHOT, 0, []), Is.EqualTo("OK"));
+            }
+            finally
+            {
+                provider.replicationManager.recvCheckpointHandler = null;
+            }
         }
 
         [Test, Order(2)]

@@ -991,10 +991,11 @@ namespace Garnet.test.cluster
                     manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
             }
 
-            Task<string> RecoverAsync(Guid attachId, bool invalidVersion = false)
+            async Task<string> RecoverAsync(Guid attachId, bool invalidVersion = false)
             {
-                var payload = diskless
-                    ? new SyncMetadata(
+                if (diskless)
+                {
+                    var payload = new SyncMetadata(
                         attachId,
                         fullSync: false,
                         originNodeRole: Garnet.cluster.NodeRole.PRIMARY,
@@ -1004,44 +1005,48 @@ namespace Garnet.test.cluster
                         currentAofBeginAddress: address,
                         currentAofTailAddress: address,
                         currentReplicationOffset: address,
-                        checkpointEntry: null).ToByteArray()
-                    : new CheckpointEntry(1).ToByteArray(attachId);
+                        checkpointEntry: null).ToByteArray();
+                    if (invalidVersion)
+                        payload[^17] = 3;
+                    return await client.ExecuteClusterAttachSync(payload);
+                }
+
+                // Disk-based attach identity is bound to the connection name
+                var diskPayload = new CheckpointEntry(1).ToByteArray();
                 if (invalidVersion)
-                    payload[^17] = 3;
-                return diskless
-                    ? client.ExecuteClusterAttachSync(payload)
-                    : client.ExecuteClusterBeginReplicaRecover(false, 0, manager.PrimaryReplId, payload, address.Span, address.Span);
+                    diskPayload = diskPayload[..5];
+                using var bound = new GarnetClientSession(context.endpoints[0], new NetworkBufferSettings(1 << 20, 1 << 17),
+                    clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId));
+                await bound.ConnectAsync(token: cancellationToken);
+                return await bound.ExecuteClusterBeginReplicaRecover(false, 0, manager.PrimaryReplId, diskPayload, address.Span, address.Span);
             }
         }
 
         [Test]
-        public void CheckpointAttachIdentityBelongsToSerializedPayload()
+        public void CheckpointEntryRoundTrips()
         {
             var entry = new CheckpointEntry(1);
             entry.metadata.storeVersion = 42;
             entry.metadata.storeHlogToken = Guid.NewGuid();
             entry.metadata.storePrimaryReplId = "primary";
-            var firstAttachId = Guid.NewGuid();
-            var secondAttachId = Guid.NewGuid();
-            var firstPayload = entry.ToByteArray(firstAttachId);
-            var secondPayload = entry.ToByteArray(secondAttachId);
 
-            var first = CheckpointEntry.FromByteArray(firstPayload, out var firstId);
-            var second = CheckpointEntry.FromByteArray(secondPayload, out var secondId);
-            Assert.That(firstId, Is.EqualTo(firstAttachId));
-            Assert.That(secondId, Is.EqualTo(secondAttachId));
-            Assert.That(first.metadata.storeVersion, Is.EqualTo(entry.metadata.storeVersion));
-            Assert.That(second.metadata.storeHlogToken, Is.EqualTo(entry.metadata.storeHlogToken));
-            Assert.That(second.metadata.storePrimaryReplId, Is.EqualTo(entry.metadata.storePrimaryReplId));
-            var legacyPayload = entry.ToByteArray();
-            Assert.That(firstPayload.AsSpan(0, legacyPayload.Length).SequenceEqual(legacyPayload), Is.True,
-                "The versioned format must preserve all legacy fields and offsets.");
-            var legacy = CheckpointEntry.FromByteArray(legacyPayload, out var legacyId);
-            Assert.That(legacyId, Is.Null);
-            Assert.That(legacy.metadata.storeVersion, Is.EqualTo(entry.metadata.storeVersion));
-            var plain = CheckpointEntry.FromByteArray(firstPayload);
-            Assert.That(plain.metadata.storeHlogToken, Is.EqualTo(entry.metadata.storeHlogToken),
-                "The legacy reader must ignore the new suffix.");
+            var read = CheckpointEntry.FromByteArray(entry.ToByteArray());
+            Assert.That(read.metadata.storeVersion, Is.EqualTo(entry.metadata.storeVersion));
+            Assert.That(read.metadata.storeHlogToken, Is.EqualTo(entry.metadata.storeHlogToken));
+            Assert.That(read.metadata.storePrimaryReplId, Is.EqualTo(entry.metadata.storePrimaryReplId));
+        }
+
+        [Test]
+        public void ConnectionNameCarriesAttachIdentity()
+        {
+            var id = Guid.NewGuid();
+            foreach (var role in new[] { ReplicaAttachConnectionName.ReplicaAttach, ReplicaAttachConnectionName.CheckpointTransfer })
+            {
+                Assert.That(ReplicaAttachConnectionName.TryParse(ReplicaAttachConnectionName.Create(role, id), out var parsed), Is.True);
+                Assert.That(parsed, Is.EqualTo(id));
+                Assert.That(ReplicaAttachConnectionName.TryParse(ReplicaAttachConnectionName.Create(role, null), out _), Is.False);
+            }
+            Assert.That(ReplicaAttachConnectionName.TryParse("role:nonsense", out _), Is.False);
         }
 
         [Test]
@@ -1071,31 +1076,19 @@ namespace Garnet.test.cluster
                 id, false, Garnet.cluster.NodeRole.REPLICA, "replica", "primary", 42, address, address, address, checkpoint);
         }
 
-        [TestCase(false, 1)]
-        [TestCase(false, 16)]
-        [TestCase(false, 17)]
-        [TestCase(false, 18)]
-        [TestCase(true, 1)]
-        [TestCase(true, 16)]
-        [TestCase(true, 17)]
-        [TestCase(true, 18)]
-        public void InvalidAttachMetadataDoesNotFallBackToLegacy(bool diskless, int suffixLength)
+        [TestCase(1)]
+        [TestCase(16)]
+        [TestCase(17)]
+        [TestCase(18)]
+        public void InvalidAttachMetadataDoesNotFallBackToLegacy(int suffixLength)
         {
             var address = AofAddress.Create(1, 64);
-            var legacyPayload = diskless
-                ? new SyncMetadata(null, false, Garnet.cluster.NodeRole.REPLICA, "replica", "primary", 0, address, address, address, null).ToByteArray()
-                : new CheckpointEntry(1).ToByteArray();
+            var legacyPayload = new SyncMetadata(null, false, Garnet.cluster.NodeRole.REPLICA, "replica", "primary", 0, address, address, address, null).ToByteArray();
             var payload = new byte[legacyPayload.Length + suffixLength];
             legacyPayload.CopyTo(payload, 0);
             payload[legacyPayload.Length] = suffixLength == 17 ? (byte)3 : (byte)2;
 
-            var error = Assert.Throws<InvalidDataException>(() =>
-            {
-                if (diskless)
-                    SyncMetadata.FromByteArray(payload);
-                else
-                    CheckpointEntry.FromByteArray(payload, out _);
-            });
+            var error = Assert.Throws<InvalidDataException>(() => SyncMetadata.FromByteArray(payload));
             Assert.That(error.Message, Does.Contain(suffixLength == 17 ? "version" : "length"));
         }
 

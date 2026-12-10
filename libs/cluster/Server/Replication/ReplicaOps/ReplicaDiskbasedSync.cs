@@ -102,7 +102,7 @@ namespace Garnet.cluster
                 Debug.Assert(IsRecovering);
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
-                Guid? attachId = null;
+                Guid? attachId = Guid.NewGuid();
                 Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 try
@@ -127,7 +127,7 @@ namespace Garnet.cluster
                         tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                         authUsername: clusterProvider.ClusterUsername,
                         authPassword: clusterProvider.ClusterPassword,
-                        clientName: nameof(TryReplicateDiskbasedSyncAsync));
+                        clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.ReplicaAttach, attachId));
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
                     // Reset background replay iterator if this node was a replica
@@ -193,12 +193,12 @@ namespace Garnet.cluster
                     // 5. Primary will initiate aof sync task
                     // 6. Primary releases checkpoint
                     // Exception injection point for testing cluster reset during disk-based replication
-                    attachId = OpenReplicaRecovery();
+                    _ = OpenReplicaRecovery(attachId);
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_InProgress_During_DiskBased_Replica_Attach_Sync).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
                     var resp = await gcs.ExecuteClusterInitiateReplicaSync(
                         nodeId,
                         PrimaryReplId,
-                        cEntry.ToByteArray(attachId),
+                        cEntry.ToByteArray(),
                         beginAddress.Span,
                         tailAddress.Span).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
                 }

@@ -52,6 +52,11 @@ namespace Garnet.server
         IGarnetServer Server { get; set; }
 
         /// <summary>
+        /// Name assigned to this connection by CLIENT SETNAME or HELLO SETNAME, if any.
+        /// </summary>
+        string ClientName { get; set; }
+
+        /// <summary>
         /// Allow this connection to serve read-only commands from a replica
         /// </summary>
         void SetReadOnlySession();

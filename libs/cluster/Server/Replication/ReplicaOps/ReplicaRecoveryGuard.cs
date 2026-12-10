@@ -24,12 +24,12 @@ namespace Garnet.cluster
         Guid replicaAttachId;
         ReplicaRecoveryReplyState replicaRecoveryReplyState = ReplicaRecoveryReplyState.AttachEnded;
 
-        internal Guid OpenReplicaRecovery()
+        internal Guid OpenReplicaRecovery(Guid? attachId = null)
         {
             replicaRecoveryLock.Wait();
             try
             {
-                replicaAttachId = Guid.NewGuid();
+                replicaAttachId = attachId ?? Guid.NewGuid();
                 _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
                 Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
                 return replicaAttachId;
@@ -39,6 +39,9 @@ namespace Garnet.cluster
                 replicaRecoveryLock.Release();
             }
         }
+
+        internal bool IsActiveReplicaAttach(Guid attachId)
+            => Volatile.Read(ref replicaRecoveryAdmissionOpen) && attachId == replicaAttachId;
 
         internal bool TryBeginReplicaRecovery(Guid? attachId, out ReplicaRecoveryGuard guard)
         {

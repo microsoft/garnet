@@ -106,7 +106,7 @@ namespace Garnet.cluster
                 tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                 authUsername: clusterProvider.ClusterUsername,
                 authPassword: clusterProvider.ClusterPassword,
-                clientName: nameof(ReplicaSyncSession.SendCheckpointAsync),
+                clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId),
                 logger: logger);
             CheckpointEntry localEntry = default;
             AofSyncDriver aofSyncDriver = null;
@@ -185,7 +185,7 @@ namespace Garnet.cluster
                     !skipLocalMainStoreCheckpoint,
                     replayAOFMap,
                     clusterProvider.replicationManager.PrimaryReplId,
-                    localEntry.ToByteArray(attachId),
+                    localEntry.ToByteArray(),
                     beginAddress.Span,
                     checkpointAofBeginAddress.Span).WaitAsync(storeWrapper.serverOptions.ReplicaSyncTimeout, cts.Token).ConfigureAwait(false);
                 var syncFromAofAddress = AofAddress.FromString(resp);
