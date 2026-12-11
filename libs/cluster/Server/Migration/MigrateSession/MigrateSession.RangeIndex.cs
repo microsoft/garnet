@@ -25,8 +25,8 @@ namespace Garnet.cluster
         /// Uses <see cref="RangeIndexManager.SnapshotRangeIndexAndCreateReader"/> to obtain an async
         /// migration reader that snapshots and streams the BfTree data.
         /// </summary>
-        private async Task<bool> TransmitRangeIndexAsync<TFilter>(MigrateOperation<TFilter> migrateOperation, byte[] keyBytes, int chunkSize, CancellationToken cancellationToken)
-            where TFilter : struct, IBloomFilter
+        private async Task<bool> TransmitRangeIndexAsync<TBatchProtection>(MigrateOperation<TBatchProtection> migrateOperation, byte[] keyBytes, int chunkSize, CancellationToken cancellationToken)
+            where TBatchProtection : struct, IMigrationBatchProtection<TBatchProtection>
         {
             if (!clusterProvider.serverOptions.EnableRangeIndexPreview)
             {
@@ -94,7 +94,7 @@ namespace Garnet.cluster
         /// <summary>
         /// Migrate a bounded batch of RangeIndex keys with epoch barriers protecting transmission and deletion.
         /// </summary>
-        private async Task<bool> MigrateRangeIndexKeysAsync(MigrateOperation<BucketedBloomFilter> migrateOperation, IReadOnlyCollection<byte[]> rangeIndexKeys, CancellationToken cancellationToken)
+        private async Task<bool> MigrateRangeIndexKeysAsync(MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>> migrateOperation, IReadOnlyCollection<byte[]> rangeIndexKeys, CancellationToken cancellationToken)
         {
             var migrateActivity = RangeIndexMigrationActivities.MigrateActivity.StartActivity(rangeIndexKeys.Count);
 
@@ -102,12 +102,12 @@ namespace Garnet.cluster
             {
                 logger?.LogWarning("MigrateRangeIndexKeysAsync: migrating {count} RangeIndex keys", rangeIndexKeys.Count);
 
-                // Add all RI keys to sketch during INITIALIZING (no gating yet)
-                migrateOperation.sketch.Clear();
-                migrateOperation.sketch.SetStatus(SketchStatus.INITIALIZING);
+                // Gather all RI keys while Idle (no gating yet)
+                migrateOperation.BatchKeys.Clear();
+                migrateOperation.PublishStateTransition(BatchState.Idle);
                 foreach (var key in rangeIndexKeys)
                 {
-                    if (!migrateOperation.sketch.TryHashAndStore(key))
+                    if (!migrateOperation.BatchKeys.TryAddItem(key))
                     {
                         migrateActivity.OnError("Failed to protect RangeIndex batch");
                         logger?.LogError("MigrateRangeIndexKeysAsync: failed to protect all {count} RangeIndex keys", rangeIndexKeys.Count);
@@ -115,10 +115,12 @@ namespace Garnet.cluster
                     }
                 }
 
+                migrateOperation.PrepareBatch();
+
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.RangeIndex_Migration_Before_Transmitting);
 
                 // Block writes during snapshot + transmit
-                migrateOperation.sketch.SetStatus(SketchStatus.TRANSMITTING);
+                migrateOperation.PublishStateTransition(BatchState.Transmitting);
                 if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
                 {
                     migrateActivity.OnError("Failed to protect RangeIndex batch");
@@ -144,7 +146,7 @@ namespace Garnet.cluster
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.RangeIndex_Migration_Before_Deleting);
 
                 // Block reads + writes during delete
-                migrateOperation.sketch.SetStatus(SketchStatus.DELETING);
+                migrateOperation.PublishStateTransition(BatchState.Deleting);
                 if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
                 {
                     migrateActivity.OnError("Failed to protect RangeIndex batch deletion");
@@ -177,8 +179,9 @@ namespace Garnet.cluster
             }
             finally
             {
-                // Always clean up the sketch, even on failure, to unblock client operations
-                migrateOperation.sketch.RetireBatch();
+                // Always release the batch, even on failure, to unblock client operations
+                migrateOperation.BatchKeys.Clear();
+                migrateOperation.PublishStateTransition(BatchState.Idle);
                 migrateActivity.EndAndLogActivity(logger);
             }
         }

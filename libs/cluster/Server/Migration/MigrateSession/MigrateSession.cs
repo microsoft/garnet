@@ -14,6 +14,7 @@ using Garnet.client;
 using Garnet.common;
 using Garnet.server;
 using Microsoft.Extensions.Logging;
+using Tsavorite.core;
 
 namespace Garnet.cluster
 {
@@ -104,10 +105,15 @@ namespace Garnet.cluster
         readonly TransferOption transferOption;
 
         /// <summary>
-        /// MigrateTask for background slot migrate tasks
+        /// Migrate operations of a MIGRATE ... SLOTS session, one per <c>ParallelMigrateTaskCount</c>, each scanning its own log range
+        /// and publishing through its own batch protection. Operation 0 also migrates RangeIndex and vector set keys.
         /// </summary>
-        readonly MigrateOperation<BucketedBloomFilter>[] migrateOperation;
-        readonly MigrateOperation<KeysMigrationFilter>[] keysMigrateOperation;
+        readonly MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] slotsParallelMigrateOperations;
+
+        /// <summary>
+        /// The single migrate operation of a MIGRATE ... KEYS session, publishing through its own batch protection.
+        /// </summary>
+        readonly MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[] keysMigrateOperations;
 
         /// <summary>
         /// MigrateSession Constructor
@@ -124,7 +130,7 @@ namespace Garnet.cluster
         /// <param name="_replaceOption"></param>
         /// <param name="_timeout"></param>
         /// <param name="_slots"></param>
-        /// <param name="sketch"></param>
+        /// <param name="keys">Keys of MIGRATE ... KEYS, or null.</param>
         /// <param name="transferOption"></param>
         internal MigrateSession(
             ClusterSession clusterSession,
@@ -139,7 +145,7 @@ namespace Garnet.cluster
             bool _replaceOption,
             int _timeout,
             HashSet<int> _slots,
-            MigrationBatch<KeysMigrationFilter> sketch,
+            List<(PinnedSpanByte, bool)> keys,
             TransferOption transferOption)
         {
             this.logger = clusterProvider.loggerFactory.CreateLogger($"MigrateSession - {GetHashCode()}"); ;
@@ -171,13 +177,13 @@ namespace Garnet.cluster
             if (transferOption == TransferOption.SLOTS)
             {
                 var keySendBatchSize = clusterProvider.serverOptions.MigrateKeySendBatchSize;
-                migrateOperation = new MigrateOperation<BucketedBloomFilter>[clusterProvider.serverOptions.ParallelMigrateTaskCount];
-                for (var i = 0; i < migrateOperation.Length; i++)
-                    migrateOperation[i] = new(this, new(new BucketedBloomFilter(keySendBatchSize), maxBatchSize: keySendBatchSize + 1));
+                slotsParallelMigrateOperations = new MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[clusterProvider.serverOptions.ParallelMigrateTaskCount];
+                for (var i = 0; i < slotsParallelMigrateOperations.Length; i++)
+                    slotsParallelMigrateOperations[i] = new(this, new(new BucketedBloomFilter(keySendBatchSize)), maxBatchSize: keySendBatchSize + 1);
             }
             else
             {
-                keysMigrateOperation = [new(this, sketch ?? new(new KeysMigrationFilter()))];
+                keysMigrateOperations = [new(this, new(new KeysMigrationFilter()), keys: keys)];
             }
         }
 
@@ -214,11 +220,11 @@ namespace Garnet.cluster
                 {
                     if (transferOption == TransferOption.SLOTS)
                     {
-                        for (var i = 0; i < migrateOperation.Length; i++)
-                            migrateOperation[i].Dispose();
+                        for (var i = 0; i < slotsParallelMigrateOperations.Length; i++)
+                            slotsParallelMigrateOperations[i].Dispose();
                     }
                     else
-                        keysMigrateOperation[0].Dispose();
+                        keysMigrateOperations[0].Dispose();
                 }
                 finally
                 {

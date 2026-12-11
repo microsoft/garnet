@@ -25,12 +25,13 @@ namespace Garnet.cluster
         /// <returns>True on success, false otherwise</returns>
         private async Task<bool> MigrateKeysFromStoreAsync()
         {
-            var migrateTask = keysMigrateOperation[0];
+            var migrateTask = keysMigrateOperations[0];
 
             try
             {
                 // Transition keys to MIGRATING status
-                migrateTask.sketch.SetStatus(SketchStatus.TRANSMITTING);
+                migrateTask.PrepareKeys();
+                migrateTask.PublishStateTransition(BatchState.Transmitting);
                 if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
                 {
                     logger?.LogError("Failed to protect MIGRATE KEYS batch");
@@ -39,7 +40,7 @@ namespace Garnet.cluster
                 migrationCancellationToken.ThrowIfCancellationRequested();
 
                 // Discover Vector Sets linked namespaces
-                var allKeys = migrateTask.sketch.Keys.Select(t => t.Item1);
+                var allKeys = migrateTask.Keys.Select(t => t.Item1);
                 var indexesToMigrate = new Dictionary<byte[], (byte[] Value, DateTime? Expiration)>(ByteArrayComparer.Instance);
                 _namespaces = clusterProvider.storeWrapper.DefaultDatabase.VectorManager.GetNamespacesForKeys(clusterProvider.storeWrapper, allKeys, indexesToMigrate);
 
@@ -133,9 +134,9 @@ namespace Garnet.cluster
                 }
 
                 // Migrate RangeIndex keys (snapshot + chunk stream).
-                // Keys are already in the sketch (added by caller during key enumeration),
-                // so they're protected by the TRANSMITTING status. Mark for deletion so
-                // DeleteKeysAsync() handles them in the DELETING sketch status sequence.
+                // Keys are already in the batch (added by caller during key enumeration),
+                // so they're protected by the Transmitting state. Mark for deletion so
+                // DeleteKeysAsync() handles them in the Deleting state sequence.
                 if (rangeIndexKeysToMigrate.Count > 0)
                 {
                     logger?.LogWarning("Migrating {count} RangeIndex keys via KEYS path", rangeIndexKeysToMigrate.Count);
@@ -149,8 +150,8 @@ namespace Garnet.cluster
                         }
                     }
 
-                    // Mark all transmitted RI keys in the sketch for deletion by DeleteKeysAsync()
-                    var keys = migrateTask.sketch.Keys;
+                    // Mark all transmitted RI keys in the batch for deletion by DeleteKeysAsync()
+                    var keys = migrateTask.Keys;
                     for (var i = 0; i < keys.Count; i++)
                     {
                         if (rangeIndexKeysToMigrate.Contains(keys[i].Item1.ToArray()))
@@ -163,7 +164,7 @@ namespace Garnet.cluster
             }
             finally
             {
-                keysMigrateOperation[0].sketch.SetStatus(SketchStatus.INITIALIZING);
+                keysMigrateOperations[0].PublishStateTransition(BatchState.Idle);
             }
         }
 
@@ -172,9 +173,9 @@ namespace Garnet.cluster
         /// </summary>
         private async Task<bool> DeleteKeysAsync()
         {
-            var migrateTask = keysMigrateOperation[0];
+            var migrateTask = keysMigrateOperations[0];
             // Transition to deleting to block read requests                
-            migrateTask.sketch.SetStatus(SketchStatus.DELETING);
+            migrateTask.PublishStateTransition(BatchState.Deleting);
             if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
             {
                 logger?.LogError("Failed to protect MIGRATE KEYS batch deletion");
@@ -185,8 +186,8 @@ namespace Garnet.cluster
             // Delete keys
             migrateTask.DeleteKeys();
 
-            // Transition to MIGRATED to release waiting operations
-            migrateTask.sketch.SetStatus(SketchStatus.MIGRATED);
+            // Transition to Committed to release waiting operations
+            migrateTask.PublishStateTransition(BatchState.Committed);
             if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
             {
                 logger?.LogError("Failed to release MIGRATE KEYS batch protection");
@@ -203,7 +204,7 @@ namespace Garnet.cluster
         /// <returns></returns>
         public async Task<bool> MigrateKeysAsync()
         {
-            var migrateTask = keysMigrateOperation[0];
+            var migrateTask = keysMigrateOperations[0];
             var enteredWorker = false;
             try
             {

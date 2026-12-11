@@ -69,7 +69,7 @@ namespace Garnet.cluster
             bool replaceOption,
             int timeout,
             HashSet<int> slots,
-            MigrationBatch<KeysMigrationFilter> sketch,
+            List<(PinnedSpanByte, bool)> keys,
             TransferOption transferOption,
             out MigrateSession mSession)
         {
@@ -94,7 +94,7 @@ namespace Garnet.cluster
                 replaceOption,
                 timeout,
                 slots,
-                sketch,
+                keys,
                 transferOption);
 
             try
@@ -267,7 +267,7 @@ namespace Garnet.cluster
         {
             if (Volatile.Read(ref _disposed)) return true;
 
-            // Admission reads only managed session/sketch state, which remains valid after disposal.
+            // Admission reads only managed session and batch protection state, which remains valid after disposal.
             var session = Volatile.Read(ref sessions[slot]);
             return session == null || session.CanAccessKey(key, slot, readOnly);
         }

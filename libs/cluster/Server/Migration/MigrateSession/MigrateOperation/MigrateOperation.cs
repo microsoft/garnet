@@ -5,6 +5,7 @@ using System;
 using System.Buffers;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -18,12 +19,14 @@ namespace Garnet.cluster
 {
     internal sealed partial class MigrateSession : IDisposable
     {
-        internal sealed partial class MigrateOperation<TFilter>
-            where TFilter : struct, IBloomFilter
+        internal sealed partial class MigrateOperation<TBatchProtection>
+            where TBatchProtection : struct, IMigrationBatchProtection<TBatchProtection>
         {
-            public readonly MigrationBatch<TFilter> sketch;
             public readonly List<byte[]> keysToDelete;
-            public StoreScan<TFilter> storeScan;
+            public StoreScan<TBatchProtection> storeScan;
+
+            // Not readonly: changed in place by this operation and read in place by client sessions. Never copy it.
+            TBatchProtection batchProtection;
 
             private readonly ConcurrentDictionary<byte[], (byte[] Value, DateTime? Expiration)> vectorSetsIndexKeysToMigrate;
             private readonly ConcurrentDictionary<byte[], byte> rangeIndexKeysToMigrate;
@@ -48,6 +51,45 @@ namespace Garnet.cluster
 
             public IEnumerable<byte[]> RangeIndexKeys => rangeIndexKeysToMigrate.Keys;
 
+            /// <summary>
+            /// Keys of the batch being gathered or migrated, with their namespaces for vector set elements.
+            /// </summary>
+            public ArgSliceVector BatchKeys { get; }
+
+            /// <summary>
+            /// Keys given by MIGRATE ... KEYS, each marked once it has been sent and must be deleted.
+            /// </summary>
+            public List<(PinnedSpanByte, bool)> Keys { get; }
+
+            /// <summary>
+            /// This operation's batch protection, by reference. Client sessions read it through
+            /// <see cref="IMigrationBatchProtection{TSelf}.Check"/>; never copy it into a local.
+            /// </summary>
+            public ref TBatchProtection BatchProtection => ref batchProtection;
+
+            /// <summary>
+            /// State this operation has published.
+            /// </summary>
+            public BatchState State => batchProtection.State;
+
+            /// <summary>
+            /// Publish <paramref name="next"/>; the caller runs the epoch barrier.
+            /// </summary>
+            public void PublishStateTransition(BatchState next) => batchProtection.PublishStateTransition(next);
+
+            /// <summary>
+            /// Protect <see cref="BatchKeys"/>, gathered from the log range [<paramref name="fromAddress"/>, <paramref name="toAddress"/>)
+            /// when known, replacing the previous batch's protection.
+            /// </summary>
+            public void PrepareBatch(long fromAddress = CollectedBatch.NoAddress, long toAddress = CollectedBatch.NoAddress)
+                => batchProtection.Prepare(new CollectedBatch(BatchKeys, fromAddress, toAddress));
+
+            /// <summary>
+            /// Protect <see cref="Keys"/> in place, replacing the previous batch's protection.
+            /// </summary>
+            public void PrepareKeys()
+                => batchProtection.Prepare(new CollectedBatch(CollectionsMarshal.AsSpan(Keys)));
+
             public void ThrowIfCancelled() => session.migrationCancellationToken.ThrowIfCancellationRequested();
 
             public bool Contains(int slot) => session.ContainsSlot(slot);
@@ -69,16 +111,26 @@ namespace Garnet.cluster
 
             public void AddRangeIndexKey(byte[] key) => rangeIndexKeysToMigrate.TryAdd(key, 0);
 
-            public MigrateOperation(MigrateSession session, MigrationBatch<TFilter> sketch)
+            /// <summary>
+            /// Create a migrate operation of <paramref name="session"/>.
+            /// </summary>
+            /// <param name="session">Owning session.</param>
+            /// <param name="batchProtection">This operation's batch protection, idle; copied in before any client can read it.</param>
+            /// <param name="maxBatchSize">Capacity of <see cref="BatchKeys"/>, including its reserved entry.</param>
+            /// <param name="keys">Keys given by MIGRATE ... KEYS, or null.</param>
+            public MigrateOperation(MigrateSession session, TBatchProtection batchProtection,
+                int maxBatchSize = 1 << 18, List<(PinnedSpanByte, bool)> keys = null)
             {
                 this.session = session;
+                this.batchProtection = batchProtection;
+                BatchKeys = new(maxBatchSize);
+                Keys = keys ?? [];
                 keySendBatchSize = session.clusterProvider.serverOptions.MigrateKeySendBatchSize;
                 deleteBatchSize = session.clusterProvider.serverOptions.MigrationDeleteBatchSize;
                 pendingResponses = new Task<string>[session.clusterProvider.serverOptions.MigrationPipelineDepth];
                 gcs = session.GetGarnetClient();
                 localServerSession = session.GetLocalSession();
-                this.sketch = sketch;
-                storeScan = new StoreScan<TFilter>(this);
+                storeScan = new StoreScan<TBatchProtection>(this, BatchKeys, trackDeferredRecords: true);
                 keysToDelete = [];
                 vectorSetsIndexKeysToMigrate = new(ByteArrayComparer.Instance);
                 rangeIndexKeysToMigrate = new(ByteArrayComparer.Instance);
@@ -204,7 +256,7 @@ namespace Garnet.cluster
             }
 
             /// <summary>
-            /// Perform scan to gather keys and build sketch
+            /// Scan to gather keys into <see cref="BatchKeys"/>, tracking vector sets and RangeIndex keys for later migration
             /// </summary>
             /// <param name="currentAddress"></param>
             /// <param name="endAddress"></param>
@@ -229,7 +281,7 @@ namespace Garnet.cluster
                     VectorInput vectorInput = new();
                     vectorInput.MaxMigrationHeapAllocationSize = session.NetworkBufferSettings.MaxSendBufferContentSize;
 
-                    foreach (var (ns, key, hasNs) in sketch.argSliceVector)
+                    foreach (var (ns, key, hasNs) in BatchKeys)
                     {
                         if (hasNs)
                         {
@@ -266,7 +318,7 @@ namespace Garnet.cluster
 
                 try
                 {
-                    var keys = sketch.Keys;
+                    var keys = Keys;
 
                     var input = new UnifiedInput(RespCommand.MIGRATE);
                     for (var i = 0; i < keys.Count; i++)
@@ -317,17 +369,19 @@ namespace Garnet.cluster
                 while (true)
                 {
                     var current = cursor;
-                    // Build MigrationBatch
-                    migrateOperation.sketch.SetStatus(SketchStatus.INITIALIZING);
+                    // TODO: this pass reuses the batch protection that holds the user's keys, so they are unprotected
+                    // from here until DeleteKeysAsync and can lose writes. Fix in a separate change.
+                    migrateOperation.PublishStateTransition(BatchState.Idle);
                     migrateOperation.Scan(ref current, workerEndAddress, workerEndAddress);
 
                     // Stop if no keys have been found
-                    if (migrateOperation.sketch.argSliceVector.IsEmpty) break;
+                    if (migrateOperation.BatchKeys.IsEmpty) break;
 
-                    logger?.LogWarning("Scan from {cursor} to {current} and discovered {count} keys", cursor, current, migrateOperation.sketch.argSliceVector.Count);
+                    logger?.LogWarning("Scan from {cursor} to {current} and discovered {count} keys", cursor, current, migrateOperation.BatchKeys.Count);
 
                     // Transition EPSM to MIGRATING
-                    migrateOperation.sketch.SetStatus(SketchStatus.TRANSMITTING);
+                    migrateOperation.PrepareBatch(cursor, current);
+                    migrateOperation.PublishStateTransition(BatchState.Transmitting);
                     if (!await migrateOperation.session.WaitForConfigPropagationAsync().ConfigureAwait(false))
                     {
                         logger?.LogError("Failed to protect MIGRATE KEYS namespace batch");
@@ -338,12 +392,12 @@ namespace Garnet.cluster
                     // Transmit all keys gathered
                     if (!await migrateOperation.TransmitSlotsAsync().ConfigureAwait(false))
                     {
-                        logger?.LogWarning("TransmitSlots failed for {cursor} to {current} (with {count} keys)", cursor, current, migrateOperation.sketch.argSliceVector.Count);
+                        logger?.LogWarning("TransmitSlots failed for {cursor} to {current} (with {count} keys)", cursor, current, migrateOperation.BatchKeys.Count);
                         return false;
                     }
 
                     // Transition EPSM to DELETING
-                    migrateOperation.sketch.SetStatus(SketchStatus.DELETING);
+                    migrateOperation.PublishStateTransition(BatchState.Deleting);
                     if (!await migrateOperation.session.WaitForConfigPropagationAsync().ConfigureAwait(false))
                     {
                         logger?.LogError("Failed to protect MIGRATE KEYS namespace batch deletion");
@@ -351,8 +405,10 @@ namespace Garnet.cluster
                     }
                     migrateOperation.ThrowIfCancelled();
 
-                    // Clear keys from buffer
-                    migrateOperation.sketch.Clear();
+                    // Clear keys from buffer and release their protection
+                    migrateOperation.BatchKeys.Clear();
+                    migrateOperation.PublishStateTransition(BatchState.Idle);
+                    migrateOperation.PrepareBatch();
                     cursor = current;
                 }
 
@@ -366,7 +422,7 @@ namespace Garnet.cluster
             {
                 if (session._copyOption)
                     return;
-                var keyCount = session.transferOption == TransferOption.SLOTS ? sketch.argSliceVector.Count : sketch.Keys.Count;
+                var keyCount = session.transferOption == TransferOption.SLOTS ? BatchKeys.Count : Keys.Count;
                 if (keyCount == 0)
                     return;
                 var deleteBatchCapacity = Math.Min(deleteBatchSize, keyCount);
@@ -382,7 +438,7 @@ namespace Garnet.cluster
                     {
                         var vectorKeys = vectorSetsIndexKeysToMigrate.GetAlternateLookup<ReadOnlySpan<byte>>();
                         var rangeKeys = rangeIndexKeysToMigrate.GetAlternateLookup<ReadOnlySpan<byte>>();
-                        foreach (var (ns, key, hasNs) in sketch.argSliceVector)
+                        foreach (var (ns, key, hasNs) in BatchKeys)
                         {
                             if (hasNs)
                             {
@@ -404,7 +460,7 @@ namespace Garnet.cluster
                     }
                     else
                     {
-                        var keys = sketch.Keys;
+                        var keys = Keys;
                         for (var i = 0; i < keys.Count; i++)
                         {
                             // Do not delete the key if it is not marked for deletion because it has not been transmitted to the target node

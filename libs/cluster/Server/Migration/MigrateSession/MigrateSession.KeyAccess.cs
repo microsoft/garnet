@@ -40,36 +40,8 @@ namespace Garnet.cluster
 
             var keyHash = HashUtils.MurmurHash2x64A(key.ToPointer(), key.Length);
             return transferOption == TransferOption.SLOTS
-                ? CanAccessKey(migrateOperation, keyHash, readOnly)
-                : CanAccessKey(keysMigrateOperation, keyHash, readOnly);
-        }
-
-        static bool CanAccessKey<TFilter>(MigrateOperation<TFilter>[] operations, ulong keyHash, bool readOnly)
-            where TFilter : struct, IBloomFilter
-        {
-            foreach (var migrateTask in operations)
-            {
-                if (!migrateTask.sketch.Probe(keyHash, out var state))
-                    continue;
-
-                // A permissive Bloom-filter match must not mask another worker's protected batch.
-                switch (state)
-                {
-                    case SketchStatus.INITIALIZING:
-                    case SketchStatus.MIGRATED:
-                        break;
-                    case SketchStatus.TRANSMITTING:
-                        if (!readOnly)
-                            return false;
-                        break;
-                    case SketchStatus.DELETING:
-                        return false;
-                    default:
-                        throw new GarnetException($"Invalid KeyMigrationStatus: {state}");
-                }
-            }
-
-            return true;
+                ? LegacyBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly)
+                : LegacyBatchProtection<KeysMigrationFilter>.CanAccess(keysMigrateOperations, keyHash, readOnly);
         }
     }
 }

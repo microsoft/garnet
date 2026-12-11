@@ -139,8 +139,8 @@ namespace Garnet.test.cluster
         [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "sessions")]
         static extern ref MigrateSession[] MigrateSessions(MigrateSessionTaskStore store);
 
-        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "migrateOperation")]
-        static extern ref MigrateSession.MigrateOperation<BucketedBloomFilter>[] MigrateOperations(MigrateSession session);
+        [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "slotsParallelMigrateOperations")]
+        static extern ref MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] MigrateOperations(MigrateSession session);
 
         /// <summary>
         /// Creates a two node cluster with every slot on the first node, and stores the key on it.

@@ -28,7 +28,7 @@ namespace Garnet.test.cluster
         ClusterTestContext context;
         ClusterProvider provider;
         MigrateSession session;
-        MigrateSession.MigrateOperation<KeysMigrationFilter> operation;
+        MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>> operation;
         MigrateSessionTaskStore taskStore;
 
         [SetUp]
@@ -61,7 +61,7 @@ namespace Garnet.test.cluster
             operation = GetOperations(session)[0];
         }
 
-        MigrateSession.MigrateOperation<BucketedBloomFilter>[] CreateSlotOperations()
+        MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] CreateSlotOperations()
         {
             provider.serverOptions.ParallelMigrateTaskCount = 2;
             var nodeId = provider.clusterManager.CurrentConfig.LocalNodeId;
@@ -73,18 +73,84 @@ namespace Garnet.test.cluster
                 operations[i].Dispose();
                 provider.serverOptions.MigrateKeySendBatchSize = 1 << (10 + (i * 4));
                 var batchSize = provider.serverOptions.MigrateKeySendBatchSize;
-                operations[i] = new(session, new(new BucketedBloomFilter(batchSize), maxBatchSize: batchSize + 1));
+                operations[i] = new(session, new(new BucketedBloomFilter(batchSize)), maxBatchSize: batchSize + 1);
             }
             return operations;
         }
 
-        static MigrateSession.MigrateOperation<BucketedBloomFilter>[] GetSlotOperations(MigrateSession migration)
-            => (MigrateSession.MigrateOperation<BucketedBloomFilter>[])typeof(MigrateSession)
-                .GetField("migrateOperation", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
+        static MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] GetSlotOperations(MigrateSession migration)
+            => (MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[])typeof(MigrateSession)
+                .GetField("slotsParallelMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
 
-        static MigrateSession.MigrateOperation<KeysMigrationFilter>[] GetOperations(MigrateSession migration)
-            => (MigrateSession.MigrateOperation<KeysMigrationFilter>[])typeof(MigrateSession)
-                .GetField("keysMigrateOperation", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
+        static MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[] GetOperations(MigrateSession migration)
+            => (MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[])typeof(MigrateSession)
+                .GetField("keysMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
+
+        static class BatchProtectionAccess<TFilter>
+            where TFilter : struct, IBloomFilter
+        {
+            [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "state")]
+            public static extern ref BatchState State(ref LegacyBatchProtection<TFilter> batchProtection);
+
+            [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "membershipFilter")]
+            public static extern ref TFilter MembershipFilter(ref LegacyBatchProtection<TFilter> batchProtection);
+        }
+
+        /// <summary>
+        /// Set a published state directly, bypassing transition checks, to set up access checks.
+        /// </summary>
+        static void ForceState<TFilter>(ref LegacyBatchProtection<TFilter> batchProtection, BatchState state)
+            where TFilter : struct, IBloomFilter
+            => BatchProtectionAccess<TFilter>.State(ref batchProtection) = state;
+
+        /// <summary>
+        /// Rebuild a worker's protection from its keys (explicit keys, or the gathered batch), keeping its published state.
+        /// </summary>
+        static void Reprotect<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, bool explicitKeys)
+            where TFilter : struct, IBloomFilter
+        {
+            var state = worker.State;
+            ForceState(ref worker.BatchProtection, BatchState.Idle);
+            if (explicitKeys)
+                worker.PrepareKeys();
+            else
+                worker.PrepareBatch();
+            ForceState(ref worker.BatchProtection, state);
+        }
+
+        /// <summary>
+        /// Add an explicit key to a worker and protect it.
+        /// </summary>
+        static void ProtectKey<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, PinnedSpanByte key)
+            where TFilter : struct, IBloomFilter
+        {
+            worker.Keys.Add((key, false));
+            Reprotect(worker, explicitKeys: true);
+        }
+
+        /// <summary>
+        /// Add a key to a worker's gathered batch and protect the batch.
+        /// </summary>
+        static bool TryProtectBatchKey<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, ReadOnlySpan<byte> key)
+            where TFilter : struct, IBloomFilter
+        {
+            if (!worker.BatchKeys.TryAddItem(key))
+                return false;
+            Reprotect(worker, explicitKeys: false);
+            return true;
+        }
+
+        /// <summary>
+        /// Drop a worker's keys and protection and publish Idle.
+        /// </summary>
+        static void ClearProtection<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker)
+            where TFilter : struct, IBloomFilter
+        {
+            worker.Keys.Clear();
+            worker.BatchKeys.Clear();
+            ForceState(ref worker.BatchProtection, BatchState.Idle);
+            worker.PrepareBatch();
+        }
 
         static CancellationToken GetCancellationToken(MigrateSession migration)
             => GetCancellationSource(migration).Token;
@@ -108,22 +174,27 @@ namespace Garnet.test.cluster
         void CreateKeysMigration(ClusterSession caller)
         {
             var nodeId = provider.clusterManager.CurrentConfig.LocalNodeId;
-            var sketch = new MigrationBatch<KeysMigrationFilter>(new());
-            sketch.HashAndStore(PinnedSpanByte.FromPinnedSpan("cancelled-migration-key"u8));
+            List<(PinnedSpanByte, bool)> keys = [(PinnedSpanByte.FromPinnedSpan("cancelled-migration-key"u8), false)];
             session = new MigrateSession(caller, provider, "127.0.0.1", ClusterTestContext.Port,
-                nodeId, null, null, nodeId, false, false, 10000, [0], sketch, TransferOption.KEYS);
+                nodeId, null, null, nodeId, false, false, 10000, [0], keys, TransferOption.KEYS);
             operation = GetOperations(session)[0];
+            operation.PrepareKeys();
         }
 
-        bool RegisterTask(out MigrateSession migration, SketchStatus status = SketchStatus.DELETING,
+        bool RegisterTask(out MigrateSession migration, BatchState state = BatchState.Deleting,
             HashSet<int> slots = null, string targetNodeId = null, TransferOption transferOption = TransferOption.KEYS)
         {
-            var sketch = new MigrationBatch<KeysMigrationFilter>(new());
-            sketch.HashAndStore(PinnedSpanByte.FromPinnedSpan("task-store-access"u8));
-            sketch.SetStatus(status);
+            List<(PinnedSpanByte, bool)> keys = [(PinnedSpanByte.FromPinnedSpan("task-store-access"u8), false)];
             var nodeId = provider.clusterManager.CurrentConfig.LocalNodeId;
-            return taskStore.TryAddMigrateSession(null, provider, nodeId, "127.0.0.1", ClusterTestContext.Port,
-                targetNodeId ?? nodeId, null, null, false, false, 10000, slots ?? [0], sketch, transferOption, out migration);
+            var added = taskStore.TryAddMigrateSession(null, provider, nodeId, "127.0.0.1", ClusterTestContext.Port,
+                targetNodeId ?? nodeId, null, null, false, false, 10000, slots ?? [0], keys, transferOption, out migration);
+            if (migration != null && transferOption == TransferOption.KEYS)
+            {
+                var worker = GetOperations(migration)[0];
+                worker.PrepareKeys();
+                ForceState(ref worker.BatchProtection, state);
+            }
+            return added;
         }
 
         [TestCase(false)]
@@ -150,8 +221,8 @@ namespace Garnet.test.cluster
         {
             CreateOperation(1, slots: [0, 64, ClusterConfig.MAX_HASH_SLOT_VALUE - 1]);
             var key = PinnedSpanByte.FromPinnedSpan("slot-membership"u8);
-            GetOperations(session)[0].sketch.HashAndStore(key);
-            GetOperations(session)[0].sketch.SetStatus(SketchStatus.DELETING);
+            ProtectKey(GetOperations(session)[0], key);
+            ForceState(ref GetOperations(session)[0].BatchProtection, BatchState.Deleting);
 
             foreach (var slot in new[] { 0, 64, ClusterConfig.MAX_HASH_SLOT_VALUE - 1 })
             {
@@ -206,22 +277,23 @@ namespace Garnet.test.cluster
                     for (var i = 0; i < 4095; i++)
                     {
                         BinaryPrimitives.WriteInt32LittleEndian(filler, worker * 4096 + i);
-                        if (!operations[worker].sketch.TryHashAndStore(filler))
+                        if (!operations[worker].BatchKeys.TryAddItem(filler))
                             Assert.Fail("Could not fill the admission probe's batch");
                     }
-                    operations[worker].sketch.SetStatus(SketchStatus.DELETING);
+                    Reprotect(operations[worker], explicitKeys: false);
+                    ForceState(ref operations[worker].BatchProtection, BatchState.Deleting);
                 }
-                Assert.That(operations[^1].sketch.TryHashAndStore(key.ReadOnlySpan), Is.True);
+                Assert.That(TryProtectBatchKey(operations[^1], key.ReadOnlySpan), Is.True);
             }
             else if (promoteKeysFilter)
-                GetOperations(session)[0].sketch.HashAndStore(otherKey);
+                ProtectKey(GetOperations(session)[0], otherKey);
 
             Measure("deleting", key, readOnly: false, expected: false);
             Measure("other-key", otherKey, readOnly: false, expected: taskStore.CanAccessKey(otherKey, 0, readOnly: false));
-            SetStatus(SketchStatus.TRANSMITTING);
+            SetState(BatchState.Transmitting);
             Measure("transmitting-read", key, readOnly: true, expected: true);
             Measure("transmitting-write", key, readOnly: false, expected: false);
-            SetStatus(SketchStatus.MIGRATED);
+            SetState(BatchState.Committed);
             Measure("migrated", key, readOnly: false, expected: true);
 
             var (countAllocations, sessionTotal) = Task.Factory.StartNew(() =>
@@ -236,15 +308,15 @@ namespace Garnet.test.cluster
             Assert.That(sessionTotal, Is.EqualTo(Iterations));
             TestContext.Out.WriteLine($"Session count: {countAllocations} allocated bytes/{Iterations} calls");
 
-            void SetStatus(SketchStatus status)
+            void SetState(BatchState state)
             {
                 if (transferOption == TransferOption.SLOTS)
                 {
                     foreach (var worker in GetSlotOperations(session))
-                        worker.sketch.SetStatus(status);
+                        ForceState(ref worker.BatchProtection, state);
                 }
                 else
-                    GetOperations(session)[0].sketch.SetStatus(status);
+                    ForceState(ref GetOperations(session)[0].BatchProtection, state);
             }
 
             void Measure(string scenario, PinnedSpanByte probe, bool readOnly, bool expected)
@@ -415,7 +487,7 @@ namespace Garnet.test.cluster
             Assert.That(RegisterTask(out session), Is.True);
             var retired = session;
             Assert.That(taskStore.TryRemove(retired.GetTargetNodeId), Is.True);
-            Assert.That(RegisterTask(out session, SketchStatus.TRANSMITTING), Is.True);
+            Assert.That(RegisterTask(out session, BatchState.Transmitting), Is.True);
 
             Assert.That(taskStore.TryRemove(retired), Is.True);
             var key = PinnedSpanByte.FromPinnedSpan("task-store-access"u8);
@@ -514,36 +586,34 @@ namespace Garnet.test.cluster
         public void KeysSketchKeepsSingleHashInlineAndBoundsBitmapAfterPromotion()
         {
             CreateOperation(1);
-            var sketch = operation.sketch;
-            var filterField = typeof(MigrationBatch<KeysMigrationFilter>).GetField("membershipFilter", BindingFlags.Instance | BindingFlags.NonPublic);
             var bitmapField = typeof(KeysMigrationFilter).GetField("bitmap", BindingFlags.Instance | BindingFlags.NonPublic);
-            byte[] GetBitmap() => (byte[])bitmapField.GetValue(filterField.GetValue(sketch));
+            byte[] GetBitmap() => (byte[])bitmapField.GetValue(BatchProtectionAccess<KeysMigrationFilter>.MembershipFilter(ref operation.BatchProtection));
             var key = PinnedSpanByte.FromPinnedSpan("migration-filter-key"u8);
             var hash = HashUtils.MurmurHash2x64A(key.ReadOnlySpan);
-            sketch.HashAndStore(key);
-            sketch.HashAndStore(key);
+            ProtectKey(operation, key);
+            ProtectKey(operation, key);
             Assert.That(GetBitmap(), Is.Null, "A single distinct key must not allocate a bitmap.");
-            Assert.That(sketch.Probe(hash, out _), Is.True);
-            Assert.That(sketch.Probe(hash ^ (1UL << 20), out _), Is.False);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << 20)), Is.False);
 
             var secondKey = PinnedSpanByte.FromPinnedSpan("another-filter-key"u8);
             var secondHash = HashUtils.MurmurHash2x64A(secondKey.ReadOnlySpan);
-            sketch.HashAndStore(secondKey);
+            ProtectKey(operation, secondKey);
             var bitmap = GetBitmap();
             Assert.That(bitmap, Has.Length.EqualTo(128 * 1024));
-            Assert.That(sketch.Probe(hash, out _), Is.True);
-            Assert.That(sketch.Probe(secondHash, out _), Is.True);
-            Assert.That(sketch.Probe(hash ^ (1UL << 20), out _), Is.True);
-            Assert.That(sketch.Probe(hash ^ (1UL << 52), out _), Is.True);
-            Assert.That(sketch.Probe(hash ^ (1UL << 19), out _), Is.False);
-            Assert.That(sketch.Probe(hash ^ (1UL << 51), out _), Is.False);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.True);
+            Assert.That(operation.BatchProtection.Contains(secondHash), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << 20)), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << 52)), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << 19)), Is.False);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << 51)), Is.False);
 
-            sketch.Clear();
-            Assert.That(sketch.Probe(hash, out _), Is.False);
-            Assert.That(sketch.Probe(secondHash, out _), Is.False);
-            sketch.HashAndStore(key);
-            Assert.That(sketch.Probe(hash, out _), Is.True);
-            Assert.That(sketch.Probe(secondHash, out _), Is.False);
+            ClearProtection(operation);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.False);
+            Assert.That(operation.BatchProtection.Contains(secondHash), Is.False);
+            ProtectKey(operation, key);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.True);
+            Assert.That(operation.BatchProtection.Contains(secondHash), Is.False);
             Assert.That(GetBitmap(), Is.SameAs(bitmap));
         }
 
@@ -567,21 +637,25 @@ namespace Garnet.test.cluster
         [Test]
         public void KeysSketchPreservesNamespaceCapacityAndSeededMembership()
         {
-            var sketch = new MigrationBatch<KeysMigrationFilter>(new());
+            var batchProtection = new LegacyBatchProtection<KeysMigrationFilter>(new());
+            var batch = new ArgSliceVector();
             var key = PinnedSpanByte.FromPinnedSpan("vector-index-key"u8);
-            sketch.HashAndStore(key);
+            Assert.That(batch.TryAddItem(key.ReadOnlySpan), Is.True);
             for (var i = 0; i < 1025; i++)
-                Assert.That(sketch.TryHashAndStore([7], BitConverter.GetBytes(i)), Is.True);
+                Assert.That(batch.TryAddItem([7], BitConverter.GetBytes(i)), Is.True);
+            batchProtection.Prepare(new CollectedBatch(batch));
             var seededHash = HashUtils.MurmurHash2x64A(BitConverter.GetBytes(1024), seed: 7);
-            Assert.That(sketch.Probe(seededHash, out _), Is.True);
-            Assert.That(sketch.Probe(HashUtils.MurmurHash2x64A(key.ReadOnlySpan), out _), Is.True);
-            Assert.That(sketch.Keys, Has.Count.EqualTo(1));
+            Assert.That(batchProtection.Contains(seededHash), Is.True);
+            Assert.That(batchProtection.Contains(HashUtils.MurmurHash2x64A(key.ReadOnlySpan)), Is.True);
+            Assert.That(batch.Count, Is.EqualTo(1026));
 
-            sketch.Clear();
-            Assert.That(sketch.Probe(seededHash, out _), Is.False);
-            Assert.That(sketch.TryHashAndStore([7], "new-namespaced-key"u8), Is.True);
-            Assert.That(sketch.Probe(HashUtils.MurmurHash2x64A("new-namespaced-key"u8, seed: 7), out _), Is.True);
-            Assert.That(sketch.Probe(seededHash, out _), Is.False);
+            batch.Clear();
+            batchProtection.Prepare(new CollectedBatch(batch));
+            Assert.That(batchProtection.Contains(seededHash), Is.False);
+            Assert.That(batch.TryAddItem([7], "new-namespaced-key"u8), Is.True);
+            batchProtection.Prepare(new CollectedBatch(batch));
+            Assert.That(batchProtection.Contains(HashUtils.MurmurHash2x64A("new-namespaced-key"u8, seed: 7)), Is.True);
+            Assert.That(batchProtection.Contains(seededHash), Is.False);
         }
 
         [TestCase(1024, 16)]
@@ -603,19 +677,19 @@ namespace Garnet.test.cluster
                 nodeId, null, null, nodeId, false, false, 10000, [0], null, TransferOption.SLOTS);
             var operation = GetSlotOperations(session)[0];
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
-            Assert.That(operation.sketch.TryHashAndStore(key), Is.True);
+            Assert.That(TryProtectBatchKey(operation, key), Is.True);
             var hash = HashUtils.MurmurHash2x64A(key);
-            Assert.That(operation.sketch.Probe(hash, out _), Is.True);
-            Assert.That(operation.sketch.Probe(hash ^ (uint)bucketCount, out _), Is.True);
-            Assert.That(operation.sketch.Probe(hash ^ (uint)(bucketCount >> 1), out _), Is.False);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (uint)bucketCount), Is.True);
+            Assert.That(operation.BatchProtection.Contains(hash ^ (uint)(bucketCount >> 1)), Is.False);
             for (var i = 0; i < 3; i++)
             {
                 var shift = 16 + i * 16;
-                Assert.That(operation.sketch.Probe(hash ^ (1UL << (shift + 14)), out _), Is.True);
-                Assert.That(operation.sketch.Probe(hash ^ (1UL << (shift + 13)), out _), Is.False);
+                Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << (shift + 14))), Is.True);
+                Assert.That(operation.BatchProtection.Contains(hash ^ (1UL << (shift + 13))), Is.False);
             }
-            operation.sketch.Clear();
-            Assert.That(operation.sketch.Probe(hash, out _), Is.False);
+            ClearProtection(operation);
+            Assert.That(operation.BatchProtection.Contains(hash), Is.False);
         }
 
         [Test]
@@ -811,32 +885,36 @@ namespace Garnet.test.cluster
         [TestCase(4, 65536, 3)]
         public void SketchMembershipRequiresEveryPosition(int namespaceLength, int bucketCount, int hashCount)
         {
-            var sketch = new MigrationBatch<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batch = new ArgSliceVector();
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
             ulong hash;
             if (namespaceLength == 0)
             {
-                Assert.That(sketch.TryHashAndStore(key), Is.True);
+                Assert.That(batch.TryAddItem(key), Is.True);
                 hash = HashUtils.MurmurHash2x64A(key);
             }
             else
             {
                 var ns = new byte[namespaceLength];
                 ns[0] = 7;
-                Assert.That(sketch.TryHashAndStore(ns, key), Is.True);
+                Assert.That(batch.TryAddItem(ns, key), Is.True);
                 hash = HashUtils.MurmurHash2x64A(key, seed: (uint)VectorManager.ExtractContextFromNamespaces(ns));
             }
-            AssertSketchMembership(sketch, hash, hashCount);
+            batchProtection.Prepare(new CollectedBatch(batch));
+            AssertMembership(ref batchProtection, hash, hashCount);
         }
 
         [TestCase(1, 2)]
         [TestCase(65536, 3)]
         public void ExplicitKeysSketchRequiresEveryPosition(int bucketCount, int hashCount)
         {
-            var sketch = new MigrationBatch<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
             var key = PinnedSpanByte.FromPinnedSpan("migration-filter-key"u8);
-            sketch.HashAndStore(key);
-            AssertSketchMembership(sketch, HashUtils.MurmurHash2x64A(key.ReadOnlySpan), hashCount);
+            var keys = new ArgSliceVector();
+            Assert.That(keys.TryAddItem(key.ReadOnlySpan), Is.True);
+            batchProtection.Prepare(new CollectedBatch(keys));
+            AssertMembership(ref batchProtection, HashUtils.MurmurHash2x64A(key.ReadOnlySpan), hashCount);
         }
 
         [Test]
@@ -844,11 +922,14 @@ namespace Garnet.test.cluster
         {
             var bucketCount = bucketed ? 1 << 16 : 1;
             var hashCount = bucketed ? 3 : 2;
-            var sketch = new MigrationBatch<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
-            Assert.That(sketch.TryHashAndStore("previous-filter-key"u8), Is.True);
+            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batch = new ArgSliceVector();
+            Assert.That(batch.TryAddItem("previous-filter-key"u8), Is.True);
+            batchProtection.Prepare(new CollectedBatch(batch));
             var previousHash = HashUtils.MurmurHash2x64A("previous-filter-key"u8);
-            sketch.SetStatus(SketchStatus.MIGRATED);
-            var batch = sketch.argSliceVector;
+            batchProtection.PublishStateTransition(BatchState.Transmitting);
+            batchProtection.PublishStateTransition(BatchState.Deleting);
+            batchProtection.PublishStateTransition(BatchState.Committed);
             batch.Clear();
 
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
@@ -866,62 +947,67 @@ namespace Garnet.test.cluster
                 hash = HashUtils.MurmurHash2x64A(key, seed: (uint)VectorManager.ExtractContextFromNamespaces(ns));
             }
 
-            sketch.RebuildMembership();
-            Assert.That(sketch.argSliceVector, Is.SameAs(batch));
+            batchProtection.Prepare(new CollectedBatch(batch));
+            Assert.That(batchProtection.State, Is.EqualTo(BatchState.Idle));
             Assert.That(batch.Count, Is.EqualTo(1));
-            Assert.That(sketch.Probe(previousHash, out _), Is.False);
-            AssertSketchMembership(sketch, hash, hashCount);
+            Assert.That(batchProtection.Contains(previousHash), Is.False);
+            AssertMembership(ref batchProtection, hash, hashCount);
         }
 
         [Test]
         public void RetiredBatchAllowsAccessAndClearsMembershipBeforeReuse()
         {
             var operations = CreateSlotOperations();
-            var sketch = operations[0].sketch;
+            var worker = operations[0];
             var key = PinnedSpanByte.FromPinnedSpan("migration-access-key"u8);
             var hash = HashUtils.MurmurHash2x64A(key.ReadOnlySpan);
-            Assert.That(sketch.TryHashAndStore(key.ReadOnlySpan), Is.True);
-            sketch.SetStatus(SketchStatus.DELETING);
+            Assert.That(worker.BatchKeys.TryAddItem(key.ReadOnlySpan), Is.True);
+            worker.PrepareBatch();
+            worker.PublishStateTransition(BatchState.Transmitting);
+            worker.PublishStateTransition(BatchState.Deleting);
             Assert.That(session.CanAccessKey(key, 0, readOnly: false), Is.False);
 
-            sketch.RetireBatch();
+            // Retire the batch as a worker does after its last batch.
+            worker.BatchKeys.Clear();
+            worker.PublishStateTransition(BatchState.Idle);
 
-            Assert.That(sketch.argSliceVector.IsEmpty, Is.True);
-            Assert.That(sketch.Probe(hash, out var status), Is.True, "Retirement retains the physical bitmap.");
-            Assert.That(status, Is.EqualTo(SketchStatus.INITIALIZING));
+            Assert.That(worker.BatchKeys.IsEmpty, Is.True);
+            Assert.That(worker.BatchProtection.Contains(hash), Is.True, "Retirement retains the physical bitmap.");
+            Assert.That(worker.State, Is.EqualTo(BatchState.Idle));
             Assert.That(session.CanAccessKey(key, 0, readOnly: false), Is.True);
             Assert.That(session.CanAccessKey(key, 0, readOnly: true), Is.True);
 
-            Assert.That(sketch.argSliceVector.TryAddItem("next-filter-key"u8), Is.True);
-            sketch.RebuildMembership();
-            sketch.SetStatus(SketchStatus.DELETING);
-            Assert.That(sketch.Probe(hash, out _), Is.False, "Rebuilding removes retired membership.");
+            Assert.That(worker.BatchKeys.TryAddItem("next-filter-key"u8), Is.True);
+            worker.PrepareBatch();
+            worker.PublishStateTransition(BatchState.Transmitting);
+            worker.PublishStateTransition(BatchState.Deleting);
+            Assert.That(worker.BatchProtection.Contains(hash), Is.False, "Rebuilding removes retired membership.");
             var nextHash = HashUtils.MurmurHash2x64A("next-filter-key"u8);
-            Assert.That(sketch.Probe(nextHash, out status), Is.True);
-            Assert.That(status, Is.EqualTo(SketchStatus.DELETING));
+            Assert.That(worker.BatchProtection.Contains(nextHash), Is.True);
+            Assert.That(worker.State, Is.EqualTo(BatchState.Deleting));
         }
 
-        static void AssertSketchMembership(MigrationBatch<BucketedBloomFilter> sketch, ulong hash, int hashCount = 2)
+        static void AssertMembership(ref LegacyBatchProtection<BucketedBloomFilter> batchProtection, ulong hash, int hashCount = 2)
         {
             var hashBits = 48 / hashCount;
             var positions = Enumerable.Range(0, hashCount)
                 .Select(i => (int)(hash >> (16 + i * hashBits)) & 63).ToArray();
             var missing = Enumerable.Range(0, 64).First(bit => !positions.Contains(bit));
 
-            sketch.SetStatus(SketchStatus.DELETING);
-            Assert.That(sketch.Probe(hash, out var status), Is.True);
-            Assert.That(status, Is.EqualTo(SketchStatus.DELETING));
+            ForceState(ref batchProtection, BatchState.Deleting);
+            Assert.That(batchProtection.Contains(hash), Is.True);
+            Assert.That(batchProtection.State, Is.EqualTo(BatchState.Deleting));
             for (var i = 0; i < hashCount; i++)
             {
                 var shift = 16 + i * hashBits;
                 var absent = (hash & ~(63UL << shift)) | ((ulong)missing << shift);
-                Assert.That(sketch.Probe(absent, out status), Is.False);
-                Assert.That(status, Is.EqualTo(SketchStatus.INITIALIZING));
+                Assert.That(batchProtection.Contains(absent), Is.False);
             }
 
-            sketch.Clear();
-            Assert.That(sketch.Probe(hash, out status), Is.False);
-            Assert.That(status, Is.EqualTo(SketchStatus.INITIALIZING));
+            ForceState(ref batchProtection, BatchState.Idle);
+            batchProtection.Prepare(new CollectedBatch(new ArgSliceVector()));
+            Assert.That(batchProtection.Contains(hash), Is.False);
+            Assert.That(batchProtection.State, Is.EqualTo(BatchState.Idle));
         }
 
         [TestCase(false)]
@@ -975,9 +1061,11 @@ namespace Garnet.test.cluster
             var reader = await CreateClusterSessionAsync(connection, deadline.Token);
             var caller = new ClusterSession(provider, null, null, null, null, default, default, default, null);
             CreateKeysMigration(caller);
-            var key = operation.sketch.Keys[0].Item1;
+            var key = operation.Keys[0].Item1;
             Assert.That(operation.LocalSession.BasicGarnetApi.SET(key, PinnedSpanByte.FromPinnedSpan("value"u8)), Is.EqualTo(GarnetStatus.OK));
-            operation.sketch.Keys[0] = (key, true);
+            operation.Keys[0] = (key, true);
+            if (deleting)
+                operation.PublishStateTransition(BatchState.Transmitting);
             var cancellation = GetCancellationSource(session);
             Task<bool> migrate = null;
             try
@@ -987,8 +1075,8 @@ namespace Garnet.test.cluster
                 migrate = deleting
                     ? (Task<bool>)typeof(MigrateSession).GetMethod("DeleteKeysAsync", BindingFlags.Instance | BindingFlags.NonPublic).Invoke(session, null)
                     : session.MigrateKeysAsync();
-                Assert.That(() => operation.sketch.Status,
-                    Is.EqualTo(deleting ? SketchStatus.DELETING : SketchStatus.TRANSMITTING).After(5_000, 10));
+                Assert.That(() => operation.State,
+                    Is.EqualTo(deleting ? BatchState.Deleting : BatchState.Transmitting).After(5_000, 10));
                 Assert.That(() => provider.garnetEpoch.GetCurrentEpoch(),
                     Is.GreaterThan(reader.LocalCurrentEpoch).After(5_000, 10));
                 Assert.That(migrate.IsCompleted, Is.False);
@@ -1020,9 +1108,10 @@ namespace Garnet.test.cluster
         {
             var caller = new ClusterSession(provider, null, null, null, null, default, default, default, null);
             CreateKeysMigration(caller);
-            var key = operation.sketch.Keys[0].Item1;
+            var key = operation.Keys[0].Item1;
             Assert.That(operation.LocalSession.BasicGarnetApi.SET(key, PinnedSpanByte.FromPinnedSpan("value"u8)), Is.EqualTo(GarnetStatus.OK));
-            operation.sketch.Keys[0] = (key, true);
+            operation.Keys[0] = (key, true);
+            operation.PublishStateTransition(BatchState.Transmitting);
             GetCancellationSource(session).Cancel();
             try
             {
@@ -1080,8 +1169,8 @@ namespace Garnet.test.cluster
                     ExceptionInjectionHelper.EnableException(pause);
                 }
 
-                Assert.That(() => operations[0].sketch.Status,
-                    Is.EqualTo(deleting ? SketchStatus.DELETING : SketchStatus.TRANSMITTING).After(5_000, 10));
+                Assert.That(() => operations[0].State,
+                    Is.EqualTo(deleting ? BatchState.Deleting : BatchState.Transmitting).After(5_000, 10));
                 Assert.That(() => provider.garnetEpoch.GetCurrentEpoch(),
                     Is.GreaterThan(reader.LocalCurrentEpoch).After(5_000, 10));
                 Assert.That(migrate.IsCompleted, Is.False);
@@ -1089,7 +1178,7 @@ namespace Garnet.test.cluster
 
                 Assert.That(await migrate.WaitAsync(deadline.Token), Is.False);
                 Assert.That(reader.LocalCurrentEpoch, Is.Not.Zero, "The reader has not drained.");
-                Assert.That(operations[0].sketch.argSliceVector.IsEmpty, Is.True);
+                Assert.That(operations[0].BatchKeys.IsEmpty, Is.True);
             }
             finally
             {
@@ -1122,38 +1211,38 @@ namespace Garnet.test.cluster
                 .Invoke(session, [operations[0], keys, CancellationToken.None]);
 
             Assert.That(await migrate.WaitAsync(TimeSpan.FromSeconds(5)), Is.False);
-            Assert.That(operations[0].sketch.argSliceVector.IsEmpty, Is.True);
-            Assert.That(operations[0].sketch.Status, Is.EqualTo(SketchStatus.INITIALIZING));
+            Assert.That(operations[0].BatchKeys.IsEmpty, Is.True);
+            Assert.That(operations[0].State, Is.EqualTo(BatchState.Idle));
         }
 #endif
 
-        [TestCase(SketchStatus.INITIALIZING, SketchStatus.DELETING, true, false)]
-        [TestCase(SketchStatus.MIGRATED, SketchStatus.TRANSMITTING, false, false)]
-        [TestCase(SketchStatus.TRANSMITTING, SketchStatus.DELETING, true, false)]
-        [TestCase(SketchStatus.TRANSMITTING, SketchStatus.MIGRATED, true, true)]
-        public void AccessChecksPreserveProtectionAcrossSketchSizes(SketchStatus first, SketchStatus second, bool readOnly, bool expected)
+        [TestCase(BatchState.Idle, BatchState.Deleting, true, false)]
+        [TestCase(BatchState.Committed, BatchState.Transmitting, false, false)]
+        [TestCase(BatchState.Transmitting, BatchState.Deleting, true, false)]
+        [TestCase(BatchState.Transmitting, BatchState.Committed, true, true)]
+        public void AccessChecksPreserveProtectionAcrossSketchSizes(BatchState first, BatchState second, bool readOnly, bool expected)
         {
             var operations = CreateSlotOperations();
             var key = PinnedSpanByte.FromPinnedSpan("migration-access-key"u8);
-            operations[0].sketch.HashAndStore(key);
-            operations[0].sketch.SetStatus(first);
-            operations[1].sketch.HashAndStore(key);
-            operations[1].sketch.SetStatus(second);
+            ProtectKey(operations[0], key);
+            ForceState(ref operations[0].BatchProtection, first);
+            ProtectKey(operations[1], key);
+            ForceState(ref operations[1].BatchProtection, second);
 
             Assert.That(session.CanAccessKey(key, 0, readOnly), Is.EqualTo(expected));
         }
 
-        [TestCase(SketchStatus.TRANSMITTING)]
-        [TestCase(SketchStatus.DELETING)]
-        public void WriteDenialStopsBeforeLaterWorkers(SketchStatus state)
+        [TestCase(BatchState.Transmitting)]
+        [TestCase(BatchState.Deleting)]
+        public void WriteDenialStopsBeforeLaterWorkers(BatchState state)
         {
             var operations = CreateSlotOperations();
             var key = PinnedSpanByte.FromPinnedSpan("migration-access-key"u8);
-            operations[0].sketch.HashAndStore(key);
-            operations[0].sketch.SetStatus(state);
-            operations[1].sketch.HashAndStore(key);
+            ProtectKey(operations[0], key);
+            ForceState(ref operations[0].BatchProtection, state);
+            ProtectKey(operations[1], key);
             // An invalid trailing state makes an unnecessary probe observable.
-            operations[1].sketch.SetStatus((SketchStatus)byte.MaxValue);
+            ForceState(ref operations[1].BatchProtection, (BatchState)byte.MaxValue);
 
             Assert.That(session.CanAccessKey(key, 0, readOnly: false), Is.False);
         }
@@ -1338,7 +1427,7 @@ namespace Garnet.test.cluster
             {
                 Assert.That(await operation.InitializeAsync(), Is.True);
                 client.SetClusterMigrateHeader(provider.clusterManager.CurrentConfig.LocalNodeId, false, false);
-                operation.sketch.HashAndStore(PinnedSpanByte.FromPinnedSpan("disposal-key"u8));
+                ProtectKey(operation, PinnedSpanByte.FromPinnedSpan("disposal-key"u8));
 
                 Assert.ThrowsAsync<OperationCanceledException>(() => operation.TransmitKeysAsync(_ =>
                 {
@@ -1435,20 +1524,20 @@ namespace Garnet.test.cluster
         {
             CreateOperation(3, copy, deleteBatchSize: deleteBatchSize);
             for (var i = 0; i < 513; i++)
-                Assert.That(operation.sketch.TryHashAndStore(Encoding.ASCII.GetBytes($"delete-key-{i}")), Is.True);
+                Assert.That(operation.BatchKeys.TryAddItem(Encoding.ASCII.GetBytes($"delete-key-{i}")), Is.True);
 
             var index = 0;
-            foreach (var (_, key, _) in operation.sketch.argSliceVector)
+            foreach (var (_, key, _) in operation.BatchKeys)
             {
                 Assert.That(operation.LocalSession.BasicGarnetApi.SET(key, PinnedSpanByte.FromPinnedSpan("value"u8)), Is.EqualTo(GarnetStatus.OK));
-                operation.sketch.HashAndStore(key);
-                operation.sketch.Keys[index] = (key, index % 3 != 0);
+                operation.Keys.Add((key, index % 3 != 0));
                 index++;
             }
+            operation.PrepareKeys();
 
             operation.DeleteKeys();
 
-            foreach (var (key, transmitted) in operation.sketch.Keys)
+            foreach (var (key, transmitted) in operation.Keys)
                 Assert.That(operation.LocalSession.BasicGarnetApi.EXISTS(key), Is.EqualTo(copy || !transmitted ? GarnetStatus.OK : GarnetStatus.NOTFOUND));
         }
 

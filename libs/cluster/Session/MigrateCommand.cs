@@ -98,7 +98,7 @@ namespace Garnet.cluster
             var replaceOption = false;
             string username = null;
             string passwd = null;
-            MigrationBatch<KeysMigrationFilter> sketch = null;
+            List<(PinnedSpanByte, bool)> keys = null;
             HashSet<int> slots = null;
 
             ClusterConfig current = null;
@@ -161,8 +161,7 @@ namespace Garnet.cluster
             if (keySlice.Length > 0)
             {
                 transferOption = TransferOption.KEYS;
-                sketch = new(new KeysMigrationFilter());
-                sketch.HashAndStore(keySlice);
+                keys = [(keySlice, false)];
             }
 
             var currTokenIdx = 5;
@@ -190,7 +189,7 @@ namespace Garnet.cluster
                         pstate = MigrateCmdParseState.MULTI_TRANSFER_OPTION;
 
                     transferOption = TransferOption.KEYS;
-                    sketch ??= new(new KeysMigrationFilter());
+                    keys ??= [];
                     while (currTokenIdx < parseState.Count)
                     {
                         var currKeySlice = parseState.GetArgSliceByRef(currTokenIdx++);
@@ -220,8 +219,8 @@ namespace Garnet.cluster
                             continue;
                         }
 
-                        // Add key to sketch
-                        sketch.HashAndStore(currKeySlice);
+                        // Add key to the batch
+                        keys.Add((currKeySlice, false));
                         _ = slots.Add(slot);
                     }
                 }
@@ -349,7 +348,7 @@ namespace Garnet.cluster
 
             #endregion
 
-            logger?.LogDebug("MIGRATE COPY:{copyOption} REPLACE:{replaceOption} OpType:{opType}", copyOption, replaceOption, (sketch != null ? "KEYS" : "SLOTS"));
+            logger?.LogDebug("MIGRATE COPY:{copyOption} REPLACE:{replaceOption} OpType:{opType}", copyOption, replaceOption, (keys != null ? "KEYS" : "SLOTS"));
 
             #region scheduleMigration
             if (!clusterProvider.migrationManager.TryAddMigrationTask(
@@ -364,7 +363,7 @@ namespace Garnet.cluster
                 replaceOption,
                 timeout,
                 slots,
-                sketch,
+                keys,
                 transferOption,
                 out var mSession))
             {
