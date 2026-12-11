@@ -296,7 +296,7 @@ namespace Garnet.server
                         }
                         else
                         {
-                            keyEntries.UnlockAllKeys();
+                            keyEntries.UnlockAllTransactionKeys();
                         }
 
                         if (vectorContextMetadataLocked)

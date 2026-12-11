@@ -186,7 +186,7 @@ namespace Garnet.server
             return true;
         }
 
-        internal void UnlockAllKeys()
+        internal void UnlockAllTransactionKeys()
         {
             phase = 2;
             if (unifiedStoreKeyLocked && keyCount > 0)

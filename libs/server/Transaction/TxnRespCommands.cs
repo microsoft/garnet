@@ -221,7 +221,7 @@ namespace Garnet.server
                 txnManager.LockVectorSetContextMetadata();
 
                 // Still need to lock the outer index key
-                txnManager.LockKeys(commandInfo, isSubCommand);
+                txnManager.LockTransactionKeys(commandInfo, isSubCommand);
             }
             else if (cmd == RespCommand.KEYS)
             {
@@ -232,7 +232,7 @@ namespace Garnet.server
             }
             else
             {
-                txnManager.LockKeys(commandInfo, isSubCommand);
+                txnManager.LockTransactionKeys(commandInfo, isSubCommand);
             }
 
             txnManager.commandFlags |= cmd switch
