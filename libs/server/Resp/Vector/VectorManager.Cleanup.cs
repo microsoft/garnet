@@ -25,6 +25,8 @@ namespace Garnet.server
         /// </summary>
         private sealed class PostDropCleanupFunctions : IScanIteratorFunctions
         {
+            bool IScanIteratorFunctions.IncludeValues => false;
+
             private readonly StorageSession storageSession;
             private readonly FrozenSet<ulong> contexts;
 
@@ -269,14 +271,14 @@ namespace Garnet.server
             {
                 await cleanupGate.WaitAsync().ConfigureAwait(false);
 
-                // Each item is one outstanding scan
-                if (!cleanupTaskChannel.TryRead(out _))
-                {
-                    continue;
-                }
-
                 try
                 {
+                    // Each item is one outstanding scan
+                    if (!cleanupTaskChannel.TryRead(out _))
+                    {
+                        continue;
+                    }
+
                     // TODO: this doesn't work with non-RESP impls... which maybe we don't care about?
                     using var cleanupSession = (RespServerSession)getTempSession();
                     if (cleanupSession.activeDbId != dbId && !cleanupSession.TrySwitchActiveDatabaseSession(dbId))

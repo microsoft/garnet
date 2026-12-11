@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Threading;
 using Garnet.common;
 using Garnet.networking;
@@ -8,10 +9,19 @@ using Microsoft.Extensions.Logging;
 
 namespace Garnet.cluster
 {
-    internal class ReplicaReplayDriverStore(ClusterProvider clusterProvider, ILogger logger)
+    internal class ReplicaReplayDriverStore(ClusterProvider clusterProvider, ILogger logger) : IDisposable
     {
         readonly ClusterProvider clusterProvider = clusterProvider;
         readonly ILogger logger = logger;
+        readonly string primaryNodeId = clusterProvider.clusterManager.CurrentConfig.LocalNodePrimaryId;
+        bool connected;
+
+        /// <summary>
+        /// Whether all streams from the specified primary have initialized and this replay group is still active.
+        /// </summary>
+        /// <param name="nodeId">Primary node ID.</param>
+        public bool IsConnectedTo(string nodeId)
+            => nodeId != null && primaryNodeId == nodeId && Volatile.Read(ref connected) && !Volatile.Read(ref disposed);
 
         /// <summary>
         /// Get replay driver for given sublogIdx
@@ -46,20 +56,28 @@ namespace Garnet.cluster
         /// </summary>
         readonly CancellationTokenSource cts = new();
 
+        internal CancellationToken ReplayCancellationToken => cts.Token;
+
         /// <summary>
         /// Add replica replay driver to this store
         /// </summary>
         /// <param name="physicalSublogIdx"></param>
         /// <param name="networkSender"></param>
-        public void AddReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender)
+        /// <returns>Whether the stream was initialized in this replay group.</returns>
+        public bool AddReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender)
         {
             try
             {
                 _lock.ReadLock();
                 if (disposed)
-                    return;
+                    return false;
+                if (replicaReplayDrivers[physicalSublogIdx] != null)
+                    return false;
                 replicaReplayDrivers[physicalSublogIdx] = new ReplicaReplayDriver(physicalSublogIdx, clusterProvider, networkSender, cts, logger);
-                _ = barrier?.SignalAndWait(clusterProvider.serverOptions.ReplicaSyncTimeout, cts.Token);
+                if (barrier != null && !barrier.SignalAndWait(clusterProvider.serverOptions.ReplicaSyncTimeout, cts.Token))
+                    throw new GarnetException("Timed out initializing replica AOF streams", LogLevel.Warning, clientResponse: false);
+                Volatile.Write(ref connected, true);
+                return true;
             }
             finally
             {
@@ -77,7 +95,7 @@ namespace Garnet.cluster
                 _lock.WriteLock();
                 if (disposed)
                     return;
-                disposed = true;
+                Volatile.Write(ref disposed, true);
             }
             finally
             {
