@@ -1,8 +1,10 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
@@ -145,7 +147,66 @@ namespace Garnet.cluster
             => migrationTaskStore.TryRemove(targetNodeId);
 
         /// <summary>
-        /// Check if provided key can be operated on.
+        /// Back-off envelope between probes while a request waits for a migration batch to clear its key.
+        /// </summary>
+        static readonly TimeSpan KeyAccessMinBackoff = TimeSpan.FromMilliseconds(1), KeyAccessMaxBackoff = TimeSpan.FromMilliseconds(16);
+
+        /// <summary>
+        /// Wait until no in-flight migration batch blocks a request on <paramref name="key"/>, in a MIGRATING slot,
+        /// then report whether the source owns the key.
+        /// </summary>
+        /// <remarks>
+        /// The key protection policy is created here for this request only, bound to <paramref name="api"/>, so it never
+        /// sees another session's storage API. While waiting, releases the epoch <paramref name="clusterSession"/> is gated
+        /// on so that the migration's epoch barriers can complete. If that epoch changed meanwhile, the slot's configuration
+        /// may have changed too, so this returns false with <paramref name="retry"/> set and the caller must verify the slot again.
+        /// </remarks>
+        /// <param name="api">Storage API of the calling client session.</param>
+        /// <param name="clusterSession">The calling client session, whose epoch is released while waiting.</param>
+        /// <param name="key">The requested key.</param>
+        /// <param name="slot">Slot of <paramref name="key"/>.</param>
+        /// <param name="readOnly">Whether the request only reads the key.</param>
+        /// <param name="retry">Set when the epoch changed while waiting.</param>
+        /// <returns>True if the source owns the key and serves the request; false if the request is redirected with -ASK, or on retry.</returns>
+        public bool WaitForKeyAccess(ref BasicGarnetApi api, ClusterSession clusterSession,
+            PinnedSpanByte key, int slot, bool readOnly, out bool retry)
+        {
+            var keyProtectionPolicy = new CollectionBasedKeyProtectionPolicy(ref api);
+            return WaitForKeyAccess(ref keyProtectionPolicy, clusterSession, key, slot, readOnly, out retry);
+        }
+
+        bool WaitForKeyAccess<TKeyProtectionPolicy>(ref TKeyProtectionPolicy keyProtectionPolicy, ClusterSession clusterSession,
+            PinnedSpanByte key, int slot, bool readOnly, out bool retry)
+            where TKeyProtectionPolicy : IKeyProtectionPolicy, allows ref struct
+        {
+            retry = false;
+            var epoch = clusterSession.EpochForWait;
+            // Probes scan migration workers, so bound CPU-local retries before parking this synchronous caller.
+            var spinner = ConfiguredSpinWait.CpuLocal();
+            // Created on the first park only, so requests that never wait pay nothing for it.
+            ExponentialBackoff backoff = default;
+            KeyAccess access;
+            while ((access = migrationTaskStore.CanOperateOnKey(ref keyProtectionPolicy, key, slot, readOnly)) == KeyAccess.Wait)
+            {
+                clusterSession.ReleaseEpochForWait();
+                if (!spinner.TryWait())
+                {
+                    if (backoff.FailureCount == 0)
+                        backoff = new(KeyAccessMinBackoff, KeyAccessMaxBackoff);
+                    Thread.Sleep(backoff.RecordFailure());
+                }
+                clusterSession.AcquireEpochAfterWait();
+                if (epoch != clusterSession.EpochForWait)
+                {
+                    retry = true;
+                    return false;
+                }
+            }
+            return access == KeyAccess.Ok;
+        }
+
+        /// <summary>
+        /// Check if provided key can be operated on, without the existence check. Client requests use <see cref="WaitForKeyAccess"/>.
         /// </summary>
         /// <param name="slot"></param>
         /// <param name="key"></param>

@@ -1,14 +1,11 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-using System;
-using Garnet.server;
-using Tsavorite.core;
-
 namespace Garnet.cluster
 {
     /// <summary>
-    /// Protects the keys of a migrating slot while their batch is sent, and decides how client requests on them are served.
+    /// Protects the keys of a migrating slot while their batch is sent. Client requests on those keys are decided by an
+    /// <see cref="IKeyProtectionPolicy"/>, which reads the published state of every migrate operation's batch protection.
     /// </summary>
     /// <remarks>
     /// <para>
@@ -19,7 +16,7 @@ namespace Garnet.cluster
     /// </para>
     /// <para>
     /// One writer (the migrate operation) calls <see cref="Prepare"/> and <see cref="PublishStateTransition"/>; any number of
-    /// client sessions call <see cref="Check"/>. The session runs an epoch barrier after every published transition
+    /// client sessions read its published state through an <see cref="IKeyProtectionPolicy"/>. The session runs an epoch barrier after every published transition
     /// except the one to <see cref="BatchState.Idle"/>, which is what makes the plain field writes visible in order.
     /// </para>
     /// </remarks>
@@ -39,18 +36,6 @@ namespace Garnet.cluster
         /// MIGRATE ... KEYS has no range, so it can only use batch protections that return false.
         /// </summary>
         static abstract bool RequiresAddressRange { get; }
-
-        /// <summary>
-        /// Decide how a request on <paramref name="key"/>, in a slot this session migrates, is served.
-        /// The decision covers every migrate operation of the session.
-        /// </summary>
-        /// <typeparam name="TApi">Storage API of the calling session, kept generic so storage calls stay direct.</typeparam>
-        /// <param name="api">Storage API of the calling session, used by batch protections that look the key up.</param>
-        /// <param name="operations">All the session's migrate operations, whose batch protections are read in place.</param>
-        /// <param name="key">The requested key.</param>
-        /// <param name="readOnly">Whether the request only reads the key.</param>
-        static abstract KeyAccess Check<TApi>(ref TApi api, ReadOnlySpan<MigrateSession.MigrateOperation<TSelf>> operations, PinnedSpanByte key, bool readOnly)
-            where TApi : IGarnetApi;
 
         /// <summary>
         /// Currently published state.

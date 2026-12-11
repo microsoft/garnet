@@ -63,7 +63,7 @@ namespace Garnet.cluster
 
             /// <summary>
             /// This operation's batch protection, by reference. Client sessions read it through
-            /// <see cref="IMigrationBatchProtection{TSelf}.Check"/>; never copy it into a local.
+            /// <see cref="IKeyProtectionPolicy.CanOperateOnKey"/>; never copy it into a local.
             /// </summary>
             public ref TBatchProtection BatchProtection => ref batchProtection;
 

@@ -1,7 +1,6 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -13,8 +12,6 @@ namespace Garnet.cluster
 {
     internal sealed unsafe partial class ClusterSession : IClusterSession
     {
-        ExponentialBackoff migrationAccessBackoff = new(TimeSpan.FromMilliseconds(1), TimeSpan.FromMilliseconds(16));
-
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool Exists(PinnedSpanByte keySlice)
             => basicGarnetApi.EXISTS(keySlice) == GarnetStatus.OK;
@@ -105,7 +102,7 @@ namespace Garnet.cluster
 
                 if (waitForStableSlot && state is SlotState.IMPORTING or SlotState.MIGRATING)
                 {
-                    WaitForSlotToStabalize(_slot, keySlice, ref config);
+                    WaitForSlotToStabilize(_slot, keySlice, ref config);
                     goto tryAgain;
                 }
 
@@ -152,33 +149,14 @@ namespace Garnet.cluster
                 }
             }
 
+            // For both read and read/write ops we need to ensure that key will not be removed
+            // while we try to operate on it so we will delay the corresponding operation
+            // as long as the key is being actively transmitted
             bool CanOperateOnKey(ref PinnedSpanByte key, int slot, bool readOnly, out bool retry)
-            {
-                retry = false;
-                var epoch = EpochForWait;
-                // Probes scan migration workers, so bound CPU-local retries before parking this synchronous caller.
-                var spinner = ConfiguredSpinWait.CpuLocal();
-                migrationAccessBackoff.Reset();
-                // For both read and read/write ops we need to ensure that key will not be removed
-                // while we try to operate on it so we will delay the corresponding operation
-                // as long as the key is being actively migrated
-                while (!clusterProvider.migrationManager.CanAccessKey(key, slot, readOnly))
-                {
-                    ReleaseEpochForWait();
-                    if (!spinner.TryWait())
-                        Thread.Sleep(migrationAccessBackoff.RecordFailure());
-                    AcquireEpochAfterWait();
-                    if (epoch != EpochForWait)
-                    {
-                        retry = true;
-                        return false;
-                    }
-                }
-                return Exists(key);
-            }
+                => clusterProvider.migrationManager.WaitForKeyAccess(ref basicGarnetApi, this, key, slot, readOnly, out retry);
 
 
-            void WaitForSlotToStabalize(ushort slot, PinnedSpanByte keySlice, ref ClusterConfig config)
+            void WaitForSlotToStabilize(ushort slot, PinnedSpanByte keySlice, ref ClusterConfig config)
             {
                 // For Vector Set ops specifically, we need a slot to be stable (or faulted, but not migrating) before writes can proceed
                 //

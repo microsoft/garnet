@@ -267,17 +267,17 @@ namespace Garnet.cluster
         /// Releases the epoch that this session's progress is gated on, before a wait that depends on other sessions
         /// moving past a configuration change.
         /// </summary>
-        void ReleaseEpochForWait() => (epochOwner ?? this).ReleaseCurrentEpoch();
+        internal void ReleaseEpochForWait() => (epochOwner ?? this).ReleaseCurrentEpoch();
 
         /// <summary>
         /// Re-acquires the epoch released by <see cref="ReleaseEpochForWait"/>.
         /// </summary>
-        void AcquireEpochAfterWait() => (epochOwner ?? this).AcquireCurrentEpoch();
+        internal void AcquireEpochAfterWait() => (epochOwner ?? this).AcquireCurrentEpoch();
 
         /// <summary>
         /// The epoch announced by the session that <see cref="ReleaseEpochForWait"/> and <see cref="AcquireEpochAfterWait"/> act on.
         /// </summary>
-        long EpochForWait => (epochOwner ?? this).LocalCurrentEpoch;
+        internal long EpochForWait => (epochOwner ?? this).LocalCurrentEpoch;
 
         /// <summary>
         /// Release epoch, wait for config transition and re-acquire the epoch
