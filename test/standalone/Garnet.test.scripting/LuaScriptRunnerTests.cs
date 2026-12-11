@@ -8,11 +8,14 @@ using System.Linq;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
+using Garnet.server.Lua;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
+using StackExchange.Redis;
 
 namespace Garnet.test
 {
@@ -856,6 +859,181 @@ namespace Garnet.test
 
                     ClassicAssert.IsFalse(runner.NeedsDispose);
                 }
+            }
+        }
+
+        [Test]
+        public void TimeoutRegistrationBitLayout()
+        {
+            using var timeoutManager = new LuaTimeoutManager(TimeSpan.FromMilliseconds(100));
+            var reg = timeoutManager.RegisterForTimeout(null);
+            try
+            {
+                reg.SetCookie(42);
+                ClassicAssert.AreEqual(42u, reg.Cookie);
+                ClassicAssert.AreEqual(0u, reg.Count);
+
+                ClassicAssert.IsFalse(reg.AdvanceTimeout(out _));
+                ClassicAssert.AreEqual(42u, reg.Cookie);
+                ClassicAssert.AreEqual(1u, reg.Count);
+            }
+            finally
+            {
+                reg.Dispose();
+            }
+        }
+
+        [Test]
+        public void SessionScriptCacheRequestTimeoutWithStaleCookieDoesNotThrow()
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            try
+            {
+                using var timeoutManager = new LuaTimeoutManager(TimeSpan.FromMilliseconds(100));
+                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableLua: true, luaTimeout: TimeSpan.FromMilliseconds(100));
+                server.Start();
+
+                var cache = new SessionScriptCache(server.Provider.StoreWrapper, authenticator: null, timeoutManager);
+                try
+                {
+                    // Register timeoutRegistration via real script compilation path, then call RequestTimeout with stale/zero cookie after StopRunningScript
+                    ReadOnlySpan<byte> source = "return 1"u8;
+                    Span<byte> digest = stackalloc byte[SessionScriptCache.SHA1Len];
+                    cache.GetScriptDigest(source, digest);
+                    var key = new ScriptHashKey(digest);
+                    ClassicAssert.IsTrue(cache.TryGetOrCreateRunnerFromSource(null, source, key, out var handle, out var runner, out _));
+                    using (handle)
+                    {
+                        ClassicAssert.IsTrue(cache.StartRunningScript(runner));
+                        cache.StopRunningScript();
+                        Assert.DoesNotThrow(() => cache.RequestTimeout(0));
+                        Assert.DoesNotThrow(() => cache.RequestTimeout(1));
+                    }
+                }
+                finally
+                {
+                    cache.Dispose();
+                }
+
+                // Calling RequestTimeout after cache disposal must also return cleanly without throwing
+                Assert.DoesNotThrow(() => cache.RequestTimeout(1));
+            }
+            finally
+            {
+                TestUtils.OnTearDown(waitForDelete: true);
+            }
+        }
+
+        [Test]
+        public async Task SessionScriptCacheDisposeWhileInfiniteScriptRunningCompletesOnTimeoutAsync()
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            try
+            {
+                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableLua: true, luaTimeout: TimeSpan.FromMilliseconds(250));
+                server.Start();
+
+                var cache = new SessionScriptCache(server.Provider.StoreWrapper, authenticator: null, server.Provider.StoreWrapper.luaTimeoutManager);
+                ReadOnlySpan<byte> source = "while true do end"u8;
+                Span<byte> digest = stackalloc byte[SessionScriptCache.SHA1Len];
+                cache.GetScriptDigest(source, digest);
+                var key = new ScriptHashKey(digest);
+                ClassicAssert.IsTrue(cache.TryGetOrCreateRunnerFromSource(null, source, key, out var handle, out var runner, out _));
+
+                using (handle)
+                {
+                    using var scriptStarted = new ManualResetEventSlim(false);
+                    Exception scriptException = null;
+
+                    var runTask = Task.Run(() =>
+                    {
+                        ClassicAssert.IsTrue(cache.StartRunningScript(runner));
+                        scriptStarted.Set();
+                        try
+                        {
+                            _ = runner.RunForRunner([], []);
+                        }
+                        catch (Exception ex)
+                        {
+                            scriptException = ex;
+                        }
+                        finally
+                        {
+                            cache.StopRunningScript();
+                        }
+                    });
+
+                    ClassicAssert.IsTrue(scriptStarted.Wait(TimeSpan.FromSeconds(5)), "Script failed to start");
+
+                    // Start disposing the cache before the 250ms timeout fires; Clear() closes scriptRunMonitor
+                    // and blocks until the running script exits, so timeout delivery must still succeed while draining.
+                    var disposeTask = Task.Run(cache.Dispose);
+                    var completed = await Task.WhenAny(disposeTask, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+                    if (!ReferenceEquals(disposeTask, completed))
+                    {
+                        runner.RequestTimeout();
+                        await Task.WhenAll(runTask, disposeTask).ConfigureAwait(false);
+                        ClassicAssert.Fail("SessionScriptCache.Dispose deadlocked because timeout delivery was blocked while draining");
+                    }
+
+                    await disposeTask.ConfigureAwait(false);
+                    await runTask.ConfigureAwait(false);
+
+                    ClassicAssert.IsNotNull(scriptException);
+                    StringAssert.Contains("timeout", scriptException.Message);
+                }
+            }
+            finally
+            {
+                TestUtils.OnTearDown(waitForDelete: true);
+            }
+        }
+
+        [Test]
+        public async Task TimeoutManagerDoesNotStarveOtherSessionsAsync()
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            try
+            {
+                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableLua: true, luaTimeout: TimeSpan.FromMilliseconds(150));
+                server.Start();
+
+                // Occupy slot 0 with an active timed-out registration (simulating a session whose script has not yet exited)
+                using var pinnedCache = new SessionScriptCache(server.Provider.StoreWrapper, authenticator: null, server.Provider.StoreWrapper.luaTimeoutManager);
+                ReadOnlySpan<byte> source = "return 1"u8;
+                Span<byte> digest = stackalloc byte[SessionScriptCache.SHA1Len];
+                pinnedCache.GetScriptDigest(source, digest);
+                var key = new ScriptHashKey(digest);
+                ClassicAssert.IsTrue(pinnedCache.TryGetOrCreateRunnerFromSource(null, source, key, out var handle, out var runner, out _));
+
+                using (handle)
+                {
+                    ClassicAssert.IsTrue(pinnedCache.StartRunningScript(runner));
+                    try
+                    {
+                        // Let slot 0 cross the 150ms timeout threshold so TickTimeouts hits it on every tick
+                        await Task.Delay(300).ConfigureAwait(false);
+
+                        // A second client in a later registration slot must still time out promptly
+                        await using var conn = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                        var db = conn.GetDatabase(0);
+
+                        var evalTask = db.ScriptEvaluateAsync("while true do end");
+                        var completed = await Task.WhenAny(evalTask, Task.Delay(TimeSpan.FromSeconds(10))).ConfigureAwait(false);
+
+                        ClassicAssert.AreSame(evalTask, completed, "Later session timeout was starved by earlier registration");
+                        var ex = Assert.ThrowsAsync<RedisServerException>(async () => await evalTask.ConfigureAwait(false));
+                        ClassicAssert.AreEqual("ERR Lua script exceeded configured timeout", ex.Message);
+                    }
+                    finally
+                    {
+                        pinnedCache.StopRunningScript();
+                    }
+                }
+            }
+            finally
+            {
+                TestUtils.OnTearDown(waitForDelete: true);
             }
         }
 
