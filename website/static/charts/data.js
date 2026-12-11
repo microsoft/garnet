@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797017487629,
+  "lastUpdate": 1797017500132,
   "repoUrl": "https://github.com/microsoft/garnet",
   "entries": {
     "Benchmark": [],
@@ -711493,54 +711493,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "kmontrose@microsoft.com",
-            "name": "kevin-montrose",
-            "username": "kevin-montrose"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "fcc018a750c79ec70195b38fd66901684b33d49b",
-          "message": "Various fixes for commands (#2389)\n\n* failing test for #2324 HGETALL empty response is wrong type\n\n* fix #2324\n\n* failing test for #2325, GET parsing accepts malformed command\n\n* validate arg count in the has slow path when it's a known constant; fixes #2325\n\n* better error messages; also LASTSAVE has diverged from Redis, so 0 arg count is incorrect here\n\n* fix ACL tests given tighter command validation\n\n* more test fixes; SAVE has also diverged from Redis\n\n* more fixes around command validation, mostly test updates but also some RespCommandInfo.json updates\n\n* another batch of test fixes",
-          "timestamp": "2026-11-17T12:57:00-05:00",
-          "tree_id": "6c82613ee8518bf27192e47c7a36787b96ed07cd",
-          "url": "https://github.com/microsoft/garnet/commit/fcc018a750c79ec70195b38fd66901684b33d49b"
-        },
-        "date": 1794938411242,
-        "tool": "benchmarkdotnet",
-        "benches": [
-          {
-            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: AAD)",
-            "value": 24037.85608520508,
-            "unit": "ns",
-            "range": "± 336.17150883295426"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: ACL)",
-            "value": 22776.345463053385,
-            "unit": "ns",
-            "range": "± 255.36488015787742"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: AOF)",
-            "value": 31177.033652169364,
-            "unit": "ns",
-            "range": "± 337.98901986131074"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: None)",
-            "value": 23786.37300008138,
-            "unit": "ns",
-            "range": "± 425.0220067432554"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "32749342+jiajunpeng-msft@users.noreply.github.com",
             "name": "jiajunpeng-msft",
             "username": "jiajunpeng-msft"
@@ -713887,6 +713839,54 @@ window.BENCHMARK_DATA = {
             "value": 23739.87056321364,
             "unit": "ns",
             "range": "± 128.54985368353687"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kmontrose@microsoft.com",
+            "name": "kevin-montrose",
+            "username": "kevin-montrose"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b4bb7e8c4750411aa78814937374e439f6aa1fe1",
+          "message": "Introduce and use `UnsafeNullSessionLocker` for Vector Set operations in a transaction (#2226)\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* fix merge\n\n* address feedback\n\n* VADD and XVIMPORT need to lock context metadata, so punch that state in too; seeing some flaky tests in concurrent scans\n\n* use appropriate lock for context update when vadd/xvcreate\n\n* fix tsavorite tests\n\n* fix arity to unbreak transaction test\n\n* fix merge",
+          "timestamp": "2026-12-11T14:26:32-05:00",
+          "tree_id": "200f4d25c2b1d61d77ce885074dfdeb4ada151c3",
+          "url": "https://github.com/microsoft/garnet/commit/b4bb7e8c4750411aa78814937374e439f6aa1fe1"
+        },
+        "date": 1797017467260,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: AAD)",
+            "value": 48936.032950846355,
+            "unit": "ns",
+            "range": "± 529.7966062909683"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: ACL)",
+            "value": 47265.76154174805,
+            "unit": "ns",
+            "range": "± 463.6915276576883"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: AOF)",
+            "value": 69224.03614908854,
+            "unit": "ns",
+            "range": "± 504.4883770336729"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ObjectOperations.LPushPop(Params: None)",
+            "value": 49679.22738037109,
+            "unit": "ns",
+            "range": "± 218.18400727602025"
           }
         ]
       }
