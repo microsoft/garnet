@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Threading;
 using Garnet.common;
 using Garnet.networking;
 using Garnet.server;
@@ -22,15 +23,20 @@ namespace Garnet.cluster
         /// </summary>
         /// <param name="physicalSublogIdx"></param>
         /// <param name="networkSender"></param>
-        /// <returns>True if re</returns>
-        public bool InitializeReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender)
+        /// <param name="replayDriverStore">Replay group owned by the initializing session.</param>
+        /// <returns>Whether the stream was initialized.</returns>
+        public bool InitializeReplicaReplayDriver(int physicalSublogIdx, INetworkSender networkSender, out ReplicaReplayDriverStore replayDriverStore)
         {
-            if (ReplicaReplayDriverStore.GetReplayDriver(physicalSublogIdx) != null)
-                return false;
-
-            ReplicaReplayDriverStore.AddReplicaReplayDriver(physicalSublogIdx, networkSender);
-            return true;
+            replayDriverStore = Volatile.Read(ref ReplicaReplayDriverStore);
+            return replayDriverStore != null && replayDriverStore.AddReplicaReplayDriver(physicalSublogIdx, networkSender);
         }
+
+        /// <summary>
+        /// Whether the configured primary has an initialized, active AOF stream group.
+        /// </summary>
+        /// <param name="config">Configuration snapshot used for reporting.</param>
+        internal bool IsPrimaryStreamConnected(ClusterConfig config)
+            => config.IsReplica && Volatile.Read(ref ReplicaReplayDriverStore)?.IsConnectedTo(config.LocalNodePrimaryId) == true;
 
         /// <summary>
         /// Retire the replay generation used by a disconnected replication session.
@@ -61,7 +67,7 @@ namespace Garnet.cluster
                 aofProcessor = new AofProcessor(storeWrapper, clusterProvider: clusterProvider, recordToAof: false, logger: logger, replayCancellationToken: replayDriverStore.ReplayCancellationToken);
                 if (clusterProvider.IsReplica())
                     clusterProvider.storeWrapper.StartReplicaTasks();
-                ReplicaReplayDriverStore = replayDriverStore;
+                Volatile.Write(ref ReplicaReplayDriverStore, replayDriverStore);
             }
         }
     }

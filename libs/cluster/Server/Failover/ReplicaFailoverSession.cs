@@ -97,6 +97,19 @@ namespace Garnet.cluster
                 // Cache connection for use with next operations
                 primaryClient = client;
 
+                // Refresh ownership before FAILSTOPWRITES demotes the primary.
+                GossipVersionNegotiation negotiation = new(client, clusterProvider.clusterManager);
+                using var gossipTimeout = CancellationTokenSource.CreateLinkedTokenSource(cts.Token);
+                gossipTimeout.CancelAfter(failoverTimeout);
+                var primaryConfig = await negotiation.ExchangeAsync(
+                    clusterProvider.clusterManager.CurrentConfig, withMeet: false, primaryId, gossipTimeout.Token).ConfigureAwait(false);
+                if (!primaryConfig.IsPrimary)
+                {
+                    logger?.LogWarning("Cannot coordinate failover with node {primaryId} because it is no longer a primary", primaryId);
+                    return false;
+                }
+                _ = clusterProvider.clusterManager.TryMerge(primaryConfig);
+
                 // Issue stop writes to the primary
                 status = FailoverStatus.ISSUING_PAUSE_WRITES;
                 var localIdBytes = Encoding.ASCII.GetBytes(oldConfig.LocalNodeId);
