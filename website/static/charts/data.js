@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797019589430,
+  "lastUpdate": 1797019676501,
   "repoUrl": "https://github.com/microsoft/garnet",
   "entries": {
     "Benchmark": [],
@@ -811437,126 +811437,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "32749342+jiajunpeng-msft@users.noreply.github.com",
-            "name": "jiajunpeng-msft",
-            "username": "jiajunpeng-msft"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "7985d2502cfc4e99ed65cff8521fd54c36c66ca4",
-          "message": "[AOF] Acquire worker-local epoch entries for parallel replay (#2387)\n\n* Add repro for parallel replay using another thread's epoch\n\nRepro-only test: with replayTaskCount=2, ReplicaReplayTask passes the leader\niterator's isProtected=true into UnsafeCommitMetadataOnly from a worker thread\nthat never acquired the log epoch, tripping LightEpoch.BumpCurrentEpoch's\nprotection assertion and stalling replica replay. Fails on upstream 7857730;\npasses when the worker acquires its own epoch (isProtected: false).\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 3f6bef46-b49e-4d9b-bf2c-9a5245e0e2f7\n\n* [AOF] Acquire worker-local epoch entries for parallel replay\n\nAcquire epoch protection on the thread applying commit metadata instead of inheriting the replay leader protection flag. Apply the same ownership correction to parallel recovery while keeping worker-side commit handling and the leader input pin unchanged. Fixes jiajunpeng-msft/garnet#17; related to microsoft/garnet#2288.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [AOF] Add recovery regression and Debug epoch ownership guard\n\nIntegrate parallel replica coverage into ClusterReplicationAsyncReplay and exercise both two and three workers. Add a recovery regression with an in-memory committed prefix and a mutable suffix so the old recovery metadata call fails independently of cold-recovery coverage. Validate caller protection before metadata registration with a Debug-only fail-fast assertion and clarify the leader/worker thread distinction.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [AOF] Enable epoch ownership assertions in opt-in Release builds\n\nUse the single-line GarnetAsserts.Assert call so caller-ownership validation remains active in Debug and can also be enabled in Release with EnableGarnetAsserts. Rely on the captured condition expression for diagnostics and leave recovery logging and replay addresses unchanged.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [Tests] Simplify the recovery epoch ownership regression\n\nRemove StringWriter capture, log matching, and the logging-only lock from the recovery regression. Preserve the committed in-memory prefix and mutable suffix so the old recovery metadata call still terminates the Debug test host at the fail-fast ownership assertion. Keep replay-boundary and recovered-value checks for both two and three workers.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [Tests] Apply collection-expression formatting to recovery regression\n\nRun dotnet format Garnet.slnx and replace the explicit RedisKey array with the collection expression required by IDE0300. Full solution format verification and both targeted recovery cases pass.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n---------\n\nCo-authored-by: Tiago Napoli <tiagonapoli@microsoft.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Vasileios Zois <96085550+vazois@users.noreply.github.com>\nCopilot-Session: 3f6bef46-b49e-4d9b-bf2c-9a5245e0e2f7",
-          "timestamp": "2026-11-17T11:05:40-08:00",
-          "tree_id": "cc69633c8e35b7ea5be898e4fbb537beb7a389f5",
-          "url": "https://github.com/microsoft/garnet/commit/7985d2502cfc4e99ed65cff8521fd54c36c66ca4"
-        },
-        "date": 1794942882194,
-        "tool": "benchmarkdotnet",
-        "benches": [
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: AAD)",
-            "value": 13070.765584309896,
-            "unit": "ns",
-            "range": "± 206.47981412433478"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: AAD)",
-            "value": 48934.57312950721,
-            "unit": "ns",
-            "range": "± 462.11966774672885"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: AAD)",
-            "value": 51447.28524344308,
-            "unit": "ns",
-            "range": "± 440.8398195766636"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: AAD)",
-            "value": 29750.323251577523,
-            "unit": "ns",
-            "range": "± 227.6872808474436"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: ACL)",
-            "value": 13200.841522216797,
-            "unit": "ns",
-            "range": "± 110.22931661956619"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: ACL)",
-            "value": 45071.77795410156,
-            "unit": "ns",
-            "range": "± 731.9110130288587"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: ACL)",
-            "value": 55084.39636230469,
-            "unit": "ns",
-            "range": "± 768.717142374674"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: ACL)",
-            "value": 30104.462541852678,
-            "unit": "ns",
-            "range": "± 309.10365649260484"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: AOF)",
-            "value": 12819.621276855469,
-            "unit": "ns",
-            "range": "± 96.16791564195873"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: AOF)",
-            "value": 50674.03611403245,
-            "unit": "ns",
-            "range": "± 239.0447707845747"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: AOF)",
-            "value": 55369.788411458336,
-            "unit": "ns",
-            "range": "± 583.828985939454"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: AOF)",
-            "value": 48653.60194614955,
-            "unit": "ns",
-            "range": "± 604.3270829108524"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: None)",
-            "value": 12958.870261056083,
-            "unit": "ns",
-            "range": "± 142.3011581653601"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: None)",
-            "value": 48804.81730143229,
-            "unit": "ns",
-            "range": "± 775.7934038448365"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: None)",
-            "value": 52206.11775716146,
-            "unit": "ns",
-            "range": "± 693.4556454371268"
-          },
-          {
-            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: None)",
-            "value": 32261.89930050872,
-            "unit": "ns",
-            "range": "± 1186.720055702739"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "jbrads@playbeing.co.uk",
             "name": "John Bradshaw",
             "username": "jbrads"
@@ -817431,6 +817311,126 @@ window.BENCHMARK_DATA = {
             "value": 30222.30682373047,
             "unit": "ns",
             "range": "± 436.76335978587497"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kmontrose@microsoft.com",
+            "name": "kevin-montrose",
+            "username": "kevin-montrose"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8bd8b07e52ed7fa2c6522b14d1cc1603d1f60b2",
+          "message": "Fix `DBSIZE`, `INFO`, `KEYS`, and `SCAN` deadlocks in transactions (#2236)\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* use appropriate lock for context update when vadd/xvcreate\n\n* add failing test for scan-backed operations in transactions\n\n* separate tests for each failing command\n\n* allow DBSIZE and INFO KEYSPACE to skip locks when run in a transaction\n\n* note dangerous behavior in scan functions\n\n* SCAN can use same logic as scan functions to avoid deadlock\n\n* if KEYS is used in a transaction, lock the entire keyspace (adds methods for doing so in Tsavorite) and use the unsafe scan code\n\n* shouldn't be unsafe here\n\n* fix typos\n\n* harded ScanAsync test\n\n* reduce flakiness of transaction tests\n\n* fix merge\n\n* do not construct values during (Garnet) scans, this is not safe in general given the existence of Vector Sets; thankfully, we don't need them\n\n* TYPE filtered scans cannot work in transactions, that's a hard no\n\n* reject transactions with SCAN (plus TYPE), HCOLLECT, and ZCOLLECT\n\n* separate tests for each failing command\n\n* if KEYS is used in a transaction, lock the entire keyspace (adds methods for doing so in Tsavorite) and use the unsafe scan code\n\n* fix typos\n\n* reduce flakiness of transaction tests\n\n* fix merge\n\n* fix bug where collection is sometimes invoked without transaction manager\n\n* fix merge\n\n* formatting; tighten up scan in transaction tests\n\n* address feedback\n\n* fix SCAN TYPE and associated tests\n\n* deadlocking test for info keyspace\n\n* disable values for a few more scans; replace keyspace scan lock with a rent mechanism, under typical load these are equivalent but with high load we will make new sessions on demand\n\n* restore !keysOnly behavior\n\n* allow multiple retries if we get unlucky with pings in transactions; SE.Redis flexibility is kinda needed here, so moving to GarnetClient isn't really an option\n\n* forbid scan w/ type, hcollect, and zcollect in lua scripts\n\n* formatting\n\n* address feedback",
+          "timestamp": "2026-12-11T14:57:12-05:00",
+          "tree_id": "024a52989df9d3b2006f778201b8be60af047585",
+          "url": "https://github.com/microsoft/garnet/commit/a8bd8b07e52ed7fa2c6522b14d1cc1603d1f60b2"
+        },
+        "date": 1797019655378,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: AAD)",
+            "value": 18760.96994500411,
+            "unit": "ns",
+            "range": "± 399.22624892900734"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: AAD)",
+            "value": 53237.139485677086,
+            "unit": "ns",
+            "range": "± 683.0856838084624"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: AAD)",
+            "value": 63018.97629957933,
+            "unit": "ns",
+            "range": "± 769.4067270382632"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: AAD)",
+            "value": 41249.52430725098,
+            "unit": "ns",
+            "range": "± 1261.364626342672"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: ACL)",
+            "value": 17815.042637416296,
+            "unit": "ns",
+            "range": "± 859.5693579558572"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: ACL)",
+            "value": 54478.893364800344,
+            "unit": "ns",
+            "range": "± 2274.6080537604585"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: ACL)",
+            "value": 62397.528483072914,
+            "unit": "ns",
+            "range": "± 705.8351688374682"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: ACL)",
+            "value": 39503.97513253348,
+            "unit": "ns",
+            "range": "± 492.30731339786956"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: AOF)",
+            "value": 16910.257161458332,
+            "unit": "ns",
+            "range": "± 230.6319329578108"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: AOF)",
+            "value": 58986.69682255498,
+            "unit": "ns",
+            "range": "± 2453.051036636555"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: AOF)",
+            "value": 74056.05061848958,
+            "unit": "ns",
+            "range": "± 1311.8794435837435"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: AOF)",
+            "value": 70887.53323025173,
+            "unit": "ns",
+            "range": "± 1435.6615326971992"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomRawStringCommand(Params: None)",
+            "value": 18114.036661783855,
+            "unit": "ns",
+            "range": "± 324.347683523809"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomObjectCommand(Params: None)",
+            "value": 53903.534342447914,
+            "unit": "ns",
+            "range": "± 664.6567538253724"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomTransaction(Params: None)",
+            "value": 60347.009785970055,
+            "unit": "ns",
+            "range": "± 1522.5305815340432"
+          },
+          {
+            "name": "BDN.benchmark.Operations.CustomOperations.CustomProcedure(Params: None)",
+            "value": 43141.156412760414,
+            "unit": "ns",
+            "range": "± 376.7065525565662"
           }
         ]
       }
