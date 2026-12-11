@@ -12,8 +12,8 @@ namespace Garnet.cluster
 {
     internal sealed partial class MigrateSession
     {
-        internal sealed partial class MigrateOperation<TFilter>
-            where TFilter : struct, IBloomFilter
+        internal sealed partial class MigrateOperation<TBatchProtection>
+            where TBatchProtection : struct, IMigrationBatchProtection<TBatchProtection>
         {
             /// <summary>
             /// Migrate slot key batches: gather a batch, protect it, ship it, delete it, then gather the next one.
@@ -25,14 +25,15 @@ namespace Garnet.cluster
             {
                 using var scanSession = session.GetLocalSession();
                 var token = session.migrationCancellationToken;
-                var batch = sketch.argSliceVector;
+                var batch = BatchKeys;
 
+                var batchStart = beginAddress;
                 var cursor = ScanBatch(beginAddress);
                 while (!batch.IsEmpty)
                 {
                     token.ThrowIfCancellationRequested();
-                    sketch.RebuildMembership();
-                    sketch.SetStatus(SketchStatus.TRANSMITTING);
+                    PrepareBatch(batchStart, cursor);
+                    PublishStateTransition(BatchState.Transmitting);
 #if DEBUG
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting).ConfigureAwait(false);
 #endif
@@ -45,27 +46,31 @@ namespace Garnet.cluster
                     if (!await TransmitSlotsAsync().ConfigureAwait(false))
                         return false;
 
-                    sketch.SetStatus(SketchStatus.DELETING);
-                    if (!await session.WaitForConfigPropagationAsync().ConfigureAwait(false))
+                    if (TBatchProtection.RequiresLocalDelete)
                     {
-                        session.logger?.LogError("Failed to protect migration batch deletion");
-                        return false;
+                        PublishStateTransition(BatchState.Deleting);
+                        if (!await session.WaitForConfigPropagationAsync().ConfigureAwait(false))
+                        {
+                            session.logger?.LogError("Failed to protect migration batch deletion");
+                            return false;
+                        }
+                        DeleteKeys();
                     }
-                    DeleteKeys();
-                    sketch.SetStatus(SketchStatus.MIGRATED);
+                    PublishStateTransition(BatchState.Committed);
 
                     batch.Clear();
+                    batchStart = cursor;
                     if (cursor < endAddress)
                         cursor = ScanBatch(cursor);
                 }
 
-                sketch.RetireBatch();
+                PublishStateTransition(BatchState.Idle);
                 return true;
 
                 long ScanBatch(long cursor)
                 {
                     token.ThrowIfCancellationRequested();
-                    var scanner = new StoreScan<TFilter>(this, batch, token);
+                    var scanner = new StoreScan<TBatchProtection>(this, batch, trackDeferredRecords: false, token);
                     scanSession.BasicGarnetApi.IterateStore(ref scanner, ref cursor, endAddress, maxAddress, includeTombstones: true);
                     token.ThrowIfCancellationRequested();
                     return cursor;

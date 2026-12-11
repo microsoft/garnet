@@ -93,7 +93,7 @@ namespace Garnet.cluster
         /// <param name="replaceOption"></param>
         /// <param name="timeout"></param>
         /// <param name="slots"></param>
-        /// <param name="sketch"></param>
+        /// <param name="keys">Keys of MIGRATE ... KEYS, or null.</param>
         /// <param name="transferOption"></param>
         /// <param name="mSession"></param>
         /// <returns></returns>
@@ -109,7 +109,7 @@ namespace Garnet.cluster
             bool replaceOption,
             int timeout,
             HashSet<int> slots,
-            MigrationBatch<KeysMigrationFilter> sketch,
+            List<(PinnedSpanByte, bool)> keys,
             TransferOption transferOption,
             out MigrateSession mSession) => migrationTaskStore.TryAddMigrateSession(
                 clusterSession,
@@ -124,7 +124,7 @@ namespace Garnet.cluster
                 replaceOption,
                 timeout,
                 slots,
-                sketch,
+                keys,
                 transferOption,
                 out mSession);
 
