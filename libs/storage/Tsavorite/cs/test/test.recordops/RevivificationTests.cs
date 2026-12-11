@@ -328,6 +328,70 @@ namespace Tsavorite.test.Revivification
 
         [Test]
         [Category(RevivificationCategory)]
+        public void PausePreservesTombstonesAndFreeRecordsUntilLastResume([Values(UpdateOp.Upsert, UpdateOp.RMW)] UpdateOp updateOp)
+        {
+            long freeKeyNum = 1, deletedKeyNum = 2;
+            Write(freeKeyNum);
+            var deletedAddress = store.Log.TailAddress;
+            Write(deletedKeyNum);
+            var deletedEndAddress = store.Log.TailAddress;
+            Assert.That(bContext.Delete(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref freeKeyNum))).Found, Is.True);
+            Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.EqualTo(1));
+            RevivificationTestUtils.WaitForRecords(store, want: true);
+
+            store.PauseRevivification(TimeSpan.FromSeconds(10), CancellationToken.None);
+            try
+            {
+                store.PauseRevivification(TimeSpan.FromSeconds(10), CancellationToken.None);
+                try
+                {
+                    var tail = store.Log.TailAddress;
+                    Write(3);
+                    Assert.That(store.Log.TailAddress, Is.GreaterThan(tail), "A pause must prevent taking a pooled record.");
+                    Assert.That(bContext.Delete(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref deletedKeyNum))).Found, Is.True);
+                    Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.EqualTo(1),
+                        "A pause must prevent adding a deleted record to the pool.");
+                    using var iterator = store.Log.Scan(deletedAddress, deletedEndAddress, includeClosedRecords: true);
+                    Assert.That(iterator.GetNext(), Is.True);
+                    Assert.That(iterator.Info.Tombstone, Is.True);
+                    Assert.That(iterator.Info.Valid, Is.True, "The tombstone must remain in the chain, not be elided.");
+                }
+                finally
+                {
+                    store.ResumeRevivification();
+                }
+
+                var pausedTail = store.Log.TailAddress;
+                Write(4);
+                Assert.That(store.Log.TailAddress, Is.GreaterThan(pausedTail), "One resume must not release another caller's pause.");
+                Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.EqualTo(1));
+            }
+            finally
+            {
+                store.ResumeRevivification();
+            }
+
+            var resumedTail = store.Log.TailAddress;
+            Write(5);
+            Assert.That(store.Log.TailAddress, Is.EqualTo(resumedTail), "The final resume must restore pool reuse.");
+            Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.Zero);
+            long resumedDeleteKeyNum = 4;
+            Assert.That(bContext.Delete(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref resumedDeleteKeyNum))).Found, Is.True);
+            Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.EqualTo(1), "The final resume must restore elision and pool transfers.");
+
+            void Write(long keyNum)
+            {
+                var valueNum = keyNum * ValueMult;
+                var key = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref keyNum));
+                var status = updateOp == UpdateOp.Upsert
+                    ? bContext.Upsert(key, SpanByte.FromPinnedVariable(ref valueNum))
+                    : bContext.RMW(key, ref valueNum);
+                Assert.That(status.Record.Created, Is.True, status.ToString());
+            }
+        }
+
+        [Test]
+        [Category(RevivificationCategory)]
         [Category(SmokeTestCategory)]
         [Explicit("Revivifiable boundary has changed")]
         public void SimpleFixedLenTest([Values] DeleteDest deleteDest, [Values(UpdateOp.Upsert, UpdateOp.RMW)] UpdateOp updateOp)
