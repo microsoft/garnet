@@ -1247,6 +1247,44 @@ namespace Garnet.test.cluster
             Assert.That(session.CanAccessKey(key, 0, readOnly: false), Is.False);
         }
 
+        [TestCase(BatchState.Idle, false, true, KeyAccess.Ok)]
+        [TestCase(BatchState.Idle, false, false, KeyAccess.Ask)]
+        [TestCase(BatchState.Transmitting, true, true, KeyAccess.Ok)]
+        [TestCase(BatchState.Transmitting, true, false, KeyAccess.Ask)]
+        [TestCase(BatchState.Transmitting, false, true, KeyAccess.Wait)]
+        [TestCase(BatchState.Transmitting, false, false, KeyAccess.Wait)]
+        [TestCase(BatchState.Deleting, true, true, KeyAccess.Wait)]
+        [TestCase(BatchState.Deleting, true, false, KeyAccess.Wait)]
+        [TestCase(BatchState.Deleting, false, true, KeyAccess.Wait)]
+        [TestCase(BatchState.Committed, false, true, KeyAccess.Ok)]
+        [TestCase(BatchState.Committed, false, false, KeyAccess.Ask)]
+        public unsafe void CollectionBasedPolicyChecksProtectionBeforeExistence(BatchState state, bool readOnly, bool exists, KeyAccess expected)
+        {
+            CreateOperation(1);
+            using var local = new LocalServerSession(provider.storeWrapper);
+            var protectedKey = PinnedSpanByte.FromPinnedSpan("policy-protected-key"u8);
+            var otherKey = PinnedSpanByte.FromPinnedSpan("policy-other-key"u8);
+            if (exists)
+            {
+                fixed (byte* value = "value"u8)
+                {
+                    Assert.That(local.BasicGarnetApi.SET(protectedKey, PinnedSpanByte.FromPinnedPointer(value, 5)), Is.EqualTo(GarnetStatus.OK));
+                    Assert.That(local.BasicGarnetApi.SET(otherKey, PinnedSpanByte.FromPinnedPointer(value, 5)), Is.EqualTo(GarnetStatus.OK));
+                }
+            }
+            ProtectKey(operation, protectedKey);
+            ForceState(ref operation.BatchProtection, state);
+
+            var policy = new CollectionBasedKeyProtectionPolicy(ref local.BasicGarnetApi);
+            var byExistence = exists ? KeyAccess.Ok : KeyAccess.Ask;
+            Assert.That(policy.CanOperateOnKey(session, protectedKey, 0, readOnly), Is.EqualTo(expected));
+            // Keys outside the published batch, or outside the migrating slots, fall through to the existence check.
+            Assert.That(policy.CanOperateOnKey(session, otherKey, 0, readOnly), Is.EqualTo(byExistence));
+            Assert.That(policy.CanOperateOnKey(session, protectedKey, 1, readOnly), Is.EqualTo(byExistence));
+            // Without a migration the policy decides by existence alone.
+            Assert.That(policy.CanOperateOnKey(null, protectedKey, 0, readOnly), Is.EqualTo(byExistence));
+        }
+
         [TestCase(-1, false)]
         [TestCase(0, false)]
         [TestCase(1, false)]

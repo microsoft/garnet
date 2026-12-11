@@ -451,6 +451,35 @@ namespace Garnet.test.cluster
             Assert.That(await target.ExecuteAsync("GET", Key(pendingKey)), Is.EqualTo("updated-before-scan"));
         }
 
+        [Test]
+        [CancelAfter(60000)]
+        public async Task ProtectedWriteWaitsForBatchThenRedirects(CancellationToken cancellationToken)
+        {
+            const int keyCount = 8;
+            await CreateOperationAsync(3, keyCount: keyCount, prepare: false);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
+
+            // The only batch is transmitting: reads of its keys are served, writes wait for it.
+            Assert.That(await source.ExecuteAsync("GET", Key(0)).WaitAsync(cancellationToken), Is.EqualTo("value-0"));
+            using var writer = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            writer.Connect();
+            var write = writer.ExecuteAsync("SET", Key(0), "updated-while-transmitting");
+            Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
+
+            // The waiting writer must release its epoch, or the barrier before deleting the batch never completes.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
+            Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
+
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
+            Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
         [TestCase(1)]
         [TestCase(3)]
         [CancelAfter(30000)]
