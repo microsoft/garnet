@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797019676501,
+  "lastUpdate": 1797019722156,
   "repoUrl": "https://github.com/microsoft/garnet",
   "entries": {
     "Benchmark": [],
@@ -833343,174 +833343,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "32749342+jiajunpeng-msft@users.noreply.github.com",
-            "name": "jiajunpeng-msft",
-            "username": "jiajunpeng-msft"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "7985d2502cfc4e99ed65cff8521fd54c36c66ca4",
-          "message": "[AOF] Acquire worker-local epoch entries for parallel replay (#2387)\n\n* Add repro for parallel replay using another thread's epoch\n\nRepro-only test: with replayTaskCount=2, ReplicaReplayTask passes the leader\niterator's isProtected=true into UnsafeCommitMetadataOnly from a worker thread\nthat never acquired the log epoch, tripping LightEpoch.BumpCurrentEpoch's\nprotection assertion and stalling replica replay. Fails on upstream 7857730;\npasses when the worker acquires its own epoch (isProtected: false).\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 3f6bef46-b49e-4d9b-bf2c-9a5245e0e2f7\n\n* [AOF] Acquire worker-local epoch entries for parallel replay\n\nAcquire epoch protection on the thread applying commit metadata instead of inheriting the replay leader protection flag. Apply the same ownership correction to parallel recovery while keeping worker-side commit handling and the leader input pin unchanged. Fixes jiajunpeng-msft/garnet#17; related to microsoft/garnet#2288.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [AOF] Add recovery regression and Debug epoch ownership guard\n\nIntegrate parallel replica coverage into ClusterReplicationAsyncReplay and exercise both two and three workers. Add a recovery regression with an in-memory committed prefix and a mutable suffix so the old recovery metadata call fails independently of cold-recovery coverage. Validate caller protection before metadata registration with a Debug-only fail-fast assertion and clarify the leader/worker thread distinction.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [AOF] Enable epoch ownership assertions in opt-in Release builds\n\nUse the single-line GarnetAsserts.Assert call so caller-ownership validation remains active in Debug and can also be enabled in Release with EnableGarnetAsserts. Rely on the captured condition expression for diagnostics and leave recovery logging and replay addresses unchanged.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [Tests] Simplify the recovery epoch ownership regression\n\nRemove StringWriter capture, log matching, and the logging-only lock from the recovery regression. Preserve the committed in-memory prefix and mutable suffix so the old recovery metadata call still terminates the Debug test host at the fail-fast ownership assertion. Keep replay-boundary and recovered-value checks for both two and three workers.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n* [Tests] Apply collection-expression formatting to recovery regression\n\nRun dotnet format Garnet.slnx and replace the explicit RedisKey array with the collection expression required by IDE0300. Full solution format verification and both targeted recovery cases pass.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\n---------\n\nCo-authored-by: Tiago Napoli <tiagonapoli@microsoft.com>\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCo-authored-by: Vasileios Zois <96085550+vazois@users.noreply.github.com>\nCopilot-Session: 3f6bef46-b49e-4d9b-bf2c-9a5245e0e2f7",
-          "timestamp": "2026-11-17T11:05:40-08:00",
-          "tree_id": "cc69633c8e35b7ea5be898e4fbb537beb7a389f5",
-          "url": "https://github.com/microsoft/garnet/commit/7985d2502cfc4e99ed65cff8521fd54c36c66ca4"
-        },
-        "date": 1794943161637,
-        "tool": "benchmarkdotnet",
-        "benches": [
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: AAD)",
-            "value": 20714.134724934895,
-            "unit": "ns",
-            "range": "± 148.46007598784158"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: AAD)",
-            "value": 27347.440999348957,
-            "unit": "ns",
-            "range": "± 232.5052468071683"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: AAD)",
-            "value": 28915.546090262276,
-            "unit": "ns",
-            "range": "± 335.1666582903564"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: AAD)",
-            "value": 25581.538492838543,
-            "unit": "ns",
-            "range": "± 219.80825026192312"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: AAD)",
-            "value": 10623.311505998883,
-            "unit": "ns",
-            "range": "± 74.57609786663791"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: AAD)",
-            "value": 23013.284810384113,
-            "unit": "ns",
-            "range": "± 38.309500357198324"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: ACL)",
-            "value": 20670.82021077474,
-            "unit": "ns",
-            "range": "± 185.64549101306258"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: ACL)",
-            "value": 27073.445231119793,
-            "unit": "ns",
-            "range": "± 230.48303846128334"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: ACL)",
-            "value": 28820.956217447918,
-            "unit": "ns",
-            "range": "± 181.74198811676226"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: ACL)",
-            "value": 25795.9470308744,
-            "unit": "ns",
-            "range": "± 113.00036249453244"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: ACL)",
-            "value": 11697.85654703776,
-            "unit": "ns",
-            "range": "± 109.13273725979694"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: ACL)",
-            "value": 23628.81846110026,
-            "unit": "ns",
-            "range": "± 161.0893376497342"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: AOF)",
-            "value": 23871.481499305137,
-            "unit": "ns",
-            "range": "± 941.1375740326904"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: AOF)",
-            "value": 37668.44970703125,
-            "unit": "ns",
-            "range": "± 378.6232651294768"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: AOF)",
-            "value": 40107.7930051889,
-            "unit": "ns",
-            "range": "± 1885.496432314715"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: AOF)",
-            "value": 26162.946026141828,
-            "unit": "ns",
-            "range": "± 641.6985798965617"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: AOF)",
-            "value": 10663.619995117188,
-            "unit": "ns",
-            "range": "± 120.22277572941896"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: AOF)",
-            "value": 22361.892700195312,
-            "unit": "ns",
-            "range": "± 212.9033735409097"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: None)",
-            "value": 22418.19065638951,
-            "unit": "ns",
-            "range": "± 312.9031944585407"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: None)",
-            "value": 25364.442036946613,
-            "unit": "ns",
-            "range": "± 137.68452795297537"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: None)",
-            "value": 28677.45585123698,
-            "unit": "ns",
-            "range": "± 208.8075844043733"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: None)",
-            "value": 26798.822239467077,
-            "unit": "ns",
-            "range": "± 150.61642499568572"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: None)",
-            "value": 10508.548380533854,
-            "unit": "ns",
-            "range": "± 89.73476271978883"
-          },
-          {
-            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: None)",
-            "value": 21854.870823451452,
-            "unit": "ns",
-            "range": "± 161.92226956217172"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "jbrads@playbeing.co.uk",
             "name": "John Bradshaw",
             "username": "jbrads"
@@ -841737,6 +841569,174 @@ window.BENCHMARK_DATA = {
             "value": 17232.130126953125,
             "unit": "ns",
             "range": "± 155.2799312256754"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kmontrose@microsoft.com",
+            "name": "kevin-montrose",
+            "username": "kevin-montrose"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "a8bd8b07e52ed7fa2c6522b14d1cc1603d1f60b2",
+          "message": "Fix `DBSIZE`, `INFO`, `KEYS`, and `SCAN` deadlocks in transactions (#2236)\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* use appropriate lock for context update when vadd/xvcreate\n\n* add failing test for scan-backed operations in transactions\n\n* separate tests for each failing command\n\n* allow DBSIZE and INFO KEYSPACE to skip locks when run in a transaction\n\n* note dangerous behavior in scan functions\n\n* SCAN can use same logic as scan functions to avoid deadlock\n\n* if KEYS is used in a transaction, lock the entire keyspace (adds methods for doing so in Tsavorite) and use the unsafe scan code\n\n* shouldn't be unsafe here\n\n* fix typos\n\n* harded ScanAsync test\n\n* reduce flakiness of transaction tests\n\n* fix merge\n\n* do not construct values during (Garnet) scans, this is not safe in general given the existence of Vector Sets; thankfully, we don't need them\n\n* TYPE filtered scans cannot work in transactions, that's a hard no\n\n* reject transactions with SCAN (plus TYPE), HCOLLECT, and ZCOLLECT\n\n* separate tests for each failing command\n\n* if KEYS is used in a transaction, lock the entire keyspace (adds methods for doing so in Tsavorite) and use the unsafe scan code\n\n* fix typos\n\n* reduce flakiness of transaction tests\n\n* fix merge\n\n* fix bug where collection is sometimes invoked without transaction manager\n\n* fix merge\n\n* formatting; tighten up scan in transaction tests\n\n* address feedback\n\n* fix SCAN TYPE and associated tests\n\n* deadlocking test for info keyspace\n\n* disable values for a few more scans; replace keyspace scan lock with a rent mechanism, under typical load these are equivalent but with high load we will make new sessions on demand\n\n* restore !keysOnly behavior\n\n* allow multiple retries if we get unlucky with pings in transactions; SE.Redis flexibility is kinda needed here, so moving to GarnetClient isn't really an option\n\n* forbid scan w/ type, hcollect, and zcollect in lua scripts\n\n* formatting\n\n* address feedback",
+          "timestamp": "2026-12-11T14:57:12-05:00",
+          "tree_id": "024a52989df9d3b2006f778201b8be60af047585",
+          "url": "https://github.com/microsoft/garnet/commit/a8bd8b07e52ed7fa2c6522b14d1cc1603d1f60b2"
+        },
+        "date": 1797019699895,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: AAD)",
+            "value": 15591.627705891928,
+            "unit": "ns",
+            "range": "± 128.46687335464836"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: AAD)",
+            "value": 18984.839986165363,
+            "unit": "ns",
+            "range": "± 226.10246051980468"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: AAD)",
+            "value": 19858.54685465495,
+            "unit": "ns",
+            "range": "± 136.79231884927577"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: AAD)",
+            "value": 19126.405334472656,
+            "unit": "ns",
+            "range": "± 123.17528779227966"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: AAD)",
+            "value": 8372.01670328776,
+            "unit": "ns",
+            "range": "± 73.4153455609746"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: AAD)",
+            "value": 16556.58671061198,
+            "unit": "ns",
+            "range": "± 131.49808389188794"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: ACL)",
+            "value": 15400.654729207357,
+            "unit": "ns",
+            "range": "± 214.25567182008515"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: ACL)",
+            "value": 18336.908772786457,
+            "unit": "ns",
+            "range": "± 97.24006614167622"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: ACL)",
+            "value": 19454.154532296317,
+            "unit": "ns",
+            "range": "± 100.19570128066945"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: ACL)",
+            "value": 19482.33816964286,
+            "unit": "ns",
+            "range": "± 86.03863895568225"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: ACL)",
+            "value": 8424.54081944057,
+            "unit": "ns",
+            "range": "± 57.89035178604438"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: ACL)",
+            "value": 17316.275460379464,
+            "unit": "ns",
+            "range": "± 120.73344004522838"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: AOF)",
+            "value": 15870.715942382812,
+            "unit": "ns",
+            "range": "± 92.34160517117823"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: AOF)",
+            "value": 25277.574979341945,
+            "unit": "ns",
+            "range": "± 153.13067401962164"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: AOF)",
+            "value": 26259.718250093007,
+            "unit": "ns",
+            "range": "± 618.8563289350807"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: AOF)",
+            "value": 21931.488037109375,
+            "unit": "ns",
+            "range": "± 332.07196605630577"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: AOF)",
+            "value": 8586.06925377479,
+            "unit": "ns",
+            "range": "± 226.15604404441268"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: AOF)",
+            "value": 18582.84694126674,
+            "unit": "ns",
+            "range": "± 264.62576557195166"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringReadCommand(Params: None)",
+            "value": 15552.479362487793,
+            "unit": "ns",
+            "range": "± 299.3253390257945"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpRawStringRmwCommand(Params: None)",
+            "value": 17888.46980503627,
+            "unit": "ns",
+            "range": "± 163.3724855799213"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjRmwCommand(Params: None)",
+            "value": 19995.584106445312,
+            "unit": "ns",
+            "range": "± 372.4745310527416"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpObjReadCommand(Params: None)",
+            "value": 18511.43280029297,
+            "unit": "ns",
+            "range": "± 259.0177598337728"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpProc(Params: None)",
+            "value": 8546.869583129883,
+            "unit": "ns",
+            "range": "± 193.0577875306385"
+          },
+          {
+            "name": "BDN.benchmark.Operations.ModuleOperations.ModuleNoOpTxn(Params: None)",
+            "value": 17623.160044352215,
+            "unit": "ns",
+            "range": "± 85.6808899549666"
           }
         ]
       }
