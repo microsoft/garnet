@@ -20,7 +20,7 @@ namespace Garnet.cluster
         Transmitting,
 
         /// <summary>
-        /// Legacy only: the local copy of the batch is being deleted. All access to its keys waits.
+        /// Only when the batch is deleted locally (always for <see cref="CollectionBasedBatchProtection{TFilter}"/>): the local copy of the batch is being deleted. All access to its keys waits.
         /// </summary>
         Deleting,
 

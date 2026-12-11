@@ -18,7 +18,7 @@ namespace Garnet.cluster
     /// It needs no log range, so it serves MIGRATE ... SLOTS and MIGRATE ... KEYS.
     /// </remarks>
     /// <typeparam name="TFilter">Membership filter, stored inline.</typeparam>
-    internal struct LegacyBatchProtection<TFilter> : IMigrationBatchProtection<LegacyBatchProtection<TFilter>>
+    internal struct CollectionBasedBatchProtection<TFilter> : IMigrationBatchProtection<CollectionBasedBatchProtection<TFilter>>
         where TFilter : struct, IBloomFilter
     {
         TFilter membershipFilter;
@@ -27,7 +27,7 @@ namespace Garnet.cluster
         /// <summary>
         /// Create an idle protection around <paramref name="membershipFilter"/>.
         /// </summary>
-        public LegacyBatchProtection(TFilter membershipFilter)
+        public CollectionBasedBatchProtection(TFilter membershipFilter)
         {
             this.membershipFilter = membershipFilter;
             state = BatchState.Idle;
@@ -77,7 +77,7 @@ namespace Garnet.cluster
         /// <param name="operations">All the session's migrate operations.</param>
         /// <param name="keyHash">Unmasked MurmurHash2x64A hash of the requested key.</param>
         /// <param name="readOnly">Whether the request only reads the key.</param>
-        internal static bool CanAccess(ReadOnlySpan<MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>>> operations, ulong keyHash, bool readOnly)
+        internal static bool CanAccess(ReadOnlySpan<MigrateSession.MigrateOperation<CollectionBasedBatchProtection<TFilter>>> operations, ulong keyHash, bool readOnly)
         {
             foreach (var operation in operations)
             {
@@ -113,7 +113,7 @@ namespace Garnet.cluster
         internal bool Contains(ulong keyHash) => membershipFilter.Contains(keyHash);
 
         /// <summary>
-        /// Legacy transitions: Idle → Transmitting → Deleting → Committed, and back to Idle from any state
+        /// Transitions: Idle → Transmitting → Deleting → Committed, and back to Idle from any state
         /// (batch retired, or migration failed and released its protection).
         /// </summary>
         static bool IsValidTransition(BatchState current, BatchState next)

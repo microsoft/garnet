@@ -1467,7 +1467,7 @@ namespace Garnet.test.cluster
             var key = MakePinnedKey(pin.AddrOfPinnedObject(), keyBytes.Length);
             var slot = HashSlotUtils.HashSlot(key);
             List<(PinnedSpanByte, bool)> keys = [(key, false)];
-            MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>> keysWorker = null;
+            MigrateSession.MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>> keysWorker = null;
             const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
             var apiField = typeof(ClusterSession).GetField("basicGarnetApi", flags);
             var savedApi = apiField.GetValue(session);
@@ -1481,7 +1481,7 @@ namespace Garnet.test.cluster
                 Assert.That(provider.migrationManager.TryAddMigrationTask(
                     session, original.LocalNodeId, target.Address.ToString(), target.Port, replicaId,
                     null, null, false, false, 5_000, new HashSet<int> { slot }, keys, TransferOption.KEYS, out migration), Is.True);
-                keysWorker = ((MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[])typeof(MigrateSession)
+                keysWorker = ((MigrateSession.MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>>[])typeof(MigrateSession)
                     .GetField("keysMigrateOperations", flags).GetValue(migration))[0];
                 keysWorker.PrepareKeys();
                 keysWorker.PublishStateTransition(BatchState.Transmitting);
