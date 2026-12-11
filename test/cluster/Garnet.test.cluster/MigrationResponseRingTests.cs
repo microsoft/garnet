@@ -28,7 +28,7 @@ namespace Garnet.test.cluster
         ClusterTestContext context;
         ClusterProvider provider;
         MigrateSession session;
-        MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>> operation;
+        MigrateSession.MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>> operation;
         MigrateSessionTaskStore taskStore;
 
         [SetUp]
@@ -61,7 +61,7 @@ namespace Garnet.test.cluster
             operation = GetOperations(session)[0];
         }
 
-        MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] CreateSlotOperations()
+        MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[] CreateSlotOperations()
         {
             provider.serverOptions.ParallelMigrateTaskCount = 2;
             var nodeId = provider.clusterManager.CurrentConfig.LocalNodeId;
@@ -78,35 +78,35 @@ namespace Garnet.test.cluster
             return operations;
         }
 
-        static MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] GetSlotOperations(MigrateSession migration)
-            => (MigrateSession.MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[])typeof(MigrateSession)
+        static MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[] GetSlotOperations(MigrateSession migration)
+            => (MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[])typeof(MigrateSession)
                 .GetField("slotsParallelMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
 
-        static MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[] GetOperations(MigrateSession migration)
-            => (MigrateSession.MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[])typeof(MigrateSession)
+        static MigrateSession.MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>>[] GetOperations(MigrateSession migration)
+            => (MigrateSession.MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>>[])typeof(MigrateSession)
                 .GetField("keysMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(migration);
 
         static class BatchProtectionAccess<TFilter>
             where TFilter : struct, IBloomFilter
         {
             [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "state")]
-            public static extern ref BatchState State(ref LegacyBatchProtection<TFilter> batchProtection);
+            public static extern ref BatchState State(ref CollectionBasedBatchProtection<TFilter> batchProtection);
 
             [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "membershipFilter")]
-            public static extern ref TFilter MembershipFilter(ref LegacyBatchProtection<TFilter> batchProtection);
+            public static extern ref TFilter MembershipFilter(ref CollectionBasedBatchProtection<TFilter> batchProtection);
         }
 
         /// <summary>
         /// Set a published state directly, bypassing transition checks, to set up access checks.
         /// </summary>
-        static void ForceState<TFilter>(ref LegacyBatchProtection<TFilter> batchProtection, BatchState state)
+        static void ForceState<TFilter>(ref CollectionBasedBatchProtection<TFilter> batchProtection, BatchState state)
             where TFilter : struct, IBloomFilter
             => BatchProtectionAccess<TFilter>.State(ref batchProtection) = state;
 
         /// <summary>
         /// Rebuild a worker's protection from its keys (explicit keys, or the gathered batch), keeping its published state.
         /// </summary>
-        static void Reprotect<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, bool explicitKeys)
+        static void Reprotect<TFilter>(MigrateSession.MigrateOperation<CollectionBasedBatchProtection<TFilter>> worker, bool explicitKeys)
             where TFilter : struct, IBloomFilter
         {
             var state = worker.State;
@@ -121,7 +121,7 @@ namespace Garnet.test.cluster
         /// <summary>
         /// Add an explicit key to a worker and protect it.
         /// </summary>
-        static void ProtectKey<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, PinnedSpanByte key)
+        static void ProtectKey<TFilter>(MigrateSession.MigrateOperation<CollectionBasedBatchProtection<TFilter>> worker, PinnedSpanByte key)
             where TFilter : struct, IBloomFilter
         {
             worker.Keys.Add((key, false));
@@ -131,7 +131,7 @@ namespace Garnet.test.cluster
         /// <summary>
         /// Add a key to a worker's gathered batch and protect the batch.
         /// </summary>
-        static bool TryProtectBatchKey<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker, ReadOnlySpan<byte> key)
+        static bool TryProtectBatchKey<TFilter>(MigrateSession.MigrateOperation<CollectionBasedBatchProtection<TFilter>> worker, ReadOnlySpan<byte> key)
             where TFilter : struct, IBloomFilter
         {
             if (!worker.BatchKeys.TryAddItem(key))
@@ -143,7 +143,7 @@ namespace Garnet.test.cluster
         /// <summary>
         /// Drop a worker's keys and protection and publish Idle.
         /// </summary>
-        static void ClearProtection<TFilter>(MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>> worker)
+        static void ClearProtection<TFilter>(MigrateSession.MigrateOperation<CollectionBasedBatchProtection<TFilter>> worker)
             where TFilter : struct, IBloomFilter
         {
             worker.Keys.Clear();
@@ -637,7 +637,7 @@ namespace Garnet.test.cluster
         [Test]
         public void KeysSketchPreservesNamespaceCapacityAndSeededMembership()
         {
-            var batchProtection = new LegacyBatchProtection<KeysMigrationFilter>(new());
+            var batchProtection = new CollectionBasedBatchProtection<KeysMigrationFilter>(new());
             var batch = new ArgSliceVector();
             var key = PinnedSpanByte.FromPinnedSpan("vector-index-key"u8);
             Assert.That(batch.TryAddItem(key.ReadOnlySpan), Is.True);
@@ -885,7 +885,7 @@ namespace Garnet.test.cluster
         [TestCase(4, 65536, 3)]
         public void SketchMembershipRequiresEveryPosition(int namespaceLength, int bucketCount, int hashCount)
         {
-            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batchProtection = new CollectionBasedBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
             var batch = new ArgSliceVector();
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
             ulong hash;
@@ -909,7 +909,7 @@ namespace Garnet.test.cluster
         [TestCase(65536, 3)]
         public void ExplicitKeysSketchRequiresEveryPosition(int bucketCount, int hashCount)
         {
-            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batchProtection = new CollectionBasedBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
             var key = PinnedSpanByte.FromPinnedSpan("migration-filter-key"u8);
             var keys = new ArgSliceVector();
             Assert.That(keys.TryAddItem(key.ReadOnlySpan), Is.True);
@@ -922,7 +922,7 @@ namespace Garnet.test.cluster
         {
             var bucketCount = bucketed ? 1 << 16 : 1;
             var hashCount = bucketed ? 3 : 2;
-            var batchProtection = new LegacyBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
+            var batchProtection = new CollectionBasedBatchProtection<BucketedBloomFilter>(new(bucketCount: bucketCount, bfSize: 64, hashCount: hashCount));
             var batch = new ArgSliceVector();
             Assert.That(batch.TryAddItem("previous-filter-key"u8), Is.True);
             batchProtection.Prepare(new CollectedBatch(batch));
@@ -987,7 +987,7 @@ namespace Garnet.test.cluster
             Assert.That(worker.State, Is.EqualTo(BatchState.Deleting));
         }
 
-        static void AssertMembership(ref LegacyBatchProtection<BucketedBloomFilter> batchProtection, ulong hash, int hashCount = 2)
+        static void AssertMembership(ref CollectionBasedBatchProtection<BucketedBloomFilter> batchProtection, ulong hash, int hashCount = 2)
         {
             var hashBits = 48 / hashCount;
             var positions = Enumerable.Range(0, hashCount)

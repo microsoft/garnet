@@ -94,7 +94,7 @@ namespace Garnet.cluster
         /// <summary>
         /// Migrate a bounded batch of RangeIndex keys with epoch barriers protecting transmission and deletion.
         /// </summary>
-        private async Task<bool> MigrateRangeIndexKeysAsync(MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>> migrateOperation, IReadOnlyCollection<byte[]> rangeIndexKeys, CancellationToken cancellationToken)
+        private async Task<bool> MigrateRangeIndexKeysAsync(MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>> migrateOperation, IReadOnlyCollection<byte[]> rangeIndexKeys, CancellationToken cancellationToken)
         {
             var migrateActivity = RangeIndexMigrationActivities.MigrateActivity.StartActivity(rangeIndexKeys.Count);
 

@@ -39,8 +39,8 @@ namespace Garnet.cluster
 
             var keyHash = HashUtils.MurmurHash2x64A(key.ToPointer(), key.Length);
             return transferOption == TransferOption.SLOTS
-                ? LegacyBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly)
-                : LegacyBatchProtection<KeysMigrationFilter>.CanAccess(keysMigrateOperations, keyHash, readOnly);
+                ? CollectionBasedBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly)
+                : CollectionBasedBatchProtection<KeysMigrationFilter>.CanAccess(keysMigrateOperations, keyHash, readOnly);
         }
     }
 }

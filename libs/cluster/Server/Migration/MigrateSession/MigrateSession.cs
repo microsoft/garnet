@@ -108,12 +108,12 @@ namespace Garnet.cluster
         /// Migrate operations of a MIGRATE ... SLOTS session, one per <c>ParallelMigrateTaskCount</c>, each scanning its own log range
         /// and publishing through its own batch protection. Operation 0 also migrates RangeIndex and vector set keys.
         /// </summary>
-        readonly MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[] slotsParallelMigrateOperations;
+        readonly MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[] slotsParallelMigrateOperations;
 
         /// <summary>
         /// The single migrate operation of a MIGRATE ... KEYS session, publishing through its own batch protection.
         /// </summary>
-        readonly MigrateOperation<LegacyBatchProtection<KeysMigrationFilter>>[] keysMigrateOperations;
+        readonly MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>>[] keysMigrateOperations;
 
         /// <summary>
         /// MigrateSession Constructor
@@ -177,7 +177,7 @@ namespace Garnet.cluster
             if (transferOption == TransferOption.SLOTS)
             {
                 var keySendBatchSize = clusterProvider.serverOptions.MigrateKeySendBatchSize;
-                slotsParallelMigrateOperations = new MigrateOperation<LegacyBatchProtection<BucketedBloomFilter>>[clusterProvider.serverOptions.ParallelMigrateTaskCount];
+                slotsParallelMigrateOperations = new MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[clusterProvider.serverOptions.ParallelMigrateTaskCount];
                 for (var i = 0; i < slotsParallelMigrateOperations.Length; i++)
                     slotsParallelMigrateOperations[i] = new(this, new(new BucketedBloomFilter(keySendBatchSize)), maxBatchSize: keySendBatchSize + 1);
             }

@@ -8,7 +8,7 @@ using Tsavorite.core;
 namespace Garnet.cluster
 {
     /// <summary>
-    /// Client-side decision for <see cref="LegacyBatchProtection{TFilter}"/>: wait while a batch that may hold the key is
+    /// Client-side decision for <see cref="CollectionBasedBatchProtection{TFilter}"/>: wait while a batch that may hold the key is
     /// being sent or deleted; otherwise the source owns the key if it exists here, and the destination owns it if not.
     /// </summary>
     internal readonly ref struct CollectionBasedKeyProtectionPolicy : IKeyProtectionPolicy
