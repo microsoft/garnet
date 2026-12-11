@@ -1084,6 +1084,10 @@ namespace Garnet.server
                     while (!RespWriteUtils.TryWriteIntegerFromBytes(outputBuffer.Slice(0, output.Length), ref dcurr, dend))
                         SendAndReset();
                 }
+                else if ((stringOutput.OutputFlags & StringOutputFlags.OverflowError) == StringOutputFlags.OverflowError)
+                {
+                    WriteError(CmdStrings.RESP_ERR_INCR_DECR_OVERFLOW);
+                }
                 else
                 {
                     WriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
