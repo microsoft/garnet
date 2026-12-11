@@ -317,13 +317,13 @@ namespace Garnet.server
         /// Entry point for redis.call method from a Lua script (transactional mode)
         /// </summary>
         public int GarnetCallWithTransaction(nint luaStatePtr)
-        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.transactionalGarnetApi);
+        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.transactionalGarnetApi, inTransaction: true);
 
         /// <summary>
         /// Entry point for redis.call method from a Lua script (non-transactional mode)
         /// </summary>
         public int GarnetCall(nint luaStatePtr)
-        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi);
+        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi, inTransaction: false);
 
         /// <summary>
         /// Registers a debug hook which forces a timeout.
@@ -3637,7 +3637,7 @@ namespace Garnet.server
         /// <summary>
         /// Entry point method for executing commands from a Lua Script
         /// </summary>
-        private unsafe int ProcessCommandFromScripting<TGarnetApi>(nint luaStatePtr, ref TGarnetApi api)
+        private unsafe int ProcessCommandFromScripting<TGarnetApi>(nint luaStatePtr, ref TGarnetApi api, bool inTransaction)
             where TGarnetApi : IGarnetApi
         {
             // 1 slot for the result (if any)
@@ -3788,6 +3788,31 @@ namespace Garnet.server
                 else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "EXPIRE"u8) && argCount == 3 && TryRunExpire(ref api, out var expireReturn))
                 {
                     return expireReturn;
+                }
+                else if (inTransaction)
+                {
+                    if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "SCAN"u8))
+                    {
+                        // SCAN's TYPE parameter is illegal in transactions, which needs special handling right here
+
+                        // SCAN is at 1, cursor is at 2, so flags start at 3
+                        for (var i = 3; i <= argCount; i += 2)
+                        {
+                            if (state.Type(i) == LuaType.String)
+                            {
+                                state.KnownStringToBuffer(i, out var flag);
+                                if (flag.EqualsUpperCaseSpanIgnoringCase("TYPE"u8))
+                                {
+                                    return LuaWrappedError(1, constStrs.NotAllowedInTransaction);
+                                }
+                            }
+                        }
+                    }
+                    else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "HCOLLECT"u8) || AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "ZCOLLECT"u8))
+                    {
+                        // HCOLLECT and ZCOLLECT are just not allowed period in a transaction
+                        return LuaWrappedError(1, constStrs.NotAllowedInTransaction);
+                    }
                 }
 
                 // As fallback, we use RespServerSession with a RESP-formatted input. This could be optimized

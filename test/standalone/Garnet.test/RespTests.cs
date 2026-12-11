@@ -2540,9 +2540,42 @@ namespace Garnet.test
             {
                 exception = true;
                 var msg = ex.Message;
-                ClassicAssert.AreEqual("ERR value is not an integer or out of range.", msg);
+                // Here the INCRBY/DECRBY argument itself is out of range
+                var expectedMsg = cmd is RespCommand.INCR or RespCommand.DECR
+                    ? "ERR increment or decrement would overflow"
+                    : "ERR value is not an integer or out of range.";
+                ClassicAssert.AreEqual(expectedMsg, msg);
             }
             ClassicAssert.IsTrue(exception);
+        }
+
+        /// <summary>
+        /// An increment or decrement that overflows returns the overflow error and leaves the value unchanged.
+        /// </summary>
+        [Test]
+        public void IncrementOverflowIsReportedAsOverflow([Values("INCR", "INCRBY", "DECR", "DECRBY")] string cmd, [Values] bool readOnlyRegion)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var store = server.Provider.StoreWrapper.store;
+
+            var hasArgument = cmd is "INCRBY" or "DECRBY";
+            var stored = cmd switch
+            {
+                "INCR" => long.MaxValue,
+                "DECR" => long.MinValue,
+                "INCRBY" => long.MaxValue - 1,
+                _ => long.MinValue + 1,
+            };
+            var storedString = stored.ToString(CultureInfo.InvariantCulture);
+
+            _ = db.StringSet("key", storedString);
+            if (readOnlyRegion)
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+
+            var ex = ClassicAssert.Throws<RedisServerException>(() => _ = hasArgument ? db.Execute(cmd, "key", "2") : db.Execute(cmd, "key"));
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
+            ClassicAssert.AreEqual(storedString, (string)db.StringGet("key"));
         }
 
         [Test]
@@ -2581,10 +2614,10 @@ namespace Garnet.test
 
             _ = db.StringSet("decr", minValue);
             var ex = ClassicAssert.Throws<RedisServerException>(() => db.StringDecrement("decr"));
-            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", ex.Message);
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
             store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
             ex = ClassicAssert.Throws<RedisServerException>(() => db.StringDecrement("decr"));
-            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", ex.Message);
+            ClassicAssert.AreEqual("ERR increment or decrement would overflow", ex.Message);
             ClassicAssert.AreEqual(minValue, (string)db.StringGet("decr"));
         }
 
@@ -7711,6 +7744,92 @@ namespace Garnet.test
                 ClassicAssert.AreEqual(value + error, client.Execute("GET foo", command, value.Length + error.Length, bytesPerSend));
             }
             ClassicAssert.AreEqual("+PONG\r\n", client.Execute("PING", 7, bytesPerSend));
+        }
+
+        [Test]
+        public async Task StoreScanningCommandsInTransactionAsync()
+        {
+            using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false);
+            var db = redis.GetDatabase(0);
+
+            // DBSIZE in transaction
+            {
+                var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", startTran);
+                var setTran = (string)await db.ExecuteAsync("SET", ["a", "x"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", setTran);
+
+                var sizeTran = (string)await db.ExecuteAsync("DBSIZE").ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", sizeTran);
+
+                var execTran = (RedisResult[])await db.ExecuteAsync("EXEC").ConfigureAwait(false);
+                ClassicAssert.AreEqual(2, execTran.Length);
+                ClassicAssert.AreEqual("OK", (string)execTran[0]);
+                ClassicAssert.AreEqual(1, (int)execTran[1]);
+            }
+
+            _ = await db.ExecuteAsync("FLUSHDB").ConfigureAwait(false);
+
+            // KEYS * in transaction
+            {
+                var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", startTran);
+                var setTran = (string)await db.ExecuteAsync("SET", ["a", "x"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", setTran);
+
+                var keysTran = (string)await db.ExecuteAsync("KEYS", ["*"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", keysTran);
+
+                var execTran = (RedisResult[])await db.ExecuteAsync("EXEC").ConfigureAwait(false);
+                ClassicAssert.AreEqual(2, execTran.Length);
+                ClassicAssert.AreEqual("OK", (string)execTran[0]);
+
+                var keysRes = (string[])execTran[1];
+                ClassicAssert.AreEqual(1, keysRes.Length);
+                ClassicAssert.AreEqual("a", (string)keysRes[0]);
+            }
+
+            _ = await db.ExecuteAsync("FLUSHDB").ConfigureAwait(false);
+
+            // SCAN 0 in transaction
+            {
+                var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", startTran);
+                var setTran = (string)await db.ExecuteAsync("SET", ["a", "x"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", setTran);
+
+                var scanTran = (string)await db.ExecuteAsync("SCAN", ["0"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", scanTran);
+
+                var execTran = (RedisResult[])await db.ExecuteAsync("EXEC").ConfigureAwait(false);
+                ClassicAssert.AreEqual(2, execTran.Length);
+                ClassicAssert.AreEqual("OK", (string)execTran[0]);
+
+                var scanRes = (RedisResult[])execTran[1];
+                ClassicAssert.AreEqual(2, scanRes.Length);
+                ClassicAssert.AreEqual(0, (long)scanRes[0]);
+                ClassicAssert.AreEqual("a", (string)scanRes[1]);
+            }
+
+            _ = await db.ExecuteAsync("FLUSHDB").ConfigureAwait(false);
+
+            // INFO in transaction
+            {
+                var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", startTran);
+                var setTran = (string)await db.ExecuteAsync("SET", ["a", "x"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", setTran);
+
+                var scanTran = (string)await db.ExecuteAsync("INFO").ConfigureAwait(false);
+                ClassicAssert.AreEqual("QUEUED", scanTran);
+
+                var execTran = (RedisResult[])await db.ExecuteAsync("EXEC").ConfigureAwait(false);
+                ClassicAssert.AreEqual(2, execTran.Length);
+                ClassicAssert.AreEqual("OK", (string)execTran[0]);
+
+                var infoRes = (string)execTran[1];
+                ClassicAssert.IsNotNull(infoRes);
+            }
         }
     }
 }

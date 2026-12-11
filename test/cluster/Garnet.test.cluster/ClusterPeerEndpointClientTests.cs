@@ -156,14 +156,14 @@ namespace Garnet.test.cluster
             WaitForReplicaData("value");
             context.ShutdownNode(0, ensureAofFlush: true);
 
-            // An unanswered primary connection keeps the first failover active while the second command runs.
+            // An unanswered primary keeps failover in its pre-pause coordination phase while the second command runs.
             TcpListener primaryListener = new(peerEndpoints[0]);
             primaryListener.Start();
             try
             {
                 Assert.That(ExecuteNode(1, "CLUSTER", "FAILOVER").ToString(), Is.EqualTo("OK"));
                 WaitUntil(() => ExecuteNode(1, "INFO", "replication").ToString()
-                    .Contains("master_failover_state:issuing-pause-writes\r\n", StringComparison.Ordinal));
+                    .Contains("master_failover_state:begin-failover\r\n", StringComparison.Ordinal));
                 RedisServerException exception = Assert.Throws<RedisServerException>(() => ExecuteNode(1, "CLUSTER", "FAILOVER"));
                 IPEndPoint primaryEndpoint = GetClientEndpoint(0);
                 Assert.That(exception.Message, Is.EqualTo($"ERR failed to start failover for primary(({primaryEndpoint.Address}, {primaryEndpoint.Port}))"));

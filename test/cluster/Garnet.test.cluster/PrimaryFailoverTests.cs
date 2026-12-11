@@ -70,6 +70,152 @@ namespace Garnet.test.cluster
             Assert.That(Provider(index).storeWrapper.TaskManager.IsRunning(TaskType.IndexAutoGrowTask), Is.True);
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(120_000)]
+        public async Task DefaultFailoverLearnsCompletedMigrationFromPrimary(bool sourceWithdrawalArrives)
+        {
+            const ushort Slot = 8943;
+            const string Key = "{t1}k1";
+            context.CreateInstances(4, enableAOF: true);
+            context.CreateConnection();
+            context.clusterTestUtils.SimpleSetupCluster(primary_count: 2, replica_count: 1, logger: context.logger);
+            var primary = Provider(0);
+            var source = Provider(1);
+            var candidate = Provider(2);
+            var primaryId = primary.clusterManager.CurrentConfig.LocalNodeId;
+            var replicaId = candidate.clusterManager.CurrentConfig.LocalNodeId;
+            Assert.That(context.clusterTestUtils.GetDatabase().StringSet(Key, "value"), Is.True);
+            context.clusterTestUtils.WaitForSlotOwnership(2, source.clusterManager.CurrentConfig.LocalNodeId,
+                [Slot, Slot], context.logger);
+
+            // Stop only periodic gossip; migration and failover still use their explicit exchanges.
+            for (var i = 0; i < 4; i++)
+                Provider(i).clusterManager.ctsGossip.Cancel();
+            for (var i = 0; i < 4; i++)
+                Assert.That(() => Provider(i).clusterManager.clusterConnectionStore.Count, Is.Zero.After(5_000, 10));
+
+            context.clusterTestUtils.MigrateSlotsIndex(1, 0, [Slot], logger: context.logger);
+            context.clusterTestUtils.WaitForMigrationCleanup(logger: context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(0, primaryId, [Slot, Slot], context.logger);
+            context.clusterTestUtils.WaitForSlotOwnership(1, primaryId, [Slot, Slot], context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(0, 2, context.logger);
+            Assert.That(primary.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.EqualTo(primaryId));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.Not.EqualTo(primaryId),
+                "The candidate must not learn the completed migration through periodic gossip.");
+
+            if (sourceWithdrawalArrives)
+            {
+                using var client = TestUtils.GetGarnetClient(context.endpoints[2]);
+                client.Connect();
+                using var response = await client.GossipAsync(source.clusterManager.CurrentConfig.ToByteArray(), context.cts.Token);
+                Assert.That(candidate.clusterManager.CurrentConfig.GetState(Slot), Is.EqualTo(SlotState.OFFLINE));
+            }
+
+            Assert.That(context.clusterTestUtils.ClusterFailover(2, logger: context.logger), Is.EqualTo("OK"));
+            Assert.That(() => candidate.failoverManager.lastFailoverStatus,
+                Is.EqualTo(FailoverStatus.FAILOVER_COMPLETED).After(15_000, 10));
+            Assert.That(candidate.clusterManager.CurrentConfig.LocalNodeRole, Is.EqualTo(ClusterNodeRole.PRIMARY));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetNodeIdFromSlot(Slot), Is.EqualTo(replicaId));
+            Assert.That(candidate.clusterManager.CurrentConfig.GetState(Slot), Is.EqualTo(SlotState.STABLE));
+
+            using var connection = new TcpClient();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await connection.ConnectAsync((IPEndPoint)context.clusterTestUtils.GetEndPoint(2), deadline.Token);
+            await connection.GetStream().WriteAsync(
+                "*2\r\n$3\r\nGET\r\n$6\r\n{t1}k1\r\n"u8.ToArray(), deadline.Token);
+            Assert.That(await ReadFixedResponseAsync(connection, "$5\r\nvalue\r\n".Length, deadline.Token),
+                Is.EqualTo("$5\r\nvalue\r\n"));
+        }
+
+        [Test, CancelAfter(120_000)]
+        public async Task ReplicaLinkStatusRequiresEveryPhysicalStream()
+        {
+            SetupReplica(2);
+            var replica = Provider(1);
+            var primaryId = replica.clusterManager.CurrentConfig.LocalNodePrimaryId;
+            using var group = new ReplicaReplayDriverStore(replica, context.logger);
+            using var firstSender = new ScratchBufferNetworkSender();
+            using var secondSender = new ScratchBufferNetworkSender();
+            using var duplicateSender = new ScratchBufferNetworkSender();
+            var first = Task.Run(() => group.AddReplicaReplayDriver(0, firstSender));
+            Assert.That(() => group.GetReplayDriver(0), Is.Not.Null.After(5_000, 10));
+            Assert.That(group.IsConnectedTo(primaryId), Is.False,
+                "A partially initialized stream group must not report the primary link up.");
+            Assert.That(group.AddReplicaReplayDriver(0, duplicateSender), Is.False,
+                "A duplicate sublog connection must not satisfy the missing stream.");
+
+            var second = Task.Run(() => group.AddReplicaReplayDriver(1, secondSender));
+            Assert.That(await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(10)), Is.All.True);
+            Assert.That(group.IsConnectedTo(primaryId), Is.True);
+            Assert.That(group.IsConnectedTo(Generator.CreateHexId()), Is.False);
+            group.Dispose();
+            Assert.That(group.IsConnectedTo(primaryId), Is.False);
+            Assert.That(group.AddReplicaReplayDriver(0, duplicateSender), Is.False);
+        }
+
+        [Test, CancelAfter(120_000)]
+        public void ReplicaLinkStatusStaysDownAfterStreamInitializationTimeout()
+        {
+            SetupReplica(2);
+            var replica = Provider(1);
+            var primaryId = replica.clusterManager.CurrentConfig.LocalNodePrimaryId;
+            using var group = new ReplicaReplayDriverStore(replica, context.logger);
+            using var sender = new ScratchBufferNetworkSender();
+            var timeout = replica.serverOptions.ReplicaSyncTimeout;
+            try
+            {
+                replica.serverOptions.ReplicaSyncTimeout = TimeSpan.FromMilliseconds(50);
+                Assert.Throws<GarnetException>(() => group.AddReplicaReplayDriver(0, sender));
+                Assert.That(group.IsConnectedTo(primaryId), Is.False);
+            }
+            finally
+            {
+                replica.serverOptions.ReplicaSyncTimeout = timeout;
+            }
+        }
+
+        [TestCase(1)]
+        [TestCase(2)]
+        [CancelAfter(120_000)]
+        public void ReplicaLinkStatusTracksPrimaryRestartAndReattachment(int sublogCount)
+        {
+            SetupReplica(sublogCount);
+            var replica = Provider(1);
+            var primaryId = replica.clusterManager.CurrentConfig.LocalNodePrimaryId;
+            var oldGroup = replica.replicationManager.ReplicaReplayDriverStore;
+            var oldSessions = replica.storeWrapper.Servers.OfType<GarnetServerBase>()
+                .SelectMany(server => server.ActiveClusterSessions()).Where(session => session?.IsReplicating == true).ToArray();
+            string LinkStatus() => context.clusterTestUtils.GetServer(1).Info("replication")
+                .SelectMany(section => section).Single(item => item.Key == "master_link_status").Value;
+            bool GossipConnected() => replica.clusterManager.GetConnectionInfo(primaryId, out var info) && info.connected;
+
+            Assert.That(LinkStatus, Is.EqualTo("up").After(5_000, 10));
+            context.ShutdownNode(0, ensureAofFlush: true);
+            Assert.That(LinkStatus, Is.EqualTo("down").After(10_000, 10));
+            context.nodeOptions[0].Recover = true;
+            context.RestartNode(0);
+            context.CreateConnection();
+            Assert.That(GossipConnected, Is.True.After(15_000, 10));
+            Assert.That(LinkStatus(), Is.EqualTo("down"),
+                "Gossip reconnecting must not hide a missing replication stream when automatic reattachment is disabled.");
+            Assert.That(Provider(0).replicationManager.ConnectedReplicasCount, Is.Zero);
+
+            Assert.That(context.clusterTestUtils.GetDatabase().StringSet("after-primary-restart", "value"), Is.True);
+            Assert.That(context.clusterTestUtils.ReplicaOf(1, 0, logger: context.logger), Is.EqualTo("OK"));
+            context.clusterTestUtils.WaitForReplicaAofSync(0, 1, context.logger);
+            Assert.That(LinkStatus, Is.EqualTo("up").After(10_000, 10));
+            Assert.That(replica.replicationManager.ReplicaReplayDriverStore, Is.Not.SameAs(oldGroup));
+            foreach (var session in oldSessions)
+                session.Dispose();
+            Assert.That(LinkStatus(), Is.EqualTo("up"),
+                "Late cleanup from an old stream group must not invalidate its replacement.");
+            context.ValidateKVCollectionAgainstReplica(ref context.kvPairs, 1, 0);
+            context.clusterTestUtils.ReadOnly(1);
+            Assert.That(context.clusterTestUtils.GetKey(1, Encoding.ASCII.GetBytes("after-primary-restart"), out _, out _, out _),
+                Is.EqualTo("value"));
+        }
+
         [Test, CancelAfter(120_000)]
         public async Task CancelingFailoverPreservesIndexGrowth([Values] bool timeout)
         {
