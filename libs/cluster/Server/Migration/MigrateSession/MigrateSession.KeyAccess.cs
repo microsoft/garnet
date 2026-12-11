@@ -25,13 +25,12 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Check if it is safe to operate on the provided key when a slot state is set to MIGRATING
+        /// Whether this session's published batches let a request on <paramref name="key"/> proceed, without the existence check.
+        /// Always true for a slot this session does not migrate. <see cref="CollectionBasedKeyProtectionPolicy"/> adds the existence check.
         /// </summary>
-        /// <param name="key"></param>
-        /// <param name="slot"></param>
-        /// <param name="readOnly"></param>
-        /// <returns></returns>
-        /// <exception cref="GarnetException"></exception>
+        /// <param name="key">The requested key.</param>
+        /// <param name="slot">Slot of <paramref name="key"/>.</param>
+        /// <param name="readOnly">Whether the request only reads the key.</param>
         public bool CanAccessKey(PinnedSpanByte key, int slot, bool readOnly)
         {
             // Skip operation check since this session is not responsible for migrating the associated slot

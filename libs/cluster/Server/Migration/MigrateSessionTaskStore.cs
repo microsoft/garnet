@@ -257,7 +257,24 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Check if provided key can be operated on.
+        /// Decide how a request on <paramref name="key"/>, in a MIGRATING slot, is served by <paramref name="keyProtectionPolicy"/>,
+        /// given the session migrating <paramref name="slot"/>, if any.
+        /// </summary>
+        /// <typeparam name="TKeyProtectionPolicy">Key protection policy of the calling client session.</typeparam>
+        /// <param name="keyProtectionPolicy">Key protection policy of the calling client session.</param>
+        /// <param name="key">The requested key.</param>
+        /// <param name="slot">Slot of <paramref name="key"/>.</param>
+        /// <param name="readOnly">Whether the request only reads the key.</param>
+        public KeyAccess CanOperateOnKey<TKeyProtectionPolicy>(ref TKeyProtectionPolicy keyProtectionPolicy, PinnedSpanByte key, int slot, bool readOnly)
+            where TKeyProtectionPolicy : IKeyProtectionPolicy, allows ref struct
+        {
+            // Admission reads only managed session and batch protection state, which remains valid after disposal.
+            var session = Volatile.Read(ref _disposed) ? null : Volatile.Read(ref sessions[slot]);
+            return keyProtectionPolicy.CanOperateOnKey(session, key, slot, readOnly);
+        }
+
+        /// <summary>
+        /// Check if provided key can be operated on, without the existence check. Client requests use <see cref="MigrationManager.WaitForKeyAccess"/>.
         /// </summary>
         /// <param name="key"></param>
         /// <param name="slot"></param>

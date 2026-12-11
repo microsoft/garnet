@@ -6,17 +6,15 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using Garnet.common;
 using Garnet.server;
-using Tsavorite.core;
 
 namespace Garnet.cluster
 {
     /// <summary>
-    /// Key-based protection: a Bloom filter over the batch's keys, an existence check for ownership,
-    /// and deletion of each batch from the source before it is committed.
+    /// Key-based protection: a Bloom filter over the batch's keys, and deletion of each batch from the source before it
+    /// is committed. <see cref="CollectionBasedKeyProtectionPolicy"/> decides client requests from it, with an existence check for ownership.
     /// </summary>
     /// <remarks>
-    /// The protocol of the former MigrationBatch sketch with <see cref="MigrateSession"/>'s <c>CanAccessKey</c>
-    /// and <c>ClusterSlotVerify</c>'s existence check, behind <see cref="IMigrationBatchProtection{TSelf}"/>.
+    /// The protocol of the former MigrationBatch sketch, behind <see cref="IMigrationBatchProtection{TSelf}"/>.
     /// It needs no log range, so it serves MIGRATE ... SLOTS and MIGRATE ... KEYS.
     /// </remarks>
     /// <typeparam name="TFilter">Membership filter, stored inline.</typeparam>
@@ -70,25 +68,11 @@ namespace Garnet.cluster
             state = next;
         }
 
-        /// <inheritdoc/>
-        /// <remarks>
-        /// Waits while any migrate operation that may hold the key is <see cref="BatchState.Deleting"/>, or is
-        /// <see cref="BatchState.Transmitting"/> and the request writes. Otherwise the key is owned by the source
-        /// if it exists there, and by the destination if not. A Bloom-filter false positive only makes a request wait
-        /// for an unrelated batch, and a match in one operation must not hide a protected batch in another.
-        /// </remarks>
-        public static KeyAccess Check<TApi>(ref TApi api, ReadOnlySpan<MigrateSession.MigrateOperation<LegacyBatchProtection<TFilter>>> operations, PinnedSpanByte key, bool readOnly)
-            where TApi : IGarnetApi
-        {
-            if (!CanAccess(operations, HashUtils.MurmurHash2x64A(key.ReadOnlySpan), readOnly))
-                return KeyAccess.Wait;
-
-            return api.EXISTS(key) == GarnetStatus.OK ? KeyAccess.Ok : KeyAccess.Ask;
-        }
-
         /// <summary>
-        /// Whether no migrate operation's published batch blocks the request: the protection half of <see cref="Check"/>,
-        /// without the existence check.
+        /// Whether no migrate operation's published batch blocks the request. Blocks while any migrate operation that may
+        /// hold the key is <see cref="BatchState.Deleting"/>, or is <see cref="BatchState.Transmitting"/> and the request
+        /// writes. A Bloom-filter false positive only makes a request wait for an unrelated batch, and a match in one
+        /// operation must not hide a protected batch in another. <see cref="CollectionBasedKeyProtectionPolicy"/> decides ownership afterwards.
         /// </summary>
         /// <param name="operations">All the session's migrate operations.</param>
         /// <param name="keyHash">Unmasked MurmurHash2x64A hash of the requested key.</param>
