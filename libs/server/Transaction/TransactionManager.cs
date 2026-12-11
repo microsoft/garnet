@@ -32,7 +32,7 @@ namespace Garnet.server
     /// <summary>
     /// Transaction manager
     /// </summary>
-    public sealed unsafe partial class TransactionManager
+    public sealed partial class TransactionManager
     {
         /// <summary>
         /// Disposable to allow <see cref="PromoteToTransaction"/> to be handled with a using block.
@@ -168,6 +168,11 @@ namespace Garnet.server
         /// </summary>
         private bool vectorContextMetadataLocked;
 
+        /// <summary>
+        /// True if we need to lock the entire keyspace rather than just a subset of keys.
+        /// </summary>
+        private bool lockEntireKeyspace;
+
         internal TransactionManager(
             StoreWrapper storeWrapper,
             RespServerSession respSession,
@@ -285,7 +290,15 @@ namespace Garnet.server
                 {
                     try
                     {
-                        keyEntries.UnlockAllKeys();
+                        if (lockEntireKeyspace)
+                        {
+                            keyEntries.UnlockEntireKeyspace();
+                        }
+                        else
+                        {
+                            keyEntries.UnlockAllTransactionKeys();
+                        }
+
                         if (vectorContextMetadataLocked)
                         {
                             vectorManager.UnlockContextMetadata();
@@ -317,6 +330,7 @@ namespace Garnet.server
             this.lockVectorManagerContextMetadata = false;
             this.vectorContextMetadataLocked = false;
             this.commandFlags = TransactionCommandFlags.None;
+            this.lockEntireKeyspace = false;
 
             // Reset cluster key parse state
             if (clusterEnabled)
@@ -549,12 +563,12 @@ namespace Garnet.server
             if (!internal_txn)
                 watchContainer.SaveKeysToLock(this);
 
-            // Checkpoints hold flush exclusion while waiting for older transaction versions to drain.
-            if (ContainsDatabaseFlush)
-                AcquireFlushLocks();
-
             try
             {
+                // Checkpoints hold flush exclusion while waiting for older transaction versions to drain.
+                if (ContainsDatabaseFlush)
+                    AcquireFlushLocks();
+
                 // Acquire transaction version
                 txnVersion = stateMachineDriver.AcquireTransactionVersion();
 
@@ -574,7 +588,14 @@ namespace Garnet.server
 
                             keyEntries.AddKeys(contextMetadataLocks);
 
-                            lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                            if (lockEntireKeyspace)
+                            {
+                                lockSuccess = keyEntries.TryLockEntireKeyspace(lock_timeout);
+                            }
+                            else
+                            {
+                                lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                            }
                         }
                         else
                         {
@@ -583,7 +604,14 @@ namespace Garnet.server
                     }
                     else
                     {
-                        lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                        if (lockEntireKeyspace)
+                        {
+                            lockSuccess = keyEntries.TryLockEntireKeyspace(lock_timeout);
+                        }
+                        else
+                        {
+                            lockSuccess = keyEntries.TryLockAllKeys(lock_timeout);
+                        }
                     }
                 }
                 else
@@ -599,7 +627,15 @@ namespace Garnet.server
                         keyEntries.AddKeys(contextMetadataLocks);
                     }
 
-                    keyEntries.LockAllKeys();
+                    if (lockEntireKeyspace)
+                    {
+                        keyEntries.LockEntireKeyspace();
+                    }
+                    else
+                    {
+                        keyEntries.LockAllKeys();
+                    }
+
                     lockSuccess = true;
                 }
 
@@ -627,6 +663,7 @@ namespace Garnet.server
                 {
                     ComputeSublogAccessVector(out var physicalSublogAccessVector, out var virtualSublogAccessVector, out var virtualSublogParticipantCount);
                     appendOnlyFile.Log.EnqueueTxn(AofEntryType.TxnStart, txnVersion, stringBasicContext.Session.ID, physicalSublogAccessVector, virtualSublogAccessVector, virtualSublogParticipantCount);
+
 #if DEBUG
                     ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Aof_Pause_After_TxnStart);
 #endif
@@ -634,6 +671,7 @@ namespace Garnet.server
 
                 state = TxnState.Running;
                 return true;
+
             }
             catch when (HasDatabaseFlushLocks)
             {
