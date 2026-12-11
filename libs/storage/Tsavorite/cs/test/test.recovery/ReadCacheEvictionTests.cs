@@ -84,7 +84,7 @@ namespace Tsavorite.test.recovery
                 store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
         }
 
-        private static Status Read(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> context, long key)
+        private static Status Read(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator, BasicSessionLocker<LongStoreFunctions, LongAllocator>> context, long key)
         {
             long output = 0;
             var status = context.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output);
@@ -137,7 +137,7 @@ namespace Tsavorite.test.recovery
             CompletePendingReads(context);
         }
 
-        private static void CompletePendingReads(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> context)
+        private static void CompletePendingReads(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator, BasicSessionLocker<LongStoreFunctions, LongAllocator>> context)
         {
             _ = context.CompletePendingWithOutputs(out var outputs, wait: true);
             using (outputs)
