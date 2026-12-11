@@ -876,7 +876,7 @@
         "Command": "CLUSTER_REPLICATE",
         "Name": "CLUSTER|REPLICATE",
         "Arity": 3,
-        "Flags": "Admin, NoAsyncLoading, Stale",
+        "Flags": "Admin, NoAsyncLoading, NoMulti, Stale",
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
@@ -4090,7 +4090,7 @@
     "Command": "REPLICAOF",
     "Name": "REPLICAOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -4485,7 +4485,7 @@
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
-    "AclCategories": "Transaction, Garnet"
+    "AclCategories": "Transaction, Garnet, Custom, Dangerous"
   },
   {
     "Command": "SADD",
@@ -4672,7 +4672,7 @@
     "Command": "SECONDARYOF",
     "Name": "SECONDARYOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -5011,7 +5011,7 @@
     "Command": "SECONDARYOF",
     "Name": "SLAVEOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -5596,7 +5596,7 @@
   {
     "Command": "VADD",
     "Name": "VADD",
-    "Arity": -2,
+    "Arity": -5,
     "Flags": "DenyOom, Write, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5671,7 +5671,7 @@
   {
     "Command": "VEMB",
     "Name": "VEMB",
-    "Arity": 2,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5771,7 +5771,7 @@
   {
     "Command": "VLINKS",
     "Name": "VLINKS",
-    "Arity": 2,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5796,7 +5796,7 @@
   {
     "Command": "VRANDMEMBER",
     "Name": "VRANDMEMBER",
-    "Arity": -1,
+    "Arity": -2,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5871,7 +5871,7 @@
   {
     "Command": "VSIM",
     "Name": "VSIM",
-    "Arity": -1,
+    "Arity": -4,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,

@@ -121,12 +121,24 @@ namespace Tsavorite.core
         /// <param name="maxChunkSize">max size of returned chunk</param>
         /// <param name="token"> cancellation token </param>
         /// <typeparam name="T"> consumer type </typeparam>
-        public async Task BulkConsumeAllAsync<T>(T consumer, int throttleMs = 0, int maxChunkSize = 0, CancellationToken token = default) where T : IBulkLogEntryConsumer
+        public Task BulkConsumeAllAsync<T>(T consumer, int throttleMs = 0, int maxChunkSize = 0, CancellationToken token = default) where T : IBulkLogEntryConsumer
+            => BulkConsumeAllAsync(consumer, false, throttleMs, maxChunkSize, token);
+
+        /// <summary>
+        /// Asynchronously consume the log, optionally ending each chunk at a commit record.
+        /// </summary>
+        /// <param name="consumer">Consumer of the log records.</param>
+        /// <param name="stopAtCommitRecord">End chunks at commit records so their processing cannot invalidate later input in the same chunk.</param>
+        /// <param name="throttleMs">Throttle the iteration speed.</param>
+        /// <param name="maxChunkSize">Maximum size of returned chunks.</param>
+        /// <param name="token">Cancellation token.</param>
+        /// <typeparam name="T">Consumer type.</typeparam>
+        public async Task BulkConsumeAllAsync<T>(T consumer, bool stopAtCommitRecord, int throttleMs = 0, int maxChunkSize = 0, CancellationToken token = default) where T : IBulkLogEntryConsumer
         {
             while (!disposed)
             {
                 // TryConsumeNext returns false if we have to wait for the next record.
-                while (!TryBulkConsumeNext(consumer, maxChunkSize))
+                while (!TryBulkConsumeNext(consumer, maxChunkSize, stopAtCommitRecord))
                 {
                     if (throttleMs == 0)
                     {
@@ -470,9 +482,10 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="consumer">consumer</param>
         /// <param name="maxChunkSize"></param>
+        /// <param name="stopAtCommitRecord"></param>
         /// <typeparam name="T">concrete type of consumer</typeparam>
         /// <returns>whether a next entry is present</returns>
-        private unsafe bool TryBulkConsumeNext<T>(T consumer, int maxChunkSize = 0) where T : IBulkLogEntryConsumer
+        private unsafe bool TryBulkConsumeNext<T>(T consumer, int maxChunkSize, bool stopAtCommitRecord) where T : IBulkLogEntryConsumer
         {
             // Throttle and implicitly check for consumer liveness
             consumer.Throttle();
@@ -514,7 +527,8 @@ namespace Tsavorite.core
                     var totalLength = headerSize + Align(newEntryLength);
 
                     // Expand the records in iteration, as long as as they are on the same physical page
-                    while (ExpandGetNextInternal(startPhysicalAddress, ref totalLength, out _, out endLogicalAddress, out isCommitRecord))
+                    while ((!stopAtCommitRecord || !isCommitRecord) &&
+                        ExpandGetNextInternal(startPhysicalAddress, ref totalLength, out _, out endLogicalAddress, out isCommitRecord))
                     {
                         if (totalLength > maxChunkSize)
                             break;
@@ -688,10 +702,11 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Whether a read failed only because it started at or past the end of the file, which Windows reports as an error
-        /// and other platforms as a successful read of zero bytes.
+        /// Whether a read failed only because nothing was written where it started: at or past the end of a file, which Windows
+        /// reports as an error and other platforms as a successful read of zero bytes, or in a segment that does not exist.
         /// </summary>
-        private static bool IsEndOfFile(uint errorCode) => OperatingSystem.IsWindows() && errorCode == Native32.ERROR_HANDLE_EOF;
+        internal static bool IsEndOfFile(uint errorCode)
+            => (OperatingSystem.IsWindows() && errorCode == Native32.ERROR_HANDLE_EOF) || errorCode == Native32.ERROR_FILE_NOT_FOUND;
 
         internal unsafe bool ScanForwardForCommit(ref TsavoriteLogRecoveryInfo info, long commitNum = -1)
         {
@@ -720,15 +735,25 @@ namespace Tsavorite.core
                     if (info.CommitNum == commitNum) break;
                 }
             }
+            catch (TsavoriteIOException)
+            {
+                // A page could not be read, so the scan cannot tell where the log ends. The caller decides whether to fail.
+                throw;
+            }
+            catch (OperationCanceledException ex)
+            {
+                // A failed page read cancels its frame load
+                throw new TsavoriteIOException($"Recovery scan could not read the log after address {currentRecordAddress}", ex);
+            }
             catch (TsavoriteException ex)
             {
-                // We ran into an incomplete/torn commit record. This is expected when the tail of the
-                // log was left half-written by an ungraceful shutdown. Stop scanning here; recovery
+                // We ran into invalid data: an incomplete/torn record, or bytes after end-of-page padding. This is expected
+                // when the tail of the log was left half-written by an ungraceful shutdown. Stop scanning here; recovery
                 // uses the last VALID commit as the upper bound of the redo window. Because
                 // TsavoriteLogRecoveryInfo.Initialize validates before mutating, `info` still holds
                 // that last valid commit's metadata at this point.
                 logger?.LogWarning(ex,
-                    "ScanForwardForCommit stopped at an invalid/torn commit record near address {recordAddress}; " +
+                    "ScanForwardForCommit stopped at invalid data near address {recordAddress}; " +
                     "recovering to last valid commit (until address {untilAddress}, commitNum {commitNum}). " +
                     "This typically indicates a torn tail from an ungraceful shutdown; any operations after " +
                     "the last valid commit were never durably committed and are intentionally dropped.",
@@ -837,7 +862,21 @@ namespace Tsavorite.core
                 // We may encounter zeroed out bits at the end of page in a normal log, therefore, we need to check whether that is the case
                 if (entryLength == 0)
                 {
-                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page. 
+                    // Padding runs to the end of the page, since the allocator writes nothing after it. In a scan to the end of
+                    // the log, anything else there was never committed, so the log ends here.
+                    if (stopAtEndOfLog && _currentOffset != 0
+                        && new ReadOnlySpan<byte>((void*)physicalAddress, (int)(allocator.PageSize - _currentOffset)).IndexOfAnyExcept((byte)0) >= 0)
+                        throw new TsavoriteException($"Data found after end-of-page padding at address {currentAddress}");
+
+                    // In an uncommitted scan, zero bytes are only end-of-page padding if the log's tail has moved past this page (the
+                    // allocator skips to the next page when a record does not fit). If the tail is still on this page, the space has not
+                    // been written (yet), so the scan has simply caught up: report no more entries now rather than skipping the page, which
+                    // would permanently miss whatever is appended to it. This does not rely on the cached SafeTailAddress, so it also holds
+                    // if that value is ever stale.
+                    if (scanUncommitted && allocator.GetPage(allocator.GetTailAddress()) <= allocator.GetPage(currentAddress))
+                        return false;
+
+                    // Zero-ed out bytes could be padding at the end of page, first jump to the start of next page.
                     var nextStart = allocator.GetLogicalAddressOfStartOfPage(1 + allocator.GetPage(currentAddress));
                     if (Utility.MonotonicUpdate(ref nextAddress, nextStart, out _))
                     {

@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
@@ -143,9 +144,9 @@ namespace Garnet.server
 
             // todo: Remove once this is supported by enabling transactions across databases
             // SELECT / SWAPDB currently not allowed during TXN
-            var isMultiDbCommand = cmd == RespCommand.SELECT || cmd == RespCommand.SWAPDB;
+            var isMaybeForbiddenCommand = cmd is RespCommand.SELECT or RespCommand.SWAPDB or RespCommand.HCOLLECT or RespCommand.ZCOLLECT or RespCommand.SCAN;
 
-            if (invalidNumArgs || isWatch || isMultiDbCommand)
+            if (invalidNumArgs || isWatch || isMaybeForbiddenCommand)
             {
                 if (isWatch)
                 {
@@ -178,6 +179,21 @@ namespace Garnet.server
                             abort = true;
                         }
                         break;
+                    case RespCommand.HCOLLECT:
+                        errMsg = CmdStrings.RESP_ERR_HCOLLECT_IN_TXN_UNSUPPORTED;
+                        abort = true;
+                        break;
+                    case RespCommand.ZCOLLECT:
+                        errMsg = CmdStrings.RESP_ERR_ZCOLLECT_IN_TXN_UNSUPPORTED;
+                        abort = true;
+                        break;
+                    case RespCommand.SCAN:
+                        if (HasTypeParameter(ref parseState))
+                        {
+                            errMsg = CmdStrings.RESP_ERR_SCAN_TYPE_IN_TXN_UNSUPPORTED;
+                            abort = true;
+                        }
+                        break;
                 }
 
                 if (abort)
@@ -199,14 +215,69 @@ namespace Garnet.server
                 return true;
             }
 
-            txnManager.LockKeys(commandInfo, isSubCommand);
-            txnManager.ContainsDatabaseFlush |= cmd is RespCommand.FLUSHDB or RespCommand.FLUSHALL;
+            // Commands which might need to update ContextMetadata on the current thread
+            if (cmd is RespCommand.VADD or RespCommand.XVCREATE)
+            {
+                txnManager.LockVectorSetContextMetadata();
+
+                // Still need to lock the outer index key
+                txnManager.LockTransactionKeys(commandInfo, isSubCommand);
+            }
+            else if (cmd == RespCommand.KEYS)
+            {
+                // KEYS is a terrible command that requires both consistency and traversing the whole keyspace
+                //
+                // So if we're in a transaction, lock _everything_
+                txnManager.LockEntireKeyspace();
+            }
+            else
+            {
+                txnManager.LockTransactionKeys(commandInfo, isSubCommand);
+            }
+
+            txnManager.commandFlags |= cmd switch
+            {
+                RespCommand.FLUSHDB => TransactionCommandFlags.FlushDb,
+                RespCommand.FLUSHALL => TransactionCommandFlags.FlushAll,
+                _ => TransactionCommandFlags.None,
+            };
 
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_QUEUED, ref dcurr, dend))
                 SendAndReset();
 
             txnManager.operationCntTxn++;
             return true;
+
+            // Rare case where we need to check this, so don't inline to keep code size down
+            [MethodImpl(MethodImplOptions.NoInlining)]
+            static bool HasTypeParameter(ref SessionParseState parseState)
+            {
+                // SCAN starts [cursor] and then is followed by flag pairs
+                if (parseState.Count <= 1)
+                {
+                    return false;
+                }
+
+                for (var ix = 1; ix < parseState.Count; ix++)
+                {
+                    ref var flag = ref parseState.GetArgSliceByRef(ix);
+
+                    if (ix + 1 >= parseState.Count)
+                    {
+                        return false;
+                    }
+
+                    if (flag.ReadOnlySpan.EqualsUpperCaseSpanIgnoringCase("TYPE"u8, allowNonAlphabeticChars: false))
+                    {
+                        return true;
+                    }
+
+                    // Advance past the associated value (we don't care what it is)
+                    ix++;
+                }
+
+                return false;
+            }
         }
 
         /// <summary>
@@ -311,11 +382,12 @@ namespace Garnet.server
 
             CustomTransactionProcedure proc;
             int arity;
+            string commandName;
 
             try
             {
                 proc = customCommandManagerSession.GetCustomTransactionProcedure(txId, this, txnManager,
-                    scratchBufferAllocator, out arity);
+                    scratchBufferAllocator, out arity, out commandName);
             }
             catch (Exception e)
             {
@@ -336,7 +408,21 @@ namespace Garnet.server
                     SendAndReset();
             }
             else
-                TryTransactionProc((byte)txId, proc, 1);
+            {
+                // Have to do ACL check here, as this is the earliest point at which we have the command name.
+                //
+                // RUNTXP has perms have already been checked, so this is just checking the custom command itself.
+                // Mirrors the check performed for CustomTxn
+                if (!_userHandle.User.CanAccessCustomCommand(RespCommand.CustomTxn, commandName))
+                {
+                    while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NOPERM, ref dcurr, dend))
+                        SendAndReset();
+                }
+                else
+                {
+                    _ = TryTransactionProc((byte)txId, proc, 1);
+                }
+            }
 
             return true;
         }

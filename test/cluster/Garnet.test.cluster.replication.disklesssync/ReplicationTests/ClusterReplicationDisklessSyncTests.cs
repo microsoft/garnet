@@ -3,7 +3,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+#if DEBUG
+using System.Threading.Tasks;
+#endif
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
@@ -28,6 +32,8 @@ namespace Garnet.test.cluster
 
         public Dictionary<string, LogLevel> monitorTests = new(){
             { "ClusterDisklessSyncFailover", LogLevel.Trace },
+            { "ClusterDisklessSyncCountsSlowIterationBeforeFirstFlush", LogLevel.Trace },
+            { "ClusterDisklessSyncStallTimesOutAndCanRetry", LogLevel.Trace },
             { "ClusterDisklessSyncResetSyncManagerCts", LogLevel.Trace }
         };
 
@@ -55,7 +61,7 @@ namespace Garnet.test.cluster
             if (!performRMW)
                 context.PopulatePrimary(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: primaryIndex);
             else
-                context.PopulatePrimaryRMW(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: 0, addCount);
+                context.PopulatePrimaryRMW(ref context.kvPairs, keyLength, kvpairCount, primaryIndex: primaryIndex, addCount);
 
             if (!disableObjects)
                 context.PopulatePrimaryWithObjects(ref context.kvPairsObj, keyLength, kvpairCount, primaryIndex: primaryIndex);
@@ -516,6 +522,8 @@ namespace Garnet.test.cluster
             context.clusterTestUtils.WaitUntilNodeIsKnown(nOffsets[replicaOne], nOffsets[replicaTwo], logger: context.logger);
             context.clusterTestUtils.WaitUntilNodeIsKnown(nOffsets[replicaTwo], nOffsets[primary], logger: context.logger);
 
+            context.clusterTestUtils.Reconnect();
+
             // Populate Primary
             for (var i = 0; i < populateIter; i++)
                 PopulatePrimary(nOffsets[primary], disableObjects, performRMW);
@@ -540,6 +548,8 @@ namespace Garnet.test.cluster
             for (var replica = 1; replica < nodes_count; replica++)
                 context.clusterTestUtils.WaitForReplicaAofSync(nOffsets[primary], nOffsets[replica], logger: context.logger);
 
+            context.clusterTestUtils.Reconnect();
+
             // Populate Primary
             for (var i = 0; i < populateIter; i++)
                 PopulatePrimary(nOffsets[primary], disableObjects, performRMW);
@@ -553,7 +563,183 @@ namespace Garnet.test.cluster
                 Validate(nOffsets[primary], nOffsets[replica], disableObjects);
         }
 
+        /// <summary>
+        /// A replica keeps its AOF files until a sync moves its AOF tail, and diskless sync does not recover them first. The
+        /// sync must then remove or empty the AOF segment files above the new tail's segment, which a history it replaces can
+        /// leave.
+        /// </summary>
+        [Test, Order(7)]
+        [Category("REPLICATION")]
+        public void ClusterDisklessSyncRemovesAofSegmentsAboveTail()
+        {
+            var nodes_count = 2;
+            var primaryIndex = 0;
+            var replicaIndex = 1;
+
+            // A primary that owns every slot, and a replica attached to it with its AOF in sync
+            context.CreateInstances(nodes_count, disableObjects: true, enableAOF: true, useTLS: useTLS, enableDisklessSync: true, timeout: timeout, sublogCount: sublogCount);
+            context.CreateConnection(useTLS: useTLS);
+
+            _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(primaryIndex, primaryIndex + 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(replicaIndex, replicaIndex + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, replicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(primaryIndex, replicaIndex, logger: context.logger);
+
+            _ = context.clusterTestUtils.ClusterReplicate(replicaNodeIndex: replicaIndex, primaryNodeIndex: primaryIndex, logger: context.logger);
+            PopulatePrimary(primaryIndex, disableObjects: true, performRMW: false);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+
+            // Detach the replica, and plant a segment file in each of its sublogs far above the AOF tail
+            ResetAndReAttach(replicaIndex, primaryIndex, soft: true);
+            var aofDir = context.nodeOptions[replicaIndex].GetAppendOnlyFileDirectory(0);
+            var staleSegments = Enumerable.Range(0, sublogCount).Select(i => Path.Combine(aofDir, sublogCount == 1 ? "aof.log.7" : $"aof.{i}.log.7")).ToArray();
+            foreach (var staleSegment in staleSegments)
+                File.WriteAllBytes(staleSegment, Enumerable.Repeat((byte)0x5A, 4096).ToArray());
+
+            // Write more on the primary while the replica is detached, then reattach it: a diskless sync moves its AOF tail
+            PopulatePrimary(primaryIndex, disableObjects: true, performRMW: false);
+            _ = context.clusterTestUtils.ClusterReplicate(replicaNodeIndex: replicaIndex, primaryNodeIndex: primaryIndex, logger: context.logger);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+            Validate(primaryIndex, replicaIndex, disableObjects: true);
+
+            // Clearing deletes a segment file above the tail, or empties it if the device holds it open, as NativeStorageDevice can
+            foreach (var staleSegment in staleSegments)
+                ClassicAssert.IsFalse(File.Exists(staleSegment) && new FileInfo(staleSegment).Length > 0, $"{staleSegment} must be removed or emptied when the sync moves the AOF tail");
+        }
+
 #if DEBUG
+        [Test, Order(6)]
+        [Category("REPLICATION")]
+        public async Task ClusterDisklessSyncCountsSlowIterationBeforeFirstFlush()
+        {
+            const ExceptionInjectionType SlowIteration = ExceptionInjectionType.Replication_Diskless_Sync_Slow_Record_Iteration;
+            var nodesCount = 2;
+            var primaryIndex = 0;
+            var replicaIndex = 1;
+            var parkingSuspended = false;
+            context.CreateInstances(nodesCount, enableAOF: true, useTLS: useTLS, enableDisklessSync: true,
+                timeout: timeout, replicaSyncTimeout: 3, sublogCount: sublogCount);
+            context.CreateConnection(useTLS: useTLS);
+
+            _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(primaryIndex, primaryIndex + 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(replicaIndex, replicaIndex + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, replicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(replicaIndex, primaryIndex, logger: context.logger);
+            PopulatePrimary(primaryIndex, disableObjects: true, performRMW: false);
+
+            ExceptionInjectionHelper.EnableException(SlowIteration);
+            try
+            {
+                var replicate = Task.Run(() => context.clusterTestUtils.ClusterReplicate(
+                    replicaNodeIndex: replicaIndex,
+                    primaryNodeIndex: primaryIndex,
+                    failEx: false,
+                    logger: context.logger));
+
+                for (var i = 0; i < 6; i++)
+                {
+                    Assert.That(() => ExceptionInjectionHelper.IsEnabled(SlowIteration),
+                        Is.False.After(15_000, 10),
+                        "the streaming iterator did not reach the next record");
+                    await Task.Delay(TimeSpan.FromMilliseconds(700), context.cts.Token);
+
+                    if (i == 5)
+                    {
+                        ExceptionInjectionHelper.SuspendParking();
+                        parkingSuspended = true;
+                    }
+                    ExceptionInjectionHelper.EnableException(SlowIteration);
+                }
+
+                var response = await replicate.WaitAsync(TimeSpan.FromSeconds(30), context.cts.Token);
+                ClassicAssert.AreEqual("OK", response);
+                context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+                Validate(primaryIndex, replicaIndex, disableObjects: true);
+            }
+            finally
+            {
+                if (!parkingSuspended)
+                {
+                    ExceptionInjectionHelper.SuspendParking();
+                    ExceptionInjectionHelper.EnableException(SlowIteration);
+                }
+                ExceptionInjectionHelper.DisableException(SlowIteration);
+                ExceptionInjectionHelper.ResumeParking();
+            }
+        }
+
+        [Test, Order(6)]
+        [Category("REPLICATION")]
+        public async Task ClusterDisklessSyncStallTimesOutAndCanRetry()
+        {
+            const ExceptionInjectionType SlowIteration = ExceptionInjectionType.Replication_Diskless_Sync_Slow_Record_Iteration;
+            var nodesCount = 2;
+            var primaryIndex = 0;
+            var replicaIndex = 1;
+            var parkingSuspended = false;
+            context.CreateInstances(nodesCount, enableAOF: true, useTLS: useTLS, enableDisklessSync: true,
+                timeout: timeout, replicaSyncTimeout: 3, sublogCount: sublogCount);
+            context.CreateConnection(useTLS: useTLS);
+
+            _ = context.clusterTestUtils.AddDelSlotsRange(primaryIndex, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(primaryIndex, primaryIndex + 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(replicaIndex, replicaIndex + 1, logger: context.logger);
+            context.clusterTestUtils.Meet(primaryIndex, replicaIndex, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(replicaIndex, primaryIndex, logger: context.logger);
+            PopulatePrimary(primaryIndex, disableObjects: true, performRMW: false);
+
+            ExceptionInjectionHelper.EnableException(SlowIteration);
+            try
+            {
+                var replicate = Task.Run(() => context.clusterTestUtils.ClusterReplicate(
+                    replicaNodeIndex: replicaIndex,
+                    primaryNodeIndex: primaryIndex,
+                    failEx: false,
+                    logger: context.logger));
+
+                Assert.That(() => ExceptionInjectionHelper.IsEnabled(SlowIteration),
+                    Is.False.After(15_000, 10),
+                    "the streaming iterator did not pause on its first record");
+                await Task.Delay(TimeSpan.FromSeconds(5), context.cts.Token);
+
+                ClassicAssert.IsFalse(
+                    replicate.IsCompleted,
+                    "the replication request returned before the canceled checkpoint finished cleanup");
+
+                ExceptionInjectionHelper.SuspendParking();
+                parkingSuspended = true;
+                ExceptionInjectionHelper.EnableException(SlowIteration);
+
+                var failedResponse = await replicate.WaitAsync(TimeSpan.FromSeconds(30), context.cts.Token);
+                Assert.That(failedResponse, Does.Contain("Streaming snapshot checkpoint timed out"));
+                ExceptionInjectionHelper.DisableException(SlowIteration);
+                ExceptionInjectionHelper.ResumeParking();
+                parkingSuspended = false;
+
+                var retryResponse = context.clusterTestUtils.ClusterReplicate(
+                    replicaNodeIndex: replicaIndex,
+                    primaryNodeIndex: primaryIndex,
+                    logger: context.logger);
+                ClassicAssert.AreEqual("OK", retryResponse);
+                context.clusterTestUtils.WaitForReplicasConnected(primaryIndex, 1, logger: context.logger);
+                context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, logger: context.logger);
+                Validate(primaryIndex, replicaIndex, disableObjects: true);
+            }
+            finally
+            {
+                if (!parkingSuspended)
+                {
+                    ExceptionInjectionHelper.SuspendParking();
+                    parkingSuspended = true;
+                    ExceptionInjectionHelper.EnableException(SlowIteration);
+                }
+                ExceptionInjectionHelper.DisableException(SlowIteration);
+                ExceptionInjectionHelper.ResumeParking();
+            }
+        }
+
         [Test, Order(6)]
         [Category("REPLICATION")]
         public void ClusterDisklessSyncResetSyncManagerCts()

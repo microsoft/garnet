@@ -871,7 +871,15 @@ namespace Garnet.server
             if (!success)
                 throw new GarnetException($"Database with ID {dbId} was not found.");
 
-            FlushDatabase(db, unsafeTruncateLog);
+            db.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushDb);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
@@ -884,7 +892,16 @@ namespace Garnet.server
             for (var i = 0; i < activeDbIdsMapSize; i++)
             {
                 var dbId = activeDbIdsMapSnapshot[i];
-                FlushDatabase(databaseMapSnapshot[dbId], unsafeTruncateLog);
+                var db = databaseMapSnapshot[dbId];
+                db.FlushLock.WriteLock();
+                try
+                {
+                    FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushAll);
+                }
+                finally
+                {
+                    db.FlushLock.WriteUnlock();
+                }
             }
         }
 
@@ -1169,8 +1186,8 @@ namespace Garnet.server
         public override (long numExpiredKeysFound, long totalRecordsScanned) ExpiredKeyDeletionScan(int dbId)
             => StoreExpiredKeyDeletionScan(GetDbById(dbId));
 
-        public override (long keyCount, long expireCount) GetKeyspaceStats(int dbId)
-            => GetDatabaseKeyspaceStats(GetDbById(dbId));
+        public override (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction)
+            => GetDatabaseKeyspaceStats(GetDbById(dbId), inTransaction);
 
         private GarnetDatabase GetDbById(int dbId)
         {

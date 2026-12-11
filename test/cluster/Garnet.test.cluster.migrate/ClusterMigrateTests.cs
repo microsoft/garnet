@@ -615,6 +615,14 @@ namespace Garnet.test.cluster
         [TestCase("ERR incomplete slotrange", "SLOTSRANGE", "0", "0", "1")]
         [TestCase("ERR syntax error", "SLOTSRANGE", "1", "0")]
         [TestCase("ERR syntax error", "SLOTSRANGE", "0", "0", "2", "1")]
+        [TestCase("ERR Slot -1 out of range.", "SLOTSRANGE", "-1", "0")]
+        [TestCase("ERR Slot 16384 out of range.", "SLOTSRANGE", "0", "16384")]
+        [TestCase("ERR Slot 16384 out of range.", "SLOTSRANGE", "16384", "2147483647")]
+        [TestCase("ERR Slot 2147483647 out of range.", "SLOTSRANGE", "0", "2147483647")]
+        [TestCase("ERR Slot -2147483648 out of range.", "SLOTSRANGE", "-2147483648", "2147483647")]
+        [TestCase("ERR slot 8192 not owned by current node.", "SLOTSRANGE", "8192", "8194")]
+        [TestCase("ERR slot 8192 not owned by current node.", "SLOTSRANGE", "8191", "8193")]
+        [TestCase("ERR Slot 1 specified multiple times.", "SLOTSRANGE", "0", "2", "1", "2")]
         [Category("CLUSTER")]
         public void ClusterMigrateRejectsInvalidTransfer(string expectedError, params string[] transferArguments)
         {
@@ -2223,6 +2231,8 @@ namespace Garnet.test.cluster
             ClassicAssert.AreEqual(Shards, config2.Nodes.Count);
             ClassicAssert.AreEqual(config1.Nodes.Last().NodeId, config2.Nodes.First().NodeId);
             ClassicAssert.AreEqual(config2.Nodes.Last().NodeId, config1.Nodes.First().NodeId);
+
+            context.clusterTestUtils.Reconnect();
 
             var db = context.clusterTestUtils.GetDatabase();
             foreach (var pair in data)

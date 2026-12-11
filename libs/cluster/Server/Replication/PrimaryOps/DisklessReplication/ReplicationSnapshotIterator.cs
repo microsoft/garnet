@@ -35,8 +35,9 @@ namespace Garnet.cluster
         readonly int numSessions;
 
         bool firstRead = false;
-        long currentFlushEventCount = 0;
-        long lastFlushEventCount = 0;
+        // Snapshot callbacks are single-writer; volatile publication keeps per-record progress observable without a locked atomic.
+        long progressVersion;
+        long observedProgressVersion;
 
         // Whether the record currently being serialized may be emitted as a whole LogRecord if it fits one send buffer (set by
         // WriteRecord for a prefix-free object record); Consume detects "fit one buffer" from the chunker's isStart+isComplete.
@@ -76,19 +77,16 @@ namespace Garnet.cluster
         /// Check if stream is progressing
         /// </summary>
         /// <returns></returns>
-        public bool IsProgressing()
+        public bool IsProgressing(out long progress)
         {
-            var flushEventCount = currentFlushEventCount;
-            if (flushEventCount > lastFlushEventCount)
-            {
-                return true;
-            }
-            else
-            {
-                lastFlushEventCount = flushEventCount;
-                return false;
-            }
+            progress = Volatile.Read(ref progressVersion);
+            var isProgressing = progress != observedProgressVersion;
+            observedProgressVersion = progress;
+            return isProgressing;
         }
+
+        void MarkProgress()
+            => Volatile.Write(ref progressVersion, unchecked(progressVersion + 1));
 
         public bool OnStart(Guid checkpointToken, long currentVersion, long targetVersion)
         {
@@ -97,9 +95,6 @@ namespace Garnet.cluster
                 logger?.LogError("{method} cancellationRequested", nameof(OnStart));
                 return false;
             }
-
-            // reset progress counter
-            lastFlushEventCount = currentFlushEventCount = 0;
 
             for (var i = 0; i < numSessions; i++)
             {
@@ -125,6 +120,10 @@ namespace Garnet.cluster
         public bool WriteRecord<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, RecordMetadata recordMetadata, long numberOfRecords)
             where TSourceLogRecord : ISourceLogRecord
         {
+            MarkProgress();
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Diskless_Sync_Slow_Record_Iteration);
+#endif
             if (!firstRead)
             {
                 logger?.LogTrace("Start Streaming {key}", srcLogRecord.Key.ToString());
@@ -179,8 +178,8 @@ namespace Garnet.cluster
                 if (!needToFlush)
                     return true;
 
-                AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync());
-                currentFlushEventCount++;
+                if (AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync()))
+                    MarkProgress();
             }
         }
 
@@ -209,10 +208,13 @@ namespace Garnet.cluster
                 }
 
                 if (!needToFlush)
+                {
+                    MarkProgress();
                     return span.Length;
+                }
 
-                AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync());
-                currentFlushEventCount++;
+                if (AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync()))
+                    MarkProgress();
             }
         }
 
@@ -249,7 +251,8 @@ namespace Garnet.cluster
             }
 
             // Wait for flush and response to complete
-            AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync());
+            if (AsyncUtils.BlockingWait(replicationSyncManager.WaitForFlushAsync()))
+                MarkProgress();
 
             logger?.LogTrace("{OnStop} {numberOfRecords} {targetVersion}",
                 nameof(OnStop), numberOfRecords, targetVersion);

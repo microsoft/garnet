@@ -30,9 +30,11 @@ namespace Tsavorite.core
         readonly UnsafeContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> uContext;
         readonly TransactionalUnsafeContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> luContext;
         readonly TransactionalContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> lContext;
-        readonly BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> bContext;
+        readonly BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, BasicSessionLocker<TStoreFunctions, TAllocator>> bContext;
         readonly ConsistentReadContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> crContext;
         readonly TransactionalConsistentReadContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> tcrContext;
+
+        readonly BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, UnsafeNullSessionLocker<TStoreFunctions, TAllocator>> bulContext;
 
         internal const string NotAsyncSessionErr = "Session does not support async operations";
 
@@ -98,6 +100,7 @@ namespace Tsavorite.core
                 uContext = new(this);
                 lContext = tcrContext.TransactionalContext;
                 luContext = new(this);
+                bulContext = new(this);
             }
             else
             {
@@ -105,6 +108,7 @@ namespace Tsavorite.core
                 uContext = new(this);
                 lContext = new(this);
                 luContext = new(this);
+                bulContext = new(this);
             }
 
             this.loggerFactory = loggerFactory;
@@ -172,7 +176,7 @@ namespace Tsavorite.core
         /// <summary>
         /// Return a session wrapper struct that passes through to client session
         /// </summary>
-        public BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> BasicContext => bContext;
+        public BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, BasicSessionLocker<TStoreFunctions, TAllocator>> BasicContext => bContext;
 
         /// <summary>
         /// Return the consistent read context;
@@ -183,6 +187,8 @@ namespace Tsavorite.core
         /// Return the transactional consistent read context
         /// </summary>
         public TransactionalConsistentReadContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> TransactionalConsistentReadContext => tcrContext;
+
+        public BasicContext<TKey, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, UnsafeNullSessionLocker<TStoreFunctions, TAllocator>> UnsafeBasicNullLockingContext => bulContext;
 
         #region ITsavoriteContext
 
@@ -500,7 +506,7 @@ namespace Tsavorite.core
         /// point-in-time view of every key that existed when the scan started.
         /// <para/>
         /// Internally captures <c>Log.TailAddress</c> once and passes it as both
-        /// <c>endAddress</c> and <c>maxAddress</c> to <see cref="ScanCursor"/>. This is the
+        /// <c>endAddress</c> and <c>maxAddress</c> to <see cref="ScanCursor{TScanFunctions}(ref long, long, TScanFunctions, long, bool, long, bool, bool)"/>. This is the
         /// lookup-based equivalent of the legacy <see cref="Iterate{TScanFunctions}(ref TScanFunctions, long)"/>
         /// (which builds a parallel <c>tempKv</c> sized like the keyspace and copies every
         /// in-range record into it). The snapshot variant avoids that O(N) memory cost; per-call
@@ -515,6 +521,18 @@ namespace Tsavorite.core
             var untilAddress = store.Log.TailAddress;
             long cursor = 0;
             return ScanCursor(ref cursor, count: long.MaxValue, scanFunctions, endAddress: untilAddress,
+                validateCursor: false, maxAddress: untilAddress, resetCursor: true, includeTombstones: includeTombstones);
+        }
+
+        /// <summary>
+        /// Equivalent to <see cref="IterateLookupSnapshot{TScanFunctions}(ref TScanFunctions, bool)"/>, but without locking any keys.
+        /// </summary>
+        public bool UnsafeNullLockingIterateLookupSnapshot<TScanFunctions>(ref TScanFunctions scanFunctions, bool includeTombstones = false)
+            where TScanFunctions : IScanIteratorFunctions
+        {
+            var untilAddress = store.Log.TailAddress;
+            long cursor = 0;
+            return UnsafeNullLockingScanCursor(ref cursor, count: long.MaxValue, scanFunctions, endAddress: untilAddress,
                 validateCursor: false, maxAddress: untilAddress, resetCursor: true, includeTombstones: includeTombstones);
         }
 
@@ -541,7 +559,26 @@ namespace Tsavorite.core
         public bool ScanCursor<TScanFunctions>(ref long cursor, long count, TScanFunctions scanFunctions, long endAddress = long.MaxValue, bool validateCursor = false,
                 long maxAddress = long.MaxValue, bool resetCursor = true, bool includeTombstones = false)
             where TScanFunctions : IScanIteratorFunctions
+            => ScanCursor(ref cursor, count, scanFunctions, endAddress, validateCursor, maxAddress, resetCursor, includeTombstones, skipInvalidRecords: false);
+
+        /// <summary>
+        /// <see cref="ScanCursor{TScanFunctions}(ref long, long, TScanFunctions, long, bool, long, bool, bool)"/>, optionally skipping every invalid record.
+        /// </summary>
+        /// <remarks>
+        /// Only streaming checkpoint phase 2 sets <paramref name="skipInvalidRecords"/>, so that it never streams an elided record. Other lookups skip
+        /// only invalid records that are not sealed, and a bounded lookup pushes an elided record only if its key has a record at or above
+        /// <paramref name="maxAddress"/>; see <see cref="InvalidRecordScanFilter"/> and <see cref="AllocatorBase{TStoreFunctions, TAllocator}.ConditionalScanPush"/>.
+        /// </remarks>
+        internal bool ScanCursor<TScanFunctions>(ref long cursor, long count, TScanFunctions scanFunctions, long endAddress, bool validateCursor,
+                long maxAddress, bool resetCursor, bool includeTombstones, bool skipInvalidRecords)
+            where TScanFunctions : IScanIteratorFunctions
             => store.hlogBase.ScanCursor(store, scanCursorState ??= new(), ref cursor, count, scanFunctions, endAddress, validateCursor, maxAddress,
+                resetCursor: resetCursor, includeTombstones: includeTombstones, skipInvalidRecords: skipInvalidRecords);
+
+        public bool UnsafeNullLockingScanCursor<TScanFunctions>(ref long cursor, long count, TScanFunctions scanFunctions, long endAddress = long.MaxValue, bool validateCursor = false,
+                long maxAddress = long.MaxValue, bool resetCursor = true, bool includeTombstones = false)
+            where TScanFunctions : IScanIteratorFunctions
+            => store.hlogBase.UnsafeNullLockingScanLookup(store, scanCursorState ??= new(), ref cursor, count, scanFunctions, endAddress, validateCursor, maxAddress,
                 resetCursor: resetCursor, includeTombstones: includeTombstones);
 
         /// <summary>

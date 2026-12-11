@@ -5,6 +5,7 @@ using System;
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -130,6 +131,64 @@ namespace Garnet.test
 
             TestContext.Progress.WriteLine($"[DropVectorSetWhileResettingStore] resets={resets}");
             // If we reach here the cleanup task did not AVE the host while Reset was hammering.
+        }
+
+        /// <summary>
+        /// Regression test for https://github.com/microsoft/garnet/issues/2455:
+        /// If <c>cleanupTaskChannel.TryRead</c> returns <see langword="false"/> after
+        /// <c>WaitToReadAsync()</c> wakes up and <c>cleanupGate.WaitAsync()</c> acquires
+        /// the permit, <c>RunCleanupTaskAsync</c> must still release <c>cleanupGate</c>
+        /// instead of leaking it and deadlocking subsequent <c>PauseCleanupAsync</c> calls.
+        /// </summary>
+        [Test]
+        public async Task CleanupTask_ReleasesCleanupGateWhenTryReadReturnsFalse()
+        {
+            ref var storeWrapper = ref GetStoreWrapper(server);
+            ClassicAssert.IsNotNull(storeWrapper, "Could not access storeWrapper via UnsafeAccessor");
+
+            var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
+            ClassicAssert.IsNotNull(vectorManager, "VectorManager not initialised — enableVectorSetPreview must be true");
+
+            var channelField = typeof(VectorManager).GetField(
+                "cleanupTaskChannel",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            ClassicAssert.IsNotNull(channelField, "Could not locate cleanupTaskChannel field");
+
+            var channel = channelField.GetValue(vectorManager);
+            ClassicAssert.IsNotNull(channel);
+
+            var tryPublish = channel.GetType().GetMethod("TryPublish", [typeof(object)]);
+            var tryRead = channel.GetType().GetMethod("TryRead");
+            ClassicAssert.IsNotNull(tryPublish);
+            ClassicAssert.IsNotNull(tryRead);
+
+            // 1. Pause cleanup so RunCleanupTaskAsync blocks on cleanupGate.WaitAsync() once woken.
+            await vectorManager.PauseCleanupAsync();
+            try
+            {
+                // 2. Wake WaitToReadAsync() on RunCleanupTaskAsync.
+                _ = tryPublish.Invoke(channel, [null]);
+
+                // Give the background cleanup task a moment to pass WaitToReadAsync() and park on cleanupGate.WaitAsync().
+                await Task.Delay(100);
+
+                // 3. Drain the queued item before RunCleanupTaskAsync executes TryRead(out _).
+                var readArgs = new object[] { null };
+                _ = tryRead.Invoke(channel, readArgs);
+            }
+            finally
+            {
+                // 4. Release the gate so RunCleanupTaskAsync acquires cleanupGate, sees TryRead == false, and continues.
+                vectorManager.ResumeCleanup();
+            }
+
+            // Give RunCleanupTaskAsync time to execute the TryRead == false path.
+            await Task.Delay(100);
+
+            // 5. If cleanupGate was leaked on the TryRead == false continue path, PauseCleanupAsync deadlocks here.
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            await vectorManager.PauseCleanupAsync(cts.Token);
+            vectorManager.ResumeCleanup();
         }
     }
 }

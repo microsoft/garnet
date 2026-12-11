@@ -131,6 +131,64 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
+        [TestCase(1)]
+        [TestCase(512)]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task TransferredSnapshotAfterFlushOmitsDiscardedMainLog(int discardedRecords)
+        {
+            Prepare(sourceDir, out var log, out var objlog, out var store);
+            Guid token;
+            LogFileInfo logFileInfo;
+            try
+            {
+                using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+                var bContext = session.BasicContext;
+                for (var i = 0; i < discardedRecords; i++)
+                    _ = bContext.Upsert(new TestObjectKey { key = i }, new TestObjectValue { value = i });
+
+                store.Log.ShiftBeginAddress(store.Log.TailAddress, truncateLog: false);
+                _ = bContext.Upsert(new TestObjectKey { key = discardedRecords }, new TestObjectValue { value = 42 });
+                ClassicAssert.IsTrue(store.TryInitiateHybridLogCheckpoint(out token, CheckpointType.Snapshot));
+                await store.CompleteCheckpointAsync().ConfigureAwait(false);
+                logFileInfo = store.GetLogFileSize(token);
+                Assert.That(logFileInfo.hybridLogFileStartAddress, Is.EqualTo(logFileInfo.hybridLogFileEndAddress),
+                    "The discarded prefix was not written and must not be included in checkpoint transfer.");
+                if (discardedRecords > 1)
+                    Assert.That(logFileInfo.hybridLogFileStartAddress, Is.GreaterThan(0),
+                        "Exercise an empty main-log range beyond the first page.");
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+
+            TransferCheckpoint(token, logFileInfo);
+            Prepare(targetDir, out log, out objlog, out store);
+            try
+            {
+                _ = await store.RecoverAsync(default, token).ConfigureAwait(false);
+                using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+                var bContext = session.BasicContext;
+                var key = new TestObjectKey { key = discardedRecords };
+                TestObjectInput input = default;
+                TestObjectOutput output = new();
+                var status = bContext.Read(key, ref input, ref output);
+                if (status.IsPending)
+                {
+                    Assert.That(bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+                    (status, output) = GetSinglePendingResult(completedOutputs);
+                }
+                Assert.That(status.Found, Is.True);
+                Assert.That(output.value.value, Is.EqualTo(42));
+                key = new TestObjectKey { key = 0 };
+                Assert.That(bContext.Read(key, ref input, ref output).NotFound, Is.True);
+            }
+            finally
+            {
+                Destroy(log, objlog, store);
+            }
+        }
+
         // Copies exactly the file ranges that TsavoriteSnapshotReader sends to a replica during full sync.
         private void TransferCheckpoint(Guid token, LogFileInfo logFileInfo)
         {
@@ -140,7 +198,8 @@ namespace Tsavorite.test.recovery.objects
             foreach (var metadataFile in Directory.GetFiles(sourceCheckpointDir, "info.dat*"))
                 File.Copy(metadataFile, Path.Combine(targetCheckpointDir, Path.GetFileName(metadataFile)));
 
-            if (logFileInfo.hybridLogFileEndAddress > PageHeader.Size)
+            if (logFileInfo.hybridLogFileEndAddress > PageHeader.Size &&
+                logFileInfo.hybridLogFileStartAddress < logFileInfo.hybridLogFileEndAddress)
             {
                 CopyRange(Path.Combine(sourceDir, LogBaseName), Path.Combine(targetDir, LogBaseName),
                     logFileInfo.hybridLogFileStartAddress, logFileInfo.hybridLogFileEndAddress, MainLogSegmentSize);
