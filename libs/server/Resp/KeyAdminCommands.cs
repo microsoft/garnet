@@ -52,18 +52,18 @@ namespace Garnet.server
 
             var valueSpan = value.ReadOnlySpan;
 
-            // Restore is only implemented for string type
-            if (valueSpan[0] != 0x00)
-            {
-                while (!RespWriteUtils.TryWriteError("ERR RESTORE currently only supports string types", ref dcurr, dend))
-                    SendAndReset();
-                return true;
-            }
-
             // check if length of value is at least 10
             if (valueSpan.Length < 10)
             {
                 while (!RespWriteUtils.TryWriteError("ERR DUMP payload version or checksum are wrong", ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            // Restore is only implemented for string type
+            if (valueSpan[0] != 0x00)
+            {
+                while (!RespWriteUtils.TryWriteError("ERR RESTORE currently only supports string types", ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
@@ -98,6 +98,15 @@ namespace Garnet.server
             if (!RespLengthEncodingUtils.TryReadLength(valueSpan.Slice(1), out var length, out var payloadStart))
             {
                 while (!RespWriteUtils.TryWriteError("ERR DUMP payload length format is invalid", ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            // Validate decoded length matches payload body before the 10-byte footer (2-byte RDB version + 8-byte CRC64)
+            var availablePayloadLength = valueSpan.Length - 10 - (payloadStart + 1);
+            if (length < 0 || availablePayloadLength < 0 || length != availablePayloadLength)
+            {
+                while (!RespWriteUtils.TryWriteError("ERR DUMP payload version or checksum are wrong", ref dcurr, dend))
                     SendAndReset();
                 return true;
             }

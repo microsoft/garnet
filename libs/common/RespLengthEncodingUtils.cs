@@ -43,9 +43,14 @@ public static class RespLengthEncodingUtils
                 bytesRead = 2;
                 length = ((firstByte & 0x3F) << 8) | input[1];
                 return true;
-            case 2:
-                bytesRead = 5;
-                return BinaryPrimitives.TryReadInt32BigEndian(input, out length);
+            case 2 when firstByte == 0x80 && input.Length >= 5:
+                if (BinaryPrimitives.TryReadInt32BigEndian(input.Slice(1), out var parsedLength) && parsedLength >= 0)
+                {
+                    length = parsedLength;
+                    bytesRead = 5;
+                    return true;
+                }
+                return false;
             default:
                 return false;
         }
@@ -62,7 +67,7 @@ public static class RespLengthEncodingUtils
     {
         bytesWritten = 0;
 
-        if (length > MaxLength)
+        if (length < 0 || length > MaxLength)
         {
             return false;
         }
