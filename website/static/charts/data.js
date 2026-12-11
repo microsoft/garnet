@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797017466480,
+  "lastUpdate": 1797017476427,
   "repoUrl": "https://github.com/microsoft/garnet",
   "entries": {
     "Benchmark": [],
@@ -735505,54 +735505,6 @@ window.BENCHMARK_DATA = {
       {
         "commit": {
           "author": {
-            "email": "96085550+vazois@users.noreply.github.com",
-            "name": "Vasileios Zois",
-            "username": "vazois"
-          },
-          "committer": {
-            "email": "noreply@github.com",
-            "name": "GitHub",
-            "username": "web-flow"
-          },
-          "distinct": true,
-          "id": "257276057e9e8ae6c7b9cf24fad458bcbbe3f8df",
-          "message": "[Cluster] Improve migration correctness and throughput (#2378)\n\n* Fix slot migration scan boundaries and preserve batch records\n\nRetry records rejected by a full migration sketch instead of advancing past them, including namespaced records. Partition parallel scans into disjoint page-aligned ranges, cover the final tail explicitly, and skip empty ranges. Use the global snapshot tail when resolving newer record versions across worker partitions.\n\nAdd exhaustive scan-boundary regressions and repeated bidirectional migration coverage with one, eight, and sixty-four workers. Exclude pipelining, benchmark, and performance-tuning changes.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* Decouple migration send buffer sizing from log pages\n\nAdd --migrate-send-buffer-size and MigrationSendBufferSize to size migration GarnetClientSession send buffers independently of Tsavorite log pages. Preserve the existing page-sized default when unset, reuse power-of-two size validation, and retain chunking for larger records.\n\nCover configuration defaults, independent overrides, invalid sizes, and chunked migration with send buffers both smaller and larger than log pages. This commit excludes the unstaged migration performance exploration.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* update playground migrate benchmark\n\n* add pipelining for parallel migration\n\n* scan ahead feature\n\n* remove FastMigrate and rename parameter controlling number of active parallel migrate tasks\n\n* make scan ahead feature optional\n\n* batch migration delete support\n\n* add support for copy only key for migration during scan; avoid redundant copy of value that was possibly stale later.\n\n* Serialize inline migration records directly into send buffers\n\nAvoid the intermediate record copy while preserving owned-buffer and chunked fallbacks. Protect borrowed buffers with worker-scoped CooperativeDisposeGuard lifetimes, and allocate linked scan cancellation only when scan-ahead is enabled.\n\nAdd regression coverage for framing, pending reads, fallback transitions, and disposal.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* Optimize migration key admission and retry waits\n\nHash each key once across worker sketches with per-sketch masking, and stop immediately on definitive denial without bypassing later protection checks.\n\nReplace busy-yield polling with CPU-local spinning and jittered exponential backoff capped at 16 ms. Reuse session backoff state while preserving epoch release, reacquisition, and configuration retries.\n\nAdd regression coverage for sketch sizes, early denial, and epoch-safe waits. Validated with 42 focused Debug/Release test executions and formatting checks.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* eliminate reader lock at migration CanOperateOnKey check\n\n* Make migration key batch size configurable\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* Protect RangeIndex migration keys in bounded batches\n\nThe deferred RangeIndex phase collected every discovered index into one sketch, but ignored insertion failures once its key collection filled. Keys omitted from the bitmap could still be snapshotted and deleted, allowing concurrent acknowledged writes to be lost.\n\nSplit RangeIndex keys using the worker's captured migration key batch size. Preserve protection, epoch barriers, acknowledgments, and source deletion for each batch, and abort before transmission if any key cannot be protected.\n\nAdd regressions for collection overflow and native multi-batch migration, including admission checks and preservation of an update to a pending index.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* improve GetNumSessions calls through caching the active sessions counter\n\n* [Cluster] Guard migration barriers and reject invalid transfers\n\nAbort RangeIndex migration when transmission or deletion epoch barriers fail, preventing work from proceeding before active sessions drain.\n\nReject empty KEYS and SLOTS lists and reversed SLOTSRANGE pairs during parsing. Retain the task-store guard against zero-slot sessions to prevent leaked MTASKS counts.\n\nRename the migration cancellation source and cached token to clarify their roles, and update all references and reflection-based tests.\n\nAdd regression coverage for barrier cancellation, invalid transfers, and session accounting. Validated migration response-ring and scan-ahead tests (89), parser and migration compatibility tests (11), and RangeIndex compatibility tests (3); formatting checks pass.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: e8cab6c7-864c-4718-bd74-6be0c6250328\n\n* Fix scan cursor retries across pending disk lookups\n\nFix a pre-existing Tsavorite cursor retry limitation exposed by bounded migration batches. Pending liveness checks can reject records after the iterator has advanced, so resuming at its current address skips keys that were never accepted.\n\nTrack the earliest rejected record's original address and drain pending lookups before selecting the next batch cursor. Preserve resumable batches when rejections arrive during the final pending drain instead of resetting the cursor and reporting completion.\n\nAdd 12 regression cases covering evicted colliding keys, ordinary and namespaced records, intermediate and final pending drains, and both cursor-reset modes.\n\nValidation: 183 tests passed across SpanByte scans, read-ahead, object scans and iteration, and migration scan-ahead; 2 Azure tests skipped because RunAzureTests is unset. Formatting and diff checks pass.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: e8cab6c7-864c-4718-bd74-6be0c6250328\n\n* Fix RangeIndex migration with small send buffers\n\nKeep RangeIndex file-read buffering independent of migration send-buffer sizing. Limit each serialization destination to the usable client payload capacity so buffered snapshot data drains through multiple writes and flushes without splitting protocol headers or trailers.\n\nAdd large-snapshot migration regressions for 16 KiB and 256 KiB send buffers, verifying all fields arrive and the source redirects after slot transfer.\n\nValidation: reproduced the original oversized-chunk failure; all five targeted migration tests pass on net10.0 Debug. Formatting verification and git diff --check pass.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: e8cab6c7-864c-4718-bd74-6be0c6250328\n\n* fix gossip negotiation test\n\n* [Cluster] Propagate cancellation through MIGRATE KEYS epoch barriers\n\nForward the cached migration cancellation token through the command session's epoch transition wait, and always reacquire the caller epoch in a finally block.\n\nCheck protection and deletion barrier results for regular and namespaced KEYS batches. Check cancellation even when an epoch barrier completes immediately, and report cancellation or worker exceptions as migration failures rather than success. Reuse the cached token for RangeIndex transfers to avoid accessing a disposed cancellation source.\n\nAdd regression coverage for cancellable waits, caller epoch restoration, source-key preservation before deletion, already-quiescent barriers, and cancelled or disposed workers. Validation: 103 focused Debug tests, 85 Release tests, six migration integration tests, and formatting checks passed.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\n\nCopilot-Session: e8cab6c7-864c-4718-bd74-6be0c6250328\n\n* utilize bit set to quickly check slot membership\n\n* use cuckoo hashing for sketch filter to reduce collision\n\n* remove duplicate sketch for scan ahead\n\n* add bucketed bloom filter\n\n* add retire batch optimization\n\n* add generation support feature\n\n* [Cluster] Rename Sketch to MigrationBatch\n\nRename the migration batch type and source file, updating references without changing behavior.\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\n\n* optimize keys migration\n\n* migration tests merge\n\n* bump version\n\n---------\n\nCo-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>\nCopilot-Session: 20d4ec12-2e97-469a-9b6e-43e0e13e02ed\nCopilot-Session: e8cab6c7-864c-4718-bd74-6be0c6250328",
-          "timestamp": "2026-11-16T15:08:04-08:00",
-          "tree_id": "2cc6ab16ad0ffc200e9cd86984eaddf8307d7f8e",
-          "url": "https://github.com/microsoft/garnet/commit/257276057e9e8ae6c7b9cf24fad458bcbbe3f8df"
-        },
-        "date": 1794870695753,
-        "tool": "benchmarkdotnet",
-        "benches": [
-          {
-            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: AAD)",
-            "value": 89953.8785563151,
-            "unit": "ns",
-            "range": "± 790.1351295879468"
-          },
-          {
-            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: ACL)",
-            "value": 44394.291748046875,
-            "unit": "ns",
-            "range": "± 228.62497934645916"
-          },
-          {
-            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: AOF)",
-            "value": 116850.25205775669,
-            "unit": "ns",
-            "range": "± 734.5221154986731"
-          },
-          {
-            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: None)",
-            "value": 91589.73226492746,
-            "unit": "ns",
-            "range": "± 777.1859480141949"
-          }
-        ]
-      },
-      {
-        "commit": {
-          "author": {
             "email": "kmontrose@microsoft.com",
             "name": "kevin-montrose",
             "username": "kevin-montrose"
@@ -737899,6 +737851,54 @@ window.BENCHMARK_DATA = {
             "value": 74131.1763671875,
             "unit": "ns",
             "range": "± 1237.4293812359904"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "kmontrose@microsoft.com",
+            "name": "kevin-montrose",
+            "username": "kevin-montrose"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b4bb7e8c4750411aa78814937374e439f6aa1fe1",
+          "message": "Introduce and use `UnsafeNullSessionLocker` for Vector Set operations in a transaction (#2226)\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* failing tests for vadd operations in a transaction\n\n* stopgap commit; switch INDEX lookups to appropriate context based on transaction state, ELEMENT lookups still deadlock\n\n* add tests for more concurrent operations around transactions involving Vector Sets\n\n* introduce customizable locker for BasicContext; introduce an unsafe null locker which always says it successfully acquired a lock; convert VectorManager.Callbacks to use unsafe locker if we're in a transaction; convert VectorManager.Locking to use appropriate context for index lookup if we're in a transaction; formatting\n\n* fix merge\n\n* address feedback\n\n* VADD and XVIMPORT need to lock context metadata, so punch that state in too; seeing some flaky tests in concurrent scans\n\n* use appropriate lock for context update when vadd/xvcreate\n\n* fix tsavorite tests\n\n* fix arity to unbreak transaction test\n\n* fix merge",
+          "timestamp": "2026-12-11T14:26:32-05:00",
+          "tree_id": "200f4d25c2b1d61d77ce885074dfdeb4ada151c3",
+          "url": "https://github.com/microsoft/garnet/commit/b4bb7e8c4750411aa78814937374e439f6aa1fe1"
+        },
+        "date": 1797017435799,
+        "tool": "benchmarkdotnet",
+        "benches": [
+          {
+            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: AAD)",
+            "value": 97315.13697228066,
+            "unit": "ns",
+            "range": "± 842.978587364806"
+          },
+          {
+            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: ACL)",
+            "value": 46501.34166056315,
+            "unit": "ns",
+            "range": "± 499.8109254395657"
+          },
+          {
+            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: AOF)",
+            "value": 126148.61491699218,
+            "unit": "ns",
+            "range": "± 2834.7441592794835"
+          },
+          {
+            "name": "BDN.benchmark.Operations.TxnOperations.MultiExec(Params: None)",
+            "value": 95583.31334635416,
+            "unit": "ns",
+            "range": "± 1436.5481002378006"
           }
         ]
       }
