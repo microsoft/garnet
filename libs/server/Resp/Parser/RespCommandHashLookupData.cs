@@ -415,6 +415,7 @@ namespace Garnet.server
             ("SETNAME", RespCommand.CLIENT_SETNAME),
             ("SETINFO", RespCommand.CLIENT_SETINFO),
             ("UNBLOCK", RespCommand.CLIENT_UNBLOCK),
+            ("REPLY", RespCommand.CLIENT_REPLY),
         ];
 
         private static readonly (string Name, RespCommand Command)[] AclSubcommands =

@@ -590,6 +590,13 @@
         "Arity": -3,
         "Flags": "Admin, Loading, NoScript, Stale",
         "AclCategories": "Admin, Connection, Dangerous, Slow"
+      },
+      {
+        "Command": "CLIENT_REPLY",
+        "Name": "CLIENT|REPLY",
+        "Arity": 3,
+        "Flags": "Loading, NoScript, Stale",
+        "AclCategories": "Connection, Slow"
       }
     ]
   },
@@ -4485,7 +4492,7 @@
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
-    "AclCategories": "Transaction, Garnet, Custom, Dangerous"
+    "AclCategories": "Dangerous, Transaction, Garnet, Custom"
   },
   {
     "Command": "SADD",

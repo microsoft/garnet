@@ -204,6 +204,11 @@ namespace Garnet.server
         // Track whether the incoming network batch contains slow commands that should not be counter in NET_RS histogram
         bool containsSlowCommand;
 
+        readonly ClientReplyNetworkSender replySender;
+        bool replyOff;
+        bool suppressNextReply;
+        bool suppressExecReply;
+
         readonly CustomCommandManagerSession customCommandManagerSession;
 
         /// <summary>
@@ -297,8 +302,9 @@ namespace Garnet.server
             IGarnetAuthenticator authenticator,
             bool enableScripts,
             IClusterProvider clusterProvider = null)
-            : base(networkSender)
+            : base(networkSender == null ? null : new ClientReplyNetworkSender(networkSender))
         {
+            replySender = (ClientReplyNetworkSender)this.networkSender;
             this.customCommandManagerSession = new CustomCommandManagerSession(storeWrapper.customCommandManager);
             this.sessionMetrics = storeWrapper.serverOptions.MetricsSamplingFrequency > 0 ? new GarnetSessionMetrics() : null;
             this.LatencyMetrics = storeWrapper.serverOptions.LatencyMonitor ? new GarnetLatencyMetricsSession(storeWrapper.monitor) : null;
@@ -349,7 +355,7 @@ namespace Garnet.server
             this.AuthenticateUser(Encoding.ASCII.GetBytes(this.storeWrapper.accessControlList.GetDefaultUserHandle().User.Name));
 
             var cp = clusterProvider ?? storeWrapper.clusterProvider;
-            clusterSession = cp?.CreateClusterSession(txnManager, this._authenticator, this._userHandle, sessionMetrics, basicGarnetApi, storageSession.stringBasicContext, storageSession.vectorBasicContext, networkSender, logger);
+            clusterSession = cp?.CreateClusterSession(txnManager, this._authenticator, this._userHandle, sessionMetrics, basicGarnetApi, storageSession.stringBasicContext, storageSession.vectorBasicContext, this.networkSender, logger);
             clusterSession?.SetUserHandle(this._userHandle);
             sessionScriptCache?.SetUserHandle(this._userHandle);
             sessionScriptCache?.SetEpochOwner(clusterSession);
@@ -622,9 +628,11 @@ namespace Garnet.server
                 sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
                 logger?.Log(ex.LogLevel, ex, "Aborting open session due to RESP parsing error");
 
-                // Forward parsing error as RESP error
-                while (!RespWriteUtils.TryWriteError($"ERR Protocol Error: {ex.Message}", ref dcurr, dend))
-                    SendAndReset();
+                if (!replySender.IsSuppressing)
+                {
+                    while (!RespWriteUtils.TryWriteError($"ERR Protocol Error: {ex.Message}", ref dcurr, dend))
+                        SendAndReset();
+                }
 
                 // Send message and dispose the network sender to end the session
                 if (dcurr > networkSender.GetResponseObjectHead())
@@ -639,7 +647,7 @@ namespace Garnet.server
                 logger?.Log(ex.LogLevel, ex, "ProcessMessages threw a GarnetException:");
 
                 // Forward Garnet error as RESP error
-                if (ex.ClientResponse)
+                if (ex.ClientResponse && !replySender.IsSuppressing)
                 {
                     while (!RespWriteUtils.TryWriteError($"ERR Garnet Exception: {ex.Message}", ref dcurr, dend))
                         SendAndReset();
@@ -672,6 +680,7 @@ namespace Garnet.server
             }
             finally
             {
+                replySender.StopSuppressing();
                 networkSender.ExitAndReturnResponseObject();
                 clusterSession?.ReleaseCurrentEpoch();
                 scratchBufferBuilder.Reset();
@@ -748,6 +757,16 @@ namespace Garnet.server
 
             while (bytesRead - readHead >= 4)
             {
+                var executingTransaction = txnManager.state == TxnState.Running;
+                var suppressReply = executingTransaction ? suppressExecReply : replyOff || suppressNextReply;
+                if (suppressReply)
+                {
+                    // The sender can discard a full buffer only when it contains this command's output.
+                    if (HasBufferedOutput())
+                        SendAndReset();
+                    replySender.StartSuppressing();
+                }
+
                 // First, parse the command, making sure we have the entire command available
                 // We use endReadHead to track the end of the current command
                 // On success, readHead is left at the start of the command payload for legacy operators
@@ -756,9 +775,13 @@ namespace Garnet.server
                 // If the command was not fully received, reset addresses and break out
                 if (!commandReceived)
                 {
+                    FinishSuppressedReply();
                     endReadHead = readHead = _origReadHead;
                     break;
                 }
+
+                if (!executingTransaction)
+                    suppressNextReply = false;
 
                 // Check ACL permissions for the command
                 if (cmd != RespCommand.INVALID)
@@ -850,6 +873,9 @@ namespace Garnet.server
                     containsSlowCommand = true;
                 }
 
+                if (suppressReply)
+                    FinishSuppressedReply();
+
                 // Advance read head variables to process the next command
                 _origReadHead = readHead = endReadHead;
 
@@ -868,12 +894,17 @@ namespace Garnet.server
             }
 
             if (dcurr > networkSender.GetResponseObjectHead())
-            {
                 Send(networkSender.GetResponseObjectHead());
-                if (toDispose)
-                {
-                    networkSender.DisposeNetworkSender(true);
-                }
+            if (toDispose)
+                networkSender.DisposeNetworkSender(true);
+        }
+
+        private void FinishSuppressedReply()
+        {
+            if (replySender.IsSuppressing)
+            {
+                dcurr = networkSender.GetResponseObjectHead();
+                replySender.StopSuppressing();
             }
         }
 
@@ -1214,6 +1245,7 @@ namespace Garnet.server
                 RespCommand.CLIENT_SETNAME => NetworkCLIENTSETNAME(),
                 RespCommand.CLIENT_SETINFO => NetworkCLIENTSETINFO(),
                 RespCommand.CLIENT_UNBLOCK => NetworkCLIENTUNBLOCK(),
+                RespCommand.CLIENT_REPLY => NetworkCLIENTREPLY(),
                 RespCommand.COMMAND => NetworkCOMMAND(),
                 RespCommand.COMMAND_COUNT => NetworkCOMMAND_COUNT(),
                 RespCommand.COMMAND_DOCS => NetworkCOMMAND_DOCS(),
@@ -1583,6 +1615,9 @@ namespace Garnet.server
             // logger?.LogTrace("SEND: [{send}]", Encoding.UTF8.GetString(new Span<byte>(d, (int)(dcurr - d))).Replace("\n", "|").Replace("\r", ""));
             // Debug.WriteLine($"SEND: [{Encoding.UTF8.GetString(new Span<byte>(d, (int)(dcurr - d))).Replace("\n", "|").Replace("\r", "")}]");
             // #endif
+
+            if (replySender.IsSuppressing)
+                return;
 
             Debug.Assert(d != null, "Send requires a response buffer");
             if ((int)(dcurr - d) > 0)

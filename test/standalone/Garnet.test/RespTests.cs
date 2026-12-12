@@ -6,6 +6,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.IO.Hashing;
 using System.Linq;
 using System.Net.Sockets;
@@ -45,6 +46,58 @@ namespace Garnet.test
             server.Dispose();
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
             TestUtils.OnTearDown();
+        }
+
+        [Test]
+        public void ClientReplySkipOmitsOnlyTheNextPipelinedGet()
+        {
+            var response = ReadClientReplyPipeline(
+                "SET first one", "SET second two", "CLIENT REPLY SKIP",
+                "GET first", "GET second", "QUIT");
+
+            Assert.That(response, Is.EqualTo("+OK\r\n+OK\r\n$3\r\ntwo\r\n+OK\r\n"));
+        }
+
+        [TestCase(false, "+PONG\r\n")]
+        [TestCase(true, "+PONG\r\n+OK\r\n$5\r\nvalue\r\n+OK\r\n")]
+        public void ClientReplyOffKeepsEarlierRepliesAndExecutesCommands(bool reenable, string expected)
+        {
+            string[] commands = ["PING", "CLIENT REPLY OFF", "SET key value", "GET key"];
+            var response = reenable
+                ? ReadClientReplyPipeline([.. commands, "CLIENT REPLY ON", "GET key", "QUIT"])
+                : ReadClientReplyPipeline([.. commands, "QUIT"]);
+
+            Assert.That(response, Is.EqualTo(expected));
+        }
+
+        [Test]
+        public void ClientReplyOffSuppressesTheEntireTransactionReply()
+        {
+            var response = ReadClientReplyPipeline(
+                "CLIENT REPLY OFF", "MULTI", "SET key value", "GET key", "EXEC",
+                "CLIENT REPLY ON", "GET key", "QUIT");
+
+            Assert.That(response, Is.EqualTo("+OK\r\n$5\r\nvalue\r\n+OK\r\n"));
+        }
+
+        private static string ReadClientReplyPipeline(params string[] commands)
+        {
+            using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp) { ReceiveTimeout = 5_000 };
+            socket.Connect(TestUtils.EndPoint);
+            using var network = new NetworkStream(socket);
+            var pipeline = new StringBuilder();
+            foreach (var command in commands)
+            {
+                var arguments = command.Split(' ');
+                pipeline.Append($"*{arguments.Length}\r\n");
+                foreach (var argument in arguments)
+                    pipeline.Append($"${argument.Length}\r\n{argument}\r\n");
+            }
+            network.Write(Encoding.ASCII.GetBytes(pipeline.ToString()));
+
+            using var output = new MemoryStream();
+            network.CopyTo(output);
+            return Encoding.ASCII.GetString(output.ToArray());
         }
 
         [Test]
