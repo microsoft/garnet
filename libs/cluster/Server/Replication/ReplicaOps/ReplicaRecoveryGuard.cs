@@ -19,8 +19,6 @@ namespace Garnet.cluster
             AttachEnded
         }
 
-        readonly SemaphoreSlim replicaRecoveryLock = new(1, 1);
-        bool replicaRecoveryAdmissionOpen;
         ReplicaAttachState replicaAttachGate;
 
         sealed class ReplicaAttachState(Guid attachId) : OperationDrainGate
@@ -39,20 +37,13 @@ namespace Garnet.cluster
         /// <returns>The attach identity in effect.</returns>
         internal Guid OpenReplicaRecovery(Guid? attachId = null)
         {
-            replicaRecoveryLock.Wait();
-            try
-            {
-                var id = attachId ?? Guid.NewGuid();
-                Volatile.Write(ref replicaAttachGate, new ReplicaAttachState(id));
-                Volatile.Write(ref replicaStreamAttachToken, id);
-                _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
-                Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
-                return id;
-            }
-            finally
-            {
-                replicaRecoveryLock.Release();
-            }
+            var id = attachId ?? Guid.NewGuid();
+            var attach = new ReplicaAttachState(id);
+            Volatile.Write(ref replicaStreamAttachToken, id);
+            _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
+            // The outer recovery lock serializes attach lifetimes; publish fully initialized state last.
+            Volatile.Write(ref replicaAttachGate, attach);
+            return id;
         }
 
         /// <summary>
@@ -79,7 +70,7 @@ namespace Garnet.cluster
             if ((attachId.HasValue && attachId != attach.AttachId) || !attach.TryEnter())
                 return false;
 
-            if (attachId.HasValue && !Volatile.Read(ref replicaRecoveryAdmissionOpen))
+            if (attachId.HasValue && !attach.IsUnclaimedAdmissionOpen)
             {
                 attach.Exit();
                 return false;
@@ -92,22 +83,16 @@ namespace Garnet.cluster
         /// Try to admit one replica recovery handler.
         /// </summary>
         /// <param name="attachId">Attach identity of the caller; null skips the identity check.</param>
-        /// <param name="guard">Guard that releases the recovery exclusion when disposed.</param>
+        /// <param name="guard">Guard that releases the admitted recovery operation when disposed.</param>
         /// <returns>True if the handler was admitted.</returns>
         internal bool TryBeginReplicaRecovery(Guid? attachId, out ReplicaRecoveryGuard guard)
         {
             guard = default;
-            if (!replicaRecoveryLock.Wait(0))
+            var attach = Volatile.Read(ref replicaAttachGate);
+            if (attach == null || (attachId.HasValue && attachId != attach.AttachId) || !attach.TryEnterOnce())
                 return false;
 
-            if (!Volatile.Read(ref replicaRecoveryAdmissionOpen) || !TryEnterReplicaAttach(attachId, out var attachGuard) || !attachGuard.IsActive)
-            {
-                replicaRecoveryLock.Release();
-                return false;
-            }
-
-            Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
-            guard = new ReplicaRecoveryGuard(this, attachGuard);
+            guard = new ReplicaRecoveryGuard(this, attach);
             return true;
         }
 
@@ -123,7 +108,6 @@ namespace Garnet.cluster
             if (attachFailure != null)
                 Volatile.Write(ref replicaStreamAttachToken, null);
             _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.AttachEnded);
-            Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
             var gate = Volatile.Read(ref replicaAttachGate);
             if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
             {
@@ -131,9 +115,10 @@ namespace Garnet.cluster
                 recvCheckpointHandler?.Cancel();
             }
             ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining);
-            if (!await replicaRecoveryLock.WaitAsync(0).ConfigureAwait(false))
+            if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
             {
-                if (logger?.IsEnabled(LogLevel.Warning) == true)
+                var recovery = gate.WaitForOnceExitAsync();
+                if (!recovery.IsCompleted && logger?.IsEnabled(LogLevel.Warning) == true)
                 {
                     var reason = attachFailure switch
                     {
@@ -150,21 +135,27 @@ namespace Garnet.cluster
                         attachId, reason);
 
                     // The interval controls diagnostics, not the recovery wait.
-                    while (!await replicaRecoveryLock.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false))
+                    var recoveryTask = recovery.AsTask();
+                    while (true)
                     {
-                        logger.LogWarning(
-                            "Still waiting for replica recovery before attach cleanup: attachId={attachId}, reason={reason}, elapsedSeconds={elapsedSeconds}. Recovery exclusion remains held.",
-                            attachId, reason, Stopwatch.GetElapsedTime(started).TotalSeconds);
+                        try
+                        {
+                            await recoveryTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                            break;
+                        }
+                        catch (TimeoutException)
+                        {
+                            logger.LogWarning(
+                                "Still waiting for replica recovery before attach cleanup: attachId={attachId}, reason={reason}, elapsedSeconds={elapsedSeconds}. Recovery exclusion remains held.",
+                                attachId, reason, Stopwatch.GetElapsedTime(started).TotalSeconds);
+                        }
                     }
                 }
                 else
                 {
-                    await replicaRecoveryLock.WaitAsync().ConfigureAwait(false);
+                    await recovery.ConfigureAwait(false);
                 }
-            }
-            replicaRecoveryLock.Release();
-            if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
-            {
+
                 var drain = gate.WaitForDrainAsync();
                 if (!drain.IsCompleted)
                     logger?.LogWarning("Waiting for replica attach operations before cleanup: attachId={attachId}, activeOperations={activeOperations}.",
@@ -190,17 +181,13 @@ namespace Garnet.cluster
             public void Dispose() => gate?.Exit();
         }
 
-        internal readonly struct ReplicaRecoveryGuard(ReplicationManager manager, ReplicaAttachGuard attachGuard) : IDisposable
+        internal readonly struct ReplicaRecoveryGuard(ReplicationManager manager, OperationDrainGate gate) : IDisposable
         {
             internal bool TryAuthorizeReply()
                 => manager != null && Interlocked.CompareExchange(ref manager.replicaRecoveryReplyState,
                     ReplicaRecoveryReplyState.Authorized, ReplicaRecoveryReplyState.Pending) == ReplicaRecoveryReplyState.Pending;
 
-            public void Dispose()
-            {
-                manager?.replicaRecoveryLock.Release();
-                attachGuard.Dispose();
-            }
+            public void Dispose() => gate?.ExitOnce();
         }
     }
 }

@@ -79,6 +79,135 @@ namespace Garnet.test.cluster
             gate.Complete();
         }
 
+        [Test, CancelAfter(10_000)]
+        public async Task OneShotAndOrdinaryOperationsDrainIndependently(CancellationToken cancellationToken)
+        {
+            var gate = new OperationDrainGate();
+            Assert.That(gate.IsUnclaimedAdmissionOpen, Is.True);
+            Assert.That(gate.TryEnter(), Is.True);
+            Assert.That(gate.TryEnterOnce(), Is.True);
+            Assert.That(gate.IsUnclaimedAdmissionOpen, Is.False);
+            Assert.That(gate.TryEnterOnce(), Is.False);
+            Assert.That(gate.TryEnter(), Is.True, "Ordinary operations may still enter while admission is open.");
+            gate.Exit();
+
+            gate.CloseAdmission();
+            var recovery = gate.WaitForOnceExitAsync(cancellationToken);
+            Assert.That(recovery.IsCompleted, Is.False);
+            Assert.Throws<InvalidOperationException>(() => gate.WaitForDrainAsync());
+            gate.ExitOnce();
+            await recovery;
+            Assert.That(gate.TryEnterOnce(), Is.False, "One-shot admission remains consumed after exit.");
+            Assert.Throws<InvalidOperationException>(gate.ExitOnce);
+
+            var drain = gate.WaitForDrainAsync(cancellationToken);
+            Assert.That(drain.IsCompleted, Is.False, "An ordinary operation remains active.");
+            gate.Exit();
+            await drain;
+            gate.Complete();
+        }
+
+        [Test, CancelAfter(10_000)]
+        public async Task CancelingOneShotWaitAllowsRetry(CancellationToken cancellationToken)
+        {
+            var gate = new OperationDrainGate();
+            Assert.That(gate.TryEnterOnce(), Is.True);
+            gate.CloseAdmission();
+            using var canceled = new CancellationTokenSource();
+            await canceled.CancelAsync();
+            Assert.ThrowsAsync(Is.InstanceOf<OperationCanceledException>(), async () => await gate.WaitForOnceExitAsync(canceled.Token));
+            var wait = gate.WaitForOnceExitAsync(cancellationToken);
+            Assert.That(wait.IsCompleted, Is.False);
+            gate.ExitOnce();
+            await wait;
+            await gate.WaitForDrainAsync(cancellationToken);
+            gate.Complete();
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task ConcurrentOneShotAdmissionSucceedsOnlyOnce(CancellationToken cancellationToken)
+        {
+            for (var iteration = 0; iteration < 100; iteration++)
+            {
+                var gate = new OperationDrainGate();
+                var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var attempts = Enumerable.Range(0, 32).Select(_ => Task.Run(async () =>
+                {
+                    await start.Task;
+                    if (!gate.TryEnterOnce())
+                        return false;
+                    gate.ExitOnce();
+                    return true;
+                }, cancellationToken)).ToArray();
+
+                start.TrySetResult(true);
+                var admitted = await Task.WhenAll(attempts).WaitAsync(cancellationToken);
+                Assert.That(admitted.Count(static result => result), Is.EqualTo(1));
+                Assert.That(gate.TryEnterOnce(), Is.False);
+                gate.CloseAdmission();
+                await gate.WaitForOnceExitAsync(cancellationToken);
+                await gate.WaitForDrainAsync(cancellationToken);
+                gate.Complete();
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task CloseRacesWithOneShotAdmission(CancellationToken cancellationToken)
+        {
+            for (var iteration = 0; iteration < 500; iteration++)
+            {
+                var gate = new OperationDrainGate();
+                var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var worker = Task.Run(async () =>
+                {
+                    await start.Task;
+                    if (gate.TryEnterOnce())
+                        gate.ExitOnce();
+                }, cancellationToken);
+                var closer = Task.Run(async () =>
+                {
+                    await start.Task;
+                    gate.CloseAdmission();
+                    await gate.WaitForOnceExitAsync(cancellationToken);
+                    await gate.WaitForDrainAsync(cancellationToken);
+                }, cancellationToken);
+
+                start.TrySetResult(true);
+                await Task.WhenAll(closer, worker).WaitAsync(cancellationToken);
+                Assert.That(gate.TryEnterOnce(), Is.False);
+                gate.Complete();
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task OneShotExitRacesWithLastOrdinaryExit(CancellationToken cancellationToken)
+        {
+            for (var iteration = 0; iteration < 500; iteration++)
+            {
+                var gate = new OperationDrainGate();
+                Assert.That(gate.TryEnter(), Is.True);
+                Assert.That(gate.TryEnterOnce(), Is.True);
+                gate.CloseAdmission();
+                var start = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var once = Task.Run(async () =>
+                {
+                    await start.Task;
+                    gate.ExitOnce();
+                }, cancellationToken);
+                var worker = Task.Run(async () =>
+                {
+                    await start.Task;
+                    gate.Exit();
+                }, cancellationToken);
+
+                start.TrySetResult(true);
+                await gate.WaitForOnceExitAsync(cancellationToken);
+                await gate.WaitForDrainAsync(cancellationToken);
+                await Task.WhenAll(once, worker).WaitAsync(cancellationToken);
+                gate.Complete();
+            }
+        }
+
         [Test, CancelAfter(30_000)]
         public async Task CloseRacesWithConcurrentEntries(CancellationToken cancellationToken)
         {

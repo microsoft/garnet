@@ -1219,6 +1219,77 @@ namespace Garnet.test.cluster
 #endif
 
         [Test, CancelAfter(30_000)]
+        public async Task CompletedRecoveryKeepsOneShotAdmissionConsumed()
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            var attachId = manager.OpenReplicaRecovery();
+            try
+            {
+                Assert.That(manager.TryBeginReplicaRecovery(Guid.NewGuid(), out _), Is.False);
+                Assert.That(manager.TryBeginReplicaRecovery(attachId, out var recovery), Is.True);
+                recovery.Dispose();
+
+                Assert.That(manager.TryBeginReplicaRecovery(attachId, out _), Is.False);
+                Assert.That(manager.TryEnterReplicaAttach(attachId, out _), Is.False);
+                Assert.That(manager.TryEnterReplicaAttach(null, out var legacy), Is.True);
+                using (legacy)
+                    Assert.That(legacy.IsActive, Is.True);
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync(attachId);
+                manager.CompleteReplicaAttach(attachId);
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task RecoveryAndTransfersShareAttachDrain(CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            var attachId = manager.OpenReplicaRecovery();
+            Task drain = null;
+            try
+            {
+                Assert.That(manager.TryEnterReplicaAttach(Guid.NewGuid(), out _), Is.False);
+                Assert.That(manager.TryEnterReplicaAttach(attachId, out var transfer), Is.True);
+                using (transfer)
+                {
+                    Assert.That(manager.TryBeginReplicaRecovery(attachId, out var recovery), Is.True);
+                    using (recovery)
+                    {
+                        Assert.That(manager.TryBeginReplicaRecovery(attachId, out _), Is.False);
+                        Assert.That(manager.TryEnterReplicaAttach(attachId, out _), Is.False);
+                        Assert.That(manager.TryEnterReplicaAttach(null, out var legacy), Is.True);
+                        using (legacy)
+                        {
+                            drain = manager.DrainReplicaRecoveryAsync(attachId, new TimeoutException()).AsTask();
+                            Assert.That(drain.IsCompleted, Is.False);
+                            Assert.That(manager.TryEnterReplicaAttach(null, out _), Is.False);
+                        }
+                        Assert.That(drain.IsCompleted, Is.False, "Recovery and the tagged transfer are still active.");
+                    }
+                    Assert.That(manager.TryBeginReplicaRecovery(attachId, out _), Is.False);
+                    Assert.That(drain.IsCompleted, Is.False, "The tagged transfer is still active.");
+                }
+                await drain.WaitAsync(cancellationToken);
+            }
+            finally
+            {
+                if (drain != null)
+                    await drain.WaitAsync(cancellationToken);
+                else
+                    await manager.DrainReplicaRecoveryAsync(attachId);
+                manager.CompleteReplicaAttach(attachId);
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
         public async Task ReplicaRecoveryReplyRequiresLiveAttach([Values] bool attachEnded)
         {
             context.CreateInstances(1, enableAOF: true);

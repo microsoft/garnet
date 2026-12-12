@@ -17,7 +17,10 @@ namespace Garnet.cluster
     internal class OperationDrainGate
     {
         const int Closed = int.MinValue;
-        const int CountMask = int.MaxValue;
+        // Keep the claim after exit while tracking the one-shot operation's active lifetime separately.
+        const int OnceClaimed = 1 << 30;
+        const int OnceActive = 1 << 29;
+        const int CountMask = OnceActive - 1;
 
         int state = 1;
         SemaphoreSlim drainSignal;
@@ -29,6 +32,11 @@ namespace Garnet.cluster
         internal int CurrentCount => Volatile.Read(ref state) & CountMask;
 
         /// <summary>
+        /// Whether admission is open and the one-shot operation has not been claimed.
+        /// </summary>
+        internal bool IsUnclaimedAdmissionOpen => (Volatile.Read(ref state) & (Closed | OnceClaimed)) == 0;
+
+        /// <summary>
         /// Attempts to admit work. Each successful entry must be paired with an exit.
         /// </summary>
         /// <returns>True if the gate is open and the work was admitted.</returns>
@@ -37,10 +45,30 @@ namespace Garnet.cluster
             var observed = Volatile.Read(ref state);
             while (observed >= 0)
             {
-                if (observed == CountMask)
+                if ((observed & CountMask) == CountMask)
                     ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate reference count overflow."));
 
                 var previous = Interlocked.CompareExchange(ref state, observed + 1, observed);
+                if (previous == observed)
+                    return true;
+                observed = previous;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Admits at most one one-shot operation for this gate's lifetime.
+        /// </summary>
+        /// <returns>True if the operation was admitted.</returns>
+        internal bool TryEnterOnce()
+        {
+            var observed = Volatile.Read(ref state);
+            while ((observed & (Closed | OnceClaimed)) == 0)
+            {
+                if ((observed & CountMask) == CountMask)
+                    ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate reference count overflow."));
+
+                var previous = Interlocked.CompareExchange(ref state, (observed + 1) | OnceClaimed | OnceActive, observed);
                 if (previous == observed)
                     return true;
                 observed = previous;
@@ -63,7 +91,30 @@ namespace Garnet.cluster
                 var previous = Interlocked.CompareExchange(ref state, next, observed);
                 if (previous == observed)
                 {
-                    if (next == (Closed | 1))
+                    if ((next & (Closed | CountMask)) == (Closed | 1))
+                        SignalDrain();
+                    return;
+                }
+                observed = previous;
+            }
+        }
+
+        /// <summary>
+        /// Releases the one-shot operation acquired by <see cref="TryEnterOnce"/>.
+        /// </summary>
+        internal void ExitOnce()
+        {
+            var observed = Volatile.Read(ref state);
+            while (true)
+            {
+                if ((observed & OnceActive) == 0 || (observed & CountMask) <= 1)
+                    ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate has no active one-shot operation."));
+
+                var next = (observed & ~OnceActive) - 1;
+                var previous = Interlocked.CompareExchange(ref state, next, observed);
+                if (previous == observed)
+                {
+                    if ((next & Closed) != 0)
                         SignalDrain();
                     return;
                 }
@@ -82,6 +133,15 @@ namespace Garnet.cluster
         /// <param name="cancellationToken">Cancels this wait without reopening the gate.</param>
         /// <returns>A task completed after all admitted work exits.</returns>
         internal ValueTask WaitForDrainAsync(CancellationToken cancellationToken = default)
+            => WaitAsync(waitForOnce: false, cancellationToken);
+
+        /// <summary>
+        /// Waits for the admitted one-shot operation to exit after admission has closed.
+        /// </summary>
+        internal ValueTask WaitForOnceExitAsync(CancellationToken cancellationToken = default)
+            => WaitAsync(waitForOnce: true, cancellationToken);
+
+        ValueTask WaitAsync(bool waitForOnce, CancellationToken cancellationToken)
         {
             lock (this)
             {
@@ -90,21 +150,28 @@ namespace Garnet.cluster
                     ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate admission must be closed before waiting."));
                 if (waiting)
                     ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate already has an active drain wait."));
-                if ((observed & CountMask) <= 1)
+                if (HasFinished(observed, waitForOnce))
                     return ValueTask.CompletedTask;
 
                 drainSignal ??= new SemaphoreSlim(0, 1);
                 waiting = true;
             }
 
-            return WaitForSignalAsync(cancellationToken);
+            return WaitForSignalAsync(waitForOnce, cancellationToken);
         }
 
-        async ValueTask WaitForSignalAsync(CancellationToken cancellationToken)
+        static bool HasFinished(int observed, bool waitForOnce)
+            => waitForOnce ? (observed & OnceActive) == 0 : (observed & CountMask) <= 1;
+
+        async ValueTask WaitForSignalAsync(bool waitForOnce, CancellationToken cancellationToken)
         {
             try
             {
-                await drainSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                // A notification from the preceding wait can arrive after this wait starts.
+                do
+                {
+                    await drainSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
+                } while (!HasFinished(Volatile.Read(ref state), waitForOnce));
             }
             finally
             {
@@ -116,7 +183,11 @@ namespace Garnet.cluster
         void SignalDrain()
         {
             lock (this)
-                drainSignal?.Release();
+            {
+                // One-shot exit and full drain share a single, coalesced notification.
+                if (waiting && drainSignal.CurrentCount == 0)
+                    _ = drainSignal.Release();
+            }
         }
 
         /// <summary>
@@ -124,7 +195,9 @@ namespace Garnet.cluster
         /// </summary>
         internal void Complete()
         {
-            if (Interlocked.CompareExchange(ref state, Closed, Closed | 1) != (Closed | 1))
+            var observed = Volatile.Read(ref state);
+            if ((observed & (Closed | OnceActive | CountMask)) != (Closed | 1) ||
+                Interlocked.CompareExchange(ref state, observed - 1, observed) != observed)
                 ExceptionUtils.ThrowException(new InvalidOperationException("Operation drain gate must be closed and drained before completion."));
         }
     }
