@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
 using Garnet.common;
@@ -92,18 +93,26 @@ namespace Garnet.server
         {
             var keyHash = comparison.UnifiedTransactionalContext.GetKeyHash((FixedSpanByteKey)keyArgSlice);
 
+            TxnKeyEntry key = new() { keyHash = keyHash, lockType = type };
+
+            AddKeys(key);
+        }
+
+        internal void AddKeys(params ReadOnlySpan<TxnKeyEntry> toAdd)
+        {
+            var neededLength = keyCount + toAdd.Length;
+
             // Grow the buffer if needed
-            if (keyCount >= keys.Length)
+            if (neededLength >= keys.Length)
             {
                 var oldKeys = keys;
-                keys = new TxnKeyEntry[keys.Length * 2];
+                keys = new TxnKeyEntry[(int)BitOperations.RoundUpToPowerOf2((uint)neededLength)];
                 Array.Copy(oldKeys, keys, oldKeys.Length);
             }
 
-            // Populate the new key slot.
-            keys[keyCount].keyHash = keyHash;
-            keys[keyCount].lockType = type;
-            ++keyCount;
+            // Populate the new key slots
+            toAdd.CopyTo(keys.AsSpan()[keyCount..]);
+            keyCount += toAdd.Length;
         }
 
         internal void LockAllKeys()
@@ -122,6 +131,16 @@ namespace Garnet.server
                 comparison.UnifiedTransactionalContext.Lock<TxnKeyEntry>(keys.AsSpan().Slice(0, keyCount));
                 unifiedStoreKeyLocked = true;
             }
+
+            phase = 0;
+        }
+
+        internal void LockEntireKeyspace()
+        {
+            phase = 1;
+
+            comparison.UnifiedTransactionalContext.LockEntireKeyspace();
+            unifiedStoreKeyLocked = true;
 
             phase = 0;
         }
@@ -152,11 +171,39 @@ namespace Garnet.server
             return true;
         }
 
-        internal void UnlockAllKeys()
+        internal bool TryLockEntireKeyspace(TimeSpan lock_timeout)
+        {
+            phase = 1;
+
+            unifiedStoreKeyLocked = comparison.UnifiedTransactionalContext.TryLockEntireKeyspace(lock_timeout, cancellationToken: default);
+            if (!unifiedStoreKeyLocked)
+            {
+                phase = 0;
+                return false;
+            }
+
+            phase = 0;
+            return true;
+        }
+
+        internal void UnlockAllTransactionKeys()
         {
             phase = 2;
             if (unifiedStoreKeyLocked && keyCount > 0)
                 comparison.UnifiedTransactionalContext.Unlock<TxnKeyEntry>(keys.AsSpan().Slice(0, keyCount));
+            keyCount = 0;
+            unifiedStoreKeyLocked = false;
+            phase = 0;
+        }
+
+        internal void UnlockEntireKeyspace()
+        {
+            phase = 2;
+            if (unifiedStoreKeyLocked)
+            {
+                comparison.UnifiedTransactionalContext.UnlockEntireKeyspace();
+            }
+
             keyCount = 0;
             unifiedStoreKeyLocked = false;
             phase = 0;

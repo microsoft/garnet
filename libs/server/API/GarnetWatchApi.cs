@@ -598,9 +598,9 @@ namespace Garnet.server
         }
 
         /// <inheritdoc />
-        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long cursorStore, out List<byte[]> keys, long count = 10, ReadOnlySpan<byte> type = default)
+        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long cursorStore, out List<byte[]> keys, long count = 10)
         {
-            return garnetApi.DbScan(patternB, allKeys, cursor, out cursorStore, out keys, count, type);
+            return garnetApi.DbScan(patternB, allKeys, cursor, out cursorStore, out keys, count);
         }
 
         /// <inheritdoc />

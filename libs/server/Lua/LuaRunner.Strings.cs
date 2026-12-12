@@ -167,6 +167,8 @@ namespace Garnet.server
             internal int KEYS { get; }
             /// <see cref="CmdStrings.LUA_ARGV"/>
             internal int ARGV { get; }
+            /// <see cref="CmdStrings.LUA_not_allowed_in_transaction"/>
+            internal int NotAllowedInTransaction { get; }
 
             internal ConstantStringRegistryIndexes(ref LuaStateWrapper state)
             {
@@ -251,6 +253,7 @@ namespace Garnet.server
                 DIFF = ConstantStringToRegistry(ref state, CmdStrings.LUA_DIFF);
                 KEYS = ConstantStringToRegistry(ref state, CmdStrings.LUA_KEYS);
                 ARGV = ConstantStringToRegistry(ref state, CmdStrings.LUA_ARGV);
+                NotAllowedInTransaction = ConstantStringToRegistry(ref state, CmdStrings.LUA_not_allowed_in_transaction);
             }
 
             /// <summary>

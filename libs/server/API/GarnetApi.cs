@@ -375,8 +375,8 @@ namespace Garnet.server
             => storageSession.DbSize();
 
         /// <inheritdoc />
-        public readonly bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> Keys, long count = 10, ReadOnlySpan<byte> type = default)
-            => storageSession.DbScan(patternB, allKeys, cursor, out storeCursor, out Keys, count, type);
+        public readonly bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> Keys, long count = 10)
+            => storageSession.DbScan(patternB, allKeys, cursor, out storeCursor, out Keys, count);
 
         /// <inheritdoc />
         public readonly bool IterateStore<TScanFunctions>(ref TScanFunctions scanFunctions, ref long cursor, long untilAddress = -1, long maxAddress = long.MaxValue, bool includeTombstones = false)
