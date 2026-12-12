@@ -602,6 +602,7 @@ namespace Garnet.test
                 RespCommand.INFO,
                 RespCommand.TIME,
                 RespCommand.LASTSAVE,
+                RespCommand.CLUSTER_GOSSIP,
                 // ACL
                 RespCommand.ACL_CAT,
                 RespCommand.ACL_DELUSER,
@@ -622,6 +623,7 @@ namespace Garnet.test
                 RespCommand.CLIENT_SETNAME,
                 RespCommand.CLIENT_SETINFO,
                 RespCommand.CLIENT_UNBLOCK,
+                RespCommand.CLIENT_REPLY,
                 // Command
                 RespCommand.COMMAND,
                 RespCommand.COMMAND_COUNT,

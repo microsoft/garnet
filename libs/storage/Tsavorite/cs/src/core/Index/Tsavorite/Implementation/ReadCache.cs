@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Tsavorite.core
 {
@@ -14,6 +15,9 @@ namespace Tsavorite.core
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
     {
+        /// <summary>Set while an index grow keeps the read cache empty; see <see cref="SuspendReadCacheInsertionsAndEvict"/>.</summary>
+        private volatile bool readCacheInsertionsSuspended;
+
         [MethodImpl(MethodImplOptions.NoInlining)]
         internal bool FindInReadCache<TKey>(TKey key, ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, long minAddress = kInvalidAddress, bool alwaysFindLatestLA = true)
             where TKey : IKey, allows ref struct
@@ -151,30 +155,117 @@ namespace Tsavorite.core
             }
         }
 
-        // Skip over all readcache records in all key chains in this bucket, updating the bucket to point to the first main log record.
-        // Called during checkpointing; we create a copy of the hash table page, eliminate read cache pointers from this copy, then write this copy to disk.
-        private void SkipReadCacheBucket(HashBucket* bucket)
+        /// <summary>
+        /// Rewrite each read-cache entry in a copy of a hash bucket, which an index checkpoint is about to write, with the first main-log
+        /// address of its chain; read-cache records are not checkpointed.
+        /// </summary>
+        /// <param name="bucket">The copy to rewrite.</param>
+        /// <param name="sourceBucket">The live bucket the copy was taken from.</param>
+        /// <remarks>
+        /// <para>The caller holds the epoch, but the epoch protects a record only if the record was at or above the read cache's HeadAddress at
+        /// some time after the caller last acquired or refreshed the epoch. The close of a record that was already below HeadAddress may have been
+        /// queued before that acquire or refresh, and that close can then unlink the record, stamp the record's PreviousAddress with
+        /// kTempInvalidAddress, and free the record's page at any moment. The copy can hold the address of such a record, and so can the
+        /// PreviousAddress of a record that precedes such a record in the chain. So every read-cache address is checked against HeadAddress
+        /// before its record is read. When an address is below HeadAddress, wait for that record's close, after which eviction has unlinked the
+        /// record from every live chain, and restart the entry from the live bucket. The restarted entry reflects a later state of the table than
+        /// the rest of the copy, which a fuzzy index checkpoint allows.</para>
+        /// <para>Eviction unlinks the records of a range before ClosedUntilAddress passes the range, so after the wait no live chain reaches a
+        /// record below the ClosedUntilAddress value read before re-reading the live entry. A restarted chain that does reach such a record means
+        /// eviction has left a dangling read-cache address in the index; fail the checkpoint rather than write an address that cannot be resolved.</para>
+        /// </remarks>
+        internal void SkipReadCacheBucket(HashBucket* bucket, HashBucket* sourceBucket)
         {
             for (var index = 0; index < Constants.kOverflowBucketIndex; index++)
             {
                 var entry = (HashBucketEntry*)&bucket->bucket_entries[index];
-                if (0 == entry->word)
-                    continue;
 
-                if (!entry->IsReadCache) continue;
-                var logicalAddress = entry->Address;
-                var physicalAddress = readcacheBase.GetPhysicalAddress(logicalAddress);
-
-                while (true)
+                // No live chain reaches a read-cache record below closedUntilAddress, which stays zero for the copied entry because the copy
+                // may predate any close.
+                var closedUntilAddress = kInvalidAddress;
+                while (entry->IsReadCache)
                 {
-                    logicalAddress = LogRecord.GetInfo(physicalAddress).PreviousAddress;
-                    entry->Address = logicalAddress;
-                    if (!entry->IsReadCache)
+                    if (TrySkipReadCacheChain(entry->Address, closedUntilAddress, out var address))
+                    {
+                        entry->Address = address;
                         break;
-                    physicalAddress = readcacheBase.GetPhysicalAddress(logicalAddress);
+                    }
+
+                    SpinWaitUntilRecordIsClosed(address, readcacheBase);
+                    closedUntilAddress = Volatile.Read(ref readcacheBase.ClosedUntilAddress);
+                    entry->word = Volatile.Read(ref sourceBucket->bucket_entries[index]);
                 }
             }
         }
+
+        /// <summary>
+        /// Follow a read-cache chain from <paramref name="logicalAddress"/> to its first main-log address, returned in <paramref name="address"/>.
+        /// </summary>
+        /// <param name="logicalAddress">The read-cache address at the head of the chain.</param>
+        /// <param name="closedUntilAddress">No read-cache address on the chain may be below this address.</param>
+        /// <param name="address">The first main-log address, or the absolute address of a read-cache record below HeadAddress.</param>
+        /// <returns>False if the chain reaches a read-cache record below HeadAddress, whose record must not be read.</returns>
+        private bool TrySkipReadCacheChain(long logicalAddress, long closedUntilAddress, out long address)
+        {
+            for (address = logicalAddress; IsReadCache(address); address = LogRecord.GetInfo(readcacheBase.GetPhysicalAddress(address)).PreviousAddress)
+            {
+                var absoluteAddress = AbsoluteAddress(address);
+                if (absoluteAddress < closedUntilAddress)
+                {
+                    throw new TsavoriteException($"Read-cache address {absoluteAddress} is linked from the hash index below read-cache ClosedUntilAddress"
+                        + $" {closedUntilAddress}: eviction did not unlink it, so the index checkpoint cannot resolve its main-log address");
+                }
+                if (absoluteAddress < readcacheBase.HeadAddress)
+                {
+                    address = absoluteAddress;
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /// <summary>
+        /// Stop promotions into the read cache and evict it, so that the hash index holds no read-cache address until
+        /// <see cref="ResumeReadCacheInsertions"/>.
+        /// </summary>
+        /// <remarks>
+        /// An index grow calls this method before splitting buckets, from a thread that is not epoch-protected. A split can link a read-cache
+        /// record from two hash entries, or from an entry that the record's key no longer hashes to. Eviction finds a record only through the
+        /// hash entry of the record's own key, so eviction would free the record's page while another entry still links the record. With no
+        /// read-cache addresses in the index, the split cannot create such links.
+        /// </remarks>
+        internal void SuspendReadCacheInsertionsAndEvict()
+        {
+            Debug.Assert(!epoch.ThisInstanceProtected(), "Waiting for an epoch drain requires an unprotected thread");
+            readCacheInsertionsSuspended = true;
+
+            // A promotion checks the flag immediately before its hash-entry CAS, with no epoch refresh in between, so once every thread has
+            // refreshed past this bump, no promotion that missed the flag can still link a record.
+            using (var drained = new ManualResetEventSlim())
+            {
+                epoch.Resume();
+                try
+                {
+                    epoch.BumpCurrentEpoch(drained.Set);
+                }
+                finally
+                {
+                    epoch.Suspend();
+                }
+                drained.Wait();
+            }
+
+            // Evict a page at a time: each close runs as a single epoch-drain action, which holds back all later drain actions until that close ends.
+            var tailAddress = readcacheBase.GetTailAddress();
+            for (var address = readcacheBase.GetLogicalAddressOfStartOfPage(readcacheBase.GetPage(readcacheBase.HeadAddress) + 1); address < tailAddress; address += readcacheBase.PageSize)
+                readcacheBase.ShiftAddressesWithWait(address, address, waitForEviction: true);
+            readcacheBase.ShiftAddressesWithWait(tailAddress, tailAddress, waitForEviction: true);
+        }
+
+        /// <summary>
+        /// Allow promotions into the read cache again after <see cref="SuspendReadCacheInsertionsAndEvict"/>.
+        /// </summary>
+        internal void ResumeReadCacheInsertions() => readCacheInsertionsSuspended = false;
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void ReadCacheAbandonRecord(long physicalAddress)

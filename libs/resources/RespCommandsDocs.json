@@ -1136,6 +1136,40 @@
         ]
       },
       {
+        "Command": "CLIENT_REPLY",
+        "Name": "CLIENT|REPLY",
+        "Summary": "Controls whether commands send replies to the current connection.",
+        "Group": "Connection",
+        "Complexity": "O(1)",
+        "Arguments": [
+          {
+            "TypeDiscriminator": "RespCommandContainerArgument",
+            "Name": "MODE",
+            "Type": "OneOf",
+            "Arguments": [
+              {
+                "TypeDiscriminator": "RespCommandBasicArgument",
+                "Name": "ON",
+                "Type": "PureToken",
+                "Token": "ON"
+              },
+              {
+                "TypeDiscriminator": "RespCommandBasicArgument",
+                "Name": "OFF",
+                "Type": "PureToken",
+                "Token": "OFF"
+              },
+              {
+                "TypeDiscriminator": "RespCommandBasicArgument",
+                "Name": "SKIP",
+                "Type": "PureToken",
+                "Token": "SKIP"
+              }
+            ]
+          }
+        ]
+      },
+      {
         "Command": "CLIENT_SETINFO",
         "Name": "CLIENT|SETINFO",
         "Summary": "Sets information specific to the client or connection.",
@@ -1216,7 +1250,7 @@
             ]
           }
         ]
-      },{"Command": "CLIENT_REPLY", "Name": "CLIENT|REPLY", "Summary": "Instruct the server whether to reply to commands.", "Group": "Connection", "Complexity": "O(1)", "Arguments": [{"TypeDiscriminator": "RespCommandBasicArgument", "Name": "reply-mode", "DisplayText": "ON|OFF|SKIP", "Type": "String"}]}
+      }
     ]
   },
   {

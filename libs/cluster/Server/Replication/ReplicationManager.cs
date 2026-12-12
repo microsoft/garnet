@@ -21,7 +21,7 @@ namespace Garnet.cluster
         readonly ClusterProvider clusterProvider;
         readonly StoreWrapper storeWrapper;
         public AofProcessor AofProcessor => aofProcessor;
-        readonly AofProcessor aofProcessor;
+        AofProcessor aofProcessor;
         readonly CheckpointStore checkpointStore;
         readonly ReplicationSyncManager replicationSyncManager;
         readonly CancellationTokenSource ctsRepManager = new();
@@ -46,7 +46,8 @@ namespace Garnet.cluster
 
         public bool IsRecovering => currentRecoveryStatus is not (RecoveryStatus.NoRecovery or RecoveryStatus.ReadRole);
 
-        public bool CannotStreamAOF => IsRecovering && currentRecoveryStatus != RecoveryStatus.CheckpointRecoveredAtReplica;
+        public bool CannotStreamAOF => currentRecoveryStatus is not
+            (RecoveryStatus.NoRecovery or RecoveryStatus.ReadRole or RecoveryStatus.CheckpointRecoveredAtReplica);
 
         private AofAddress replicationOffset;
 
@@ -498,7 +499,10 @@ namespace Garnet.cluster
 
             checkpointStore.WaitForReplicas();
             replicaSyncSessionTaskStore.Dispose();
-            ReplicaReplayDriverStore?.Dispose();
+            lock (replicaReplayLifecycleLock)
+            {
+                ReplicaReplayDriverStore?.Dispose();
+            }
             ctsRepManager.Dispose();
             aofSyncDriverStore.Dispose();
 

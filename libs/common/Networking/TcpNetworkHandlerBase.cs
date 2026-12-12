@@ -78,7 +78,6 @@ namespace Garnet.common
         /// <inheritdoc />
         public override void Start(SslClientAuthenticationOptions tlsOptions, string remoteEndpointName = null, CancellationToken token = default)
         {
-            if (token == default && cancellationTokenSource != null) token = cancellationTokenSource.Token;
             Start(tlsOptions != null);
             base.Start(tlsOptions, remoteEndpointName, token);
         }
@@ -86,7 +85,6 @@ namespace Garnet.common
         /// <inheritdoc />
         public override async Task StartAsync(SslClientAuthenticationOptions tlsOptions, string remoteEndpointName = null, CancellationToken token = default)
         {
-            if (token == default && cancellationTokenSource != null) token = cancellationTokenSource.Token;
             Start(tlsOptions != null);
             await base.StartAsync(tlsOptions, remoteEndpointName, token).ConfigureAwait(false);
         }
@@ -124,7 +122,7 @@ namespace Garnet.common
         void Start(bool useTLS)
         {
             var receiveEventArgs = new SocketAsyncEventArgs { AcceptSocket = socket };
-            receiveEventArgs.SetBuffer(networkReceiveBuffer, 0, networkReceiveBuffer.Length);
+            SetReceiveBuffer(receiveEventArgs);
             receiveEventArgs.Completed += useTLS ? RecvEventArgCompletedWithTLS : RecvEventArgCompletedWithoutTLS;
 
             // If the client already have packets, avoid handling it here on the handler so we don't block future accepts.
@@ -219,7 +217,7 @@ namespace Garnet.common
                         break;
                     }
                     OnNetworkReceiveWithoutTLS(e.BytesTransferred);
-                    e.SetBuffer(networkReceiveBuffer, networkBytesRead, networkReceiveBuffer.Length - networkBytesRead);
+                    SetReceiveBuffer(e);
                 } while (!e.AcceptSocket.ReceiveAsync(e));
             }
             catch (Exception ex)
@@ -245,7 +243,7 @@ namespace Garnet.common
                     {
                         await receiveTask.ConfigureAwait(false);
                     }
-                    e.SetBuffer(networkReceiveBuffer, networkBytesRead, networkReceiveBuffer.Length - networkBytesRead);
+                    SetReceiveBuffer(e);
                 } while (!e.AcceptSocket.ReceiveAsync(e));
             }
             catch (Exception ex)
@@ -265,9 +263,19 @@ namespace Garnet.common
 
         unsafe void AllocateNetworkReceiveBuffer()
         {
-            networkReceiveBufferEntry = networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.NetworkReceiveBuffer);
-            networkReceiveBuffer = networkReceiveBufferEntry.entry;
-            networkReceiveBufferPtr = networkReceiveBufferEntry.entryPtr;
+            networkReceiveBuffer.Set(networkPool.Get(BaseReceiveBufferSize, PoolEntryBufferType.NetworkReceiveBuffer));
+        }
+
+        /// <summary>
+        /// Point <paramref name="e"/> at the free space in the network receive buffer, which is native memory rather than an array once it has
+        /// grown past the pool's largest size class.
+        /// </summary>
+        void SetReceiveBuffer(SocketAsyncEventArgs e)
+        {
+            if (networkReceiveBuffer.array != null)
+                e.SetBuffer(networkReceiveBuffer.array, networkReceiveBuffer.bytesRead, networkReceiveBuffer.length - networkReceiveBuffer.bytesRead);
+            else
+                e.SetBuffer(networkReceiveBuffer.Memory[networkReceiveBuffer.bytesRead..]);
         }
     }
 }

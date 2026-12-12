@@ -9,6 +9,14 @@ namespace Garnet.server
     sealed partial class TransactionManager
     {
         /// <summary>
+        /// Requires that all hash buckets get locked
+        /// </summary>
+        public void LockEntireKeyspace()
+        {
+            lockEntireKeyspace = true;
+        }
+
+        /// <summary>
         /// Save key entry
         /// </summary>
         /// <param name="key"></param>
@@ -16,7 +24,8 @@ namespace Garnet.server
         public void SaveKeyEntryToLock(PinnedSpanByte key, LockType type)
         {
             // Indicate whether transaction has to perform a write operation (used to skip writing to AOF otherwise)
-            PerformWrites |= type == LockType.Exclusive;
+            if (type == LockType.Exclusive)
+                commandFlags |= TransactionCommandFlags.Writes;
             keyEntries.AddKey(key, type);
         }
 
@@ -61,7 +70,7 @@ namespace Garnet.server
         /// <param name="isSubCommand">Whether the command's key indices should be resolved as a subcommand (an extra
         /// token consumed by the parser). This is <c>cmdInfo.IsSubCommand</c> for regular subcommands, but is also true
         /// for BITOP, whose operation argument is consumed by the parser.</param>
-        internal void LockKeys(SimpleRespCommandInfo cmdInfo, bool isSubCommand)
+        internal void LockTransactionKeys(SimpleRespCommandInfo cmdInfo, bool isSubCommand)
         {
             if (cmdInfo.KeySpecs == null || cmdInfo.KeySpecs.Length == 0)
                 return;
@@ -83,6 +92,14 @@ namespace Garnet.server
                     SaveKeyArgSlice(key);
                 }
             }
+        }
+
+        /// <summary>
+        /// Indicates that an update to <see cref="vectorManager"/>'s ContextMetadata may be necessary, and thus needs to be locked.
+        /// </summary>
+        internal void LockVectorSetContextMetadata()
+        {
+            lockVectorManagerContextMetadata = true;
         }
     }
 }

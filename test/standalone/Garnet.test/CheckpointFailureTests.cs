@@ -351,6 +351,43 @@ namespace Garnet.test
         }
 
         [Test]
+        public void FlushWaitsForCheckpointDeviceWrites()
+        {
+            RestartServerDeferringWritesTo(LogSnapshotFileName);
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+            for (var i = 0; i < 1024; i++)
+                db.StringSet($"{TestKey}{i}", TestValue);
+
+            var wrapper = server.Provider.StoreWrapper;
+            var beginAddress = wrapper.store.Log.BeginAddress;
+            using var started = new ManualResetEventSlim();
+            deferringDeviceFactoryCreator.Deferring = true;
+            var checkpoint = Task.Run(() => wrapper.TakeCheckpointAsync(background: false));
+            Task flush;
+            try
+            {
+                Assert.That(() => deferringDeviceFactoryCreator.Outstanding,
+                    Is.GreaterThan(0).After((int)CheckpointTimeout.TotalMilliseconds, 10));
+                flush = Task.Run(() =>
+                {
+                    started.Set();
+                    wrapper.FlushDatabase(unsafeTruncateLog: false);
+                });
+                Assert.That(started.Wait(CheckpointTimeout), Is.True);
+                Assert.That(flush.Wait(TimeSpan.FromMilliseconds(100)), Is.False);
+                Assert.That(wrapper.store.Log.BeginAddress, Is.EqualTo(beginAddress));
+            }
+            finally
+            {
+                deferringDeviceFactoryCreator.ReleaseAll();
+            }
+            Assert.That(checkpoint.Wait(CheckpointTimeout), Is.True);
+            Assert.That(checkpoint.Result, Is.EqualTo(CheckpointStatus.Success));
+            Assert.That(flush.Wait(CheckpointTimeout), Is.True);
+        }
+
+        [Test]
         public void AbortedCheckpointWaitsForTheIndexCheckpointFlushItIssued()
         {
             RestartServerDeferringWritesTo(HashTableFileName);

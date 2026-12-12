@@ -103,6 +103,10 @@ namespace Garnet.common
         /// </summary>
         Replication_Diskless_Sync_Reset_Cts,
         /// <summary>
+        /// Pause diskless snapshot iteration after reporting record progress.
+        /// </summary>
+        Replication_Diskless_Sync_Slow_Record_Iteration,
+        /// <summary>
         /// Fail TakeOverAsPrimary during failover by throwing before BeginRecovery is called.
         /// </summary>
         Failover_Fail_TakeOverAsPrimary,
@@ -216,10 +220,18 @@ namespace Garnet.common
         /// </summary>
         Aof_Pause_Before_Periodic_Commit,
         /// <summary>
+        /// Pause a transaction after its start marker is appended to the AOF.
+        /// </summary>
+        Aof_Pause_After_TxnStart,
+        /// <summary>
         /// Server network sender: pause a send completion that frees a slot for a waiting send, after it has
         /// decremented the send count and before it releases the waiter.
         /// </summary>
         Sender_Pause_Before_Slot_Release,
+        /// <summary>
+        /// Server network sender: signal that a send is waiting for an earlier send's slot.
+        /// </summary>
+        Sender_Signal_Before_Slot_Wait,
         /// <summary>
         /// Server network sender: pause after a send timeout closes the socket, before waiting for its send slot.
         /// </summary>
@@ -241,8 +253,34 @@ namespace Garnet.common
         /// </summary>
         Failover_Pause_Waiting_For_Sync,
         /// <summary>
+        /// ROLE: pause after selecting a replica response, before writing it.
+        /// </summary>
+        Role_Pause_After_Role_Check,
+        /// <summary>
+        /// SLOWLOG GET: pause after deserializing argument pointers, before reading them.
+        /// </summary>
+        SlowLog_Pause_After_Deserialize,
+        /// <summary>
         /// SET over a non-string key: pause while holding the key's lock, before rechecking its type.
         /// </summary>
         Set_Pause_Before_NonString_Recheck,
+        /// <summary>
+        /// Pause a queued ASYNC flush before it executes.
+        /// </summary>
+        Flush_Pause_Before_Async_Execution,
+        /// <summary>
+        /// Pause diskless sync after provisional AOF drivers are registered, before preparing the snapshot.
+        /// </summary>
+        Replication_Pause_After_Diskless_Driver_Registration,
+        // Not prefixed "Network": NetworkTests.NetworkExceptions enables every such point and expects it to fail the connection.
+        /// <summary>
+        /// Network handler: hold a receive buffer replacement until cleared, after the new buffer is allocated and filled and before it is
+        /// installed. Unlike a parked injection point, server shutdown does not release it.
+        /// </summary>
+        ReceiveBuffer_Hold_Before_Swap,
+        /// <summary>
+        /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
+        /// </summary>
+        Handler_Signal_After_Dispose,
     }
 }

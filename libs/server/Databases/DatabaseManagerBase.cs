@@ -254,8 +254,11 @@ namespace Garnet.server
         /// </remarks>
         protected async Task<CheckpointResult> TakeCheckpointAsync(GarnetDatabase db, ILogger logger = null, CancellationToken token = default)
         {
+            var flushLockAcquired = false;
             try
             {
+                db.FlushLock.WriteLock(token);
+                flushLockAcquired = true;
                 await DoCompactionAsync(db, isFromCheckpoint: true, logger).ConfigureAwait(false);
                 var lastSaveStoreTailAddress = db.Store.Log.TailAddress;
 
@@ -273,6 +276,11 @@ namespace Garnet.server
                 // The caller's logger is optional, so fall back to this manager's logger; otherwise a failed
                 // checkpoint leaves no trace at all.
                 (logger ?? Logger)?.LogError(ex, "Checkpointing threw exception, DB ID: {id}", db.Id);
+            }
+            finally
+            {
+                if (flushLockAcquired)
+                    db.FlushLock.WriteUnlock();
             }
 
             return CheckpointResult.Failed;
@@ -389,19 +397,80 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Flush a single database
+        /// Flush a single database while the caller holds its flush lock.
         /// </summary>
         /// <param name="db">Database to flush</param>
         /// <param name="unsafeTruncateLog">Truncate log</param>
-        /// <param name="truncateAof">Truncate AOF log</param>
-        protected static void FlushDatabase(GarnetDatabase db, bool unsafeTruncateLog, bool truncateAof = true)
+        internal static void FlushDatabaseCore(GarnetDatabase db, bool unsafeTruncateLog)
         {
             using (db.VectorManager?.BeginFlush())
             {
                 db.Store.Log.ShiftBeginAddress(db.Store.Log.TailAddress, truncateLog: unsafeTruncateLog);
+            }
+        }
 
-                if (truncateAof)
-                    db.AppendOnlyFile?.Log.TruncateUntil(db.AppendOnlyFile.Log.TailAddress);
+        /// <summary>
+        /// Flush a database and record its selected AOF truncation boundary.
+        /// The caller holds the database flush lock.
+        /// </summary>
+        /// <param name="db">Database to flush.</param>
+        /// <param name="unsafeTruncateLog">Physically truncate the store log.</param>
+        /// <param name="entryType">Flush marker type.</param>
+        protected void FlushDatabaseWithAof(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+        {
+            var options = StoreWrapper.serverOptions;
+            if (options.EnableCluster && StoreWrapper.clusterProvider.IsReplica())
+                ExceptionUtils.ThrowException(new InvalidOperationException("Flush operations are not allowed on replicas."));
+
+            FlushDatabaseCore(db, unsafeTruncateLog);
+
+            // Replay copies can omit the AOF independently of the server options.
+            if (!options.EnableAOF || db.AppendOnlyFile == null)
+                return;
+
+            var log = db.AppendOnlyFile.Log;
+            var boundary = log.TailAddress;
+            if (options.EnableCluster)
+                StoreWrapper.clusterProvider.SafeTruncateAOF(boundary, out boundary);
+            else
+                log.TruncateUntil(boundary);
+            log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog, db.Id, boundary);
+        }
+
+        void IDatabaseManager.FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => FlushDatabaseWithAof(db, unsafeTruncateLog, entryType);
+
+        /// <summary>
+        /// Replay a database flush without recording another marker or selecting a new AOF boundary.
+        /// </summary>
+        /// <param name="db">Database to clear.</param>
+        /// <param name="unsafeTruncateLog">Physically truncate the store log.</param>
+        /// <param name="truncatedUntil">Recorded AOF boundary, or an empty vector for a legacy flush.</param>
+        internal static void ReplayFlushDatabase(GarnetDatabase db, bool unsafeTruncateLog, in AofAddress truncatedUntil)
+        {
+            db.FlushLock.WriteLock();
+            try
+            {
+                if (truncatedUntil.Length != 0)
+                {
+                    if (db.AppendOnlyFile == null || truncatedUntil.Length != db.AppendOnlyFile.Log.Size)
+                        ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary does not match the database AOF."));
+                    for (var i = 0; i < truncatedUntil.Length; i++)
+                    {
+                        if (truncatedUntil[i] < 0 || truncatedUntil[i] > db.AppendOnlyFile.Log.GetTailAddress(i))
+                            ExceptionUtils.ThrowException(new GarnetException("The recorded flush boundary is outside the database AOF."));
+                    }
+                }
+
+                FlushDatabaseCore(db, unsafeTruncateLog);
+                // Keep truncation logical: replay can still borrow unread bytes from the same AOF page.
+                // Fast truncation refreshes that log's epoch and can reclaim the page before replay finishes.
+                if (truncatedUntil.Length != 0)
+                    db.AppendOnlyFile.Log.TruncateUntil(truncatedUntil);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
             }
         }
 
@@ -707,27 +776,33 @@ namespace Garnet.server
         }
 
         /// <inheritdoc/>
-        public abstract (long keyCount, long expireCount) GetKeyspaceStats(int dbId);
+        public abstract (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction);
 
         /// <summary>
         /// Count live keys and live keys with an expiration set for the given database via a full store scan.
-        /// Uses a dedicated per-database storage session guarded by <see cref="GarnetDatabase.KeyspaceScanLock"/>,
-        /// since INFO can be issued concurrently by multiple sessions.
         /// </summary>
         /// <param name="db">Database to scan.</param>
         /// <returns>A tuple of (live keys, live keys with an expiration set).</returns>
-        protected (long keyCount, long expireCount) GetDatabaseKeyspaceStats(GarnetDatabase db)
+        protected (long keyCount, long expireCount) GetDatabaseKeyspaceStats(GarnetDatabase db, bool inTransaction)
         {
-            lock (db.KeyspaceScanLock)
-            {
-                if (db.KeyspaceScanStorageSession == null)
-                {
-                    var scratchBufferBuilder = new ScratchBufferBuilder();
-                    var scratchBufferAllocator = new ScratchBufferAllocator();
-                    db.KeyspaceScanStorageSession = new StorageSession(StoreWrapper, scratchBufferBuilder, scratchBufferAllocator, null, null, db.Id, readSessionState: null, db.VectorManager, Logger);
-                }
+            var session =
+                db.RentKeySpaceScanStorageSession(
+                    (Self: this, DB: db),
+                    static t =>
+                    {
+                        var scratchBufferBuilder = new ScratchBufferBuilder();
+                        var scratchBufferAllocator = new ScratchBufferAllocator();
+                        return new StorageSession(t.Self.StoreWrapper, scratchBufferBuilder, scratchBufferAllocator, null, null, t.DB.Id, readSessionState: null, t.DB.VectorManager, t.Self.Logger);
+                    }
+                );
 
-                return db.KeyspaceScanStorageSession.KeyspaceStats();
+            try
+            {
+                return session.KeyspaceStats(inTransaction);
+            }
+            finally
+            {
+                db.ReturnKeySpaceScanStorageSession(session);
             }
         }
 

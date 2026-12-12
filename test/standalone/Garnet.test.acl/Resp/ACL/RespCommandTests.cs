@@ -890,6 +890,21 @@ namespace Garnet.test.Resp.ACL
         }
 
         [Test]
+        public async Task ClientReplyACLsAsync()
+        {
+            await CheckCommandsAsync(
+                "CLIENT REPLY",
+                [DoClientReplyAsync]
+            ).ConfigureAwait(false);
+
+            static async Task DoClientReplyAsync(GarnetClient client)
+            {
+                var response = await client.ExecuteForStringResultAsync("CLIENT", ["REPLY", "ON"]).ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", response);
+            }
+        }
+
+        [Test]
         public async Task ClientUnblockACLsAsync()
         {
             await CheckCommandsAsync(

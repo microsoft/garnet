@@ -64,10 +64,10 @@ namespace Garnet.server
             // Only take the scatter-gather path when the next command is itself a GET to batch with.
             // A single (request/response) GET, or a GET followed by a non-GET, falls through to the simple
             // path so it is as cheap as with sg-get off (no look-ahead, no scatter-gather setup).
-            if (storeWrapper.runtimeConfig.GetBool(ServerConfigType.SG_GET) && NextCommandMaybeGet())
+            if (!replySender.IsSuppressing && storeWrapper.runtimeConfig.GetBool(ServerConfigType.SG_GET) && NextCommandMaybeGet())
                 return NetworkGET_SG(ref storageApi);
 
-            if (useAsync)
+            if (useAsync && !replySender.IsSuppressing)
                 return NetworkGETAsync(ref storageApi);
 
             StringInput input = new(RespCommand.GET, arg1: -1);
@@ -1084,6 +1084,10 @@ namespace Garnet.server
                     while (!RespWriteUtils.TryWriteIntegerFromBytes(outputBuffer.Slice(0, output.Length), ref dcurr, dend))
                         SendAndReset();
                 }
+                else if ((stringOutput.OutputFlags & StringOutputFlags.OverflowError) == StringOutputFlags.OverflowError)
+                {
+                    WriteError(CmdStrings.RESP_ERR_INCR_DECR_OVERFLOW);
+                }
                 else
                 {
                     WriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
@@ -1280,8 +1284,6 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_FLUSHALL_READONLY_REPLICA);
             }
 
-            // Since Garnet currently only supports a single database,
-            // FLUSHALL and FLUSHDB share the same logic
             FlushDb(RespCommand.FLUSHALL);
 
             return true;
@@ -2124,22 +2126,40 @@ namespace Garnet.server
                 return;
             }
 
+            var dbId = activeDbId;
             if (async)
-                _ = Task.Run(() => ExecuteFlushDb(cmd, unsafeTruncateLog));
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+#if DEBUG
+                        ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Flush_Pause_Before_Async_Execution);
+#endif
+                        ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogError(ex, "Asynchronous {command} failed for database {databaseId}", cmd, dbId);
+                    }
+                });
+            }
+            else if (txnManager.HasDatabaseFlushLocks)
+                txnManager.FlushDatabase(cmd, unsafeTruncateLog);
             else
-                ExecuteFlushDb(cmd, unsafeTruncateLog);
+                ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
 
             logger?.LogInformation($"Running {nameof(cmd)} {{async}} {{mode}}", async ? "async" : "sync", unsafeTruncateLog ? " with unsafetruncatelog." : string.Empty);
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
         }
 
-        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog)
+        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog, int dbId)
         {
             switch (cmd)
             {
                 case RespCommand.FLUSHDB:
-                    storeWrapper.FlushDatabase(unsafeTruncateLog, activeDbId);
+                    storeWrapper.FlushDatabase(unsafeTruncateLog, dbId);
                     break;
                 case RespCommand.FLUSHALL:
                     storeWrapper.FlushAllDatabases(unsafeTruncateLog);

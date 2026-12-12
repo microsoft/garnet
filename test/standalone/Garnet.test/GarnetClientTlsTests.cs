@@ -16,6 +16,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.common;
+using Garnet.networking;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 
@@ -225,18 +226,19 @@ namespace Garnet.test
         }
 
         [Test]
-        public async Task PeerDisconnectDuringHandshakeFaultsConnect()
+        public async Task PeerDisconnectDuringHandshakeFaultsConnect([Values] bool useCancellationToken)
         {
             using var cts = new CancellationTokenSource(Deadline);
             using var listener = Listen();
             using var client = TestUtils.GetGarnetClient(useTLS: true);
-            var connect = client.ConnectAsync(cts.Token);
+            var connect = client.ConnectAsync(useCancellationToken ? cts.Token : default);
             using (var peer = await listener.AcceptTcpClientAsync(cts.Token))
             {
                 ClassicAssert.Greater(await peer.GetStream().ReadAsync(new byte[256], cts.Token), 0);
             }
 
-            var failure = Assert.CatchAsync(async () => await connect.WaitAsync(Deadline));
+            var failure = Assert.CatchAsync(async () => await connect.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.That(cts.IsCancellationRequested, Is.False, "Peer closure must fault the handshake without caller cancellation.");
             Assert.That(failure, Is.InstanceOf<AuthenticationException>().Or.InstanceOf<IOException>().Or.InstanceOf<ObjectDisposedException>());
         }
 
@@ -362,8 +364,8 @@ namespace Garnet.test
             var handlerType = handler.GetType();
             while (handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance) == null)
                 handlerType = handlerType.BaseType;
-            var buffer = (byte[])handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(handler);
-            ClassicAssert.AreEqual(256, buffer.Length, "A large response must not permanently inflate the TLS plaintext buffer.");
+            var buffer = (ReceiveBuffer)handlerType.GetField("transportReceiveBuffer", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(handler);
+            ClassicAssert.AreEqual(256, buffer.length, "A large response must not permanently inflate the TLS plaintext buffer.");
         }
 
         [Test]

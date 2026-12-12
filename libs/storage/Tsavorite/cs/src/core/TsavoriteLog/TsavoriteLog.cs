@@ -66,6 +66,11 @@ namespace Tsavorite.core
         internal long AllocatorBeginAddress => allocator.BeginAddress;
 
         /// <summary>
+        /// The allocator, used in tests
+        /// </summary>
+        internal TsavoriteLogAllocatorImpl Allocator => allocator;
+
+        /// <summary>
         /// The allocator page that <paramref name="logicalAddress"/> maps to; used in tests to verify that TsavoriteLog uses the
         /// full logical-address range (no read-cache-bit masking), unlike the main-store allocators.
         /// </summary>
@@ -583,10 +588,15 @@ namespace Tsavorite.core
                 if (committedUntilAddress == 0)
                     committedUntilAddress = beginAddress;
 
+                // Load the tail's page up to the tail so the first flush rewrites the sector holding the tail with the bytes already below it
+                var headAddress = committedUntilAddress - allocator.GetOffsetOnPage(committedUntilAddress);
+                if (beginAddress > headAddress)
+                    headAddress = beginAddress;
+
                 try
                 {
                     allocator.Reset();
-                    allocator.RestoreHybridLog(beginAddress, committedUntilAddress, committedUntilAddress, committedUntilAddress);
+                    allocator.RestoreHybridLog(beginAddress, headAddress, committedUntilAddress, committedUntilAddress);
                 }
                 catch
                 {
@@ -603,7 +613,12 @@ namespace Tsavorite.core
                 Volatile.Write(ref lastPublishedSafeTailPage, resetPage);
                 Volatile.Write(ref lastProducerObservedPage, resetPage);
 
-                AdvanceSafeTailFloor(committedUntilAddress);
+                // Initialize rewinds the log (allocator.Reset + RestoreHybridLog), so the cached safe tail must be set
+                // to the restored address, even if that is lower than its current value. Leaving a stale, higher value
+                // (e.g. a replica's pre-restart recovered tail) would let iterators read unwritten (zero) space.
+                Volatile.Write(ref cachedSafeTailAddress, committedUntilAddress);
+
+                NotifyParkedWaiters();
 
                 commitNum = lastCommitNum;
                 this.beginAddress = beginAddress;

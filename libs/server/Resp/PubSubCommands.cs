@@ -29,6 +29,10 @@ namespace Garnet.server
             if (reentrant && reentrantPublishFailure != null)
                 return;
 
+            var resumeSuppression = reentrant && replySender.IsSuppressing;
+            if (resumeSuppression)
+                FinishSuppressedReply();
+
             try
             {
                 if (!reentrant)
@@ -44,7 +48,9 @@ namespace Garnet.server
                 WriteDirectLargeRespString(value.ReadOnlySpan);
 
                 // Flush the publish message for this subscriber
-                if (!reentrant && dcurr > networkSender.GetResponseObjectHead())
+                if (resumeSuppression)
+                    SendAndReset();
+                else if (!reentrant && dcurr > networkSender.GetResponseObjectHead())
                     Send(networkSender.GetResponseObjectHead());
             }
             catch (Exception ex) when (reentrant)
@@ -59,7 +65,9 @@ namespace Garnet.server
             }
             finally
             {
-                if (!reentrant)
+                if (resumeSuppression)
+                    replySender.StartSuppressing();
+                else if (!reentrant)
                     networkSender.ExitAndReturnResponseObject();
             }
         }
@@ -72,6 +80,10 @@ namespace Garnet.server
             var reentrant = publishingThreadId == Environment.CurrentManagedThreadId;
             if (reentrant && reentrantPublishFailure != null)
                 return;
+
+            var resumeSuppression = reentrant && replySender.IsSuppressing;
+            if (resumeSuppression)
+                FinishSuppressedReply();
 
             try
             {
@@ -88,7 +100,9 @@ namespace Garnet.server
                 WriteDirectLargeRespString(key.ReadOnlySpan);
                 WriteDirectLargeRespString(value.ReadOnlySpan);
 
-                if (!reentrant && dcurr > networkSender.GetResponseObjectHead())
+                if (resumeSuppression)
+                    SendAndReset();
+                else if (!reentrant && dcurr > networkSender.GetResponseObjectHead())
                     Send(networkSender.GetResponseObjectHead());
             }
             catch (Exception ex) when (reentrant)
@@ -103,7 +117,9 @@ namespace Garnet.server
             }
             finally
             {
-                if (!reentrant)
+                if (resumeSuppression)
+                    replySender.StartSuppressing();
+                else if (!reentrant)
                     networkSender.ExitAndReturnResponseObject();
             }
         }

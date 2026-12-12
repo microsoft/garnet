@@ -190,7 +190,7 @@ namespace Garnet.cluster
         {
             var role = clusterManager.CurrentConfig.LocalNodeRole;
             if (role == NodeRole.PRIMARY)
-                replicationManager.AofSyncDriverStore.SafeTruncateAof(role, truncateUntil);
+                replicationManager.AofSyncDriverStore.SafeTruncateAof(role, truncateUntil, out _);
             else
             {
                 if (serverOptions.FastAofTruncate)
@@ -200,6 +200,16 @@ namespace Garnet.cluster
                     storeWrapper.appendOnlyFile?.Log.TruncateUntil(truncateUntil);
                 }
             }
+        }
+
+        /// <inheritdoc />
+        public void SafeTruncateAOF(in AofAddress truncateUntil, out AofAddress truncatedUntil)
+        {
+            var role = clusterManager.CurrentConfig.LocalNodeRole;
+            if (role != NodeRole.PRIMARY)
+                ExceptionUtils.ThrowException(new InvalidOperationException("Only a primary can select an AOF truncation frontier."));
+
+            replicationManager.AofSyncDriverStore.SafeTruncateAof(role, truncateUntil, out truncatedUntil);
         }
 
         /// <inheritdoc />
@@ -311,7 +321,25 @@ namespace Garnet.cluster
                 };
             }
 
+            return GetReplicaInfo(clusterManager.CurrentConfig);
+        }
+
+        /// <inheritdoc />
+        public bool TryGetReplicaInfo(out RoleInfo info)
+        {
             var config = clusterManager.CurrentConfig;
+            if (!serverOptions.EnableCluster || !config.IsReplica)
+            {
+                info = default;
+                return false;
+            }
+
+            info = GetReplicaInfo(config);
+            return true;
+        }
+
+        private RoleInfo GetReplicaInfo(ClusterConfig config)
+        {
             clusterManager.GetConnectionInfo(config.LocalNodePrimaryId, out var connection);
 
             var (address, port) = config.GetWorkerClientAddressFromNodeId(config.LocalNodePrimaryId);

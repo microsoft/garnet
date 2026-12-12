@@ -592,7 +592,8 @@ namespace Garnet.server
             {
                 replyOff = false;
                 suppressNextReply = false;
-                replySuppressionVeto = true;
+                if (txnManager.state != TxnState.Running)
+                    FinishSuppressedReply();
 
                 while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                     SendAndReset();
@@ -604,19 +605,17 @@ namespace Garnet.server
             }
             else if (mode.Span.EqualsUpperCaseSpanIgnoringCase(CmdStrings.SKIP))
             {
-                replySuppressionVeto = true;
                 if (!replyOff)
-                {
                     suppressNextReply = true;
-
-                    while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
-                        SendAndReset();
-                }
             }
             else
             {
                 return AbortWithErrorMessage(CmdStrings.RESP_SYNTAX_ERROR);
             }
+
+            // A visible EXEC must still contain one element for each queued command.
+            if (txnManager.state == TxnState.Running && !mode.Span.EqualsUpperCaseSpanIgnoringCase(CmdStrings.ON))
+                WriteNull();
 
             return true;
         }

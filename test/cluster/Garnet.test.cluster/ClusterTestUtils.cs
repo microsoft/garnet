@@ -14,6 +14,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using Garnet.client;
+using Garnet.cluster;
 using Garnet.common;
 using Garnet.server;
 using GarnetClusterManagement;
@@ -656,6 +657,10 @@ namespace Garnet.test.cluster
                 }
             }
             await WaitForSyncAsync(clusterConfig).ConfigureAwait(false);
+
+            // Reinit SE.Redis now that the cluster is setup - transition from Standalone to Cluster mode isn't very graceful
+            await ReconnectAsync().ConfigureAwait(false);
+
             return (shards, slots);
         }
 
@@ -882,6 +887,9 @@ namespace Garnet.test.cluster
             return nodeIds;
         }
 
+        public void Reconnect(List<int> nodes = null, TextWriter textWriter = null, ILogger logger = null, bool cluster = true)
+        => AsyncUtils.BlockingWait(ReconnectAsync(nodes, textWriter, logger, cluster));
+
         public async Task ReconnectAsync(List<int> nodes = null, TextWriter textWriter = null, ILogger logger = null, bool cluster = true)
         {
             await CloseConnectionsAsync().ConfigureAwait(false);
@@ -904,8 +912,14 @@ namespace Garnet.test.cluster
 
         private async Task EnableReplicaReadsAsync(EndPointCollection endPoints, ILogger logger)
         {
-            foreach (var endPoint in endPoints)
+            for (var nodeIx = 0; nodeIx < context.nodes.Length; nodeIx++)
             {
+                if (context.nodes[nodeIx] == null)
+                {
+                    continue;
+                }
+
+                var endPoint = context.endpoints[nodeIx];
                 logger?.LogInformation("({endpoint}) > READONLY", endPoint);
                 var result = await redis.GetServer(endPoint).ExecuteAsync("READONLY", Array.Empty<object>(), CommandFlags.NoRedirect).ConfigureAwait(false);
                 ClassicAssert.AreEqual("OK", (string)result);
@@ -2673,6 +2687,21 @@ namespace Garnet.test.cluster
             }
             catch (Exception e)
             {
+                if (e.Message.StartsWith("Command cannot be issued to a replica: "))
+                {
+                    var keySlot = server.Multiplexer.HashSlot(key);
+
+                    foreach (var otherServer in server.Multiplexer.GetServers())
+                    {
+                        if (otherServer.ClusterConfiguration.Nodes.Single(n => n.IsMyself).Slots.Any(s => keySlot >= s.From && keySlot <= s.To))
+                        {
+                            actualEndpoint = (IPEndPoint)otherServer.EndPoint;
+                            slot = keySlot;
+                            return ResponseState.MOVED;
+                        }
+                    }
+                }
+
                 var tokens = e.Message.Split(' ');
                 if (tokens.Length > 10 && tokens[2].Equals("MOVED"))
                 {
@@ -3461,7 +3490,7 @@ namespace Garnet.test.cluster
         }
 
         /// <summary>
-        /// Waits until the node reports the primary role and the multiplexer has observed it.
+        /// Waits until the node has finished recovery in the primary role and the multiplexer has observed it.
         /// The multiplexer caches a per-endpoint replica flag and rejects a primary-only command
         /// before it leaves the client, refreshing that flag only on its periodic configuration
         /// check, so a promotion is not usable until the topology has been re-read.
@@ -3471,9 +3500,12 @@ namespace Garnet.test.cluster
             var endPoint = GetEndPoint(nodeIndex);
             while (true)
             {
-                if (RoleCommand(endPoint, logger).Value.Equals("master"))
+                var info = GetReplicationInfo(endPoint, [ReplicationInfoItem.ROLE, ReplicationInfoItem.RECOVER_STATUS], logger);
+                if (info[0].Item2.Equals("master") &&
+                    info[1].Item2 is nameof(RecoveryStatus.NoRecovery) or nameof(RecoveryStatus.ReadRole))
                 {
-                    if (!redis.GetServer(endPoint).IsReplica) break;
+                    var server = redis.GetServer(endPoint);
+                    if (!server.IsReplica) break;
                     _ = redis.Configure();
                 }
                 BackOff(cancellationToken: context.cts.Token, msg: nameof(WaitForPrimaryRole));
