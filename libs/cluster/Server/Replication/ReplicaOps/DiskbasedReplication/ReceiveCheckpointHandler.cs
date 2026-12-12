@@ -141,9 +141,8 @@ namespace Garnet.cluster
             activeSink.WriteChunk(startAddress, data);
 
 #if DEBUG
-#pragma warning disable VSTHRD103 // Deliberately holds the receiving thread, as a slow synchronous receive would.
-            ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.Replication_Timeout_On_Receive_Checkpoint);
-#pragma warning restore VSTHRD103
+            // Hold the receiving thread until released or the receive is abandoned.
+            AsyncUtils.BlockingWait(ExceptionInjectionHelper.WaitOnClearAsync(ExceptionInjectionType.Replication_Timeout_On_Receive_Checkpoint).WaitAsync(cts.Token));
 #endif
         }
     }

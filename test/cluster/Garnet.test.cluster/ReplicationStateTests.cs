@@ -28,7 +28,8 @@ namespace Garnet.test.cluster
             context.Setup(new()
             {
                 [nameof(ReplicaRecoveryDrainWithoutActiveHandlerCompletesSilently)] = LogLevel.Warning,
-                [nameof(ReplicaRecoveryDrainLogsUntilActiveRecoveryCompletes)] = LogLevel.Warning
+                [nameof(ReplicaRecoveryDrainLogsUntilActiveRecoveryCompletes)] = LogLevel.Warning,
+                [nameof(ReplicaAttachDrainLogsUntilActiveTransferCompletes)] = LogLevel.Warning
             });
         }
 
@@ -1409,6 +1410,48 @@ namespace Garnet.test.cluster
             finally
             {
                 await manager.DrainReplicaRecoveryAsync();
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
+        [Test, CancelAfter(60_000)]
+        public async Task ReplicaAttachDrainLogsUntilActiveTransferCompletes()
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            var capture = context.CaptureNodeLogs();
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            var attachId = manager.OpenReplicaRecovery();
+            Task drain = null;
+            try
+            {
+                Assert.That(manager.TryEnterReplicaAttach(attachId, out var guard), Is.True);
+                using (guard)
+                {
+                    drain = manager.DrainReplicaRecoveryAsync(attachId).AsTask();
+                    Assert.That(drain.IsCompleted, Is.False);
+                    var initial = capture.EntriesWithField("attachId", attachId);
+                    Assert.That(initial, Has.Count.EqualTo(1));
+                    Assert.That(initial[0].Level, Is.EqualTo(LogLevel.Warning));
+                    Assert.That(initial[0].Field("activeOperations"), Is.EqualTo("1"));
+
+                    Assert.That(() => capture.EntriesWithField("attachId", attachId).Count,
+                        Is.GreaterThanOrEqualTo(2).After(45_000, 100));
+                    var periodic = capture.EntriesWithField("attachId", attachId)[1];
+                    Assert.That(periodic.Level, Is.EqualTo(LogLevel.Warning));
+                    Assert.That(periodic.Field("activeOperations"), Is.EqualTo("1"));
+                    Assert.That(periodic.State["elapsedSeconds"], Is.GreaterThan(0d));
+                    Assert.That(drain.IsCompleted, Is.False, "A diagnostic interval must not abandon an active transfer.");
+                }
+                await drain;
+            }
+            finally
+            {
+                if (drain != null)
+                    await drain;
+                else
+                    await manager.DrainReplicaRecoveryAsync(attachId);
+                manager.CompleteReplicaAttach(attachId);
                 manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
             }
         }

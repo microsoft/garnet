@@ -129,27 +129,13 @@ namespace Garnet.cluster
                         null => "completed",
                         _ => "failed"
                     };
-                    var started = Stopwatch.GetTimestamp();
                     logger.LogWarning(attachFailure,
                         "Waiting for replica recovery before attach cleanup: attachId={attachId}, reason={reason}. Recovery exclusion remains held.",
                         attachId, reason);
-
-                    // The interval controls diagnostics, not the recovery wait.
-                    var recoveryTask = recovery.AsTask();
-                    while (true)
-                    {
-                        try
-                        {
-                            await recoveryTask.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
-                            break;
-                        }
-                        catch (TimeoutException)
-                        {
-                            logger.LogWarning(
-                                "Still waiting for replica recovery before attach cleanup: attachId={attachId}, reason={reason}, elapsedSeconds={elapsedSeconds}. Recovery exclusion remains held.",
-                                attachId, reason, Stopwatch.GetElapsedTime(started).TotalSeconds);
-                        }
-                    }
+                    await WaitWithWarningsAsync(recovery, (logger, attachId, reason), static (state, elapsed) =>
+                        state.logger.LogWarning(
+                            "Still waiting for replica recovery before attach cleanup: attachId={attachId}, reason={reason}, elapsedSeconds={elapsedSeconds}. Recovery exclusion remains held.",
+                            state.attachId, state.reason, elapsed.TotalSeconds)).ConfigureAwait(false);
                 }
                 else
                 {
@@ -157,10 +143,42 @@ namespace Garnet.cluster
                 }
 
                 var drain = gate.WaitForDrainAsync();
-                if (!drain.IsCompleted)
-                    logger?.LogWarning("Waiting for replica attach operations before cleanup: attachId={attachId}, activeOperations={activeOperations}.",
+                if (!drain.IsCompleted && logger?.IsEnabled(LogLevel.Warning) == true)
+                {
+                    logger.LogWarning("Waiting for replica attach operations before cleanup: attachId={attachId}, activeOperations={activeOperations}.",
                         attachId, gate.CurrentCount - 1);
-                await drain.ConfigureAwait(false);
+                    await WaitWithWarningsAsync(drain, (logger, attachId, gate), static (state, elapsed) =>
+                        state.logger.LogWarning(
+                            "Still waiting for replica attach operations before cleanup: attachId={attachId}, activeOperations={activeOperations}, elapsedSeconds={elapsedSeconds}.",
+                            state.attachId, state.gate.CurrentCount - 1, elapsed.TotalSeconds)).ConfigureAwait(false);
+                }
+                else
+                {
+                    await drain.ConfigureAwait(false);
+                }
+            }
+        }
+
+        static async Task WaitWithWarningsAsync<TState>(ValueTask wait, TState state, Action<TState, TimeSpan> warn)
+        {
+            var task = wait.AsTask();
+            var started = Stopwatch.GetTimestamp();
+            while (true)
+            {
+                try
+                {
+                    await task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                    return;
+                }
+                catch (TimeoutException)
+                {
+                    if (task.IsCompleted)
+                    {
+                        await task.ConfigureAwait(false);
+                        return;
+                    }
+                    warn(state, Stopwatch.GetElapsedTime(started));
+                }
             }
         }
 
