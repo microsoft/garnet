@@ -380,17 +380,6 @@ namespace Garnet.cluster
             if (!TryReadReplicaCheckpoint(3, out var entry))
                 return true;
 
-            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
-            {
-                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
-                    SendAndReset();
-                return true;
-            }
-            using var recoveryGuard = recovery;
-
-#if DEBUG
-            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
-#endif
             if (!parseState.TryGetBool(0, out var recoverStoreFromToken) || !parseState.TryGetLong(1, out var replayAOFMap))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_BOOLEAN, ref dcurr, dend))
@@ -402,6 +391,17 @@ namespace Garnet.cluster
             var beginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
             var tailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(5).Span);
 
+            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var recoveryGuard = recovery;
+
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
+#endif
             var replicationOffset = clusterProvider.replicationManager.TryReplicaDiskbasedRecovery(
                 recoverStoreFromToken,
                 (ulong)replayAOFMap,

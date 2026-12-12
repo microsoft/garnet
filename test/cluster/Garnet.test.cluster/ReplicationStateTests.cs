@@ -1017,6 +1017,46 @@ namespace Garnet.test.cluster
             }
         }
 
+        [TestCase("not-a-bool", "0")]
+        [TestCase("0", "not-a-number")]
+        [CancelAfter(30_000)]
+        public async Task MalformedRecoveryArgumentsDoNotConsumeAdmission(string recoverStore, string replayMap, CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.BeginRecovery(RecoveryStatus.ClusterReplicate, upgradeLock: false), Is.True);
+            var attachId = manager.OpenReplicaRecovery();
+            try
+            {
+                using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]], allowAdmin: true));
+                var server = client.GetServer(context.endpoints[0]);
+                var name = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId);
+                await server.ExecuteAsync("CLIENT", "SETNAME", name).WaitAsync(cancellationToken);
+
+                var address = AofAddress.Create(1, 64).Span.ToArray();
+                var checkpoint = new CheckpointEntry(1).ToByteArray();
+                var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                    await server.ExecuteAsync("CLUSTER", "BEGIN_REPLICA_RECOVER", recoverStore, replayMap,
+                        manager.PrimaryReplId, checkpoint, address, address).WaitAsync(cancellationToken));
+                Assert.That(error.Message, Does.Contain("value is not a boolean"));
+
+                var result = await server.ExecuteAsync("CLUSTER", "BEGIN_REPLICA_RECOVER", "0", "0",
+                    manager.PrimaryReplId, checkpoint, address, address).WaitAsync(cancellationToken);
+                Assert.That(result.ToString(), Is.EqualTo("64"));
+
+                var duplicate = Assert.ThrowsAsync<RedisServerException>(async () =>
+                    await server.ExecuteAsync("CLUSTER", "BEGIN_REPLICA_RECOVER", "0", "0",
+                        manager.PrimaryReplId, checkpoint, address, address).WaitAsync(cancellationToken));
+                Assert.That(duplicate.Message, Does.Contain("Replica recovery rejected"));
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync(attachId);
+                manager.CompleteReplicaAttach(attachId);
+                manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
         [Test]
         public void CheckpointEntryRoundTrips()
         {
