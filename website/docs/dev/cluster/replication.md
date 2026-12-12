@@ -74,7 +74,7 @@ If the attach fails, either command reverses step B: R becomes a primary that ow
 ### The attach, step by step
 
 1. R connects to P. It then stops the AOF replay it ran as a replica, removes any AOF sync tasks it ran as a primary, resets its replication offset and empties its store. It reloads its AOF's state from its AOF file, and notes two things on its disk: its newest checkpoint, and its AOF's range.
-2. R sends P `CLUSTER INITIATE_REPLICA_SYNC` with a description of that checkpoint, and its AOF's range. The description is the checkpoint's version, replication ID, covered address and the IDs of its files; none of the checkpoint's data is sent. R's attach then waits for P's final reply, for at most `repl-attach-timeout` (R's value).
+2. R sends P `CLUSTER INITIATE_REPLICA_SYNC` with a description of that checkpoint, and its AOF's range. The description is the checkpoint's version, replication ID, covered address and the IDs of its files; none of the checkpoint's data is sent. R waits for P's final reply for at most `repl-attach-timeout` (R's value); cleanup after that wait can take longer.
 3. P creates a sync session for R, or refuses with `PRIMARY-ERR Failed creating replica sync session task` if it still has one for R. P picks its newest valid checkpoint: one whose covered address P's AOF still holds, that is, at or after the AOF's begin address. With `OnDemandCheckpoint` (on by default), P takes a new checkpoint if it has no valid one; replicas attaching at about the same time can share it. P protects that checkpoint from deletion, and keeps its own AOF from the checkpoint's covered address onward. Older checkpoints are deleted on a best-effort basis; `CheckpointStore.cs` locks the ones being read.
 4. P compares R's newest checkpoint with its own.
    - If they differ (another version or replication ID, or R has none), P sends its checkpoint's files: a **full synchronization**, described in [Disk-Based Checkpoint File Transfer](#disk-based-checkpoint-file-transfer). R writes the hybrid-log data into its own main log files, at the same addresses as in P's log, and the other files into a new checkpoint directory.
@@ -121,8 +121,12 @@ sequenceDiagram
 
 An attach either completes or fails as a whole; a failed attach is never resumed. Each side gives up only at its own limit:
 
-- R waits for P's final reply to step 2 for at most `repl-attach-timeout`. That wait covers the whole attach, including any checkpoint transfer and all of step 6.
+- R waits for P's final reply to step 2 for at most `repl-attach-timeout`. That wait covers the exchange, including any checkpoint transfer and all of step 6, but not the cleanup after a timeout.
 - P waits for each of its own requests for at most `repl-sync-timeout`: connecting to R, each checkpoint chunk in step 4, and R's reply in step 6, which covers R's whole recovery. If P gives up, it sends the error as its reply to step 2, and R's attach fails.
+
+When R's attach ends, it closes admission to new attach operations, cancels receiver waits, and waits for admitted operations to finish before disposing their resources or releasing recovery exclusion. If recovery is still running, R logs a warning immediately and every 30 seconds while it waits, when warning logging is enabled. If attach termination wins the race to authorize the recovery reply, R returns an error instead of its offset, so P cannot start the stream from that reply. A synchronous `CLUSTER REPLICATE` or `REPLICAOF` waits for cleanup too.
+
+Cleanup has no timeout: it must wait for active recovery and for already-issued checkpoint writes to complete before the store or checkpoint files can be reused. A device that never completes an issued write can therefore delay cleanup indefinitely.
 
 R's log shows which limit expired. A failed attach logs `An error occurred at ReplicationManager.RetrieveStoreCheckpoint` with the exception: `System.TimeoutException: The operation has timed out.` is R's own limit, while `System.Exception: The operation has timed out.` is P's, relayed in its reply.
 
@@ -149,6 +153,12 @@ Some failures, and how the replica recovers from them:
 | A failover promotes another node | R's AOF may hold writes from the old primary that the new primary never received | R attaches to the new primary when it sends R `REPLICAOF`. A local replay stops where the new primary's history split from the old primary's (step 5); otherwise R gets a full transfer. Either way R ends up with the new primary's data. Writes the new primary never received are lost, as with any asynchronous replication. |
 
 How to size these limits is covered in the operator guide's [Replication Timeouts](../../cluster/replication.md#replication-timeouts).
+
+### Attach identity and mixed versions
+
+R generates an ID for each attach and sends it in its connection name. P carries that ID in the names of its checkpoint, sync and AOF-stream connections to R. R rejects tagged transfer and recovery commands from an ended or different attach; tagged AOF stream commands remain valid after successful recovery until the attach is replaced or fails. Admitted attach operations are drained before cleanup.
+
+An older peer can use untagged connections, which remain compatible and participate in recovery exclusion and active attach draining, but cannot be fenced by attach ID. In particular, R cannot distinguish a delayed untagged request from unrelated untagged traffic after an attach ends. The ID is a staleness fence, not authentication; use the cluster's authentication, ACL and TLS controls to protect connections.
 
 ## Disk-Based Checkpoint File Transfer
 
@@ -225,7 +235,7 @@ Chunk sizes are validated against device sectors at startup, through `INamedDevi
 3. With `ReplicaDiskBasedSyncWriteBuffers` above 0 (default 1), the sink is an `OverlappedFileDataSink`:
    - `WriteChunk` waits for one of the write-buffer slots, which is the backpressure point. It copies the chunk into a sector-aligned pool buffer, queues it, and returns without waiting for that chunk's write;
    - the dispatcher awaits each write by default. With `ReplicaDiskBasedSyncWriteBuffersConcurrently=true`, it issues writes without awaiting earlier writes. The same slots bound queued and in-flight writes together. Chunks must advance past the preceding chunk's sector-padded end, so concurrent writes cannot overlap. After each write it returns the buffer, which the pool zeroes, then frees the slot;
-   - the first failed or timed-out write is retained for subsequent requests and completion. Queued chunks not yet issued are discarded and their buffers returned; other issued writes are still awaited. A timed-out write's buffer is abandoned rather than reused, because the device may still read from it;
+   - the first failed or timed-out write is retained for subsequent requests and completion. Queued chunks not yet issued are discarded and their buffers returned; issued writes are awaited even after timeout or cancellation, so their buffers and files are not reused while the device may still access them;
    - the end-of-file request blocks in `Complete` until every queued write has been processed and the file is closed, and throws if any write failed.
 
    With 0 write buffers the sink is `FileDataSink`, which writes each chunk before the command returns, as before these changes. It applies the same short-write check described below.
@@ -243,7 +253,7 @@ The empty end-of-file request is the completion barrier: it waits for all queued
 - Memory is bounded on both sides.
   - On the primary, at most depth × chunk of payload is unacknowledged, capped at 512 MiB, in send buffers of up to twice the chunk.
   - On the replica, there is one chunk per write buffer, plus a receive buffer that holds one whole request.
-- Every wait is bounded by `ReplicaSyncTimeout` or by cancellation. Any failure aborts the transfer and closes its connection, and the replica's sync attempt fails as before.
+- Transfer requests and cancellable receiver waits use `ReplicaSyncTimeout` or cancellation. Cleanup still waits without a deadline for admitted operations and issued writes to finish; a device that never completes a write can prevent cleanup from finishing. A failure aborts the transfer and closes its connection.
 
 ### Configuration
 
