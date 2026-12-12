@@ -77,12 +77,20 @@ namespace Garnet.cluster
 
             device.WriteAsync((IntPtr)pbuffer.aligned_pointer, (ulong)startAddress, (uint)numBytesToWrite, IOCallback, ioContext);
 
-            // The IOCallbackContext roots the buffer for GC safety while the IO is in-flight.
-            // On timeout or cancellation the buffer is intentionally abandoned (not returned to
-            // the pool) — the exception aborts the replication session, so the stale semaphore
-            // count left by the callback is harmless.
-            if (!writeSemaphore.Wait(timeout, cancellationToken))
+            bool completed;
+            try
             {
+                completed = writeSemaphore.Wait(timeout, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cleanup must not close the device or reuse the checkpoint files before this write finishes.
+                writeSemaphore.Wait();
+                throw;
+            }
+            if (!completed)
+            {
+                writeSemaphore.Wait();
                 ExceptionUtils.ThrowException(new GarnetException(
                     $"Timed out writing {Type} checkpoint file at address {startAddress} (requested {numBytesToWrite} bytes)"));
             }

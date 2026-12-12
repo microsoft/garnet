@@ -84,6 +84,8 @@ namespace Garnet.cluster
                 var disklessSync = clusterProvider.serverOptions.ReplicaDisklessSync;
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
+                var attachId = Guid.NewGuid();
+                Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctsRepManager.Token, resetHandler.Token);
                 try
@@ -155,7 +157,8 @@ namespace Garnet.cluster
                         networkPool: clusterProvider.replicationManager.GetNetworkPool,
                         tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                         authUsername: clusterProvider.ClusterUsername,
-                        authPassword: clusterProvider.ClusterPassword);
+                        authPassword: clusterProvider.ClusterPassword,
+                        clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.ReplicaAttach, attachId));
 
                     // Used only for disk-based replication
                     if (!disklessSync)
@@ -163,6 +166,7 @@ namespace Garnet.cluster
 
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
+                    _ = OpenReplicaRecovery(attachId);
                     SyncMetadata syncMetadata = new(
                         fullSync: false,
                         originNodeRole: current.LocalNodeRole,
@@ -182,38 +186,50 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+                    attachFailure = ex;
+                    if (ex is TimeoutException)
+                        ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
                     logger?.LogError(ex, $"{nameof(TryBeginReplicaSyncAsync)}");
 
-                    if (options.AllowReplicaResetOnFailure)
-                    {
-                        clusterProvider.clusterManager.TryResetReplica();
-                        restoredPrimary = true;
-                    }
+                    restoredPrimary = options.AllowReplicaResetOnFailure;
 
                     return ex.Message;
                 }
                 finally
                 {
-                    if (downgradeLock)
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup).ConfigureAwait(false);
+#endif
+                    await DrainReplicaRecoveryAsync(attachId, attachFailure).ConfigureAwait(false);
+                    try
                     {
-                        EndRecovery(RecoveryStatus.ReadRole, downgradeLock: true);
+                        gcs?.Dispose();
+                        recvCheckpointHandler?.Dispose();
+                        recvCheckpointHandler = null;
+                        if (!resetHandler.TryReset())
+                        {
+                            resetHandler.Dispose();
+                            resetHandler = new CancellationTokenSource();
+                        }
+                        if (restoredPrimary)
+                        {
+                            clusterProvider.clusterManager.TryResetReplica();
+                            await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
+                        }
                     }
-                    else
+                    finally
                     {
-                        EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
-                    }
-                    gcs?.Dispose();
-                    recvCheckpointHandler?.Dispose();
-                    if (!resetHandler.TryReset())
-                    {
-                        resetHandler.Dispose();
-                        resetHandler = new CancellationTokenSource();
+                        try
+                        {
+                            CompleteReplicaAttach(attachId);
+                        }
+                        finally
+                        {
+                            EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
+                        }
                     }
                     if (restoredPrimary)
-                    {
-                        await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
                         storeWrapper.StartPrimaryTasks();
-                    }
                 }
                 return null;
             }

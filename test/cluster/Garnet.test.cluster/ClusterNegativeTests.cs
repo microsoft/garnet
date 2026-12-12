@@ -8,17 +8,14 @@ using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
+using System.Threading.Tasks;
+using Garnet.client;
+using Garnet.cluster;
+using Garnet.common;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
-using System.Threading.Tasks;
-
 using StackExchange.Redis;
-
-
-#if DEBUG
-using Garnet.common;
-#endif
 
 namespace Garnet.test.cluster
 {
@@ -80,8 +77,6 @@ namespace Garnet.test.cluster
         [TestCase("replicate", new int[] { 0, 3, 4 })]
         [TestCase("APPENDLOG", new int[] { 0, 1, 2, 3, 4, 6 })]
         [TestCase("INITIATE_REPLICA_SYNC", new int[] { 0, 1, 2, 3, 4, 6 })]
-        [TestCase("SEND_CKPT_METADATA", new int[] { 0, 1, 2, 4, 5, 6 })]
-        [TestCase("SEND_CKPT_FILE_SEGMENT", new int[] { 0, 1, 2, 3, 5, 6 })]
         [TestCase("SNAPSHOT_DATA", new int[] { 0, 1, 2, 3, 5, 6 })]
         [TestCase("BEGIN_REPLICA_RECOVER", new int[] { 0, 1, 2, 3, 4, 5, 6, 8, 9 })]
         [TestCase("FAILSTOPWRITES", new int[] { 0, 2, 3, 4 })]
@@ -115,6 +110,170 @@ namespace Garnet.test.cluster
                     ClassicAssert.AreEqual(expectedResp, resp);
                     break;
                 }
+            }
+        }
+
+        [TestCase("INITIATE_REPLICA_SYNC", 5)]
+        [TestCase("BEGIN_REPLICA_RECOVER", 6)]
+        [TestCase("ATTACH_SYNC", 1)]
+        public async Task ClusterRecoveryRejectsMalformedMetadata(string subcommand, int argumentCount)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var arguments = Enumerable.Repeat<object>("invalid", argumentCount).Prepend(subcommand).ToArray();
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await client.GetServer(endpoint).ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
+            await client.GetServer(endpoint).PingAsync();
+        }
+
+        [TestCase("SEND_CKPT_METADATA")]
+        [TestCase("SEND_CKPT_FILE_SEGMENT")]
+        public async Task ClusterLegacyCheckpointCommandsAreRejected(string subcommand)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+            var token = Guid.NewGuid().ToByteArray();
+            const int fileType = (int)CheckpointFileType.STORE_INDEX;
+            object[] arguments = subcommand == "SEND_CKPT_METADATA"
+                ? [subcommand, token, fileType, Array.Empty<byte>()]
+                : [subcommand, token, fileType, 0, Array.Empty<byte>(), 0];
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await server.ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Does.Contain("unknown subcommand"));
+            await server.PingAsync();
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterCheckpointMessagesAreRejectedAfterCleanup()
+        {
+            context.CreateInstances(1);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            using (var handler = new ReceiveCheckpointHandler(provider))
+            {
+                provider.replicationManager.recvCheckpointHandler = handler;
+            }
+            provider.replicationManager.recvCheckpointHandler = null;
+
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+            var token = Guid.NewGuid().ToByteArray();
+            const int fileType = (int)CheckpointFileType.STORE_SNAPSHOT;
+            byte[] data = [];
+            object[] arguments = ["SNAPSHOT_DATA", token, fileType, 0, data];
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await server.ExecuteAsync("CLUSTER", arguments));
+            Assert.That(error.Message, Is.EqualTo("ERR No active checkpoint transfer"));
+            await server.PingAsync();
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSnapshotDataRejectsConnectionBoundToUnknownAttach()
+        {
+            context.CreateInstances(1);
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            using var handler = new ReceiveCheckpointHandler(provider);
+            provider.replicationManager.recvCheckpointHandler = handler;
+            try
+            {
+                var staleName = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, Guid.NewGuid());
+                Assert.That(ReplicaAttachConnectionName.TryParse(staleName, out _), Is.True);
+                Assert.That(ReplicaAttachConnectionName.TryParse("SendCheckpoint:nonsense", out _), Is.False);
+
+                using var stale = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: staleName);
+                await stale.ConnectAsync();
+                var error = Assert.ThrowsAsync<Exception>(async () =>
+                    await stale.ExecuteClusterSnapshotData(Guid.NewGuid().ToByteArray(), (int)CheckpointFileType.STORE_SNAPSHOT, 0, []));
+                Assert.That(error.Message, Does.Contain("No active checkpoint transfer"));
+
+                // An unbound connection is unaffected by the attach check
+                using var unbound = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: "plain");
+                await unbound.ConnectAsync();
+                Assert.That(await unbound.ExecuteClusterSnapshotData(Guid.NewGuid().ToByteArray(), (int)CheckpointFileType.STORE_SNAPSHOT, 0, []), Is.EqualTo("OK"));
+            }
+            finally
+            {
+                provider.replicationManager.recvCheckpointHandler = null;
+            }
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterFlushAllRejectsConnectionBoundToUnknownAttach()
+        {
+            context.CreateInstances(1);
+            var name = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, Guid.NewGuid());
+            using var stale = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: name);
+            await stale.ConnectAsync();
+            var error = Assert.ThrowsAsync<Exception>(async () => await stale.ExecuteAsync(["CLUSTER", "FLUSHALL"]));
+            Assert.That(error.Message, Does.Contain("Replica recovery rejected"));
+
+            // An unbound connection is unaffected by the attach check
+            using var unbound = new GarnetClientSession(context.endpoints[0].ToIPEndPoint(), new NetworkBufferSettings(4096, 4096), clientName: "plain");
+            await unbound.ConnectAsync();
+            Assert.That(await unbound.ExecuteAsync(["CLUSTER", "FLUSHALL"]), Is.EqualTo("OK"));
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task AttachIdentityTracksClientNameChanges([Values] bool hello, CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]], allowAdmin: true));
+            var server = client.GetServer(context.endpoints[0]);
+            var first = manager.OpenReplicaRecovery();
+            var current = first;
+            try
+            {
+                await SetNameAsync(Name(first));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"));
+
+                await manager.DrainReplicaRecoveryAsync(first);
+                manager.CompleteReplicaAttach(first);
+                current = manager.OpenReplicaRecovery();
+                AssertRejected();
+
+                await SetNameAsync(Name(current));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"));
+
+                var invalidName = Assert.ThrowsAsync<RedisServerException>(async () => await SetNameAsync("invalid name"));
+                Assert.That(invalidName.Message, Does.Contain("name"));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"),
+                    "A rejected name change must not change the cached identity.");
+
+                await SetNameAsync(Name(first));
+                AssertRejected();
+                await SetNameAsync("");
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"),
+                    "Clearing the name must clear its attach identity.");
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync(current);
+                manager.CompleteReplicaAttach(current);
+            }
+
+            static string Name(Guid id) => ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, id);
+
+            async Task SetNameAsync(string name)
+            {
+                if (hello)
+                    _ = await server.ExecuteAsync("HELLO", "2", "SETNAME", name);
+                else
+                    _ = await server.ExecuteAsync("CLIENT", "SETNAME", name);
+            }
+
+            void AssertRejected()
+            {
+                var error = Assert.ThrowsAsync<RedisServerException>(async () => await server.ExecuteAsync("CLUSTER", "FLUSHALL"));
+                Assert.That(error.Message, Does.Contain("Replica recovery rejected"));
             }
         }
 

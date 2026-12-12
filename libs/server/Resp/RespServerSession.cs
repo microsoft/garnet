@@ -239,7 +239,18 @@ namespace Garnet.server
         /// <summary>
         /// Client name for the session
         /// </summary>
-        string clientName = null;
+        string clientName
+        {
+            get => clientNameValue;
+            set
+            {
+                clientNameValue = value;
+                if (clusterSession != null)
+                    clusterSession.ClientName = value;
+            }
+        }
+
+        string clientNameValue = null;
 
         /// <summary>
         /// Name of the client library.

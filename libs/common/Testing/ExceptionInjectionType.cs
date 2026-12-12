@@ -282,5 +282,49 @@ namespace Garnet.common
         /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
         /// </summary>
         Handler_Signal_After_Dispose,
+        /// <summary>
+        /// Pause disk-based replica recovery after checkpoint recovery, before local AOF replay.
+        /// </summary>
+        Replication_Pause_Before_Diskbased_Aof_Replay,
+        /// <summary>
+        /// Pause disk-based attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskbased_Attach_Cleanup,
+        /// <summary>
+        /// Pause BEGIN_RECOVERY after request admission, before parsing and storage recovery.
+        /// </summary>
+        Replication_Pause_At_Begin_Recovery,
+        /// <summary>
+        /// Signal that the replica's own disk-based attach timeout has expired.
+        /// </summary>
+        Replication_Signal_Replica_Attach_Timeout,
+        /// <summary>
+        /// Signal that the BEGIN_RECOVERY handler has finished writing its response.
+        /// </summary>
+        Replication_Signal_After_Begin_Recovery,
+        /// <summary>
+        /// Pause diskless attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskless_Attach_Cleanup,
+        /// <summary>
+        /// Signal that attach cleanup has closed replica recovery admission and is draining active operations.
+        /// </summary>
+        Replication_Signal_Replica_Recovery_Draining,
+        /// <summary>
+        /// Signal that a primary has finished a sync attempt before writing its attach response.
+        /// </summary>
+        Replication_Signal_After_Primary_Sync,
+        /// <summary>
+        /// Signal that a primary is about to start streaming AOF after recovery.
+        /// </summary>
+        Replication_Signal_Before_Aof_Stream_Start,
+        /// <summary>
+        /// Signal that recovery rejects its success reply because the replica's attach has ended.
+        /// </summary>
+        Replication_Signal_Ended_Attach_Reply,
+        /// <summary>
+        /// Pause an admitted replica attach transfer before it executes.
+        /// </summary>
+        Replication_Pause_Attach_Transfer,
     }
 }

@@ -102,6 +102,8 @@ namespace Garnet.cluster
                 Debug.Assert(IsRecovering);
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
+                var attachId = Guid.NewGuid();
+                Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 try
                 {
@@ -125,7 +127,7 @@ namespace Garnet.cluster
                         tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                         authUsername: clusterProvider.ClusterUsername,
                         authPassword: clusterProvider.ClusterPassword,
-                        clientName: nameof(TryReplicateDiskbasedSyncAsync));
+                        clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.ReplicaAttach, attachId));
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
                     // Reset background replay iterator if this node was a replica
@@ -191,6 +193,7 @@ namespace Garnet.cluster
                     // 5. Primary will initiate aof sync task
                     // 6. Primary releases checkpoint
                     // Exception injection point for testing cluster reset during disk-based replication
+                    _ = OpenReplicaRecovery(attachId);
                     await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_InProgress_During_DiskBased_Replica_Attach_Sync).WaitAsync(storeWrapper.runtimeConfig.GetTimeSpan(ServerConfigType.REPL_ATTACH_TIMEOUT), linkedCts.Token).ConfigureAwait(false);
                     var resp = await gcs.ExecuteClusterInitiateReplicaSync(
                         nodeId,
@@ -201,38 +204,50 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+                    attachFailure = ex;
+                    if (ex is TimeoutException)
+                        ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
                     logger?.LogError(ex, "An error occurred at ReplicationManager.RetrieveStoreCheckpoint");
 
-                    if (options.AllowReplicaResetOnFailure)
-                    {
-                        clusterProvider.clusterManager.TryResetReplica();
-                        restoredPrimary = true;
-                    }
+                    restoredPrimary = options.AllowReplicaResetOnFailure;
 
                     return ex.Message;
                 }
                 finally
                 {
-                    if (downgradeLock)
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskbased_Attach_Cleanup).ConfigureAwait(false);
+#endif
+                    await DrainReplicaRecoveryAsync(attachId, attachFailure).ConfigureAwait(false);
+                    try
                     {
-                        EndRecovery(RecoveryStatus.ReadRole, downgradeLock: true);
+                        recvCheckpointHandler?.Dispose();
+                        recvCheckpointHandler = null;
+                        gcs?.Dispose();
+                        if (!resetHandler.TryReset())
+                        {
+                            resetHandler.Dispose();
+                            resetHandler = new CancellationTokenSource();
+                        }
+                        if (restoredPrimary)
+                        {
+                            clusterProvider.clusterManager.TryResetReplica();
+                            await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
+                        }
                     }
-                    else
+                    finally
                     {
-                        EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
-                    }
-                    recvCheckpointHandler?.Dispose();
-                    gcs?.Dispose();
-                    if (!resetHandler.TryReset())
-                    {
-                        resetHandler.Dispose();
-                        resetHandler = new CancellationTokenSource();
+                        try
+                        {
+                            CompleteReplicaAttach(attachId);
+                        }
+                        finally
+                        {
+                            EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
+                        }
                     }
                     if (restoredPrimary)
-                    {
-                        await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
                         storeWrapper.StartPrimaryTasks();
-                    }
                 }
                 return null;
             }
@@ -331,6 +346,9 @@ namespace Garnet.cluster
 
                 if (replayAOFMap > 0)
                 {
+#if DEBUG
+                    ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Before_Diskbased_Aof_Replay);
+#endif
                     logger?.LogError("ReplicaRecover: replay local AOF from {beginAddress} until {recoveredReplicationOffset}", beginAddress, recoveredReplicationOffset);
                     var replayUntil = recoveredReplicationOffset;
                     for (var sublogIdx = 0; sublogIdx < recoveredReplicationOffset.Length; sublogIdx++)

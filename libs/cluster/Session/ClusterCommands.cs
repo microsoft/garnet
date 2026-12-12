@@ -154,8 +154,6 @@ namespace Garnet.cluster
                 RespCommand.CLUSTER_REPLICATE => NetworkClusterReplicate(out invalidParameters),
                 RespCommand.CLUSTER_RESERVE => NetworkClusterReserve(vectorManager, out invalidParameters),
                 RespCommand.CLUSTER_RESET => NetworkClusterReset(out invalidParameters),
-                RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT => NetworkClusterSendCheckpointFileSegment(out invalidParameters),
-                RespCommand.CLUSTER_SEND_CKPT_METADATA => NetworkClusterSendCheckpointMetadata(out invalidParameters),
                 RespCommand.CLUSTER_SETCONFIGEPOCH => NetworkClusterSetConfigEpoch(out invalidParameters),
                 RespCommand.CLUSTER_SETSLOT => NetworkClusterSetSlot(out invalidParameters),
                 RespCommand.CLUSTER_SETSLOTSRANGE => NetworkClusterSetSlotsRange(out invalidParameters),

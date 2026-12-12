@@ -246,12 +246,13 @@ namespace Garnet.cluster
                 logger?.LogSyncMetadata(LogLevel.Trace, "BeginAofSync", replicaSyncMetadata, recoverSyncMetadata);
 
                 // Check what happens if we fail after recovery and start AOF stream
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Before_Aof_Stream_Start);
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Replication_Fail_Before_Background_AOF_Stream_Task_Start);
 
                 // We have already added the iterator for the covered address above but replica might request an address
                 // that is ahead of the covered address so we should start streaming from that address in order not to
                 // introduce duplicate insertions.
-                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaSyncMetadata.originNodeId, ref syncFromAddress, out aofSyncDriver))
+                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaSyncMetadata.originNodeId, ref syncFromAddress, out aofSyncDriver, attachId))
                     throw new GarnetException("Failed trying to try update replication task");
                 if (!clusterProvider.replicationManager.TryConnectToReplica(replicaSyncMetadata.originNodeId, ref syncFromAddress, aofSyncDriver, out _))
                     throw new GarnetException("Failed connecting to replica for aofSync");

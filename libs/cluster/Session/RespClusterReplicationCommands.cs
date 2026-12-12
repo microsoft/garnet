@@ -3,6 +3,7 @@
 
 using System;
 using System.Diagnostics;
+using System.IO;
 using System.Text;
 using Garnet.client;
 using Garnet.cluster.Server.Replication;
@@ -185,6 +186,9 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!IsConnectionBoundToCurrentAttach())
+                ExceptionUtils.ThrowException(new GarnetException("aofsync stream does not belong to the current replica attach", LogLevel.Warning, clientResponse: false));
+
             var nodeId = parseState.GetString(0);
 
             if (!parseState.TryGetInt(1, out var physicalSublogIdx) ||
@@ -268,19 +272,21 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!TryReadReplicaCheckpoint(2, out var replicaCheckpointEntry))
+                return true;
+
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
-            var checkpointEntryBytes = parseState.GetArgSliceByRef(2).ToArray();
 
             var replicaAofBeginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(3).Span);
             var replicaAofTailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
 
-            var replicaCheckpointEntry = CheckpointEntry.FromByteArray(checkpointEntryBytes);
-
-            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress);
+            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, clientAttachId);
 
             // No choice but to block here, we're on the network thread
             var (success, errorMessage) = AsyncUtils.BlockingWait(beginPrimarySyncTask);
+
+            ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Primary_Sync);
 
             if (!success)
             {
@@ -292,88 +298,6 @@ namespace Garnet.cluster
                 while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                     SendAndReset();
             }
-
-            return true;
-        }
-
-        /// <summary>
-        /// Implement CLUSTER send_ckpt_metadata command (only for internode use)
-        /// </summary>
-        /// <param name="invalidParameters"></param>
-        /// <returns></returns>
-        /// <seealso cref="M:Garnet.client.GarnetClientSession.ExecuteClusterSendCheckpointMetadata"/>
-        private bool NetworkClusterSendCheckpointMetadata(out bool invalidParameters)
-        {
-            invalidParameters = false;
-
-            // Expecting exactly 3 arguments
-            if (parseState.Count != 3)
-            {
-                invalidParameters = true;
-                return true;
-            }
-
-            var fileTokenBytes = parseState.GetArgSliceByRef(0).ReadOnlySpan;
-
-            if (!parseState.TryGetInt(1, out var fileTypeInt))
-            {
-                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER, ref dcurr, dend))
-                    SendAndReset();
-                return true;
-            }
-
-            var checkpointMetadata = parseState.GetArgSliceByRef(2).ReadOnlySpan;
-
-            var fileToken = new Guid(fileTokenBytes);
-            var fileType = (CheckpointFileType)fileTypeInt;
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessMetadata(fileToken, fileType, checkpointMetadata);
-            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
-                SendAndReset();
-
-            return true;
-        }
-
-        /// <summary>
-        /// Implements CLUSTER send_ckpt_file_segment command (only for internode use)
-        /// </summary>
-        /// <param name="invalidParameters"></param>
-        /// <returns></returns>
-        /// <seealso cref="M:Garnet.client.GarnetClientSession.ExecuteClusterSendCheckpointFileSegment"/>
-        private bool NetworkClusterSendCheckpointFileSegment(out bool invalidParameters)
-        {
-            invalidParameters = false;
-
-            if (parseState.Count != 5)
-            {
-                invalidParameters = true;
-                return true;
-            }
-
-            var fileTokenBytes = parseState.GetArgSliceByRef(0).ReadOnlySpan;
-
-            if (!parseState.TryGetInt(1, out var ckptFileTypeInt) ||
-                !parseState.TryGetLong(2, out var startAddress) ||
-                !parseState.TryGetInt(4, out var segmentId))
-            {
-                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER, ref dcurr, dend))
-                    SendAndReset();
-                return true;
-            }
-
-            var data = parseState.GetArgSliceByRef(3).ReadOnlySpan;
-
-            // segmentId is validated for backward compatibility but not used;
-            // disk-based replication now uses the SNAPSHOT_DATA command path instead.
-            _ = segmentId;
-
-            var fileToken = new Guid(fileTokenBytes);
-            var ckptFileType = (CheckpointFileType)ckptFileTypeInt;
-
-            // Commenting due to high verbosity
-            // logger?.LogTrace("send_ckpt_file_segment {fileToken} {ckptFileType} {startAddress} {dataLength}", fileToken, ckptFileType, startAddress, data.Length);
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessFileSegment(fileToken, ckptFileType, startAddress, data);
-            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
-                SendAndReset();
 
             return true;
         }
@@ -409,7 +333,26 @@ namespace Garnet.cluster
             var data = parseState.GetArgSliceByRef(3).ReadOnlySpan;
             var ckptFileType = (CheckpointFileType)ckptFileTypeInt;
 
-            clusterProvider.replicationManager.recvCheckpointHandler.ProcessSnapshotData(new Guid(fileTokenBytes), ckptFileType, startAddress, data);
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
+
+            var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
+            if (checkpointHandler == null)
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            checkpointHandler.ProcessSnapshotData(new Guid(fileTokenBytes), ckptFileType, startAddress, data);
 
             // Chunks acknowledge acceptance; the empty end marker waits for all writes and closes the sink.
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
@@ -434,6 +377,9 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!TryReadReplicaCheckpoint(3, out var entry))
+                return true;
+
             if (!parseState.TryGetBool(0, out var recoverStoreFromToken) || !parseState.TryGetLong(1, out var replayAOFMap))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_BOOLEAN, ref dcurr, dend))
@@ -442,12 +388,20 @@ namespace Garnet.cluster
             }
 
             var primaryReplicaId = parseState.GetString(2);
-            var checkpointEntryBytes = parseState.GetArgSliceByRef(3).ToArray();
-
             var beginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
             var tailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(5).Span);
 
-            var entry = CheckpointEntry.FromByteArray(checkpointEntryBytes);
+            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var recoveryGuard = recovery;
+
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
+#endif
             var replicationOffset = clusterProvider.replicationManager.TryReplicaDiskbasedRecovery(
                 recoverStoreFromToken,
                 (ulong)replayAOFMap,
@@ -456,6 +410,12 @@ namespace Garnet.cluster
                 beginAddress,
                 ref tailAddress,
                 out var errorMessage);
+
+            if (errorMessage.IsEmpty && !recoveryGuard.TryAuthorizeReply())
+            {
+                errorMessage = CmdStrings.RESP_ERR_REPLICA_ATTACH_ENDED;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Ended_Attach_Reply);
+            }
 
             if (errorMessage.IsEmpty)
             {
@@ -468,6 +428,7 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
+            ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
             return true;
         }
 
@@ -489,20 +450,52 @@ namespace Garnet.cluster
             }
 
             var checkpointEntryBytes = parseState.GetArgSliceByRef(0).ToArray();
-            var syncMetadata = SyncMetadata.FromByteArray(checkpointEntryBytes);
+            SyncMetadata syncMetadata;
+            try
+            {
+                syncMetadata = SyncMetadata.FromByteArray(checkpointEntryBytes);
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException or FormatException or OverflowException)
+            {
+                WriteInvalidReplicationMetadata(ex);
+                return true;
+            }
+
+            var attachId = clientAttachId;
+
+            ReplicationManager.ReplicaRecoveryGuard recovery = default;
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA &&
+                !clusterProvider.replicationManager.TryBeginReplicaRecovery(attachId, out recovery))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var recoveryGuard = recovery;
+#if DEBUG
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA)
+                ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_At_Begin_Recovery);
+#endif
 
             ReadOnlySpan<byte> errorMessage;
             var replicationOffset = AofAddress.Create(clusterProvider.serverOptions.AofPhysicalSublogCount, -1);
             if (syncMetadata.originNodeRole == NodeRole.REPLICA)
             {
-                var attachTask = clusterProvider.replicationManager.TryBeginDisklessSyncAsync(syncMetadata);
+                var attachTask = clusterProvider.replicationManager.TryBeginDisklessSyncAsync(syncMetadata, attachId);
 
                 // Must block here because we're on the network thread
                 var (_, err) = AsyncUtils.BlockingWait(attachTask);
                 errorMessage = err.Span;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Primary_Sync);
             }
             else
                 replicationOffset = clusterProvider.replicationManager.TryReplicaDisklessRecovery(syncMetadata, out errorMessage);
+
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA && errorMessage.IsEmpty && !recoveryGuard.TryAuthorizeReply())
+            {
+                errorMessage = CmdStrings.RESP_ERR_REPLICA_ATTACH_ENDED;
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Ended_Attach_Reply);
+            }
 
             if (errorMessage.IsEmpty)
             {
@@ -515,7 +508,37 @@ namespace Garnet.cluster
                     SendAndReset();
             }
 
+            if (syncMetadata.originNodeRole != NodeRole.REPLICA)
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_After_Begin_Recovery);
             return true;
+        }
+
+        /// <summary>
+        /// Check that an AOF stream connection belongs to the current attach. Untagged connections are accepted.
+        /// </summary>
+        bool IsConnectionBoundToCurrentAttach()
+            => clientAttachId is not Guid attachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(attachId);
+
+        bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
+        {
+            try
+            {
+                entry = CheckpointEntry.FromByteArray(parseState.GetArgSliceByRef(index).ToArray());
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException or FormatException or OverflowException)
+            {
+                entry = null;
+                WriteInvalidReplicationMetadata(ex);
+                return false;
+            }
+        }
+
+        void WriteInvalidReplicationMetadata(Exception exception)
+        {
+            logger?.LogWarning(exception, "Invalid replication metadata");
+            while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_INVALID_REPLICATION_METADATA, ref dcurr, dend))
+                SendAndReset();
         }
 
         /// <summary>
@@ -536,6 +559,17 @@ namespace Garnet.cluster
                 invalidParameters = true;
                 return true;
             }
+
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
 
             var payload = parseState.GetArgSliceByRef(1);
             var payloadPtr = payload.ToPointer();
@@ -651,6 +685,17 @@ namespace Garnet.cluster
                 return true;
             }
 
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
+
             if (clusterProvider.IsReplica())
                 clusterProvider.storeWrapper.ResetForFullSync();
             else
@@ -687,7 +732,7 @@ namespace Garnet.cluster
 
             if (physicalSublogIdx < 0 || physicalSublogIdx >= clusterProvider.serverOptions.AofPhysicalSublogCount)
                 return true;
-            if (clusterProvider.replicationManager.CannotStreamAOF)
+            if (clusterProvider.replicationManager.CannotStreamAOF || !IsConnectionBoundToCurrentAttach())
                 return true;
 
             // The pulse is meaningful only on the APPENDLOG session that established this driver
