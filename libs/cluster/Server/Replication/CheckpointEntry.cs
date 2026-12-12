@@ -129,11 +129,6 @@ namespace Garnet.cluster
             if (serialized.Length == 0) return null;
             using var ms = new MemoryStream(serialized);
             using var reader = new BinaryReader(ms);
-            return Read(reader);
-        }
-
-        static CheckpointEntry Read(BinaryReader reader)
-        {
             var cEntry = new CheckpointEntry()
             {
                 metadata = new()

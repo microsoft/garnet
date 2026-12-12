@@ -21,7 +21,12 @@ namespace Garnet.cluster
 
         readonly SemaphoreSlim replicaRecoveryLock = new(1, 1);
         bool replicaRecoveryAdmissionOpen;
-        Guid replicaAttachId;
+        ReplicaAttachState replicaAttachGate;
+
+        sealed class ReplicaAttachState(Guid attachId) : OperationDrainGate
+        {
+            internal Guid AttachId { get; } = attachId;
+        }
 
         // Boxed so that readers on the AOF stream path observe the identity atomically; null when no attach is current
         object replicaStreamAttachToken;
@@ -37,11 +42,12 @@ namespace Garnet.cluster
             replicaRecoveryLock.Wait();
             try
             {
-                replicaAttachId = attachId ?? Guid.NewGuid();
-                Volatile.Write(ref replicaStreamAttachToken, replicaAttachId);
+                var id = attachId ?? Guid.NewGuid();
+                Volatile.Write(ref replicaAttachGate, new ReplicaAttachState(id));
+                Volatile.Write(ref replicaStreamAttachToken, id);
                 _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.Pending);
                 Volatile.Write(ref replicaRecoveryAdmissionOpen, true);
-                return replicaAttachId;
+                return id;
             }
             finally
             {
@@ -51,7 +57,7 @@ namespace Garnet.cluster
 
         /// <summary>
         /// Check whether the attach identity is the most recent attach that has not failed.
-        /// Unlike <see cref="IsActiveReplicaAttach"/>, this stays true after recovery completes so that the AOF stream of the attach is accepted.
+        /// This stays true after recovery completes so that the AOF stream of the attach is accepted.
         /// </summary>
         /// <param name="attachId">Attach identity to check.</param>
         /// <returns>True if the identity belongs to the current attach.</returns>
@@ -59,12 +65,28 @@ namespace Garnet.cluster
             => Volatile.Read(ref replicaStreamAttachToken) is Guid current && current == attachId;
 
         /// <summary>
-        /// Check whether the attach identity is the currently admitted attach.
+        /// Enters the current attach, or permits an untagged operation outside an attach.
         /// </summary>
-        /// <param name="attachId">Attach identity to check.</param>
-        /// <returns>True if admission is open for this attach.</returns>
-        internal bool IsActiveReplicaAttach(Guid attachId)
-            => Volatile.Read(ref replicaRecoveryAdmissionOpen) && attachId == replicaAttachId;
+        /// <param name="attachId">Attach identity of the caller; null identifies an untagged operation.</param>
+        /// <param name="guard">Guard that releases the admitted operation, or a no-op guard outside an attach.</param>
+        /// <returns>True if the operation is permitted.</returns>
+        internal bool TryEnterReplicaAttach(Guid? attachId, out ReplicaAttachGuard guard)
+        {
+            var attach = Volatile.Read(ref replicaAttachGate);
+            guard = default;
+            if (attach == null)
+                return !attachId.HasValue;
+            if ((attachId.HasValue && attachId != attach.AttachId) || !attach.TryEnter())
+                return false;
+
+            if (attachId.HasValue && !Volatile.Read(ref replicaRecoveryAdmissionOpen))
+            {
+                attach.Exit();
+                return false;
+            }
+            guard = new ReplicaAttachGuard(attach);
+            return true;
+        }
 
         /// <summary>
         /// Try to admit one replica recovery handler.
@@ -78,14 +100,14 @@ namespace Garnet.cluster
             if (!replicaRecoveryLock.Wait(0))
                 return false;
 
-            if (!Volatile.Read(ref replicaRecoveryAdmissionOpen) || (attachId.HasValue && attachId != replicaAttachId))
+            if (!Volatile.Read(ref replicaRecoveryAdmissionOpen) || !TryEnterReplicaAttach(attachId, out var attachGuard) || !attachGuard.IsActive)
             {
                 replicaRecoveryLock.Release();
                 return false;
             }
 
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
-            guard = new ReplicaRecoveryGuard(this);
+            guard = new ReplicaRecoveryGuard(this, attachGuard);
             return true;
         }
 
@@ -102,6 +124,12 @@ namespace Garnet.cluster
                 Volatile.Write(ref replicaStreamAttachToken, null);
             _ = Interlocked.Exchange(ref replicaRecoveryReplyState, ReplicaRecoveryReplyState.AttachEnded);
             Volatile.Write(ref replicaRecoveryAdmissionOpen, false);
+            var gate = Volatile.Read(ref replicaAttachGate);
+            if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
+            {
+                gate.CloseAdmission();
+                recvCheckpointHandler?.Cancel();
+            }
             ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining);
             if (!await replicaRecoveryLock.WaitAsync(0).ConfigureAwait(false))
             {
@@ -135,15 +163,44 @@ namespace Garnet.cluster
                 }
             }
             replicaRecoveryLock.Release();
+            if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
+            {
+                var drain = gate.WaitForDrainAsync();
+                if (!drain.IsCompleted)
+                    logger?.LogWarning("Waiting for replica attach operations before cleanup: attachId={attachId}, activeOperations={activeOperations}.",
+                        attachId, gate.CurrentCount - 1);
+                await drain.ConfigureAwait(false);
+            }
         }
 
-        internal readonly struct ReplicaRecoveryGuard(ReplicationManager manager) : IDisposable
+        internal void CompleteReplicaAttach(Guid? attachId)
+        {
+            var gate = Volatile.Read(ref replicaAttachGate);
+            if (gate != null && (!attachId.HasValue || gate.AttachId == attachId))
+            {
+                gate.Complete();
+                _ = Interlocked.CompareExchange(ref replicaAttachGate, null, gate);
+            }
+        }
+
+        internal readonly struct ReplicaAttachGuard(OperationDrainGate gate) : IDisposable
+        {
+            internal bool IsActive => gate != null;
+
+            public void Dispose() => gate?.Exit();
+        }
+
+        internal readonly struct ReplicaRecoveryGuard(ReplicationManager manager, ReplicaAttachGuard attachGuard) : IDisposable
         {
             internal bool TryAuthorizeReply()
                 => manager != null && Interlocked.CompareExchange(ref manager.replicaRecoveryReplyState,
                     ReplicaRecoveryReplyState.Authorized, ReplicaRecoveryReplyState.Pending) == ReplicaRecoveryReplyState.Pending;
 
-            public void Dispose() => manager?.replicaRecoveryLock.Release();
+            public void Dispose()
+            {
+                manager?.replicaRecoveryLock.Release();
+                attachGuard.Dispose();
+            }
         }
     }
 }

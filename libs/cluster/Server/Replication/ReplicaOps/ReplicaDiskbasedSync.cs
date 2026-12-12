@@ -102,7 +102,7 @@ namespace Garnet.cluster
                 Debug.Assert(IsRecovering);
                 GarnetClientSession gcs = null;
                 var restoredPrimary = false;
-                Guid? attachId = Guid.NewGuid();
+                var attachId = Guid.NewGuid();
                 Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 try
@@ -237,7 +237,14 @@ namespace Garnet.cluster
                     }
                     finally
                     {
-                        EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
+                        try
+                        {
+                            CompleteReplicaAttach(attachId);
+                        }
+                        finally
+                        {
+                            EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
+                        }
                     }
                     if (restoredPrimary)
                         storeWrapper.StartPrimaryTasks();

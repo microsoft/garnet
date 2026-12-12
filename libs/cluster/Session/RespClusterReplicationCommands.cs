@@ -275,16 +275,13 @@ namespace Garnet.cluster
             if (!TryReadReplicaCheckpoint(2, out var replicaCheckpointEntry))
                 return true;
 
-            // The attach identity is bound to this connection by its name
-            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
-
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
 
             var replicaAofBeginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(3).Span);
             var replicaAofTailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
 
-            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, attachId);
+            var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, clientAttachId);
 
             // No choice but to block here, we're on the network thread
             var (success, errorMessage) = AsyncUtils.BlockingWait(beginPrimarySyncTask);
@@ -336,8 +333,19 @@ namespace Garnet.cluster
             var data = parseState.GetArgSliceByRef(3).ReadOnlySpan;
             var ckptFileType = (CheckpointFileType)ckptFileTypeInt;
 
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
+            {
+                while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
+
             var checkpointHandler = clusterProvider.replicationManager.recvCheckpointHandler;
-            if (checkpointHandler == null || !IsConnectionBoundToActiveAttach())
+            if (checkpointHandler == null)
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_NO_ACTIVE_CHECKPOINT_TRANSFER, ref dcurr, dend))
                     SendAndReset();
@@ -372,10 +380,7 @@ namespace Garnet.cluster
             if (!TryReadReplicaCheckpoint(3, out var entry))
                 return true;
 
-            // The attach identity is bound to this connection by its name
-            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
-
-            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(attachId, out var recovery))
+            if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
@@ -456,8 +461,7 @@ namespace Garnet.cluster
                 return true;
             }
 
-            // The attach identity is bound to this connection by its name
-            Guid? attachId = ReplicaAttachConnectionName.TryParse(ClientName, out var connectionAttachId) ? connectionAttachId : null;
+            var attachId = clientAttachId;
 
             ReplicationManager.ReplicaRecoveryGuard recovery = default;
             if (syncMetadata.originNodeRole != NodeRole.REPLICA &&
@@ -509,29 +513,11 @@ namespace Garnet.cluster
             return true;
         }
 
-        bool IsConnectionBoundToActiveAttach()
-            => !ReplicaAttachConnectionName.TryParse(ClientName, out var attachId) ||
-               clusterProvider.replicationManager.IsActiveReplicaAttach(attachId);
-
-        // Cached so that the AOF stream path parses the connection name only when it changes
-        string parsedClientName;
-        Guid parsedAttachId;
-        bool parsedHasAttachId;
-
         /// <summary>
         /// Check that an AOF stream connection belongs to the current attach. Untagged connections are accepted.
         /// </summary>
         bool IsConnectionBoundToCurrentAttach()
-        {
-            var name = ClientName;
-            if (!ReferenceEquals(name, parsedClientName))
-            {
-                parsedHasAttachId = ReplicaAttachConnectionName.TryParse(name, out parsedAttachId);
-                parsedClientName = name;
-            }
-
-            return !parsedHasAttachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(parsedAttachId);
-        }
+            => clientAttachId is not Guid attachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(attachId);
 
         bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
         {
@@ -574,12 +560,16 @@ namespace Garnet.cluster
                 return true;
             }
 
-            if (!IsConnectionBoundToActiveAttach())
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
 
             var payload = parseState.GetArgSliceByRef(1);
             var payloadPtr = payload.ToPointer();
@@ -695,12 +685,16 @@ namespace Garnet.cluster
                 return true;
             }
 
-            if (!IsConnectionBoundToActiveAttach())
+            if (!clusterProvider.replicationManager.TryEnterReplicaAttach(clientAttachId, out var attachGuard))
             {
                 while (!RespWriteUtils.TryWriteError(CmdStrings.RESP_ERR_REPLICA_RECOVERY_REJECTED, ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
+            using var attachLease = attachGuard;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Attach_Transfer);
+#endif
 
             if (clusterProvider.IsReplica())
                 clusterProvider.storeWrapper.ResetForFullSync();

@@ -153,26 +153,17 @@ namespace Garnet.cluster
         {
             using var ms = new MemoryStream(serialized);
             using var reader = new BinaryReader(ms);
-            var fullSync = reader.ReadBoolean();
-            var originNodeRole = (NodeRole)reader.ReadByte();
-            var originNodeId = reader.ReadString();
-            var currentPrimaryReplId = reader.ReadString();
-            var currentStoreVersion = reader.ReadInt64();
-            var currentAofBeginAddress = AofAddress.Deserialize(reader);
-            var currentAofTailAddress = AofAddress.Deserialize(reader);
-            var currentReplicationOffset = AofAddress.Deserialize(reader);
-            var checkpointEntry = CheckpointEntry.FromByteArray(reader.ReadBytes(reader.ReadInt32()));
             var syncMetadata = new SyncMetadata
             (
-                fullSync,
-                originNodeRole,
-                originNodeId,
-                currentPrimaryReplId,
-                currentStoreVersion,
-                currentAofBeginAddress,
-                currentAofTailAddress,
-                currentReplicationOffset,
-                checkpointEntry
+                fullSync: reader.ReadBoolean(),
+                originNodeRole: (NodeRole)reader.ReadByte(),
+                originNodeId: reader.ReadString(),
+                currentPrimaryReplId: reader.ReadString(),
+                currentStoreVersion: reader.ReadInt64(),
+                currentAofBeginAddress: AofAddress.Deserialize(reader),
+                currentAofTailAddress: AofAddress.Deserialize(reader),
+                currentReplicationOffset: AofAddress.Deserialize(reader),
+                checkpointEntry: CheckpointEntry.FromByteArray(reader.ReadBytes(reader.ReadInt32()))
             );
             return syncMetadata;
         }

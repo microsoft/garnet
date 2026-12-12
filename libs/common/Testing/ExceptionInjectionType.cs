@@ -322,5 +322,9 @@ namespace Garnet.common
         /// Signal that recovery rejects its success reply because the replica's attach has ended.
         /// </summary>
         Replication_Signal_Ended_Attach_Reply,
+        /// <summary>
+        /// Pause an admitted replica attach transfer before it executes.
+        /// </summary>
+        Replication_Pause_Attach_Transfer,
     }
 }

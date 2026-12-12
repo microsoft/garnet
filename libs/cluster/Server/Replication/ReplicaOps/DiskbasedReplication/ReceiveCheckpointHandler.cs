@@ -48,6 +48,8 @@ namespace Garnet.cluster
             bufferPool = null;
         }
 
+        internal void Cancel() => cts.Cancel();
+
         /// <summary>
         /// Unified entry point for receiving snapshot data from primary.
         /// Handles file segments and single-message payloads (metadata).

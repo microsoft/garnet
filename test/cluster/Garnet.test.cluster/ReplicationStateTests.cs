@@ -1044,6 +1044,140 @@ namespace Garnet.test.cluster
             Assert.That(ReplicaAttachConnectionName.TryParse("role:nonsense", out _), Is.False);
         }
 
+#if DEBUG
+        [Test, CancelAfter(60_000)]
+        public async Task ReplicaAttachTimeoutWaitsForAdmittedTransfer([Values] bool diskless, CancellationToken cancellationToken)
+        {
+            TestUtils.IgnoreIfExceptionInjectionDisabled();
+            const ExceptionInjectionType pause = ExceptionInjectionType.Replication_Pause_Attach_Transfer;
+            const ExceptionInjectionType timedOut = ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout;
+            const ExceptionInjectionType draining = ExceptionInjectionType.Replication_Signal_Replica_Recovery_Draining;
+            context.CreateInstances(2, enableAOF: true, enableDisklessSync: diskless, replicaSyncTimeout: 60, timeout: 30);
+            context.CreateConnection();
+            _ = context.clusterTestUtils.AddDelSlotsRange(0, [(0, 16383)], addslot: true, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(0, 1, logger: context.logger);
+            context.clusterTestUtils.SetConfigEpoch(1, 2, logger: context.logger);
+            context.clusterTestUtils.Meet(0, 1, logger: context.logger);
+            context.clusterTestUtils.WaitUntilNodeIsKnown(0, 1, logger: context.logger);
+            context.clusterTestUtils.ConfigSet(1, "repl-attach-timeout", "3", context.logger);
+            context.kvPairs = [];
+            context.PopulatePrimary(ref context.kvPairs, keyLength: 32, kvpairCount: 16, 0);
+            var lastSave = context.clusterTestUtils.LastSave(0, context.logger);
+            context.clusterTestUtils.WaitUntilNextSecond(0, lastSave);
+            context.clusterTestUtils.Checkpoint(0, context.logger);
+            context.clusterTestUtils.WaitCheckpoint(0, lastSave, context.logger);
+
+            var endpoint = context.endpoints[1].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var replica = client.GetServer(endpoint);
+            var primaryId = context.clusterTestUtils.GetNodeIdFromNode(0, context.logger);
+            var manager = ((ClusterProvider)context.nodes[1].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Task<string> attach = null;
+            ExceptionInjectionHelper.EnableException(pause);
+            ExceptionInjectionHelper.EnableException(timedOut);
+            ExceptionInjectionHelper.EnableException(draining);
+            try
+            {
+                attach = AttachAsync();
+                await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(cancellationToken);
+                await ExceptionInjectionHelper.WaitOnClearAsync(timedOut).WaitAsync(cancellationToken);
+                await ExceptionInjectionHelper.WaitOnClearAsync(draining).WaitAsync(cancellationToken);
+                Assert.That(attach.IsCompleted, Is.False);
+                Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.ClusterReplicate));
+            }
+            finally
+            {
+                ExceptionInjectionHelper.SuspendParking();
+                try
+                {
+                    ExceptionInjectionHelper.DisableException(pause);
+                    ExceptionInjectionHelper.DisableException(timedOut);
+                    ExceptionInjectionHelper.DisableException(draining);
+                    if (attach != null)
+                        await attach.WaitAsync(TimeSpan.FromSeconds(20));
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.ResumeParking();
+                }
+            }
+
+            Assert.That(await attach, Does.Contain("timed out"));
+            Assert.That(manager.currentRecoveryStatus, Is.EqualTo(RecoveryStatus.NoRecovery));
+
+            async Task<string> AttachAsync()
+            {
+                try
+                {
+                    return (string)await replica.ExecuteAsync("CLUSTER", "REPLICATE", primaryId, "SYNC");
+                }
+                catch (RedisServerException ex)
+                {
+                    return ex.Message;
+                }
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task AttachCleanupDrainsAdmittedTransfer([Values("SNAPSHOT_DATA", "SYNC", "FLUSHALL")] string command, CancellationToken cancellationToken)
+        {
+            TestUtils.IgnoreIfExceptionInjectionDisabled();
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.recvCheckpointHandler = new ReceiveCheckpointHandler((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider);
+            var attachId = manager.OpenReplicaRecovery();
+            Assert.That(manager.TryEnterReplicaAttach(null, out var legacyGuard), Is.True);
+            legacyGuard.Dispose();
+            Assert.That(manager.TryEnterReplicaAttach(Guid.NewGuid(), out _), Is.False);
+            var clientName = ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId);
+            using var client = new GarnetClientSession(context.endpoints[0], new NetworkBufferSettings(1 << 20, 1 << 17), clientName: clientName);
+            using var lateClient = new GarnetClientSession(context.endpoints[0], new NetworkBufferSettings(1 << 20, 1 << 17), clientName: clientName);
+            await client.ConnectAsync(token: cancellationToken);
+            await lateClient.ConnectAsync(token: cancellationToken);
+
+            const ExceptionInjectionType pause = ExceptionInjectionType.Replication_Pause_Attach_Transfer;
+            Task<string> operation = null;
+            Task drain = null;
+            ExceptionInjectionHelper.EnableException(pause);
+            try
+            {
+                operation = SendAsync(client);
+                await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(cancellationToken);
+                drain = manager.DrainReplicaRecoveryAsync(attachId, new TimeoutException("Attach timed out")).AsTask();
+                Assert.That(drain.IsCompleted, Is.False, "Cleanup must wait for the admitted transfer.");
+                Assert.That(manager.TryEnterReplicaAttach(attachId, out _), Is.False);
+                Assert.That(manager.TryEnterReplicaAttach(null, out _), Is.False);
+                var error = Assert.CatchAsync(async () => await SendAsync(lateClient).WaitAsync(cancellationToken));
+                Assert.That(error.Message, Does.Contain(command == "SNAPSHOT_DATA" ? "No active checkpoint transfer" : "Replica recovery rejected"));
+            }
+            finally
+            {
+                ExceptionInjectionHelper.EnableException(pause);
+                if (operation != null)
+                    await operation.WaitAsync(TimeSpan.FromSeconds(10));
+                if (drain != null)
+                    await drain.WaitAsync(TimeSpan.FromSeconds(10));
+                else
+                    await manager.DrainReplicaRecoveryAsync(attachId);
+                manager.recvCheckpointHandler?.Dispose();
+                manager.recvCheckpointHandler = null;
+                manager.CompleteReplicaAttach(attachId);
+                ExceptionInjectionHelper.DisableException(pause);
+            }
+            Assert.That(manager.TryEnterReplicaAttach(null, out var noAttachGuard), Is.True);
+            Assert.That(noAttachGuard.IsActive, Is.False);
+            Assert.DoesNotThrow(noAttachGuard.Dispose);
+            Assert.That(manager.TryEnterReplicaAttach(attachId, out _), Is.False);
+
+            Task<string> SendAsync(GarnetClientSession session) => command switch
+            {
+                "SNAPSHOT_DATA" => session.ExecuteClusterSnapshotData(Guid.Empty.ToByteArray(), (int)CheckpointFileType.STORE_SNAPSHOT, 0, []),
+                "SYNC" => session.ExecuteAsync("CLUSTER", "SYNC", "primary", "\0\0\0\0"),
+                _ => session.ExecuteAsync("CLUSTER", "FLUSHALL")
+            };
+        }
+#endif
+
         [Test, CancelAfter(30_000)]
         public async Task ReplicaRecoveryReplyRequiresLiveAttach([Values] bool attachEnded)
         {
@@ -1166,6 +1300,17 @@ namespace Garnet.test.cluster
                 await manager.DrainReplicaRecoveryAsync();
                 manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
             }
+        }
+
+        [Test]
+        public void UntaggedOperationOutsideAttachHasNoOpGuard()
+        {
+            context.CreateInstances(1, enableAOF: true);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            Assert.That(manager.TryEnterReplicaAttach(null, out var guard), Is.True);
+            Assert.That(guard.IsActive, Is.False);
+            Assert.DoesNotThrow(guard.Dispose);
+            Assert.That(manager.TryBeginReplicaRecovery(null, out _), Is.False);
         }
 
         [Test, CancelAfter(30_000)]

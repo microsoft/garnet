@@ -220,6 +220,63 @@ namespace Garnet.test.cluster
             Assert.That(await unbound.ExecuteAsync(["CLUSTER", "FLUSHALL"]), Is.EqualTo("OK"));
         }
 
+        [Test, CancelAfter(30_000)]
+        public async Task AttachIdentityTracksClientNameChanges([Values] bool hello, CancellationToken cancellationToken)
+        {
+            context.CreateInstances(1);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[0]], allowAdmin: true));
+            var server = client.GetServer(context.endpoints[0]);
+            var first = manager.OpenReplicaRecovery();
+            var current = first;
+            try
+            {
+                await SetNameAsync(Name(first));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"));
+
+                await manager.DrainReplicaRecoveryAsync(first);
+                manager.CompleteReplicaAttach(first);
+                current = manager.OpenReplicaRecovery();
+                AssertRejected();
+
+                await SetNameAsync(Name(current));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"));
+
+                var invalidName = Assert.ThrowsAsync<RedisServerException>(async () => await SetNameAsync("invalid name"));
+                Assert.That(invalidName.Message, Does.Contain("name"));
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"),
+                    "A rejected name change must not change the cached identity.");
+
+                await SetNameAsync(Name(first));
+                AssertRejected();
+                await SetNameAsync("");
+                Assert.That((await server.ExecuteAsync("CLUSTER", "FLUSHALL")).ToString(), Is.EqualTo("OK"),
+                    "Clearing the name must clear its attach identity.");
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            finally
+            {
+                await manager.DrainReplicaRecoveryAsync(current);
+                manager.CompleteReplicaAttach(current);
+            }
+
+            static string Name(Guid id) => ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, id);
+
+            async Task SetNameAsync(string name)
+            {
+                if (hello)
+                    _ = await server.ExecuteAsync("HELLO", "2", "SETNAME", name);
+                else
+                    _ = await server.ExecuteAsync("CLIENT", "SETNAME", name);
+            }
+
+            void AssertRejected()
+            {
+                var error = Assert.ThrowsAsync<RedisServerException>(async () => await server.ExecuteAsync("CLUSTER", "FLUSHALL"));
+                Assert.That(error.Message, Does.Contain("Replica recovery rejected"));
+            }
+        }
+
         [Test, Order(2)]
         [Category("CLUSTER")]
         [TestCase(1024)]
