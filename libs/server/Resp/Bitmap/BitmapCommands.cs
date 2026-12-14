@@ -497,12 +497,14 @@ namespace Garnet.server
                     var valueSlice = parseState.GetArgSliceByRef(currTokenIdx);
                     currTokenIdx++;
 
-                    secondaryCommandArgs.Add((op, [commandSlice, encodingSlice, offsetSlice, valueSlice]));
+                    secondaryCommandArgs.Add((op, isOverflowTypeSet
+                        ? [commandSlice, encodingSlice, offsetSlice, valueSlice, overflowTypeSlice]
+                        : [commandSlice, encodingSlice, offsetSlice, valueSlice]));
                 }
             }
 
             return StringBitFieldAction(ref storageApi, key, RespCommand.BITFIELD,
-                                     secondaryCommandArgs, hasWriteSubCommands, isOverflowTypeSet, overflowTypeSlice);
+                                     secondaryCommandArgs, hasWriteSubCommands);
         }
 
         /// <summary>
@@ -567,9 +569,7 @@ namespace Garnet.server
                                                       PinnedSpanByte sbKey,
                                                       RespCommand cmd,
                                                       SecondaryCommandList secondaryCommandArgs,
-                                                      bool hasWriteCommands,
-                                                      bool isOverflowTypeSet = false,
-                                                      PinnedSpanByte overflowTypeSlice = default)
+                                                      bool hasWriteCommands)
             where TGarnetApi : IGarnetApi
         {
             if (secondaryCommandArgs.Count == 0)
@@ -587,7 +587,7 @@ namespace Garnet.server
             if (secondaryCommandArgs.Count == 1)
             {
                 // Special case, this is a single command so we never need to use a transaction
-                _ = HandleFirstSubCommand(this, secondaryCommandArgs, sbKey, isOverflowTypeSet, overflowTypeSlice, ref storageApi, startDCurr, arrayLengthWritten, ref input);
+                _ = HandleFirstSubCommand(this, secondaryCommandArgs, sbKey, ref storageApi, startDCurr, arrayLengthWritten, ref input);
                 return true;
             }
             else
@@ -596,7 +596,7 @@ namespace Garnet.server
                 using (txnManager.PromoteToTransaction(TransactionStoreTypes.Main, sbKey, hasWriteCommands ? LockType.Exclusive : LockType.Shared))
                 {
                     // First sub command has to deal with WRONGTYPE and array length
-                    if (HandleFirstSubCommand(this, secondaryCommandArgs, sbKey, isOverflowTypeSet, overflowTypeSlice, ref transactionalGarnetApi, startDCurr, arrayLengthWritten, ref input))
+                    if (HandleFirstSubCommand(this, secondaryCommandArgs, sbKey, ref transactionalGarnetApi, startDCurr, arrayLengthWritten, ref input))
                     {
                         // WRONGTYPE, nothing left to do
                         return true;
@@ -607,16 +607,11 @@ namespace Garnet.server
                     {
                         var opCode = secondaryCommandArgs[i].Item1;
                         var opArgs = secondaryCommandArgs[i].Item2;
-                        parseState.Initialize(opArgs.Length + (isOverflowTypeSet ? 1 : 0));
+                        parseState.Initialize(opArgs.Length);
 
                         for (var j = 0; j < opArgs.Length; j++)
                         {
                             parseState.SetArgument(j, opArgs[j]);
-                        }
-
-                        if (isOverflowTypeSet)
-                        {
-                            parseState.SetArgument(opArgs.Length, overflowTypeSlice);
                         }
 
                         input.parseState = parseState;
@@ -644,21 +639,16 @@ namespace Garnet.server
             //
             // Returns true if we error'd out and the whole command response was written
             // Returns false if more work is left to be done
-            static bool HandleFirstSubCommand<TSubGarnetApi>(RespServerSession self, SecondaryCommandList secondaryCommandArgs, PinnedSpanByte sbKey, bool isOverflowTypeSet, PinnedSpanByte overflowTypeSlice, ref TSubGarnetApi storageApi, byte* startDCurr, bool arrayLengthWritten, ref StringInput input)
+            static bool HandleFirstSubCommand<TSubGarnetApi>(RespServerSession self, SecondaryCommandList secondaryCommandArgs, PinnedSpanByte sbKey, ref TSubGarnetApi storageApi, byte* startDCurr, bool arrayLengthWritten, ref StringInput input)
                 where TSubGarnetApi : IGarnetApi
             {
                 var opCode = secondaryCommandArgs[0].Item1;
                 var opArgs = secondaryCommandArgs[0].Item2;
-                self.parseState.Initialize(opArgs.Length + (isOverflowTypeSet ? 1 : 0));
+                self.parseState.Initialize(opArgs.Length);
 
                 for (var j = 0; j < opArgs.Length; j++)
                 {
                     self.parseState.SetArgument(j, opArgs[j]);
-                }
-
-                if (isOverflowTypeSet)
-                {
-                    self.parseState.SetArgument(opArgs.Length, overflowTypeSlice);
                 }
 
                 input.parseState = self.parseState;
