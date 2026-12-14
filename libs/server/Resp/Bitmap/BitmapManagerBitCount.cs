@@ -104,9 +104,8 @@ namespace Garnet.server
                 startOffset = (startOffset / 8) + 1;
                 endOffset = (endOffset / 8) - 1;
 
-                // If adjusted offsets do not contain remaining payload for bitcount
-                // return bitcount withing single byte
-                if (startOffset >= endOffset)
+                // Return when the inclusive interior-byte range is empty.
+                if (startOffset > endOffset)
                     return count;
             }
 
