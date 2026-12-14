@@ -31,7 +31,7 @@ namespace Tsavorite.core
             hlog.PopulateRecordSizeInfo(ref sizeInfo);
 
             var allocOptions = new AllocateOptions() { recycle = true };
-            if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
+            if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, ref allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
             var newLogRecord = WriteNewRecordInfo(inputLogRecord, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, inNewVersion: sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
 

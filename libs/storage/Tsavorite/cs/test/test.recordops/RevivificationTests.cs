@@ -1715,6 +1715,120 @@ namespace Tsavorite.test.Revivification
         }
     }
     [TestFixture]
+    class RevivificationPauseTests : TestBase
+    {
+        class CopyUpdateFunctions : TestObjectFunctions
+        {
+            public override bool InPlaceWriter(ref LogRecord logRecord, ref TestObjectInput input, IHeapObject srcValue, ref TestObjectOutput output, ref UpsertInfo upsertInfo)
+                => false;
+
+            public override bool InPlaceUpdater(ref LogRecord logRecord, ref TestObjectInput input, ref TestObjectOutput output, ref RMWInfo rmwInfo)
+                => false;
+
+            public override bool InPlaceDeleter(ref LogRecord logRecord, ref DeleteInfo deleteInfo)
+                => false;
+        }
+
+        [TearDown]
+        public void TearDown() => OnTearDown();
+
+        [Test]
+        [Category(RevivificationCategory)]
+        public void AllocationRetryPreservesSourceAfterPause([Values] UpdateOp updateOp, [Values] RevivificationEnabled revivification)
+        {
+            const int PageSize = 1 << 12;
+            using var log = new NullDevice();
+            using var objectLog = new NullDevice();
+            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objectLog,
+                PageSize = PageSize,
+                LogMemorySize = 1L << 16,
+                MutableFraction = 0.1,
+                MaxInlineKeySize = 1,
+                RevivificationSettings = revivification == RevivificationEnabled.Reviv ? RevivificationSettings.PowerOf2Bins : null
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new TestObjectValue.Serializer()),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, CopyUpdateFunctions>(new CopyUpdateFunctions());
+            var basicContext = session.BasicContext;
+            var key = new TestObjectKey { key = 0 };
+            var sourceAddress = store.Log.TailAddress;
+            Assert.That(basicContext.Upsert(key, new TestObjectValue { value = 1 }).Record.Created, Is.True);
+
+            for (var i = 1; store.Log.TailAddress <= PageSize; i++)
+                Assert.That(basicContext.Upsert(new TestObjectKey { key = i }, new TestObjectValue { value = i }).Record.Created, Is.True);
+
+            var unsafeContext = session.UnsafeContext;
+            unsafeContext.BeginUnsafe();
+            try
+            {
+                var source = store.hlog.CreateLogRecord(sourceAddress);
+                Assert.That(source.DataHeader.KeyIsOverflow, Is.True);
+                Assert.That(source.Info.PreviousAddress, Is.LessThan(store.Log.BeginAddress));
+                Assert.That(sourceAddress, Is.GreaterThanOrEqualTo(store.Log.ReadOnlyAddress));
+
+                // Leave a zero-filled page tail so the update must turn the page and refresh its epoch on retry.
+                var remaining = PageSize - (int)(store.Log.TailAddress % PageSize);
+                Assert.That(store.hlogBase.TryAllocateRetryNow(remaining, out _), Is.True);
+                var capturedTail = 0L;
+                Task.Factory.StartNew(() =>
+                {
+                    store.epoch.Resume();
+                    try
+                    {
+                        store.epoch.BumpCurrentEpoch(() =>
+                        {
+                            store.RevivificationManager.PauseRevivification();
+                            capturedTail = store.Log.TailAddress;
+                        });
+                    }
+                    finally
+                    {
+                        store.epoch.Suspend();
+                    }
+                }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).GetAwaiter().GetResult();
+                Assert.That(capturedTail, Is.Zero, "The writer must still hold the epoch preceding the pause.");
+
+                var input = new TestObjectInput { value = 1 };
+                var status = updateOp switch
+                {
+                    UpdateOp.Upsert => unsafeContext.Upsert(key, new TestObjectValue { value = 2 }),
+                    UpdateOp.RMW => unsafeContext.RMW(key, ref input),
+                    UpdateOp.Delete => unsafeContext.Delete(key),
+                    _ => throw new InvalidOperationException()
+                };
+                Assert.That(status.IsPending, Is.False);
+                Assert.That(capturedTail, Is.GreaterThan(sourceAddress), "Allocation must drain the pending pause.");
+                Assert.That(store.Log.TailAddress, Is.GreaterThan(capturedTail));
+                Assert.That(source.Key.SequenceEqual(key.KeyBytes), Is.True, "The captured source must retain its overflow key.");
+                Assert.That(source.Info.Valid, Is.True, "The captured source must not be invalidated by a stale elision decision.");
+
+                OperationStackContext<ClassStoreFunctions, ClassAllocator> stackContext = new(store.storeFunctions.GetKeyHashCode64(key));
+                Assert.That(store.FindTag(ref stackContext.hei), Is.True);
+                Assert.That(stackContext.hei.Address, Is.GreaterThanOrEqualTo(capturedTail));
+                var replacement = store.hlog.CreateLogRecord(stackContext.hei.Address);
+                Assert.That(replacement.Info.PreviousAddress, Is.EqualTo(sourceAddress));
+                Assert.That(replacement.Info.Tombstone, Is.EqualTo(updateOp == UpdateOp.Delete));
+            }
+            finally
+            {
+                unsafeContext.EndUnsafe();
+                if (store.RevivificationManager.IsPaused)
+                    store.ResumeRevivification();
+            }
+
+            var readInput = new TestObjectInput();
+            var output = new TestObjectOutput();
+            var readStatus = basicContext.Read(key, ref readInput, ref output);
+            Assert.That(readStatus.Found, Is.EqualTo(updateOp != UpdateOp.Delete));
+            if (updateOp != UpdateOp.Delete)
+                Assert.That(output.value.value, Is.EqualTo(2));
+        }
+    }
+
+    [TestFixture]
     class RevivificationObjectTests : TestBase
     {
         const int NumRecords = 1000;
