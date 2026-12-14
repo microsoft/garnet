@@ -1683,18 +1683,13 @@ namespace Garnet.test
         {
             long signbit = 1L << (bitCount - 1);
             long mask = bitCount == 64 ? -1 : (signbit - 1);
+            long maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
+            long minVal = -maxVal - 1;
 
             long result = (value + incrBy);
-            //if operands are both negative possibility for underflow
-            //underflow if sign bit is zero
-            bool underflow = (result & signbit) == 0 && value < 0 && incrBy < 0;
-            //if operands are both positive possibility of overflow
-            //overflow if any of the 64-bitcount most significant bits are set. At
-            //bitCount == 64 there are no such bits to check (mask covers the whole word),
-            //so overflow instead shows up as the sign bit flipping negative.
-            bool overflow = bitCount == 64
-                ? result < 0 && value >= 0 && incrBy > 0
-                : (ulong)(result & ~mask) > 0 && value >= 0 && incrBy > 0;
+            // Sign-guarded bound subtractions stay within Int64 even for extreme increments.
+            bool underflow = incrBy < 0 && value < minVal - incrBy;
+            bool overflow = incrBy > 0 && value > maxVal - incrBy;
 
             switch (overflowType)
             {
@@ -1712,14 +1707,12 @@ namespace Garnet.test
                     }
                     return (result, false);
                 case 1://sat                                       
-                    long maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
                     if (overflow) //overflow
                     {
                         return (maxVal, true);
                     }
                     else if (underflow) //underflow
                     {
-                        long minVal = -maxVal - 1;
                         return (minVal, true);
                     }
                     return (result, false);
@@ -1729,6 +1722,47 @@ namespace Garnet.test
                     return (result, false);
             }
             return (0, true);
+        }
+
+        [TestCase(8, 65L, -200L)]
+        [TestCase(8, -5L, 200L)]
+        [TestCase(8, -100L, -200L)]
+        [TestCase(8, 0L, long.MinValue)]
+        [TestCase(8, 0L, long.MaxValue)]
+        [TestCase(1, 0L, -2L)]
+        [TestCase(1, -1L, 2L)]
+        [TestCase(63, 1L, long.MinValue)]
+        [TestCase(63, -1L, long.MaxValue)]
+        [TestCase(64, 1L, long.MaxValue)]
+        [TestCase(64, -1L, long.MinValue)]
+        [TestCase(64, long.MinValue, long.MaxValue)]
+        [TestCase(64, long.MaxValue, long.MinValue)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldSignedIncrementRangeTest(int bitCount, long initialValue, long increment)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldSignedIncrementRangeTest);
+            var encoding = $"i{bitCount}";
+            var sum = (Int128)initialValue + increment;
+            var minValue = -((Int128)1 << (bitCount - 1));
+            var maxValue = -minValue - 1;
+            var outOfRange = sum < minValue || sum > maxValue;
+
+            foreach (var overflowMode in new[] { "WRAP", "SAT", "FAIL" })
+            {
+                db.Execute("BITFIELD", key, "SET", encoding, 0, initialValue);
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "INCRBY", encoding, 0, increment);
+                var rejected = overflowMode == "FAIL" && outOfRange;
+                var expectedValue = rejected ? initialValue
+                    : overflowMode == "SAT" ? (long)Int128.Clamp(sum, minValue, maxValue)
+                    : unchecked((long)sum << (64 - bitCount)) >> (64 - bitCount);
+
+                ClassicAssert.AreEqual(rejected, result[0].IsNull, overflowMode);
+                if (!rejected)
+                    ClassicAssert.AreEqual(expectedValue, (long)result[0], overflowMode);
+                ClassicAssert.AreEqual(expectedValue, (long)db.Execute("BITFIELD", key, "GET", encoding, 0), overflowMode);
+            }
         }
 
         [Test, Order(27)]

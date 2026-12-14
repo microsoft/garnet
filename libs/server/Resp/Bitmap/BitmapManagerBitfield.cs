@@ -151,18 +151,13 @@ namespace Garnet.server
             {
                 var signbit = 1L << (bitCount - 1);
                 var mask = bitCount == 64 ? -1 : (signbit - 1);
+                var maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
+                var minVal = -maxVal - 1;
 
                 var result = (value + incrBy);
-                //if operands are both negative possibility for underflow
-                //underflow if sign bit is zero
-                var underflow = (result & signbit) == 0 && value < 0 && incrBy < 0;
-                //if operands are both positive possibility of overflow
-                //overflow if any of the 64-bitcount most significant bits are set. At
-                //bitCount == 64 there are no such bits to check (mask covers the whole
-                //word), so overflow instead shows up as the sign bit flipping negative.
-                var overflow = bitCount == 64
-                    ? result < 0 && value >= 0 && incrBy > 0
-                    : (ulong)(result & ~mask) > 0 && value >= 0 && incrBy > 0;
+                // Sign-guarded bound subtractions stay within Int64 even for extreme increments.
+                var underflow = incrBy < 0 && value < minVal - incrBy;
+                var overflow = incrBy > 0 && value > maxVal - incrBy;
 
                 switch (overflowType)
                 {
@@ -180,14 +175,12 @@ namespace Garnet.server
                         }
                         return (result, false);
                     case (byte)BitFieldOverflow.SAT:
-                        var maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
                         if (overflow) //overflow
                         {
                             return (maxVal, true);
                         }
                         else if (underflow) //underflow
                         {
-                            var minVal = -maxVal - 1;
                             return (minVal, true);
                         }
                         return (result, false);
