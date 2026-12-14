@@ -434,6 +434,7 @@ namespace Garnet.server
         CLUSTER_REPLICATE,
         CLUSTER_RESERVE,
         CLUSTER_RESET,
+        // Reserved identifiers for retired checkpoint commands; keep subsequent command values stable.
         CLUSTER_SEND_CKPT_FILE_SEGMENT,
         CLUSTER_SEND_CKPT_METADATA,
         CLUSTER_SETCONFIGEPOCH,
@@ -733,7 +734,7 @@ namespace Garnet.server
             // If cmd < RespCommand.CLUSTER_ADDSLOTS - underflows, setting high bits
             uint test = (uint)((int)cmd - (int)RespCommand.CLUSTER_ADDSLOTS);
             bool inRange = test <= (RespCommand.CLUSTER_SYNC - RespCommand.CLUSTER_ADDSLOTS);
-            return inRange;
+            return inRange && cmd is not (RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT or RespCommand.CLUSTER_SEND_CKPT_METADATA);
         }
 
         /// <summary>
@@ -1199,8 +1200,10 @@ namespace Garnet.server
 
             Debug.Assert(cmd != RespCommand.NONE, "ParseCommand should never return NONE - expected INVALID for unrecognized commands");
             Debug.Assert(count >= 0 || cmd == RespCommand.INVALID, "Argument count must be non-negative for valid commands");
-            if (count > RespLimits.MaxRequestArrayLength)
+            if ((uint)count > RespLimits.MaxRequestArrayLength)
             {
+                if (count < 0)
+                    RespParsingException.ThrowInvalidLength(count);
                 RespParsingException.ThrowExcessiveArgumentCount(count, RespLimits.MaxRequestArrayLength);
             }
 
@@ -1327,6 +1330,9 @@ namespace Garnet.server
                 success = false;
                 return RespCommand.INVALID;
             }
+
+            if (count == 0)
+                RespParsingException.ThrowInvalidLength(count);
 
             // Move readHead to start of command payload
             readHead = (int)(ptr - recvBufferPtr);

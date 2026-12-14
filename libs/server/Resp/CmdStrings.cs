@@ -266,6 +266,9 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> RESP_ERR_INVALID_SECOND_DB_INDEX => "ERR invalid second DB index."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SELECT_IN_TXN_UNSUPPORTED => "ERR SELECT is currently unsupported inside a transaction."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SWAPDB_IN_TXN_UNSUPPORTED => "ERR SWAPDB is currently unsupported inside a transaction."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_HCOLLECT_IN_TXN_UNSUPPORTED => "ERR HCOLLECT is currently unsupported inside a transaction."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_ZCOLLECT_IN_TXN_UNSUPPORTED => "ERR ZCOLLECT is currently unsupported inside a transaction."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_SCAN_TYPE_IN_TXN_UNSUPPORTED => "ERR SCAN with TYPE is currently unsupported inside a transaction."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SWAPDB_UNSUPPORTED => "ERR SWAPDB is currently unsupported when multiple clients are connected."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SELECT_UNSUCCESSFUL => "ERR unable to select database."u8;
         public static ReadOnlySpan<byte> RESP_ERR_DB_ID_CLUSTER_MODE => "ERR specifying non-zero DBID is not allowed in cluster mode"u8;
@@ -488,8 +491,6 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> failreplicationoffset => "FAILREPLICATIONOFFSET"u8;
         public static ReadOnlySpan<byte> failstopwrites => "FAILSTOPWRITES"u8;
         public static ReadOnlySpan<byte> initiate_replica_sync => "INITIATE_REPLICA_SYNC"u8;
-        public static ReadOnlySpan<byte> send_ckpt_file_segment => "SEND_CKPT_FILE_SEGMENT"u8;
-        public static ReadOnlySpan<byte> send_ckpt_metadata => "SEND_CKPT_METADATA"u8;
         public static ReadOnlySpan<byte> snapshot_data => "SNAPSHOT_DATA"u8;
         public static ReadOnlySpan<byte> mlog_key_time => "MLOG_KEY_TIME"u8;
         public static ReadOnlySpan<byte> cluster_sync => "SYNC"u8;
@@ -571,6 +572,7 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> LUA_DIFF => "DIFF"u8;
         public static ReadOnlySpan<byte> LUA_KEYS => "KEYS"u8;
         public static ReadOnlySpan<byte> LUA_ARGV => "ARGV"u8;
+        public static ReadOnlySpan<byte> LUA_not_allowed_in_transaction => "Command not allow in transaction"u8;
         public static ReadOnlySpan<byte> EXPDELSCAN => "EXPDELSCAN"u8;
     }
 }

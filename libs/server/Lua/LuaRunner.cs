@@ -1375,7 +1375,7 @@ namespace Garnet.server
             }
             finally
             {
-                txnKeyEntries.UnlockAllKeys();
+                txnKeyEntries.UnlockAllTransactionKeys();
                 respServerSession.SetTransactionMode(false);
                 respServerSession.storageSession.stringTransactionalContext.EndTransaction();
                 if (!respServerSession.storageSession.objectTransactionalContext.IsNull)

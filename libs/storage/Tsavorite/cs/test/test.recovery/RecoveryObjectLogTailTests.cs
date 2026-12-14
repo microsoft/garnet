@@ -200,7 +200,7 @@ namespace Tsavorite.test.recovery.objects
             ClassicAssert.IsNotNull(ReadValue(bContext, FirstNewKey), $"key {FirstNewKey} not found ({where})");
         }
 
-        private static TestLargeObjectValue ReadValue(BasicContext<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions, ClassStoreFunctions, ClassAllocator> bContext,
+        private static TestLargeObjectValue ReadValue(BasicContext<TestObjectKey, TestLargeObjectInput, TestLargeObjectOutput, Empty, TestLargeObjectFunctions, ClassStoreFunctions, ClassAllocator, BasicSessionLocker<ClassStoreFunctions, ClassAllocator>> bContext,
             int key)
         {
             TestLargeObjectInput input = new() { wantValueStyle = TestValueStyle.Object };

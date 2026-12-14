@@ -895,22 +895,6 @@
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
-        "Command": "CLUSTER_SEND_CKPT_FILE_SEGMENT",
-        "Name": "CLUSTER|SEND_CKPT_FILE_SEGMENT",
-        "IsInternal": true,
-        "Arity": 6,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
-      },
-      {
-        "Command": "CLUSTER_SEND_CKPT_METADATA",
-        "Name": "CLUSTER|SEND_CKPT_METADATA",
-        "IsInternal": true,
-        "Arity": 4,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
-      },
-      {
         "Command": "CLUSTER_SETCONFIGEPOCH",
         "Name": "CLUSTER|SET-CONFIG-EPOCH",
         "Arity": 3,
@@ -5596,7 +5580,7 @@
   {
     "Command": "VADD",
     "Name": "VADD",
-    "Arity": -2,
+    "Arity": -5,
     "Flags": "DenyOom, Write, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5671,7 +5655,7 @@
   {
     "Command": "VEMB",
     "Name": "VEMB",
-    "Arity": 2,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5771,7 +5755,7 @@
   {
     "Command": "VLINKS",
     "Name": "VLINKS",
-    "Arity": 2,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5796,7 +5780,7 @@
   {
     "Command": "VRANDMEMBER",
     "Name": "VRANDMEMBER",
-    "Arity": -1,
+    "Arity": -2,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5871,7 +5855,7 @@
   {
     "Command": "VSIM",
     "Name": "VSIM",
-    "Arity": -1,
+    "Arity": -4,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,

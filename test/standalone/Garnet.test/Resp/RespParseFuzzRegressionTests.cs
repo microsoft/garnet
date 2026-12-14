@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Text;
 using Garnet.common.Parsing;
 using Garnet.server;
 using NUnit.Framework;
@@ -18,6 +19,37 @@ namespace Garnet.test.Resp
     [Category("FUZZING")]
     public class RespParseFuzzRegressionTests : TestBase
     {
+        [TestCase("*0\r\n")]
+        [TestCase("*00\r\n")]
+        [TestCase("*0\r\n$4\r\nPING\r\n")]
+        [TestCase("*0\r\n$4\r\nping\r\n")]
+        [TestCase("*0\r\n$4\r\nAUTH\r\n")]
+        [TestCase("*0\r\n$6\r\nCONFIG\r\n$3\r\nGET\r\n")]
+        [TestCase("*0\r\n$7\r\nUNKNOWN\r\n")]
+        public void ZeroLengthRequestArrayRejected(string request)
+        {
+            var bytes = Encoding.ASCII.GetBytes(request);
+            var session = new RespServerSession();
+
+            var exception = ClassicAssert.Throws<RespParsingException>(() => session.FuzzParseCommandBuffer(bytes, out _));
+            ClassicAssert.AreEqual("Invalid length '0'.", exception.Message);
+        }
+
+        [Test]
+        public void FragmentedZeroLengthRequestArrayRejected()
+        {
+            var header = "*0\r\n"u8.ToArray();
+            var session = new RespServerSession();
+
+            for (var length = 0; length < header.Length; length++)
+            {
+                ClassicAssert.IsFalse(session.FuzzParseCommandBuffer(header.AsSpan(0, length), out _));
+            }
+
+            var exception = ClassicAssert.Throws<RespParsingException>(() => session.FuzzParseCommandBuffer(header, out _));
+            ClassicAssert.AreEqual("Invalid length '0'.", exception.Message);
+        }
+
         [Test]
         public void MakeUpperCaseAccessViolation()
         {

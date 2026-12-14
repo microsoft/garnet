@@ -14,7 +14,8 @@ namespace Tsavorite.test.Objects
     using ClassAllocator = ObjectAllocator<StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>>;
     using ClassStoreFunctions = StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>;
     using CollisionContext = BasicContext<TestSpanByteKey, PinnedSpanByte, CollisionOutput, Empty, CollisionFunctions,
-        StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>, ObjectAllocator<StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>>>;
+        StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>, ObjectAllocator<StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>>,
+        BasicSessionLocker<StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>, ObjectAllocator<StoreFunctions<CollidingKeyComparer, DiskRecordDisposalTriggers>>>>;
 
     /// <summary>Full-key equality with a constant hash, so every key shares one hash bucket and tag.</summary>
     internal readonly struct CollidingKeyComparer : IKeyComparer

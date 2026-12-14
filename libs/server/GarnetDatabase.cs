@@ -115,22 +115,18 @@ namespace Garnet.server
         /// </summary>
         internal StorageSession StoreExpiredKeyDeletionDbStorageSession;
 
-        /// <summary>
-        /// Storage session intended for INFO KEYSPACE scans.
-        /// Shared across concurrent INFO callers, so all access must be guarded by <see cref="KeyspaceScanLock"/>.
-        /// </summary>
-        internal StorageSession KeyspaceScanStorageSession;
-
-        /// <summary>
-        /// Guards <see cref="KeyspaceScanStorageSession"/> since INFO can be issued concurrently by multiple sessions.
-        /// </summary>
-        internal readonly object KeyspaceScanLock = new();
-
         internal StorageSession HybridLogStatScanStorageSession;
 
         private KVSettings KvSettings;
 
         bool disposed = false;
+
+        /// <summary>
+        /// Cached storage session intended for INFO KEYSPACE scans.
+        /// 
+        /// Must be obtained via <see cref="RentKeySpaceScanStorageSession"/> and returned via <see cref="ReturnKeySpaceScanStorageSession(StorageSession)"/>.
+        /// </summary>
+        private StorageSession keyspaceScanStorageSession;
 
         public GarnetDatabase(int id, TsavoriteKV<StoreFunctions, StoreAllocator> store, KVSettings kvSettings, LightEpoch epoch, StateMachineDriver stateMachineDriver,
                 CacheSizeTracker sizeTracker, GarnetAppendOnlyFile appendOnlyFile, bool storeIndexMaxedOut, VectorManager vectorManager, RangeIndexManager rangeIndexManager)
@@ -178,6 +174,34 @@ namespace Garnet.server
 
             // Matches Redis, which reports rdb_last_bgsave_status as ok until a save actually fails.
             LastSaveSucceeded = true;
+        }
+
+        /// <summary>
+        /// Obtain a <see cref="StorageSession"/> for scanning the keyspace.
+        /// 
+        /// Under low concurrency this will reuse previously allocated sessions.
+        /// 
+        /// Must be returned via <see cref="ReturnKeySpaceScanStorageSession(StorageSession)"/> once no longer in use.
+        /// </summary>
+        internal StorageSession RentKeySpaceScanStorageSession<TInput>(TInput input, Func<TInput, StorageSession> factory)
+        {
+            return Interlocked.Exchange(ref keyspaceScanStorageSession, null) ?? factory(input);
+        }
+
+        /// <summary>
+        /// Return a session (allowing it to be cached for future use) obtained via <see cref="RentKeySpaceScanStorageSession"/>.
+        /// 
+        /// Cleans up any session that could not be saved off for reuse.
+        /// </summary>
+        internal void ReturnKeySpaceScanStorageSession(StorageSession session)
+        {
+            var res = Interlocked.CompareExchange(ref keyspaceScanStorageSession, session, null);
+
+            // Cleanup session if we already have one cached
+            if (res != null)
+            {
+                session.Dispose();
+            }
         }
 
         /// <summary>
@@ -239,7 +263,7 @@ namespace Garnet.server
             AppendOnlyFile?.Dispose();
             StoreCollectionDbStorageSession?.Dispose();
             StoreExpiredKeyDeletionDbStorageSession?.Dispose();
-            KeyspaceScanStorageSession?.Dispose();
+            keyspaceScanStorageSession?.Dispose();
 
             SizeTracker?.Stop();
             FlushLock.Dispose();

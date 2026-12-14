@@ -1179,6 +1179,59 @@ namespace Garnet.test
             TestUtils.AssertEqualUpToExpectedLength("*0\r\n+PONG\r\n", response);
         }
 
+        [TestCase("4142", "INCRBY u8 0 200 OVERFLOW FAIL", "*1\r\n:9\r\n", "0942")]
+        [TestCase("4142", "OVERFLOW FAIL INCRBY i8 0 100 OVERFLOW WRAP INCRBY u8 8 1", "*2\r\n$-1\r\n:67\r\n", "4143")]
+        [TestCase("414243", "OVERFLOW SAT SET i8 0 200 OVERFLOW FAIL SET i8 8 200 OVERFLOW WRAP SET u8 16 300",
+            "*3\r\n:65\r\n$-1\r\n:67\r\n", "7F422C")]
+        [TestCase("4142", "GET u8 0 INCRBY u8 0 200 OVERFLOW SAT INCRBY u8 8 200 GET u8 8 OVERFLOW FAIL",
+            "*4\r\n:65\r\n:9\r\n:255\r\n:255\r\n", "09FF")]
+        [TestCase("4142", "OVERFLOW FAIL INCRBY i8 0 100 GET u8 0 INCRBY i8 8 100 OVERFLOW SAT INCRBY i8 0 100 INCRBY i8 8 100",
+            "*5\r\n$-1\r\n:65\r\n$-1\r\n:127\r\n:127\r\n", "7F7F")]
+        [Category("BITFIELD")]
+        public void BitFieldOverflowScopesFollowingSubcommands(string initialHex, string subcommands, string expectedResponse, string expectedHex)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitFieldOverflowScopesFollowingSubcommands);
+            using var lightClientRequest = TestUtils.CreateRequest(countResponseType: CountResponseType.Bytes);
+
+            foreach (var useTransaction in new[] { false, true })
+            {
+                db.StringSet(key, Convert.FromHexString(initialHex));
+                var command = $"BITFIELD {key} {subcommands}";
+                if (useTransaction)
+                {
+                    var queued = lightClientRequest.SendCommands("MULTI", command, numTokensCmd1: 5, numTokensCmd2: 9);
+                    TestUtils.AssertEqualUpToExpectedLength("+OK\r\n+QUEUED\r\n", queued);
+                }
+
+                var expected = useTransaction ? "*1\r\n" + expectedResponse : expectedResponse;
+                var response = lightClientRequest.SendCommands(useTransaction ? "EXEC" : command, "PING", numTokensCmd1: expected.Length, numTokensCmd2: 7);
+                TestUtils.AssertEqualUpToExpectedLength(expected + "+PONG\r\n", response);
+                ClassicAssert.AreEqual(Convert.FromHexString(expectedHex), (byte[])db.StringGet(key));
+            }
+        }
+
+        [Test]
+        [Category("BITFIELD")]
+        public void BitFieldOverflowResetsToWrapBetweenCommands()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitFieldOverflowResetsToWrapBetweenCommands);
+
+            for (var i = 1; i <= 4; i++)
+            {
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "INCRBY", "u2", 100, 1, "OVERFLOW", "SAT", "INCRBY", "u2", 102, 1);
+                ClassicAssert.AreEqual(i % 4, (long)result[0]);
+                ClassicAssert.AreEqual(Math.Min(i, 3), (long)result[1]);
+            }
+
+            var expectedBytes = new byte[13];
+            expectedBytes[12] = 3;
+            ClassicAssert.AreEqual(expectedBytes, (byte[])db.StringGet(key));
+        }
+
         [Test]
         [Category("BITFIELD")]
         public async Task BitFieldMaxOffsetGetAsync()
@@ -1577,6 +1630,50 @@ namespace Garnet.test
             }
         }
 
+        [TestCase("i8", 200L)]
+        [TestCase("i8", -200L)]
+        [TestCase("i8", 127L)]
+        [TestCase("u8", 300L)]
+        [TestCase("u8", -1L)]
+        [TestCase("i1", 1L)]
+        [TestCase("u63", long.MinValue)]
+        [TestCase("i64", long.MinValue)]
+        [TestCase("i64", long.MaxValue)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldSetOverflowTest(string encoding, long newValue)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldSetOverflowTest);
+            const int Offset = 4;
+            var initialValue = Convert.FromHexString("4142434445464748494A4B4C4D4E4F50");
+            var signed = encoding[0] == 'i';
+            var bitCount = int.Parse(encoding.AsSpan(1));
+            var minValue = signed ? -((Int128)1 << (bitCount - 1)) : 0;
+            var maxValue = signed ? -minValue - 1 : ((Int128)1 << bitCount) - 1;
+            var outOfRange = newValue < minValue || newValue > maxValue;
+            db.StringSet(key, initialValue);
+            var oldValue = (long)db.Execute("BITFIELD", key, "GET", encoding, Offset);
+
+            foreach (var overflowMode in new[] { "WRAP", "SAT", "FAIL" })
+            {
+                db.StringSet(key, initialValue);
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "SET", encoding, Offset, newValue);
+                var rejected = overflowMode == "FAIL" && outOfRange;
+                var expectedBytes = (byte[])initialValue.Clone();
+                if (!rejected)
+                {
+                    var storedValue = overflowMode == "SAT" ? (long)Int128.Clamp(newValue, minValue, maxValue) : newValue;
+                    setSignedBitfield(ref expectedBytes, Offset, (ulong)bitCount, storedValue);
+                }
+
+                ClassicAssert.AreEqual(rejected, result[0].IsNull, overflowMode);
+                if (!rejected)
+                    ClassicAssert.AreEqual(oldValue, (long)result[0], overflowMode);
+                ClassicAssert.AreEqual(expectedBytes, (byte[])db.StringGet(key), overflowMode);
+            }
+        }
+
         [Test, Order(26)]
         [Category("BITFIELD")]
         public void BitmapBitfieldSetTest_LTM()
@@ -1683,18 +1780,13 @@ namespace Garnet.test
         {
             long signbit = 1L << (bitCount - 1);
             long mask = bitCount == 64 ? -1 : (signbit - 1);
+            long maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
+            long minVal = -maxVal - 1;
 
             long result = (value + incrBy);
-            //if operands are both negative possibility for underflow
-            //underflow if sign bit is zero
-            bool underflow = (result & signbit) == 0 && value < 0 && incrBy < 0;
-            //if operands are both positive possibility of overflow
-            //overflow if any of the 64-bitcount most significant bits are set. At
-            //bitCount == 64 there are no such bits to check (mask covers the whole word),
-            //so overflow instead shows up as the sign bit flipping negative.
-            bool overflow = bitCount == 64
-                ? result < 0 && value >= 0 && incrBy > 0
-                : (ulong)(result & ~mask) > 0 && value >= 0 && incrBy > 0;
+            // Sign-guarded bound subtractions stay within Int64 even for extreme increments.
+            bool underflow = incrBy < 0 && value < minVal - incrBy;
+            bool overflow = incrBy > 0 && value > maxVal - incrBy;
 
             switch (overflowType)
             {
@@ -1712,14 +1804,12 @@ namespace Garnet.test
                     }
                     return (result, false);
                 case 1://sat                                       
-                    long maxVal = bitCount == 64 ? long.MaxValue : (signbit - 1);
                     if (overflow) //overflow
                     {
                         return (maxVal, true);
                     }
                     else if (underflow) //underflow
                     {
-                        long minVal = -maxVal - 1;
                         return (minVal, true);
                     }
                     return (result, false);
@@ -1729,6 +1819,47 @@ namespace Garnet.test
                     return (result, false);
             }
             return (0, true);
+        }
+
+        [TestCase(8, 65L, -200L)]
+        [TestCase(8, -5L, 200L)]
+        [TestCase(8, -100L, -200L)]
+        [TestCase(8, 0L, long.MinValue)]
+        [TestCase(8, 0L, long.MaxValue)]
+        [TestCase(1, 0L, -2L)]
+        [TestCase(1, -1L, 2L)]
+        [TestCase(63, 1L, long.MinValue)]
+        [TestCase(63, -1L, long.MaxValue)]
+        [TestCase(64, 1L, long.MaxValue)]
+        [TestCase(64, -1L, long.MinValue)]
+        [TestCase(64, long.MinValue, long.MaxValue)]
+        [TestCase(64, long.MaxValue, long.MinValue)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldSignedIncrementRangeTest(int bitCount, long initialValue, long increment)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldSignedIncrementRangeTest);
+            var encoding = $"i{bitCount}";
+            var sum = (Int128)initialValue + increment;
+            var minValue = -((Int128)1 << (bitCount - 1));
+            var maxValue = -minValue - 1;
+            var outOfRange = sum < minValue || sum > maxValue;
+
+            foreach (var overflowMode in new[] { "WRAP", "SAT", "FAIL" })
+            {
+                db.Execute("BITFIELD", key, "SET", encoding, 0, initialValue);
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "INCRBY", encoding, 0, increment);
+                var rejected = overflowMode == "FAIL" && outOfRange;
+                var expectedValue = rejected ? initialValue
+                    : overflowMode == "SAT" ? (long)Int128.Clamp(sum, minValue, maxValue)
+                    : unchecked((long)sum << (64 - bitCount)) >> (64 - bitCount);
+
+                ClassicAssert.AreEqual(rejected, result[0].IsNull, overflowMode);
+                if (!rejected)
+                    ClassicAssert.AreEqual(expectedValue, (long)result[0], overflowMode);
+                ClassicAssert.AreEqual(expectedValue, (long)db.Execute("BITFIELD", key, "GET", encoding, 0), overflowMode);
+            }
         }
 
         [Test, Order(27)]
@@ -2110,8 +2241,8 @@ namespace Garnet.test
             bool neg = incrBy < 0 ? true : false;
             //get absolute value of given increment
             ulong absIncrBy = incrBy < 0 ? (ulong)(~incrBy) + 1UL : (ulong)incrBy;
-            //overflow if absolute increment is larger than diff of maxVal and current value
-            bool overflow = (absIncrBy > maxAdd);
+            // Positive increments overflow when they exceed the remaining range.
+            bool overflow = !neg && absIncrBy > maxAdd;
             //underflow if absolute increment bigger than increment and increment is negative
             bool underflow = (absIncrBy > value) && neg;
 
@@ -2135,6 +2266,31 @@ namespace Garnet.test
                     return (result, false);
             }
             return (0, true);
+        }
+
+        [TestCase("u8", 250L, -10L, "SAT", 240L)]
+        [TestCase("u8", 250L, -10L, "FAIL", 240L)]
+        [TestCase("u8", 250L, -250L, "SAT", 0L)]
+        [TestCase("u8", 250L, -250L, "FAIL", 0L)]
+        [TestCase("u8", 250L, -251L, "SAT", 0L)]
+        [TestCase("u8", 250L, -251L, "FAIL", null)]
+        [TestCase("u8", 250L, long.MinValue, "SAT", 0L)]
+        [TestCase("u8", 250L, long.MinValue, "FAIL", null)]
+        [TestCase("u63", long.MaxValue, -long.MaxValue, "SAT", 0L)]
+        [TestCase("u63", long.MaxValue, -long.MaxValue, "FAIL", 0L)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldUnsignedDecrementTest(string encoding, long initialValue, long increment, string overflowMode, long? expectedResult)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldUnsignedDecrementTest);
+            db.Execute("BITFIELD", key, "SET", encoding, 0, initialValue);
+
+            var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "INCRBY", encoding, 0, increment);
+            ClassicAssert.AreEqual(!expectedResult.HasValue, result[0].IsNull);
+            if (expectedResult.HasValue)
+                ClassicAssert.AreEqual(expectedResult.Value, (long)result[0]);
+            ClassicAssert.AreEqual(expectedResult ?? initialValue, (long)db.Execute("BITFIELD", key, "GET", encoding, 0));
         }
 
         [Test, Order(30)]
@@ -2300,7 +2456,7 @@ namespace Garnet.test
                     db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i" + bitCount.ToString(), "#" + offset.ToString(), incrBy);
                     (expectedResult, overflow) = CheckSignedBitfieldOverflow(value, incrBy, (byte)bitCount, 2);
 
-                    if (overflow) values.Add(0);
+                    if (overflow) values.Add(value);
                     else values.Add(expectedResult);
                 }
 
@@ -2363,6 +2519,52 @@ namespace Garnet.test
 
             count = db.StringBitCount(key, -30, -5, StringIndexType.Bit);
             ClassicAssert.AreEqual(14, count);
+        }
+
+        [TestCase(8, 31, 10)]
+        [TestCase(9, 26, 9)]
+        [TestCase(0, 23, 10)]
+        [TestCase(-24, -1, 10)]
+        [TestCase(8, 100, 10)]
+        [TestCase(0, 7, 3)]
+        [TestCase(0, 15, 6)]
+        [TestCase(0, 31, 13)]
+        [Category("BITCOUNT")]
+        public void BitmapBitCountInteriorByteTest(int start, int end, long expected)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitCountInteriorByteTest);
+            db.StringSet(key, "abcd");
+
+            ClassicAssert.AreEqual(expected, db.StringBitCount(key, start, end, StringIndexType.Bit));
+            using var lightClientRequest = TestUtils.CreateRequest();
+            var response = lightClientRequest.SendCommands($"BITCOUNT {key} {start} {end} BIT", "PING");
+            TestUtils.AssertEqualUpToExpectedLength($":{expected}\r\n+PONG\r\n", response);
+        }
+
+        [TestCase("61626364")]
+        [TestCase("FFFFFFFF")]
+        [TestCase("00FF00FF")]
+        [TestCase("FF00FF00")]
+        [TestCase("00000000")]
+        [Category("BITCOUNT")]
+        public unsafe void BitmapBitCountShortRangesTest(string hex)
+        {
+            var bitmap = Convert.FromHexString(hex);
+            fixed (byte* value = bitmap)
+            {
+                for (var start = 0; start < bitmap.Length * 8; start++)
+                {
+                    long expected = 0;
+                    for (var end = start; end < bitmap.Length * 8; end++)
+                    {
+                        expected += (bitmap[end / 8] >> (7 - (end & 7))) & 1;
+                        var actual = BitmapManager.BitCountDriver(start, end, 1, value, bitmap.Length);
+                        ClassicAssert.AreEqual(expected, actual, $"Bit range [{start}, {end}]");
+                    }
+                }
+            }
         }
 
         [Test]
@@ -2847,12 +3049,11 @@ namespace Garnet.test
             ClassicAssert.AreEqual(long.MaxValue, satResult);
             ClassicAssert.AreEqual(long.MaxValue, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
-            // Overflow direction: FAIL reports the overflow via a nil reply. (Whether the stored
-            // value itself is left untouched on FAIL is a separate, pre-existing question that
-            // applies at every bitCount, not something this fix changes - not asserted here.)
+            // Overflow direction: FAIL returns nil and preserves the stored value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MaxValue - 5);
             var failResult = (RedisResult[])db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i64", 0, 100);
             ClassicAssert.IsTrue(failResult[0].IsNull);
+            ClassicAssert.AreEqual(long.MaxValue - 5, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
             // Underflow direction: SAT clamps to long.MinValue and stores the clamped value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MinValue + 5);
@@ -2860,10 +3061,34 @@ namespace Garnet.test
             ClassicAssert.AreEqual(long.MinValue, satUnderflowResult);
             ClassicAssert.AreEqual(long.MinValue, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
-            // Underflow direction: FAIL reports the overflow via a nil reply.
+            // Underflow direction: FAIL returns nil and preserves the stored value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MinValue + 5);
             var failUnderflowResult = (RedisResult[])db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i64", 0, -100);
             ClassicAssert.IsTrue(failUnderflowResult[0].IsNull);
+            ClassicAssert.AreEqual(long.MinValue + 5, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
+        }
+
+        [TestCase("FA", "u8", 0, 10)]
+        [TestCase("4142434445464748", "u16", 4, 65535)]
+        [TestCase("7F42", "i8", 0, 1)]
+        [TestCase("8042", "i8", 0, -1)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldFailedIncrementPreservesValue(string initialHex, string encoding, int offset, long increment)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldFailedIncrementPreservesValue);
+            var initialValue = Convert.FromHexString(initialHex);
+            db.StringSet(key, initialValue);
+
+            var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", encoding, offset, increment);
+            ClassicAssert.IsTrue(result[0].IsNull);
+            ClassicAssert.AreEqual(initialValue, (byte[])db.StringGet(key));
+
+            result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", encoding, offset, increment, "GET", "u8", 0);
+            ClassicAssert.IsTrue(result[0].IsNull);
+            ClassicAssert.AreEqual(initialValue[0], (long)result[1]);
+            ClassicAssert.AreEqual(initialValue, (byte[])db.StringGet(key));
         }
 
         [Order(42)]

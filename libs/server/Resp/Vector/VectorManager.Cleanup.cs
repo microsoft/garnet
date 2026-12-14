@@ -25,6 +25,8 @@ namespace Garnet.server
         /// </summary>
         private sealed class PostDropCleanupFunctions : IScanIteratorFunctions
         {
+            bool IScanIteratorFunctions.IncludeValues => false;
+
             private readonly StorageSession storageSession;
             private readonly FrozenSet<ulong> contexts;
 
