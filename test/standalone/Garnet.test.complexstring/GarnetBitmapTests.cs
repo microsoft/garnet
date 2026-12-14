@@ -2521,6 +2521,52 @@ namespace Garnet.test
             ClassicAssert.AreEqual(14, count);
         }
 
+        [TestCase(8, 31, 10)]
+        [TestCase(9, 26, 9)]
+        [TestCase(0, 23, 10)]
+        [TestCase(-24, -1, 10)]
+        [TestCase(8, 100, 10)]
+        [TestCase(0, 7, 3)]
+        [TestCase(0, 15, 6)]
+        [TestCase(0, 31, 13)]
+        [Category("BITCOUNT")]
+        public void BitmapBitCountInteriorByteTest(int start, int end, long expected)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitCountInteriorByteTest);
+            db.StringSet(key, "abcd");
+
+            ClassicAssert.AreEqual(expected, db.StringBitCount(key, start, end, StringIndexType.Bit));
+            using var lightClientRequest = TestUtils.CreateRequest();
+            var response = lightClientRequest.SendCommands($"BITCOUNT {key} {start} {end} BIT", "PING");
+            TestUtils.AssertEqualUpToExpectedLength($":{expected}\r\n+PONG\r\n", response);
+        }
+
+        [TestCase("61626364")]
+        [TestCase("FFFFFFFF")]
+        [TestCase("00FF00FF")]
+        [TestCase("FF00FF00")]
+        [TestCase("00000000")]
+        [Category("BITCOUNT")]
+        public unsafe void BitmapBitCountShortRangesTest(string hex)
+        {
+            var bitmap = Convert.FromHexString(hex);
+            fixed (byte* value = bitmap)
+            {
+                for (var start = 0; start < bitmap.Length * 8; start++)
+                {
+                    long expected = 0;
+                    for (var end = start; end < bitmap.Length * 8; end++)
+                    {
+                        expected += (bitmap[end / 8] >> (7 - (end & 7))) & 1;
+                        var actual = BitmapManager.BitCountDriver(start, end, 1, value, bitmap.Length);
+                        ClassicAssert.AreEqual(expected, actual, $"Bit range [{start}, {end}]");
+                    }
+                }
+            }
+        }
+
         [Test]
         [Category("BITCOUNT")]
         public void BitmapBitCountBitBoundaryUnderflowTest()
