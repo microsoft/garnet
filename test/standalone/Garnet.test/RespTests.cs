@@ -5643,6 +5643,17 @@ namespace Garnet.test
             ClassicAssert.AreEqual("PONG", result);
         }
 
+        [TestCase("PING", "+PONG\r\n")]
+        [TestCase("PING message", "$7\r\nmessage\r\n")]
+        [TestCase("PING first second", "-ERR wrong number of arguments for 'PING' command\r\n")]
+        public void PingArityKeepsPipelineSynchronized(string command, string expectedResponse)
+        {
+            using var request = TestUtils.CreateRequest(countResponseType: CountResponseType.Newlines);
+
+            var response = request.SendCommands(command, "PING");
+            TestUtils.AssertEqualUpToExpectedLength(expectedResponse + "+PONG\r\n", response);
+        }
+
         [Test]
         public void AskingTest()
         {
@@ -7631,6 +7642,44 @@ namespace Garnet.test
 
             var response = request.SendCommands(new string('A', 4096), "PING");
             TestUtils.AssertEqualUpToExpectedLength($"-ERR unknown command '{new string('A', 128)}'\r\n+PONG\r\n", response);
+        }
+
+        [Test]
+        public void ZeroLengthRequestArrayClosesConnection([Values] bool requireAuth, [Values] bool primeParseState, [Values] bool fragmented)
+        {
+            if (requireAuth)
+            {
+                server.Dispose();
+                server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, defaultPassword: "test-password");
+                server.Start();
+            }
+
+            using var socket = RawConnect();
+            if (primeParseState)
+            {
+                RawSend(socket, "PING", "previous-message");
+                var expected = requireAuth ? "-NOAUTH Authentication required.\r\n" : "$16\r\nprevious-message\r\n";
+                ClassicAssert.AreEqual(expected, RawReadUntil(socket, requireAuth ? "\r\n" : "previous-message\r\n"));
+            }
+
+            if (fragmented)
+            {
+                ClassicAssert.AreEqual(3, socket.Send("*0\r"u8));
+                ClassicAssert.IsFalse(socket.Poll(100_000, SelectMode.SelectRead), "Incomplete array header received a response.");
+                ClassicAssert.AreEqual(1, socket.Send("\n"u8));
+            }
+            else
+            {
+                ClassicAssert.AreEqual(14, socket.Send("*0\r\n$4\r\nPING\r\n"u8));
+            }
+
+            ClassicAssert.AreEqual("-ERR Protocol Error: Invalid length '0'.\r\n", RawReadUntil(socket, "\r\n"));
+            var buffer = new byte[1];
+            ClassicAssert.AreEqual(0, socket.Receive(buffer), "Malformed request did not close the connection.");
+
+            using var healthy = RawConnect();
+            RawSend(healthy, "PING");
+            ClassicAssert.AreEqual(requireAuth ? "-NOAUTH Authentication required.\r\n" : "+PONG\r\n", RawReadUntil(healthy, "\r\n"));
         }
 
         [Test]
