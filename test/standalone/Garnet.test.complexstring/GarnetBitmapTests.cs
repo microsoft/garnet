@@ -1179,6 +1179,59 @@ namespace Garnet.test
             TestUtils.AssertEqualUpToExpectedLength("*0\r\n+PONG\r\n", response);
         }
 
+        [TestCase("4142", "INCRBY u8 0 200 OVERFLOW FAIL", "*1\r\n:9\r\n", "0942")]
+        [TestCase("4142", "OVERFLOW FAIL INCRBY i8 0 100 OVERFLOW WRAP INCRBY u8 8 1", "*2\r\n$-1\r\n:67\r\n", "4143")]
+        [TestCase("414243", "OVERFLOW SAT SET i8 0 200 OVERFLOW FAIL SET i8 8 200 OVERFLOW WRAP SET u8 16 300",
+            "*3\r\n:65\r\n$-1\r\n:67\r\n", "7F422C")]
+        [TestCase("4142", "GET u8 0 INCRBY u8 0 200 OVERFLOW SAT INCRBY u8 8 200 GET u8 8 OVERFLOW FAIL",
+            "*4\r\n:65\r\n:9\r\n:255\r\n:255\r\n", "09FF")]
+        [TestCase("4142", "OVERFLOW FAIL INCRBY i8 0 100 GET u8 0 INCRBY i8 8 100 OVERFLOW SAT INCRBY i8 0 100 INCRBY i8 8 100",
+            "*5\r\n$-1\r\n:65\r\n$-1\r\n:127\r\n:127\r\n", "7F7F")]
+        [Category("BITFIELD")]
+        public void BitFieldOverflowScopesFollowingSubcommands(string initialHex, string subcommands, string expectedResponse, string expectedHex)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitFieldOverflowScopesFollowingSubcommands);
+            using var lightClientRequest = TestUtils.CreateRequest(countResponseType: CountResponseType.Bytes);
+
+            foreach (var useTransaction in new[] { false, true })
+            {
+                db.StringSet(key, Convert.FromHexString(initialHex));
+                var command = $"BITFIELD {key} {subcommands}";
+                if (useTransaction)
+                {
+                    var queued = lightClientRequest.SendCommands("MULTI", command, numTokensCmd1: 5, numTokensCmd2: 9);
+                    TestUtils.AssertEqualUpToExpectedLength("+OK\r\n+QUEUED\r\n", queued);
+                }
+
+                var expected = useTransaction ? "*1\r\n" + expectedResponse : expectedResponse;
+                var response = lightClientRequest.SendCommands(useTransaction ? "EXEC" : command, "PING", numTokensCmd1: expected.Length, numTokensCmd2: 7);
+                TestUtils.AssertEqualUpToExpectedLength(expected + "+PONG\r\n", response);
+                ClassicAssert.AreEqual(Convert.FromHexString(expectedHex), (byte[])db.StringGet(key));
+            }
+        }
+
+        [Test]
+        [Category("BITFIELD")]
+        public void BitFieldOverflowResetsToWrapBetweenCommands()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitFieldOverflowResetsToWrapBetweenCommands);
+
+            for (var i = 1; i <= 4; i++)
+            {
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "INCRBY", "u2", 100, 1, "OVERFLOW", "SAT", "INCRBY", "u2", 102, 1);
+                ClassicAssert.AreEqual(i % 4, (long)result[0]);
+                ClassicAssert.AreEqual(Math.Min(i, 3), (long)result[1]);
+            }
+
+            var expectedBytes = new byte[13];
+            expectedBytes[12] = 3;
+            ClassicAssert.AreEqual(expectedBytes, (byte[])db.StringGet(key));
+        }
+
         [Test]
         [Category("BITFIELD")]
         public async Task BitFieldMaxOffsetGetAsync()
