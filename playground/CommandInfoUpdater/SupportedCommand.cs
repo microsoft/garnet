@@ -94,8 +94,6 @@ namespace CommandInfoUpdater
                 new("CLUSTER|REPLICATE", RespCommand.CLUSTER_REPLICATE),
                 new("CLUSTER|RESET", RespCommand.CLUSTER_RESET),
                 new("CLUSTER|RESERVE", RespCommand.CLUSTER_RESERVE),
-                new("CLUSTER|SEND_CKPT_FILE_SEGMENT", RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT),
-                new("CLUSTER|SEND_CKPT_METADATA", RespCommand.CLUSTER_SEND_CKPT_METADATA),
                 new("CLUSTER|SNAPSHOT_DATA", RespCommand.CLUSTER_SNAPSHOT_DATA),
                 new("CLUSTER|SET-CONFIG-EPOCH", RespCommand.CLUSTER_SETCONFIGEPOCH),
                 new("CLUSTER|SETSLOT", RespCommand.CLUSTER_SETSLOT),

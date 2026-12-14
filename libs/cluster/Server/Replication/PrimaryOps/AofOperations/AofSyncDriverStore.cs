@@ -320,9 +320,10 @@ namespace Garnet.cluster
         /// <param name="remoteNodeId"></param>
         /// <param name="startAddress"></param>
         /// <param name="aofSyncDriver"></param>
+        /// <param name="attachId">Attach identity tagged onto the driver's connection names, or null for untagged connections.</param>
         /// <returns></returns>
         /// <exception cref="GarnetException"></exception>
-        public bool TryAddReplicationDriver(string remoteNodeId, ref AofAddress startAddress, out AofSyncDriver aofSyncDriver)
+        public bool TryAddReplicationDriver(string remoteNodeId, ref AofAddress startAddress, out AofSyncDriver aofSyncDriver, Guid? attachId = null)
         {
             aofSyncDriver = null;
 
@@ -345,6 +346,7 @@ namespace Garnet.cluster
                     remoteNodeId,
                     new IPEndPoint(IPAddress.Parse(address), port),
                     ref startAddress,
+                    attachId,
                     logger);
             }
             catch (Exception ex)
@@ -451,6 +453,7 @@ namespace Garnet.cluster
                         replicaNodeId,
                         new IPEndPoint(IPAddress.Parse(address), port),
                         ref startAddress,
+                        rss.attachId,
                         logger));
                 }
                 catch (Exception ex)

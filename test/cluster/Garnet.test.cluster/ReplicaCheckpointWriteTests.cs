@@ -225,13 +225,22 @@ namespace Garnet.test.cluster
                 for (var i = 1; i < writeBuffers; i++)
                     (await device.NextWriteAsync()).Complete();
 
-                var error = Assert.ThrowsAsync<GarnetException>(sink.CompleteAsync);
+                var completion = sink.CompleteAsync();
+                try
+                {
+                    await Task.Delay(1500);
+                    Assert.That(completion.IsCompleted, Is.False, "Cleanup must wait for the timed-out write's callback.");
+                    Assert.That(device.Disposed, Is.False);
+                    Assert.That(held.ReadData(), Is.EqualTo(ChunkData(0)));
+                }
+                finally
+                {
+                    held.Complete();
+                }
+                var error = Assert.ThrowsAsync<GarnetException>(async () => await completion);
                 Assert.That(error.Message, Does.StartWith("Timed out writing STORE_HLOG checkpoint file at address 0"));
 
-                // The timed-out write keeps its buffer, but the receiving thread is not left waiting for it.
                 Assert.That(Assert.Throws<GarnetException>(() => sink.WriteChunk(writeBuffers * Chunk, ChunkData(writeBuffers))), Is.SameAs(error));
-                Assert.That(held.ReadData(), Is.EqualTo(ChunkData(0)));
-                held.Complete();
             }
             finally
             {
@@ -258,19 +267,97 @@ namespace Garnet.test.cluster
                     writes[i] = await device.NextWriteAsync();
                 }
                 await cancellation.CancelAsync();
-                Assert.CatchAsync<OperationCanceledException>(sink.CompleteAsync);
-                Assert.That(device.Disposed, Is.True);
-                pool.Free();
-                pool = null;
-                for (var i = writes.Length - 1; i >= 0; i--)
+                var completion = sink.CompleteAsync();
+                try
                 {
-                    Assert.That(writes[i].ReadData(), Is.EqualTo(ChunkData(i)));
-                    writes[i].Complete();
+                    await Task.Delay(100);
+                    Assert.That(completion.IsCompleted, Is.False);
+                    Assert.That(device.Disposed, Is.False);
+                    for (var i = writes.Length - 1; i >= 0; i--)
+                        Assert.That(writes[i].ReadData(), Is.EqualTo(ChunkData(i)));
                 }
+                finally
+                {
+                    for (var i = writes.Length - 1; i >= 0; i--)
+                        writes[i].Complete();
+                }
+                Assert.CatchAsync<OperationCanceledException>(async () => await completion);
+                Assert.That(device.Disposed, Is.True);
             }
             finally
             {
                 pool?.Free();
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task SynchronousWriteCancellationWaitsForDeviceCallback()
+        {
+            var device = new GatedDevice();
+            var pool = new SectorAlignedBufferPool(1, (int)device.SectorSize);
+            using var cancellation = new CancellationTokenSource();
+            using var signal = new SemaphoreSlim(0);
+            try
+            {
+                using var sink = new FileDataSink(CheckpointFileType.STORE_HLOG, Guid.NewGuid(), device, pool, signal,
+                    TimeSpan.FromSeconds(10), cancellation.Token);
+                var writing = Task.Factory.StartNew(() => sink.WriteChunk(0, ChunkData(0)),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                var held = await device.NextWriteAsync();
+                try
+                {
+                    await cancellation.CancelAsync();
+                    await Task.Delay(100);
+                    Assert.That(writing.IsCompleted, Is.False);
+                    Assert.That(device.Disposed, Is.False);
+                    Assert.That(held.ReadData(), Is.EqualTo(ChunkData(0)));
+                }
+                finally
+                {
+                    held.Complete();
+                }
+                Assert.CatchAsync<OperationCanceledException>(async () => await writing.WaitAsync(TimeSpan.FromSeconds(10)));
+            }
+            finally
+            {
+                pool.Free();
+            }
+        }
+
+        [Test, CancelAfter(30_000)]
+        public async Task CancellationUnblocksReceiverWhileCleanupWaitsForIssuedWrite()
+        {
+            var device = new GatedDevice();
+            var pool = new SectorAlignedBufferPool(1, (int)device.SectorSize);
+            using var cancellation = new CancellationTokenSource();
+            try
+            {
+                using var sink = new OverlappedFileDataSink(CheckpointFileType.STORE_HLOG, Guid.NewGuid(), device,
+                    pool, 1, TimeSpan.FromSeconds(10), cancellation.Token);
+                sink.WriteChunk(0, ChunkData(0));
+                var held = await device.NextWriteAsync();
+                var receiver = Task.Factory.StartNew(() => sink.WriteChunk(Chunk, ChunkData(1)),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Task cleanup = null;
+                try
+                {
+                    await cancellation.CancelAsync();
+                    Assert.CatchAsync<OperationCanceledException>(async () => await receiver.WaitAsync(TimeSpan.FromSeconds(10)));
+                    cleanup = Task.Factory.StartNew(sink.Dispose,
+                        CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                    await Task.Delay(100);
+                    Assert.That(cleanup.IsCompleted, Is.False);
+                    Assert.That(device.Disposed, Is.False);
+                }
+                finally
+                {
+                    held.Complete();
+                }
+                await cleanup.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+            finally
+            {
+                pool.Free();
             }
         }
 

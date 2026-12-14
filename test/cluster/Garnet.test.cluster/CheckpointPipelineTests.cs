@@ -157,6 +157,31 @@ namespace Garnet.test.cluster
             Assert.That(await second.WaitAsync(timeout.Token), Is.EqualTo("OK"));
         }
 
+        [TestCase("metadata")]
+        [TestCase("file")]
+        [TestCase("end")]
+        public async Task CheckpointClientEntryPointsUseSnapshotData(string kind)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            using var client = new GarnetClientSession(listener.LocalEndpoint, new NetworkBufferSettings(1 << 20, 4096));
+            var accept = listener.AcceptTcpClientAsync(timeout.Token);
+            await client.ConnectAsync(token: timeout.Token);
+            using var peer = await accept;
+            using var stream = peer.GetStream();
+            byte[] data = kind == "end" ? [] : [1, 2, 3];
+            var fileType = kind == "metadata" ? CheckpointFileType.STORE_INDEX : CheckpointFileType.STORE_HLOG;
+            var response = kind == "metadata"
+                ? client.ExecuteClusterSendCheckpointMetadata(Guid.Empty.ToByteArray(), (int)fileType, data)
+                : client.ExecuteClusterSendCheckpointFileSegment(Guid.Empty.ToByteArray(), (int)fileType, 4096, data, segmentId: 7);
+            var (address, actual) = await ReadChunkAsync(stream, timeout.Token, fileType);
+            Assert.That(address, Is.EqualTo(kind == "metadata" ? -1 : 4096));
+            Assert.That(actual, Is.EqualTo(data));
+            await ReplyAsync(stream, "+OK\r\n", timeout.Token);
+            Assert.That(await response.WaitAsync(timeout.Token), Is.EqualTo("OK"));
+        }
+
         [TestCase(1)]
         [TestCase(3)]
         [TestCase(8)]
@@ -445,7 +470,8 @@ namespace Garnet.test.cluster
         private static async Task ReplyAsync(Stream stream, string response, CancellationToken token)
             => await stream.WriteAsync(Encoding.ASCII.GetBytes(response), token);
 
-        private static async Task<(long Address, byte[] Data)> ReadChunkAsync(Stream stream, CancellationToken token)
+        private static async Task<(long Address, byte[] Data)> ReadChunkAsync(Stream stream, CancellationToken token,
+            CheckpointFileType fileType = CheckpointFileType.STORE_HLOG)
         {
             Assert.That(await ReadLineAsync(stream, token), Is.EqualTo("*6"));
             var args = new byte[6][];
@@ -461,7 +487,7 @@ namespace Garnet.test.cluster
             Assert.That(Encoding.ASCII.GetString(args[0]), Is.EqualTo("CLUSTER"));
             Assert.That(Encoding.ASCII.GetString(args[1]), Is.EqualTo("SNAPSHOT_DATA"));
             Assert.That(args[2], Is.EqualTo(Guid.Empty.ToByteArray()));
-            Assert.That(int.Parse(Encoding.ASCII.GetString(args[3])), Is.EqualTo((int)CheckpointFileType.STORE_HLOG));
+            Assert.That(int.Parse(Encoding.ASCII.GetString(args[3])), Is.EqualTo((int)fileType));
             return (long.Parse(Encoding.ASCII.GetString(args[4])), args[5]);
         }
 

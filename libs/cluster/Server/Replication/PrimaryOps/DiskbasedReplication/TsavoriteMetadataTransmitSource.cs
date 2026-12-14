@@ -13,7 +13,7 @@ namespace Garnet.cluster
     /// <summary>
     /// Transmits checkpoint metadata over the network.
     /// Reads the metadata bytes from the owned data source and sends them via
-    /// <see cref="GarnetClientSession.ExecuteClusterSendCheckpointMetadata"/>.
+    /// <see cref="GarnetClientSession.ExecuteClusterSnapshotData(Memory{byte}, int, long, Span{byte})"/>.
     /// Includes retry logic for transient failures.
     /// </summary>
     internal sealed class TsavoriteMetadataTransmitSource : ISnapshotTransmitSource
