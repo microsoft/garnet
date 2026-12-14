@@ -192,6 +192,9 @@ namespace Garnet
         [Option("migrate-delete-batch-size", Required = false, HelpText = "Maximum eligible source keys deleted per epoch-protected migration scope (positive integer, default: 256). Larger values hold epoch protection longer.")]
         public int MigrationDeleteBatchSize { get; set; }
 
+        [Option("migrate-protection", Required = false, HelpText = "How slot migration protects keys of in-flight batches from concurrent requests. Value options: CollectionBased")]
+        public MigrationProtectionType MigrationProtection { get; set; }
+
         [Option("auth", Required = false, HelpText = "Authentication mode of Garnet. This impacts how AUTH command is processed and how clients are authenticated against Garnet. Value options: NoAuth, Password, Aad, ACL")]
         public GarnetAuthenticationMode AuthenticationMode { get; set; }
 
@@ -1004,6 +1007,7 @@ namespace Garnet
                 MigrationSendBufferSize = MigrationSendBufferSize,
                 MigrationPipelineDepth = MigrationPipelineDepth,
                 MigrationDeleteBatchSize = MigrationDeleteBatchSize,
+                MigrationProtection = MigrationProtection,
                 AuthSettings = GetAuthenticationSettings(logger),
                 AclStrictCustomCommands = AclStrictCustomCommands.GetValueOrDefault(true),
                 EnableAOF = EnableAOF.GetValueOrDefault(),

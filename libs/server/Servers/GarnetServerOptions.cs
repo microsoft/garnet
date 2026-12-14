@@ -95,6 +95,11 @@ namespace Garnet.server
         public int MigrationDeleteBatchSize = 256;
 
         /// <summary>
+        /// How slot migration protects keys of in-flight batches from concurrent client requests.
+        /// </summary>
+        public MigrationProtectionType MigrationProtection = MigrationProtectionType.CollectionBased;
+
+        /// <summary>
         /// Validate migration settings.
         /// </summary>
         public void ValidateMigrationOptions()
@@ -104,6 +109,8 @@ namespace Garnet.server
             ArgumentOutOfRangeException.ThrowIfLessThan(MigrationPipelineDepth, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(MigrationPipelineDepth, 64);
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MigrationDeleteBatchSize);
+            if (!Enum.IsDefined(MigrationProtection))
+                throw new ArgumentOutOfRangeException(nameof(MigrationProtection), MigrationProtection, "Unsupported migration protection.");
         }
 
         /// <summary>

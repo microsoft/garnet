@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Garnet.common;
+using Garnet.server;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
 
@@ -17,6 +18,11 @@ namespace Garnet.cluster
         readonly ILogger logger;
         readonly ClusterProvider clusterProvider;
         readonly MigrateSessionTaskStore migrationTaskStore;
+
+        /// <summary>
+        /// How in-flight migration batches protect their keys; fixed for the lifetime of the server.
+        /// </summary>
+        readonly MigrationProtectionType migrationProtection;
 
         /// <summary>
         /// NetworkBufferSettings for MigrateSession instances
@@ -43,6 +49,7 @@ namespace Garnet.cluster
             this.logger = logger;
             this.migrationTaskStore = new MigrateSessionTaskStore(logger);
             this.clusterProvider = clusterProvider;
+            this.migrationProtection = clusterProvider.serverOptions.MigrationProtection;
             var sendBufferSize = clusterProvider.serverOptions.GetMigrationSendBufferSize();
             this.networkBufferSettings = new NetworkBufferSettings(sendBufferSize, initialReceiveBufferSize);
             this.networkPool = networkBufferSettings.CreateBufferPool(ownerType: PoolOwnerType.Migration, logger: logger);
@@ -54,6 +61,7 @@ namespace Garnet.cluster
             logger?.LogInformation("MigrateKeySendBatchSize:{MigrateKeySendBatchSize}", clusterProvider.serverOptions.MigrateKeySendBatchSize);
             logger?.LogInformation("MigrationPipelineDepth:{MigrationPipelineDepth}", clusterProvider.serverOptions.MigrationPipelineDepth);
             logger?.LogInformation("MigrationDeleteBatchSize:{MigrationDeleteBatchSize}", clusterProvider.serverOptions.MigrationDeleteBatchSize);
+            logger?.LogInformation("MigrationProtection:{MigrationProtection}", migrationProtection);
             logger?.LogInformation("ServerOptions.LoggingFrequency:{LoggingFrequency}", clusterProvider.serverOptions.LoggingFrequency);
             logger?.LogInformation("StoreWrapper.LoggingFrequency:{LoggingFrequency}", clusterProvider.storeWrapper.loggingFrequency);
         }
@@ -156,9 +164,9 @@ namespace Garnet.cluster
         /// then report whether the source owns the key.
         /// </summary>
         /// <remarks>
-        /// The key protection policy is created here for this request only, bound to <paramref name="api"/>, so it never
-        /// sees another session's storage API. While waiting, releases the epoch <paramref name="clusterSession"/> is gated
-        /// on so that the migration's epoch barriers can complete. If that epoch changed meanwhile, the slot's configuration
+        /// The key protection policy matching the configured <see cref="MigrationProtectionType"/> is created here for this
+        /// request only, bound to <paramref name="api"/>, so it never sees another session's storage API. While waiting,
+        /// releases the epoch <paramref name="clusterSession"/> is gated on so that the migration's epoch barriers can complete. If that epoch changed meanwhile, the slot's configuration
         /// may have changed too, so this returns false with <paramref name="retry"/> set and the caller must verify the slot again.
         /// </remarks>
         /// <param name="api">Storage API of the calling client session.</param>
@@ -171,8 +179,14 @@ namespace Garnet.cluster
         public bool WaitForKeyAccess(ref BasicGarnetApi api, ClusterSession clusterSession,
             PinnedSpanByte key, int slot, bool readOnly, out bool retry)
         {
-            var keyProtectionPolicy = new CollectionBasedKeyProtectionPolicy(ref api);
-            return WaitForKeyAccess(ref keyProtectionPolicy, clusterSession, key, slot, readOnly, out retry);
+            switch (migrationProtection)
+            {
+                case MigrationProtectionType.CollectionBased:
+                    var keyProtectionPolicy = new CollectionBasedKeyProtectionPolicy(ref api);
+                    return WaitForKeyAccess(ref keyProtectionPolicy, clusterSession, key, slot, readOnly, out retry);
+                default:
+                    throw new GarnetException($"Unsupported migration protection {migrationProtection}");
+            }
         }
 
         bool WaitForKeyAccess<TKeyProtectionPolicy>(ref TKeyProtectionPolicy keyProtectionPolicy, ClusterSession clusterSession,

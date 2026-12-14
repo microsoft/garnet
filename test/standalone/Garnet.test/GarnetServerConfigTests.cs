@@ -455,6 +455,36 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
+        [Test]
+        public void MigrationProtectionOptions()
+        {
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments([], out var defaults, out _, out _, out _, silentMode: true), Is.True);
+            Assert.That(defaults.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            foreach (var protection in new[] { "CollectionBased", "collectionbased" })
+            {
+                Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", protection], out var options, out _, out _, out _, silentMode: true), Is.True);
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            }
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", "Unknown"], out _, out _, out _, out _, silentMode: true), Is.False);
+        }
+
+        [TestCase("CollectionBased", true)]
+        [TestCase("Unknown", false)]
+        public void MigrationProtectionConfiguration(string protection, bool valid)
+        {
+            var json = JsonSerializer.Serialize(new { MigrationProtection = protection });
+            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.EqualTo(valid));
+            if (valid)
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+        }
+
+        [Test]
+        public void MigrationProtectionRejectsUndefinedServerValue()
+        {
+            var options = new GarnetServerOptions { MigrationProtection = (MigrationProtectionType)byte.MaxValue };
+            Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
+        }
+
         [TestCase("0", true)]
         [TestCase("1", true)]
         [TestCase("16", true)]
