@@ -189,7 +189,8 @@ namespace Garnet.cluster
                 return true;
             }
 
-            var primaryReplicationOffset = AofAddress.FromByteArray(parseState.GetArgSliceByRef(0).ToArray());
+            if (!TryReadAofAddress(0, out var primaryReplicationOffset, serialized: true))
+                return true;
 
             // Cannot avoid blocking here we're on the network thread
             var rOffset = AsyncUtils.BlockingWait(clusterProvider.replicationManager.WaitForReplicationOffsetAsync(primaryReplicationOffset));
