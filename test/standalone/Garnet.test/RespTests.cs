@@ -7513,6 +7513,49 @@ namespace Garnet.test
             ClassicAssert.Greater(delivered, 0, "No round delivered the item, so the pop path was never exercised.");
         }
 
+        [Test]
+        [TestCase("hmget", 9_999)]
+        [TestCase("hmget", 10_000)]
+        [TestCase("hmget", 10_010)]
+        [TestCase("HMGET", 10_000)]
+        [TestCase("hMgEt", 10_000)]
+        public void LowercaseCommandWithMultiDigitArrayLength(string command, int fieldCount)
+        {
+            // The array length is fieldCount + 2 (command and key). When it had five or more digits and
+            // a particular last digit (e.g. *10002), the upper-case fast path read that digit as the
+            // command length, skipped upper-casing, and the server answered "unknown command".
+            using var s = RawConnect();
+
+            var parts = new string[fieldCount + 2];
+            parts[0] = command;
+            parts[1] = "missing-key";
+            Array.Fill(parts, "f", 2, fieldCount);
+            RawSend(s, parts);
+
+            var expected = new StringBuilder();
+            _ = expected.Append('*').Append(fieldCount).Append("\r\n");
+            for (var i = 0; i < fieldCount; i++)
+                _ = expected.Append("$-1\r\n");
+
+            var response = new StringBuilder();
+            var buf = new byte[64 * 1024];
+            while (response.Length < expected.Length)
+            {
+                var n = s.Receive(buf);
+                if (n == 0)
+                    break;
+
+                _ = response.Append(Encoding.ASCII.GetString(buf, 0, n));
+
+                // An error reply is short, so stop as soon as it is complete
+                if (response[0] == '-' && response.ToString().EndsWith("\r\n", StringComparison.Ordinal))
+                    break;
+            }
+
+            var actual = response.ToString();
+            ClassicAssert.AreEqual(expected.ToString(), actual, Escape(actual[..Math.Min(80, actual.Length)]));
+        }
+
         static Socket RawConnect()
         {
             var s = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 30_000 };
