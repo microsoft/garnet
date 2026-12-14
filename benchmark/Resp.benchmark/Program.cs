@@ -128,10 +128,10 @@ namespace Resp.benchmark
 
             if (opts.Online)
             {
-                // Online mode issues one command per operation; in-flight parallelism is controlled by --itp.
-                // Force batch size to a single entry of 1 (batching/pipelining via --batchsize is an offline concept).
+                // Legacy online mode controls in-flight parallelism with --itp; the migration driver uses batches.
                 var batches = opts.BatchSize.ToList();
-                if (batches.Count != 1 || batches[0] != 1)
+                if ((batches.Count != 1 || batches[0] != 1) &&
+                    !(opts.ClusterBench && opts.MigrationDataset != null && opts.MigrationWorkloadDirectory != null))
                 {
                     Console.WriteLine("Batch size parameter should be one entry of size 1, for the online benchmark, setting to [ 1 ]. Use --itp to control batch size instead.");
                     opts.BatchSize = [1];
@@ -325,7 +325,10 @@ namespace Resp.benchmark
             {
                 if (opts.MigrationWorkloadDirectory != null)
                 {
-                    ClusterMigrationWorkload.RunAsync(opts).GetAwaiter().GetResult();
+                    if (opts.MigrationDataset != null)
+                        ClusterMigrationBatchWorkload.Run(opts);
+                    else
+                        ClusterMigrationWorkload.RunAsync(opts).GetAwaiter().GetResult();
                     return;
                 }
                 using var clusterBench = new ClusterBench(opts, loggerFactory);

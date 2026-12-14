@@ -732,6 +732,8 @@ namespace Garnet.client
 
             while (readHead < bytesRead)
             {
+                error = false;
+                isArray = false;
                 if (RawResult)
                 {
                     if (RespReadUtils.TryReadString(out var tmp, ref ptr, recvBufferPtr + bytesRead))

@@ -150,10 +150,19 @@ namespace Resp.benchmark
         [Option("migration-workload-directory", HelpText = "Controlled cluster migration workload: existing numeric keys, atomic phase requests, traces and validation.")]
         public string MigrationWorkloadDirectory { get; set; }
 
+        [Option("migration-dataset", HelpText = "Initial shard/slot manifest for the fixed-worker GarnetClientSession migration workload.")]
+        public string MigrationDataset { get; set; }
+
+        [Option("migration-client-index", Default = 0, HelpText = "Zero-based client index for disjoint fixed-worker migration key partitions.")]
+        public int MigrationClientIndex { get; set; }
+
+        [Option("migration-client-count", Default = 1, HelpText = "Number of fixed-worker migration client processes.")]
+        public int MigrationClientCount { get; set; }
+
         [Option("migration-target", HelpText = "Second primary address for the controlled SERedis migration workload.")]
         public string MigrationTarget { get; set; }
 
-        [Option("migration-request-timeout-ms", Default = 10000, HelpText = "SERedis request timeout for controlled migration traffic.")]
+        [Option("migration-request-timeout-ms", Default = 10000, HelpText = "Request timeout for controlled migration traffic.")]
         public int MigrationRequestTimeoutMs { get; set; }
 
         [Option("migration-profile-every", Default = 1000, HelpText = "Profile one logical operation in this many for sampled redirect accounting.")]

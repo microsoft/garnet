@@ -218,9 +218,8 @@ namespace Resp.benchmark
                         telemetryTime = Stopwatch.GetTimestamp();
                     }
                     var path = Path.Combine(directory, "request.json");
-                    if (File.Exists(path))
+                    if (TryReadControl(path, out var request))
                     {
-                        var request = JsonSerializer.Deserialize<Control>(await File.ReadAllTextAsync(path));
                         if (request.Sequence > lastSequence)
                         {
                             if (request.Sequence > ushort.MaxValue) throw new InvalidDataException("Too many phase transitions.");
@@ -509,6 +508,27 @@ namespace Resp.benchmark
                 CarryOut = carryOut,
                 Measurements = metrics.Export()
             };
+        }
+
+        /// <summary>Read a control-file snapshot, treating an absent mailbox as no request.</summary>
+        /// <param name="path">Control-file path.</param>
+        /// <param name="control">The published request, if present.</param>
+        /// <returns>Whether a request was present.</returns>
+        public static bool TryReadControl(string path, out Control control)
+        {
+            FileStream stream;
+            try
+            {
+                stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            }
+            catch (FileNotFoundException)
+            {
+                control = null;
+                return false;
+            }
+            using (stream)
+                control = JsonSerializer.Deserialize<Control>(stream) ?? throw new InvalidDataException("Null control request.");
+            return true;
         }
 
         static void WriteJson(string path, object value)

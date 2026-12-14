@@ -132,6 +132,65 @@ Results are written locally on the client and remote logs are retrieved on exit.
 
 ## Controlled foreground helpers
 
+### Fixed-worker Valkey/Garnet comparison
+
+`Resp.benchmark --migration-workload-directory <directory> --migration-dataset <manifest>`
+selects a separate fixed-worker `GarnetClientSession` workload. The manifest is a
+JSON array of initial `{ Address, Port, StartSlot, EndSlot }` shards covering all
+16,384 slots. Keys are exactly eight printable ASCII bytes, distributed across
+every initial slot, with a checked base-62 suffix capacity. `DbSize` is the
+number of keys **per initial primary**, and the manifest stays unchanged when
+slots move.
+
+Use `UseFixedWorkerPool=true`, `NumThreads=[64]`, `BatchSize=[64]`,
+`Client=GarnetClientSession`, `KeyLength=8`, `ValueLength=1024`,
+`OpWorkload=[GET,SET]`, and `OpPercent=[95,5]` or `[50,50]`. Set
+`MigrationClientCount` and zero-based `MigrationClientIndex` identically for
+preload and foreground traffic. Preload requires one process per initial shard
+with `SkipLoad=false`; foreground traffic uses `SkipLoad=true`. Each foreground
+worker owns a disjoint key partition across all clients.
+
+Every response is checked. `MOVED` updates the shared slot routing table; `ASK`
+retries use `ASKING` without changing permanent ownership. Other errors and
+timeouts fail the run rather than count as successful throughput. Paused phase
+validation checks retained acknowledged writes, including their version tokens.
+Binary traces record logical issue-to-observed-reply latency, including redirects
+and client scheduling. Exact UTC issue windows use the existing trace analyzer;
+percentiles must be merged from histogram bins, never averaged.
+
+`valkey.ps1` runs on a Linux coordinator after binaries and the manifests have
+been staged. `-Action Setup` creates six primaries and six dedicated replicas.
+`-Action Run -Load` preloads the configured dataset, warms up migration, and
+measures three disjoint atomic migration pairs under both mixes, returning slots
+between passes. `-KeyCount 104857600` is 100 GiB of **values** per primary, plus
+keys and server overhead. Slots moved per source are the first
+`floor(initialSlotCount / 10)`, so useful migration bytes are determined exactly
+from the key layout. Values are 1,024 bytes throughout.
+
+Validate the workflow with a small dataset before full-size measurements, for
+example `-KeyCount 1048576 -WindowSeconds 2 -Repetitions 3` (1 GiB of values
+per primary). A separate root and manifest port allow an isolated validation
+cluster alongside a loaded experiment. All shards must use the same port.
+Publish control files with atomic replacement; readers tolerate an absent
+mailbox but reject malformed requests. The coordinator checks client liveness
+while waiting for phase acknowledgements.
+
+The inventory contains `Shards` as above, twelve `Servers` entries ordered as six
+primaries then their corresponding replicas, and six `Clients` entries; each
+server/client entry contains `Vm` and private `Address`. All paths are under
+`-Root`, including `bin/valkey-server`, `bin/valkey-cli`, `client/Resp.benchmark.dll`,
+`sample-nic.ps1`, `valkey-dataset.json`, and `valkey-inventory.json`. Two clients
+on the same VM use non-overlapping 64-vCPU affinity sets. Hosts must allow private
+TCP ports 7000/17000, provide passwordless inter-host SSH, and have the documented
+TCP/file-descriptor/THP tuning applied before execution.
+
+The runner retains effective server configurations, replication offsets,
+cardinality and ownership checks, atomic migration job states, workload histograms,
+100-ms data-NIC samples and failure evidence. Diskless replication receive uses
+`flush-before-load`: this is a disposable benchmark cluster, **not** a durable
+production profile. `-FlushExperimentData` explicitly removes data only from the
+declared experiment primaries. Never point it at a shared cluster.
+
 `Resp.benchmark --migration-workload-directory <directory>` enables the separate
 controlled workload implemented by `ClusterMigrationWorkload`. It requires online
 cluster SERedis traffic, `--skipload`, GET/SET percentages, `--itp 1`, numeric
