@@ -895,22 +895,6 @@
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
-        "Command": "CLUSTER_SEND_CKPT_FILE_SEGMENT",
-        "Name": "CLUSTER|SEND_CKPT_FILE_SEGMENT",
-        "IsInternal": true,
-        "Arity": 6,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
-      },
-      {
-        "Command": "CLUSTER_SEND_CKPT_METADATA",
-        "Name": "CLUSTER|SEND_CKPT_METADATA",
-        "IsInternal": true,
-        "Arity": 4,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
-      },
-      {
         "Command": "CLUSTER_SETCONFIGEPOCH",
         "Name": "CLUSTER|SET-CONFIG-EPOCH",
         "Arity": 3,

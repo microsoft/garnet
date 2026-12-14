@@ -59,7 +59,9 @@ namespace Garnet.test
             RespCommand.INVALID,
             RespCommand.DELIFEXPIM,
             RespCommand.RIPROMOTE,
-            RespCommand.RIRESTORE
+            RespCommand.RIRESTORE,
+            RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT,
+            RespCommand.CLUSTER_SEND_CKPT_METADATA
         ];
 
         [SetUp]

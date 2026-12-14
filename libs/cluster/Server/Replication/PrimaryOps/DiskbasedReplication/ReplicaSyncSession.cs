@@ -18,6 +18,7 @@ namespace Garnet.cluster
         ClusterProvider clusterProvider,
         AofAddress replicaAofBeginAddress,
         AofAddress replicaAofTailAddress,
+        Guid? attachId = null,
         SyncMetadata replicaSyncMetadata = null,
         CancellationToken token = default,
         string replicaNodeId = null,
@@ -27,6 +28,7 @@ namespace Garnet.cluster
     {
         readonly StoreWrapper storeWrapper = storeWrapper;
         readonly ClusterProvider clusterProvider = clusterProvider;
+        public readonly Guid? attachId = attachId;
         public readonly SyncMetadata replicaSyncMetadata = replicaSyncMetadata;
         readonly CancellationToken token = token;
         readonly CancellationTokenSource cts = new();
@@ -104,7 +106,7 @@ namespace Garnet.cluster
                 tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                 authUsername: clusterProvider.ClusterUsername,
                 authPassword: clusterProvider.ClusterPassword,
-                clientName: nameof(ReplicaSyncSession.SendCheckpointAsync),
+                clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId),
                 logger: logger);
             CheckpointEntry localEntry = default;
             AofSyncDriver aofSyncDriver = null;
@@ -195,12 +197,13 @@ namespace Garnet.cluster
                 clusterProvider.storeWrapper.appendOnlyFile.DataLossCheck(possibleAofDataLoss, syncFromAofAddress, logger);
 
                 // Check what happens if we fail after recovery and start AOF stream
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Before_Aof_Stream_Start);
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Replication_Fail_Before_Background_AOF_Stream_Task_Start);
 
                 // We have already added the iterator for the covered address above but replica might request an address
                 // that is ahead of the covered address so we should start streaming from that address in order not to
                 // introduce duplicate insertions.
-                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref syncFromAofAddress, out aofSyncDriver))
+                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref syncFromAofAddress, out aofSyncDriver, attachId))
                     throw new GarnetException("Failed trying to try update replication task");
                 if (!clusterProvider.replicationManager.TryConnectToReplica(replicaNodeId, ref syncFromAofAddress, aofSyncDriver, out _))
                     throw new GarnetException("Failed connecting to replica for aofSync");
@@ -304,7 +307,7 @@ namespace Garnet.cluster
 
                 // Enqueue AOF sync task with startAofAddress to prevent future AOF truncations
                 // and check if truncation has happened in between retrieving the latest checkpoint and enqueuing the aofSyncTask
-                if (clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref startAofAddress, out aofSyncDriver))
+                if (clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref startAofAddress, out aofSyncDriver, attachId))
                     break;
 
                 // Unlock last checkpoint because associated startAofAddress is no longer available
