@@ -66,6 +66,10 @@ namespace Garnet.common
         /// </summary>
         Migration_Slot_Keys_Transmitting,
         /// <summary>
+        /// Wait in MIGRATE ... KEYS before transmitting a batch of vector set element records gathered by the namespace pass
+        /// </summary>
+        Migration_Keys_Namespaces_Transmitting,
+        /// <summary>
         /// Hold the migration slot driver, until cleared, once it has suspended config merges to hand the slots over.
         /// A node shutting down does not release the hold.
         /// </summary>
