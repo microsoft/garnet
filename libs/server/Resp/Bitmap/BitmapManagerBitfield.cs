@@ -429,6 +429,8 @@ namespace Garnet.server
 
             #region incrByValue
             var overflow = CheckBitfieldOverflow(oldValue, incrementByValue, out var newValue, encoding, overflowType, signed);
+            if (overflow)
+                return (newValue, true);
             #endregion
 
             #region setValue

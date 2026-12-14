@@ -2300,7 +2300,7 @@ namespace Garnet.test
                     db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i" + bitCount.ToString(), "#" + offset.ToString(), incrBy);
                     (expectedResult, overflow) = CheckSignedBitfieldOverflow(value, incrBy, (byte)bitCount, 2);
 
-                    if (overflow) values.Add(0);
+                    if (overflow) values.Add(value);
                     else values.Add(expectedResult);
                 }
 
@@ -2847,12 +2847,11 @@ namespace Garnet.test
             ClassicAssert.AreEqual(long.MaxValue, satResult);
             ClassicAssert.AreEqual(long.MaxValue, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
-            // Overflow direction: FAIL reports the overflow via a nil reply. (Whether the stored
-            // value itself is left untouched on FAIL is a separate, pre-existing question that
-            // applies at every bitCount, not something this fix changes - not asserted here.)
+            // Overflow direction: FAIL returns nil and preserves the stored value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MaxValue - 5);
             var failResult = (RedisResult[])db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i64", 0, 100);
             ClassicAssert.IsTrue(failResult[0].IsNull);
+            ClassicAssert.AreEqual(long.MaxValue - 5, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
             // Underflow direction: SAT clamps to long.MinValue and stores the clamped value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MinValue + 5);
@@ -2860,10 +2859,34 @@ namespace Garnet.test
             ClassicAssert.AreEqual(long.MinValue, satUnderflowResult);
             ClassicAssert.AreEqual(long.MinValue, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
 
-            // Underflow direction: FAIL reports the overflow via a nil reply.
+            // Underflow direction: FAIL returns nil and preserves the stored value.
             db.Execute("BITFIELD", (RedisKey)key, "SET", "i64", 0, long.MinValue + 5);
             var failUnderflowResult = (RedisResult[])db.Execute("BITFIELD", (RedisKey)key, "OVERFLOW", "FAIL", "INCRBY", "i64", 0, -100);
             ClassicAssert.IsTrue(failUnderflowResult[0].IsNull);
+            ClassicAssert.AreEqual(long.MinValue + 5, (long)db.Execute("BITFIELD", (RedisKey)key, "GET", "i64", 0));
+        }
+
+        [TestCase("FA", "u8", 0, 10)]
+        [TestCase("4142434445464748", "u16", 4, 65535)]
+        [TestCase("7F42", "i8", 0, 1)]
+        [TestCase("8042", "i8", 0, -1)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldFailedIncrementPreservesValue(string initialHex, string encoding, int offset, long increment)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldFailedIncrementPreservesValue);
+            var initialValue = Convert.FromHexString(initialHex);
+            db.StringSet(key, initialValue);
+
+            var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", encoding, offset, increment);
+            ClassicAssert.IsTrue(result[0].IsNull);
+            ClassicAssert.AreEqual(initialValue, (byte[])db.StringGet(key));
+
+            result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", "FAIL", "INCRBY", encoding, offset, increment, "GET", "u8", 0);
+            ClassicAssert.IsTrue(result[0].IsNull);
+            ClassicAssert.AreEqual(initialValue[0], (long)result[1]);
+            ClassicAssert.AreEqual(initialValue, (byte[])db.StringGet(key));
         }
 
         [Order(42)]
