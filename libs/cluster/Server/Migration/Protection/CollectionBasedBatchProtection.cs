@@ -60,6 +60,14 @@ namespace Garnet.cluster
                 membershipFilter.Add(key.ReadOnlySpan);
         }
 
+        /// <summary>
+        /// Add <paramref name="key"/> to the published protection without rebuilding it, for keys collected one at a time
+        /// while the protection stays published. Callers serialize additions. A reader may miss a key while it is being
+        /// added, so the key must stay protected otherwise until an epoch barrier follows the addition.
+        /// </summary>
+        /// <param name="key">The key to protect.</param>
+        internal void Protect(ReadOnlySpan<byte> key) => membershipFilter.Add(key);
+
         /// <inheritdoc/>
         public void PublishStateTransition(BatchState next)
         {
@@ -80,27 +88,36 @@ namespace Garnet.cluster
         {
             foreach (var operation in operations)
             {
-                ref var batchProtection = ref operation.BatchProtection;
-                if (!batchProtection.Contains(keyHash))
-                    continue;
-
-                switch (batchProtection.state)
-                {
-                    case BatchState.Idle:
-                        break;
-                    case BatchState.Transmitting:
-                        if (!readOnly)
-                            return false;
-                        break;
-                    case BatchState.Deleting:
-                        return false;
-                    default:
-                        ThrowInvalidState(batchProtection.state);
-                        break;
-                }
+                if (!operation.BatchProtection.CanAccess(keyHash, readOnly))
+                    return false;
             }
 
             return true;
+        }
+
+        /// <summary>
+        /// Whether this protection lets a request on the key proceed: it blocks while it may hold the key and is
+        /// <see cref="BatchState.Deleting"/>, or is <see cref="BatchState.Transmitting"/> and the request writes.
+        /// </summary>
+        /// <param name="keyHash">Unmasked MurmurHash2x64A hash of the requested key.</param>
+        /// <param name="readOnly">Whether the request only reads the key.</param>
+        internal bool CanAccess(ulong keyHash, bool readOnly)
+        {
+            if (!membershipFilter.Contains(keyHash))
+                return true;
+
+            switch (state)
+            {
+                case BatchState.Idle:
+                    return true;
+                case BatchState.Transmitting:
+                    return readOnly;
+                case BatchState.Deleting:
+                    return false;
+                default:
+                    ThrowInvalidState(state);
+                    return false;
+            }
         }
 
         /// <summary>

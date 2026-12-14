@@ -116,6 +116,19 @@ namespace Garnet.cluster
         readonly MigrateOperation<CollectionBasedBatchProtection<KeysMigrationFilter>>[] keysMigrateOperations;
 
         /// <summary>
+        /// Protection of the vector set keys of a MIGRATE ... SLOTS session. Each is found while its batch transmits, but is
+        /// transmitted and deleted only after the last batch, once its element data has moved. Published
+        /// <see cref="BatchState.Transmitting"/> for the whole session, so a key added here stays protected from writes after
+        /// its batch commits, until it is deleted.
+        /// </summary>
+        CollectionBasedBatchProtection<KeysMigrationFilter> deferredKeysProtection;
+
+        /// <summary>
+        /// Serializes additions to <see cref="deferredKeysProtection"/> from parallel migrate operations.
+        /// </summary>
+        readonly Lock deferredKeysLock = new();
+
+        /// <summary>
         /// MigrateSession Constructor
         /// </summary>
         /// <param name="clusterSession"></param>
@@ -180,6 +193,8 @@ namespace Garnet.cluster
                 slotsParallelMigrateOperations = new MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[clusterProvider.serverOptions.ParallelMigrateTaskCount];
                 for (var i = 0; i < slotsParallelMigrateOperations.Length; i++)
                     slotsParallelMigrateOperations[i] = new(this, new(new BucketedBloomFilter(keySendBatchSize)), maxBatchSize: keySendBatchSize + 1);
+                deferredKeysProtection = new(new KeysMigrationFilter());
+                deferredKeysProtection.PublishStateTransition(BatchState.Transmitting);
             }
             else
             {

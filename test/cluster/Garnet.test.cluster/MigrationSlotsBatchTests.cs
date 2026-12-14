@@ -47,6 +47,7 @@ namespace Garnet.test.cluster
             session?.Dispose();
 #if DEBUG
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
 #endif
@@ -69,6 +70,7 @@ namespace Garnet.test.cluster
                 context.TearDown();
 #if DEBUG
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
 #endif
@@ -478,6 +480,42 @@ namespace Garnet.test.cluster
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
             Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
+        [TestCase("DEL")]
+        [TestCase("PEXPIRE")]
+        [CancelAfter(60000)]
+        public async Task DeferredVectorSetKeysStayProtectedUntilDeleted(string command, CancellationToken cancellationToken)
+        {
+            const string vectorSet = "{slot-batch}vector-set";
+            // The vector set is scanned in the first batch, but its key is transmitted and deleted only after the last batch.
+            await CreateOperationAsync(1, prepare: false, keyCount: 0);
+            Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", "1", "2", "3", "element")
+                .WaitAsync(cancellationToken), Is.EqualTo("1"));
+            for (var i = 0; i < KeyCount; i++)
+                Assert.That(await source.ExecuteAsync("SET", Key(i), $"value-{i}"), Is.EqualTo("OK"));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting, cancellationToken);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting, cancellationToken);
+
+            // The first batch is committed; generic writes to its deferred vector set key must wait for its deletion.
+            using var writer = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            writer.Connect();
+            var write = command == "DEL"
+                ? writer.ExecuteAsync("DEL", vectorSet)
+                : writer.ExecuteAsync("PEXPIRE", vectorSet, "1");
+            Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
+            Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
+            Assert.That(await target.ExecuteAsync("VCARD", vectorSet), Is.EqualTo("1"));
+            Assert.That(await target.ExecuteAsync("PTTL", vectorSet), Is.EqualTo("-1"));
         }
 
         [TestCase(1)]
