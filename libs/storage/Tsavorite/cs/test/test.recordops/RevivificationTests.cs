@@ -1719,6 +1719,8 @@ namespace Tsavorite.test.Revivification
     {
         class CopyUpdateFunctions : TestObjectFunctions
         {
+            internal Action afterPublish;
+
             public override bool InPlaceWriter(ref LogRecord logRecord, ref TestObjectInput input, IHeapObject srcValue, ref TestObjectOutput output, ref UpsertInfo upsertInfo)
                 => false;
 
@@ -1727,6 +1729,18 @@ namespace Tsavorite.test.Revivification
 
             public override bool InPlaceDeleter(ref LogRecord logRecord, ref DeleteInfo deleteInfo)
                 => false;
+
+            public override void PostInitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref TestObjectInput input, IHeapObject srcValue, ref TestObjectOutput output, ref UpsertInfo upsertInfo)
+                => afterPublish?.Invoke();
+
+            public override bool PostCopyUpdater<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref TestObjectInput input, ref TestObjectOutput output, ref RMWInfo rmwInfo)
+            {
+                afterPublish?.Invoke();
+                return base.PostCopyUpdater(in srcLogRecord, ref dstLogRecord, in sizeInfo, ref input, ref output, ref rmwInfo);
+            }
+
+            public override void PostInitialDeleter(ref LogRecord dstLogRecord, ref DeleteInfo deleteInfo)
+                => afterPublish?.Invoke();
         }
 
         [TearDown]
@@ -1825,6 +1839,87 @@ namespace Tsavorite.test.Revivification
             Assert.That(readStatus.Found, Is.EqualTo(updateOp != UpdateOp.Delete));
             if (updateOp != UpdateOp.Delete)
                 Assert.That(output.value.value, Is.EqualTo(2));
+        }
+
+        [Test]
+        [Category(RevivificationCategory)]
+        public void PauseAfterPublicationDoesNotLeakElidedHeap([Values] UpdateOp updateOp, [Values] RevivificationEnabled revivification)
+        {
+            using var log = new NullDevice();
+            using var objectLog = new NullDevice();
+            using var store = new TsavoriteKV<ClassStoreFunctions, ClassAllocator>(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                ObjectLogDevice = objectLog,
+                PageSize = 1L << 12,
+                LogMemorySize = 1L << 16,
+                MaxInlineKeySize = 1,
+                RevivificationSettings = revivification == RevivificationEnabled.Reviv ? RevivificationSettings.PowerOf2Bins : null
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new TestObjectValue.Serializer()),
+                (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            var tracker = new LogSizeTracker<ClassStoreFunctions, ClassAllocator>(store.Log, 1L << 16, 0, 0, logger: null);
+            store.Log.SetLogSizeTracker(tracker);
+            var functions = new CopyUpdateFunctions();
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, CopyUpdateFunctions>(functions);
+            var context = session.BasicContext;
+            var key = new TestObjectKey { key = 0 };
+            var sourceAddress = store.Log.TailAddress;
+            Assert.That(context.Upsert(key, new TestObjectValue { value = 1 }).Record.Created, Is.True);
+            Task pause = null;
+            functions.afterPublish = () =>
+            {
+                pause = Task.Factory.StartNew(() => store.PauseRevivification(TimeSpan.FromSeconds(10), CancellationToken.None),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+                Assert.That(() => store.RevivificationManager.IsPaused, Is.True.After(10_000, 1));
+                Assert.That(pause.IsCompleted, Is.False, "The pause must wait for the writer's cleanup before capturing a scan range.");
+            };
+
+            try
+            {
+                var input = new TestObjectInput { value = 1 };
+                var status = updateOp switch
+                {
+                    UpdateOp.Upsert => context.Upsert(key, new TestObjectValue { value = 2 }),
+                    UpdateOp.RMW => context.RMW(key, ref input),
+                    UpdateOp.Delete => context.Delete(key),
+                    _ => throw new InvalidOperationException()
+                };
+                Assert.That(status.IsPending, Is.False);
+                Assert.That(pause, Is.Not.Null);
+                Assert.That(pause.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                pause.GetAwaiter().GetResult();
+                Assert.That(RevivificationTestUtils.GetFreeRecordCount(store), Is.Zero, "A pending pause must still prevent pool additions.");
+
+                store.epoch.Resume();
+                try
+                {
+                    OperationStackContext<ClassStoreFunctions, ClassAllocator> stackContext = new(store.storeFunctions.GetKeyHashCode64(key));
+                    Assert.That(store.FindTag(ref stackContext.hei), Is.True);
+                    var replacement = store.hlog.CreateLogRecord(stackContext.hei.Address);
+                    var expectedHeap = replacement.KeyOverflow.HeapMemorySize + replacement.GetValueHeapMemorySize();
+                    Assert.That(tracker.LogHeapSizeBytes, Is.EqualTo(expectedHeap), "Only the replacement's heap must remain charged.");
+                    var source = store.hlog.CreateLogRecord(sourceAddress);
+                    Assert.That(source.Info.Invalid, Is.True);
+                    Assert.That(source.CalculateHeapMemorySize(), Is.Zero, "An invalid source must not retain unaccounted heap.");
+                }
+                finally
+                {
+                    store.epoch.Suspend();
+                }
+
+                store.Log.FlushAndEvict(wait: true);
+                Assert.That(tracker.LogHeapSizeBytes, Is.Zero, "Eviction must release the replacement without leaving an accounting residual.");
+            }
+            finally
+            {
+                if (pause is not null)
+                {
+                    Assert.That(pause.Wait(TimeSpan.FromSeconds(10)), Is.True);
+                    pause.GetAwaiter().GetResult();
+                    store.ResumeRevivification();
+                }
+            }
         }
     }
 

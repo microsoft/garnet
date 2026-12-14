@@ -172,9 +172,10 @@ namespace Tsavorite.core
             Debug.Assert(logRecord.Info.IsClosed, "Expected a Closed record in TryTransferToFreeList");
 
             // If its address is not revivifiable, just leave it orphaned and invalid.
-            if (RevivificationManager.IsPaused || logicalAddress < GetMinRevivifiableAddress())
+            if (logicalAddress < GetMinRevivifiableAddress())
                 return false;
 
+            // A pending pause's epoch barrier waits for this operation's cleanup. TryAdd separately prevents pool additions.
             // Application-level dispose (storeFunctions.OnDispose) was already called at the delete site.
             // Call hlog.OnDispose with RevivificationFreeList to clear the key for freelist reuse
             // (Deleted reason passes clearKey=false, but freelist reuse needs the key space cleared).
