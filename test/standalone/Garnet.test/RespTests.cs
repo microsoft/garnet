@@ -5650,7 +5650,7 @@ namespace Garnet.test
         {
             using var request = TestUtils.CreateRequest(countResponseType: CountResponseType.Newlines);
 
-            var response = request.SendCommands(command, "PING");
+            var response = request.SendCommands(command, "PING", numTokensCmd1: expectedResponse.AsSpan().Count('\n'));
             TestUtils.AssertEqualUpToExpectedLength(expectedResponse + "+PONG\r\n", response);
         }
 
