@@ -120,8 +120,8 @@ namespace Garnet.server
                 var neg = incrBy < 0;
                 //get absolute value of given increment
                 var absIncrBy = incrBy < 0 ? (ulong)(~incrBy) + 1UL : (ulong)incrBy;
-                //overflow if absolute increment is larger than diff of maxVal and current value
-                var overflow = (absIncrBy > maxAdd);
+                // Positive increments overflow when they exceed the remaining range.
+                var overflow = !neg && absIncrBy > maxAdd;
                 //underflow if absolute increment bigger than increment and increment is negative
                 var underflow = (absIncrBy > value) && neg;
 

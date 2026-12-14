@@ -2110,8 +2110,8 @@ namespace Garnet.test
             bool neg = incrBy < 0 ? true : false;
             //get absolute value of given increment
             ulong absIncrBy = incrBy < 0 ? (ulong)(~incrBy) + 1UL : (ulong)incrBy;
-            //overflow if absolute increment is larger than diff of maxVal and current value
-            bool overflow = (absIncrBy > maxAdd);
+            // Positive increments overflow when they exceed the remaining range.
+            bool overflow = !neg && absIncrBy > maxAdd;
             //underflow if absolute increment bigger than increment and increment is negative
             bool underflow = (absIncrBy > value) && neg;
 
@@ -2135,6 +2135,31 @@ namespace Garnet.test
                     return (result, false);
             }
             return (0, true);
+        }
+
+        [TestCase("u8", 250L, -10L, "SAT", 240L)]
+        [TestCase("u8", 250L, -10L, "FAIL", 240L)]
+        [TestCase("u8", 250L, -250L, "SAT", 0L)]
+        [TestCase("u8", 250L, -250L, "FAIL", 0L)]
+        [TestCase("u8", 250L, -251L, "SAT", 0L)]
+        [TestCase("u8", 250L, -251L, "FAIL", null)]
+        [TestCase("u8", 250L, long.MinValue, "SAT", 0L)]
+        [TestCase("u8", 250L, long.MinValue, "FAIL", null)]
+        [TestCase("u63", long.MaxValue, -long.MaxValue, "SAT", 0L)]
+        [TestCase("u63", long.MaxValue, -long.MaxValue, "FAIL", 0L)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldUnsignedDecrementTest(string encoding, long initialValue, long increment, string overflowMode, long? expectedResult)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldUnsignedDecrementTest);
+            db.Execute("BITFIELD", key, "SET", encoding, 0, initialValue);
+
+            var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "INCRBY", encoding, 0, increment);
+            ClassicAssert.AreEqual(!expectedResult.HasValue, result[0].IsNull);
+            if (expectedResult.HasValue)
+                ClassicAssert.AreEqual(expectedResult.Value, (long)result[0]);
+            ClassicAssert.AreEqual(expectedResult ?? initialValue, (long)db.Execute("BITFIELD", key, "GET", encoding, 0));
         }
 
         [Test, Order(30)]
