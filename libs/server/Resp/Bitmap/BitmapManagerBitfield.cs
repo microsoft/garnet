@@ -372,7 +372,7 @@ namespace Garnet.server
             #endregion
 
             #region checkOverflow
-            if (overflowType == (byte)BitFieldOverflow.FAIL && CheckBitfieldOverflow(oldValue, 0, out _, encoding, overflowType, signed))
+            if (overflowType != (byte)BitFieldOverflow.WRAP && CheckBitfieldOverflow(0, newValue, out newValue, encoding, overflowType, signed))
                 return (0, true);
             #endregion
 

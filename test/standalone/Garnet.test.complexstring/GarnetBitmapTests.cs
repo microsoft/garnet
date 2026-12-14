@@ -1577,6 +1577,50 @@ namespace Garnet.test
             }
         }
 
+        [TestCase("i8", 200L)]
+        [TestCase("i8", -200L)]
+        [TestCase("i8", 127L)]
+        [TestCase("u8", 300L)]
+        [TestCase("u8", -1L)]
+        [TestCase("i1", 1L)]
+        [TestCase("u63", long.MinValue)]
+        [TestCase("i64", long.MinValue)]
+        [TestCase("i64", long.MaxValue)]
+        [Category("BITFIELD")]
+        public void BitmapBitfieldSetOverflowTest(string encoding, long newValue)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = nameof(BitmapBitfieldSetOverflowTest);
+            const int Offset = 4;
+            var initialValue = Convert.FromHexString("4142434445464748494A4B4C4D4E4F50");
+            var signed = encoding[0] == 'i';
+            var bitCount = int.Parse(encoding.AsSpan(1));
+            var minValue = signed ? -((Int128)1 << (bitCount - 1)) : 0;
+            var maxValue = signed ? -minValue - 1 : ((Int128)1 << bitCount) - 1;
+            var outOfRange = newValue < minValue || newValue > maxValue;
+            db.StringSet(key, initialValue);
+            var oldValue = (long)db.Execute("BITFIELD", key, "GET", encoding, Offset);
+
+            foreach (var overflowMode in new[] { "WRAP", "SAT", "FAIL" })
+            {
+                db.StringSet(key, initialValue);
+                var result = (RedisResult[])db.Execute("BITFIELD", key, "OVERFLOW", overflowMode, "SET", encoding, Offset, newValue);
+                var rejected = overflowMode == "FAIL" && outOfRange;
+                var expectedBytes = (byte[])initialValue.Clone();
+                if (!rejected)
+                {
+                    var storedValue = overflowMode == "SAT" ? (long)Int128.Clamp(newValue, minValue, maxValue) : newValue;
+                    setSignedBitfield(ref expectedBytes, Offset, (ulong)bitCount, storedValue);
+                }
+
+                ClassicAssert.AreEqual(rejected, result[0].IsNull, overflowMode);
+                if (!rejected)
+                    ClassicAssert.AreEqual(oldValue, (long)result[0], overflowMode);
+                ClassicAssert.AreEqual(expectedBytes, (byte[])db.StringGet(key), overflowMode);
+            }
+        }
+
         [Test, Order(26)]
         [Category("BITFIELD")]
         public void BitmapBitfieldSetTest_LTM()
