@@ -1200,8 +1200,10 @@ namespace Garnet.server
 
             Debug.Assert(cmd != RespCommand.NONE, "ParseCommand should never return NONE - expected INVALID for unrecognized commands");
             Debug.Assert(count >= 0 || cmd == RespCommand.INVALID, "Argument count must be non-negative for valid commands");
-            if (count > RespLimits.MaxRequestArrayLength)
+            if ((uint)count > RespLimits.MaxRequestArrayLength)
             {
+                if (count < 0)
+                    RespParsingException.ThrowInvalidLength(count);
                 RespParsingException.ThrowExcessiveArgumentCount(count, RespLimits.MaxRequestArrayLength);
             }
 
@@ -1328,6 +1330,9 @@ namespace Garnet.server
                 success = false;
                 return RespCommand.INVALID;
             }
+
+            if (count == 0)
+                RespParsingException.ThrowInvalidLength(count);
 
             // Move readHead to start of command payload
             readHead = (int)(ptr - recvBufferPtr);
