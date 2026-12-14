@@ -98,9 +98,8 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Serialize CheckpointEntry
+        /// Serialize a checkpoint entry.
         /// </summary>
-        /// <returns></returns>
         public byte[] ToByteArray()
         {
             var ms = new MemoryStream();

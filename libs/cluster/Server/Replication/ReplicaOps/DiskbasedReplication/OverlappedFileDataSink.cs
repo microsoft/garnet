@@ -182,7 +182,7 @@ namespace Garnet.cluster
             _ = queue.Writer.TryComplete();
             try
             {
-                // Each write is bounded by the timeout, so the writer finishes; the device must not close under it.
+                // Issued writes must finish before the device closes, even after cancellation or timeout.
                 AsyncUtils.BlockingWait(writer);
             }
             catch (Exception ex)
@@ -243,7 +243,7 @@ namespace Garnet.cluster
                 _ = Interlocked.CompareExchange(ref failure, ex, null);
                 logger?.LogError(ex, "Writing {type} checkpoint file at address {address} failed", Type, pending.Address);
 
-                // A timed-out write may still read its buffer, so only a buffer never issued can be returned here.
+                // Only return a buffer when no device write was issued.
                 // Releasing the slot lets a receiving thread blocked on a buffer observe the failure.
                 if (!writeStarted)
                     pending.Buffer.Return();
@@ -263,8 +263,14 @@ namespace Garnet.cluster
             }
             catch (TimeoutException)
             {
+                await context.Completion.Task.ConfigureAwait(false);
                 throw new GarnetException(
                     $"Timed out writing {Type} checkpoint file at address {pending.Address} (requested {pending.Length} bytes)");
+            }
+            catch (OperationCanceledException)
+            {
+                await context.Completion.Task.ConfigureAwait(false);
+                throw;
             }
 
             if (result.ErrorCode != 0)

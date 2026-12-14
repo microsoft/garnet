@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -83,6 +84,20 @@ namespace Garnet.cluster
 
         /// <inheritdoc/>
         public IGarnetServer Server { get; set; }
+
+        /// <inheritdoc/>
+        public string ClientName
+        {
+            get => clientName;
+            set
+            {
+                clientName = value;
+                clientAttachId = ReplicaAttachConnectionName.TryParse(value, out var attachId) ? attachId : null;
+            }
+        }
+
+        string clientName;
+        Guid? clientAttachId;
 
         private StringBasicContext stringBasicContext;
         private VectorBasicContext vectorBasicContext;
