@@ -78,7 +78,7 @@ namespace Garnet.test
         {
             await CheckForbiddenInTransactionAsync(DoScanWithTypeAsync).ConfigureAwait(false);
 
-            static Task<RedisResult> DoScanWithTypeAsync(IDatabase tran)
+            static Task<string> DoScanWithTypeAsync(GarnetClientSession tran)
             {
                 return tran.ExecuteAsync("SCAN", "*", "TYPE", "HASH");
             }
@@ -89,7 +89,7 @@ namespace Garnet.test
         {
             await CheckForbiddenInTransactionAsync(DoHCollectAsync).ConfigureAwait(false);
 
-            static Task<RedisResult> DoHCollectAsync(IDatabase tran)
+            static Task<string> DoHCollectAsync(GarnetClientSession tran)
             {
                 return tran.ExecuteAsync("HCOLLECT", "*");
             }
@@ -100,7 +100,7 @@ namespace Garnet.test
         {
             await CheckForbiddenInTransactionAsync(DoZCollectAsync).ConfigureAwait(false);
 
-            static Task<RedisResult> DoZCollectAsync(IDatabase tran)
+            static Task<string> DoZCollectAsync(GarnetClientSession tran)
             {
                 return tran.ExecuteAsync("ZCOLLECT", "*");
             }
@@ -189,73 +189,20 @@ namespace Garnet.test
         /// Helper which sets up a transaction, queues up a provided command, and then checks that the transaction aborts.
         /// </summary>
         /// <returns></returns>
-        private static async Task CheckForbiddenInTransactionAsync(Func<IDatabase, Task<RedisResult>> queueCommand)
+        private static async Task CheckForbiddenInTransactionAsync(Func<GarnetClientSession, Task<string>> queueCommand)
         {
-            var config = TestUtils.GetConfig(allowAdmin: true);
-            config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
-            using var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false);
+            using var session = TestUtils.GetGarnetClientSession();
 
-            var db = redis.GetDatabase();
+            await session.ConnectAsync().ConfigureAwait(false);
 
-            ClassicAssert.IsTrue(await db.StringSetAsync("foo", "bar").ConfigureAwait(false));
+            ClassicAssert.AreEqual("OK", await session.ExecuteAsync("SET", "foo", "bar").ConfigureAwait(false));
 
-            var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
+            var startTran = await session.ExecuteAsync("MULTI").ConfigureAwait(false);
             ClassicAssert.AreEqual("OK", startTran);
 
-            var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => queueCommand(db));
+            var exc = ClassicAssert.ThrowsAsync<Exception>(() => queueCommand(session));
             ClassicAssert.IsTrue(exc.Message.EndsWith(" is currently unsupported inside a transaction."));
         }
-
-        ///// <summary>
-        ///// Helper which sets up transactions, forces a dangerous mutation, runs the provided command, and then reports deadlocks.
-        ///// 
-        ///// On no deadlock, returns the result of the queued command.
-        ///// </summary>
-        //private static async Task<RedisResult> RunInTransactionAsync(string mutateKey, Func<IDatabase, Task<RedisResult>> queueCommand)
-        //{
-        //    var config = TestUtils.GetConfig(allowAdmin: true);
-        //    config.HeartbeatInterval = TimeSpan.MaxValue; // Keep the PINGs out of the transactions
-
-        //    while (true)
-        //    {
-        //        using (var redis = await ConnectionMultiplexer.ConnectAsync(config).ConfigureAwait(false))
-        //        {
-        //            try
-        //            {
-        //                var db = redis.GetDatabase(0);
-
-        //                var startTran = (string)await db.ExecuteAsync("MULTI").ConfigureAwait(false);
-        //                ClassicAssert.AreEqual("OK", startTran);
-        //                var setTran = (string)await db.ExecuteAsync("SET", [mutateKey, "x"]).ConfigureAwait(false);
-        //                ClassicAssert.AreEqual("QUEUED", setTran);
-
-        //                var commandTran = (string)await queueCommand(db).ConfigureAwait(false);
-        //                ClassicAssert.AreEqual("QUEUED", commandTran);
-
-        //                var execTask = db.ExecuteAsync("EXEC");
-        //                var timeoutTask = Task.Delay(TimeSpan.FromSeconds(1));
-
-        //                _ = await Task.WhenAny(execTask, timeoutTask).ConfigureAwait(false);
-        //                ClassicAssert.IsTrue(execTask.IsCompletedSuccessfully, "Transaction deadlocked, EXEC did not complete in time");
-
-        //                var execTran = (RedisResult[])await execTask.ConfigureAwait(false);
-        //                ClassicAssert.AreEqual(2, execTran.Length);
-        //                ClassicAssert.AreEqual("OK", (string)execTran[0]);
-
-        //                return execTran[1];
-        //            }
-        //            catch (RedisConnectionException e) when (e.InnerException?.Message?.Contains("PING: SimpleString: QUEUED") ?? false)
-        //            {
-        //                // SE.Redis fights us a bit here by injecting PINGs - give us one clean retry
-        //                continue;
-        //            }
-        //            finally
-        //            {
-        //                redis.Close(allowCommandsToComplete: false);
-        //            }
-        //        }
-        //    }
-        //}
 
         /// <summary>
         /// Helper which sets up transactions, forces a dangerous mutation, runs the provided command, and then reports deadlocks.
