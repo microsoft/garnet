@@ -56,7 +56,10 @@ namespace Garnet.cluster
                         }
                         DeleteKeys();
                     }
-                    PublishStateTransition(BatchState.Committed);
+
+                    // Releasing protection needs no barrier: a request that still sees the previous state waits and retries,
+                    // and the next batch's keys are not protected until its Transmitting barrier.
+                    PublishStateTransition(BatchState.Idle);
 
                     batch.Clear();
                     batchStart = cursor;
@@ -64,7 +67,6 @@ namespace Garnet.cluster
                         cursor = ScanBatch(cursor);
                 }
 
-                PublishStateTransition(BatchState.Idle);
                 return true;
 
                 long ScanBatch(long cursor)

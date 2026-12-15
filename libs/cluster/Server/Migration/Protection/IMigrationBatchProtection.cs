@@ -17,7 +17,8 @@ namespace Garnet.cluster
     /// <para>
     /// One writer (the migrate operation) calls <see cref="Prepare"/> and <see cref="PublishStateTransition"/>; any number of
     /// client sessions read its published state through an <see cref="IKeyProtectionPolicy"/>. The session runs an epoch barrier after every published transition
-    /// except the one to <see cref="BatchState.Idle"/>, which is what makes the plain field writes visible in order.
+    /// that adds protection (to <see cref="BatchState.Transmitting"/> or <see cref="BatchState.Deleting"/>), which is what makes
+    /// the plain field writes visible in order. Releasing to <see cref="BatchState.Idle"/> needs no barrier.
     /// </para>
     /// </remarks>
     /// <typeparam name="TSelf">The implementing struct.</typeparam>
@@ -25,9 +26,9 @@ namespace Garnet.cluster
         where TSelf : struct, IMigrationBatchProtection<TSelf>
     {
         /// <summary>
-        /// Whether a batch must be deleted from the source before it is committed.
+        /// Whether a batch must be deleted from the source before its protection is released.
         /// When true, the migrate operation publishes <see cref="BatchState.Deleting"/> and deletes the batch's keys before
-        /// publishing <see cref="BatchState.Committed"/>.
+        /// publishing <see cref="BatchState.Idle"/>.
         /// </summary>
         static abstract bool RequiresLocalDelete { get; }
 
@@ -44,7 +45,7 @@ namespace Garnet.cluster
 
         /// <summary>
         /// Build the batch protection for <paramref name="batch"/>, replacing the previous batch's.
-        /// Call only while nothing is protected (<see cref="BatchState.Idle"/> or <see cref="BatchState.Committed"/>).
+        /// Call only while nothing is protected (<see cref="BatchState.Idle"/>).
         /// Clients do not see the batch until <see cref="BatchState.Transmitting"/> is published.
         /// </summary>
         void Prepare(in CollectedBatch batch);

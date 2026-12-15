@@ -25,7 +25,7 @@ namespace Garnet.cluster
         /// Reads the published batch state before the existence check. The existence check is only meaningful once the
         /// state rules out deletion: a key's deletion runs during <see cref="BatchState.Deleting"/> without waiting for
         /// requests already holding their epoch, so checking existence first could observe a key that is deleted and
-        /// committed before the state is read, and serve the request on the source.
+        /// released before the state is read, and serve the request on the source.
         /// With no migrate session for the slot, no batch is in flight and ownership follows existence alone.
         /// </remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

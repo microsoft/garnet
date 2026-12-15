@@ -1572,7 +1572,7 @@ namespace Garnet.test.cluster
             void ReleaseBatch()
             {
                 if (keysWorker?.State == BatchState.Deleting)
-                    keysWorker.PublishStateTransition(BatchState.Committed);
+                    keysWorker.PublishStateTransition(BatchState.Idle);
             }
         }
 

@@ -186,14 +186,8 @@ namespace Garnet.cluster
             // Delete keys
             migrateTask.DeleteKeys();
 
-            // Transition to Committed to release waiting operations
-            migrateTask.PublishStateTransition(BatchState.Committed);
-            if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
-            {
-                logger?.LogError("Failed to release MIGRATE KEYS batch protection");
-                return false;
-            }
-            migrationCancellationToken.ThrowIfCancellationRequested();
+            // Release waiting operations; they retry and get ASK because the keys no longer exist here
+            migrateTask.PublishStateTransition(BatchState.Idle);
             return true;
         }
 

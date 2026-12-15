@@ -2850,7 +2850,6 @@ Behavior depends on the published batch state:
 | `Idle` | ✅ Allowed | ✅ Allowed |
 | `Transmitting` | ✅ Allowed | ❌ **Returns `-TRYAGAIN`** |
 | `Deleting` | ❌ Returns `-TRYAGAIN` | ❌ Returns `-TRYAGAIN` |
-| `Committed` | ✅ Allowed | ✅ Allowed |
 
 During the `Transmitting` phase — while the CPR snapshot is being taken and streamed —
 write commands return a `-TRYAGAIN` error immediately, signaling the client to retry later.

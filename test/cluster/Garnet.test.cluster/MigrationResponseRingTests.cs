@@ -293,8 +293,8 @@ namespace Garnet.test.cluster
             SetState(BatchState.Transmitting);
             Measure("transmitting-read", key, readOnly: true, expected: true);
             Measure("transmitting-write", key, readOnly: false, expected: false);
-            SetState(BatchState.Committed);
-            Measure("migrated", key, readOnly: false, expected: true);
+            SetState(BatchState.Idle);
+            Measure("released", key, readOnly: false, expected: true);
 
             var (countAllocations, sessionTotal) = Task.Factory.StartNew(() =>
             {
@@ -929,7 +929,7 @@ namespace Garnet.test.cluster
             var previousHash = HashUtils.MurmurHash2x64A("previous-filter-key"u8);
             batchProtection.PublishStateTransition(BatchState.Transmitting);
             batchProtection.PublishStateTransition(BatchState.Deleting);
-            batchProtection.PublishStateTransition(BatchState.Committed);
+            batchProtection.PublishStateTransition(BatchState.Idle);
             batch.Clear();
 
             ReadOnlySpan<byte> key = "migration-filter-key"u8;
@@ -1217,9 +1217,9 @@ namespace Garnet.test.cluster
 #endif
 
         [TestCase(BatchState.Idle, BatchState.Deleting, true, false)]
-        [TestCase(BatchState.Committed, BatchState.Transmitting, false, false)]
+        [TestCase(BatchState.Idle, BatchState.Transmitting, false, false)]
         [TestCase(BatchState.Transmitting, BatchState.Deleting, true, false)]
-        [TestCase(BatchState.Transmitting, BatchState.Committed, true, true)]
+        [TestCase(BatchState.Transmitting, BatchState.Idle, true, true)]
         public void AccessChecksPreserveProtectionAcrossSketchSizes(BatchState first, BatchState second, bool readOnly, bool expected)
         {
             var operations = CreateSlotOperations();
@@ -1256,8 +1256,6 @@ namespace Garnet.test.cluster
         [TestCase(BatchState.Deleting, true, true, KeyAccess.Wait)]
         [TestCase(BatchState.Deleting, true, false, KeyAccess.Wait)]
         [TestCase(BatchState.Deleting, false, true, KeyAccess.Wait)]
-        [TestCase(BatchState.Committed, false, true, KeyAccess.Ok)]
-        [TestCase(BatchState.Committed, false, false, KeyAccess.Ask)]
         public unsafe void CollectionBasedPolicyChecksProtectionBeforeExistence(BatchState state, bool readOnly, bool exists, KeyAccess expected)
         {
             CreateOperation(1);

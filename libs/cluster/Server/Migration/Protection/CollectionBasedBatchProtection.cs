@@ -10,8 +10,8 @@ using Garnet.server;
 namespace Garnet.cluster
 {
     /// <summary>
-    /// Key-based protection: a Bloom filter over the batch's keys, and deletion of each batch from the source before it
-    /// is committed. <see cref="CollectionBasedKeyProtectionPolicy"/> decides client requests from it, with an existence check for ownership.
+    /// Key-based protection: a Bloom filter over the batch's keys, and deletion of each batch from the source before its
+    /// protection is released. <see cref="CollectionBasedKeyProtectionPolicy"/> decides client requests from it, with an existence check for ownership.
     /// </summary>
     /// <remarks>
     /// The protocol of the former MigrationBatch sketch, behind <see cref="IMigrationBatchProtection{TSelf}"/>.
@@ -45,9 +45,8 @@ namespace Garnet.cluster
         /// <inheritdoc/>
         public void Prepare(in CollectedBatch batch)
         {
-            Debug.Assert(state is BatchState.Idle or BatchState.Committed, $"Cannot prepare a batch while {state} is published");
+            Debug.Assert(state == BatchState.Idle, $"Cannot prepare a batch while {state} is published");
             membershipFilter.Clear();
-            state = BatchState.Idle;
             if (batch.Keys != null)
             {
                 foreach (var (ns, key, hasNamespace) in batch.Keys)
@@ -88,7 +87,6 @@ namespace Garnet.cluster
                 switch (batchProtection.state)
                 {
                     case BatchState.Idle:
-                    case BatchState.Committed:
                         break;
                     case BatchState.Transmitting:
                         if (!readOnly)
@@ -113,15 +111,14 @@ namespace Garnet.cluster
         internal bool Contains(ulong keyHash) => membershipFilter.Contains(keyHash);
 
         /// <summary>
-        /// Transitions: Idle → Transmitting → Deleting → Committed, and back to Idle from any state
-        /// (batch retired, or migration failed and released its protection).
+        /// Transitions: Idle → Transmitting → Deleting, and back to Idle from any state
+        /// (batch sent and deleted, or migration failed and released its protection).
         /// </summary>
         static bool IsValidTransition(BatchState current, BatchState next)
             => next == BatchState.Idle || (current, next) switch
             {
                 (BatchState.Idle, BatchState.Transmitting) => true,
                 (BatchState.Transmitting, BatchState.Deleting) => true,
-                (BatchState.Deleting, BatchState.Committed) => true,
                 // TODO: MIGRATE ... KEYS with vector sets reuses its single batch protection for the namespace pass,
                 // which leaves it Idle without the user's keys before they are deleted. Remove this case with the fix.
                 (BatchState.Idle, BatchState.Deleting) => true,
