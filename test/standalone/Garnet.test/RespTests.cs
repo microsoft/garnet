@@ -965,12 +965,7 @@ namespace Garnet.test
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase(0);
 
-            var valueBuilder = new StringBuilder();
-
-            for (var i = 0; i < 16_383; i++)
-                valueBuilder.Append('a');
-
-            var val = valueBuilder.ToString();
+            var val = new string('a', 16_384);
 
             db.StringSet("mykey", val);
 
@@ -986,6 +981,99 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// Tests that RESTORE rejects empty, truncated, or length-mismatched payloads cleanly without dropping the connection.
+        /// </summary>
+        [Test]
+        public void TryRestoreMalformedPayloadsReturnError()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // Empty payload
+            var exEmpty = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k1", 0, Array.Empty<byte>()));
+            StringAssert.Contains("DUMP payload version or checksum are wrong", exEmpty.Message);
+
+            // Short payload (< 10 bytes) with valid string type marker
+            var exShort = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k2", 0, new byte[] { 0x00, 0x01 }));
+            StringAssert.Contains("DUMP payload version or checksum are wrong", exShort.Message);
+
+            // Valid CRC64 and version, but declared 6-bit length (63) exceeds actual payload body (1 byte)
+            var mismatchBody = new byte[] { 0x00, 63, (byte)'x', 11, 0 };
+            var crc = Garnet.common.Crc64.Hash(mismatchBody);
+            var mismatchPayload = new byte[mismatchBody.Length + crc.Length];
+            mismatchBody.CopyTo(mismatchPayload, 0);
+            crc.CopyTo(mismatchPayload, mismatchBody.Length);
+
+            var exMismatch = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k3", 0, mismatchPayload));
+            StringAssert.Contains("DUMP payload version or checksum are wrong", exMismatch.Message);
+
+            // Valid CRC64 and version, but uses unsupported 64-bit RDB length marker (0x81) instead of 32-bit (0x80)
+            var marker64Body = new byte[] { 0x00, 0x81, 0x00, 0x00, 0x00, 0x04, (byte)'a', (byte)'b', (byte)'c', (byte)'d', 11, 0 };
+            var marker64Crc = Garnet.common.Crc64.Hash(marker64Body);
+            var marker64Payload = new byte[marker64Body.Length + marker64Crc.Length];
+            marker64Body.CopyTo(marker64Payload, 0);
+            marker64Crc.CopyTo(marker64Payload, marker64Body.Length);
+
+            var exUnsupportedMarker = Assert.Throws<RedisServerException>(() => db.Execute("RESTORE", "k4", 0, marker64Payload));
+            StringAssert.Contains("DUMP payload length format is invalid", exUnsupportedMarker.Message);
+            ClassicAssert.IsTrue(db.StringGet("k4").IsNull);
+
+            // Session must still be alive after malformed RESTORE attempts
+            ClassicAssert.AreEqual("PONG", db.Execute("PING").ToString());
+        }
+
+        /// <summary>
+        /// Tests RespLengthEncodingUtils round-trip across 6-bit, 14-bit, and 32-bit boundaries and invalid inputs.
+        /// </summary>
+        [Test]
+        [TestCase(0, 1)]
+        [TestCase(63, 1)]
+        [TestCase(64, 2)]
+        [TestCase(16_383, 2)]
+        [TestCase(16_384, 5)]
+        [TestCase(65_536, 5)]
+        [TestCase(0xFFFFFF, 5)]
+        public void RespLengthEncodingRoundTripBoundaries(int length, int expectedBytes)
+        {
+            Span<byte> buf = stackalloc byte[5];
+            ClassicAssert.IsTrue(Garnet.common.RespLengthEncodingUtils.TryWriteLength(length, buf, out var written));
+            ClassicAssert.AreEqual(expectedBytes, written);
+
+            ClassicAssert.IsTrue(Garnet.common.RespLengthEncodingUtils.TryReadLength(buf[..written], out var decoded, out var read));
+            ClassicAssert.AreEqual(length, decoded);
+            ClassicAssert.AreEqual(expectedBytes, read);
+        }
+
+        /// <summary>
+        /// Tests RespLengthEncodingUtils rejects negative lengths, truncated 32-bit headers, and negative 32-bit lengths.
+        /// </summary>
+        [Test]
+        public void RespLengthEncodingRejectsInvalidInputs()
+        {
+            Span<byte> buf = stackalloc byte[5];
+            ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryWriteLength(-1, buf, out _));
+
+            // Truncated 32-bit length header (only 4 bytes instead of 5)
+            ReadOnlySpan<byte> truncated32 = [0x80, 0x00, 0x00, 0x40];
+            ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(truncated32, out _, out _));
+
+            // 32-bit length with MSB set (negative when interpreted as signed Int32)
+            ReadOnlySpan<byte> negative32 = [0x80, 0x80, 0x00, 0x00, 0x00];
+            ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(negative32, out var negLen, out var negRead));
+            ClassicAssert.AreEqual(0, negLen);
+            ClassicAssert.AreEqual(0, negRead);
+
+            // Unsupported 64-bit RDB length marker (0x81) and invalid 0b10xxxxxx markers (0x82, 0xBF)
+            foreach (var invalidMarker in new byte[] { 0x81, 0x82, 0xBF })
+            {
+                ReadOnlySpan<byte> invalidHeader = [invalidMarker, 0x00, 0x00, 0x00, 0x04];
+                ClassicAssert.IsFalse(Garnet.common.RespLengthEncodingUtils.TryReadLength(invalidHeader, out var invalidLen, out var invalidRead));
+                ClassicAssert.AreEqual(0, invalidLen);
+                ClassicAssert.AreEqual(0, invalidRead);
+            }
+        }
+
+        /// <summary>
         /// Tests that RESTORE command restores payload with 14 bit encoded length
         /// </summary>
         [Test]
@@ -996,7 +1084,7 @@ namespace Garnet.test
 
             var valueBuilder = new StringBuilder();
 
-            for (var i = 0; i < 16_383 - 1; i++)
+            for (var i = 0; i < 16_383; i++)
                 valueBuilder.Append('a');
 
             var val = valueBuilder.ToString();
@@ -5643,6 +5731,17 @@ namespace Garnet.test
             ClassicAssert.AreEqual("PONG", result);
         }
 
+        [TestCase("PING", "+PONG\r\n")]
+        [TestCase("PING message", "$7\r\nmessage\r\n")]
+        [TestCase("PING first second", "-ERR wrong number of arguments for 'PING' command\r\n")]
+        public void PingArityKeepsPipelineSynchronized(string command, string expectedResponse)
+        {
+            using var request = TestUtils.CreateRequest(countResponseType: CountResponseType.Newlines);
+
+            var response = request.SendCommands(command, "PING", numTokensCmd1: expectedResponse.AsSpan().Count('\n'));
+            TestUtils.AssertEqualUpToExpectedLength(expectedResponse + "+PONG\r\n", response);
+        }
+
         [Test]
         public void AskingTest()
         {
@@ -7513,6 +7612,49 @@ namespace Garnet.test
             ClassicAssert.Greater(delivered, 0, "No round delivered the item, so the pop path was never exercised.");
         }
 
+        [Test]
+        [TestCase("hmget", 9_999)]
+        [TestCase("hmget", 10_000)]
+        [TestCase("hmget", 10_010)]
+        [TestCase("HMGET", 10_000)]
+        [TestCase("hMgEt", 10_000)]
+        public void LowercaseCommandWithMultiDigitArrayLength(string command, int fieldCount)
+        {
+            // The array length is fieldCount + 2 (command and key). When it had five or more digits and
+            // a particular last digit (e.g. *10002), the upper-case fast path read that digit as the
+            // command length, skipped upper-casing, and the server answered "unknown command".
+            using var s = RawConnect();
+
+            var parts = new string[fieldCount + 2];
+            parts[0] = command;
+            parts[1] = "missing-key";
+            Array.Fill(parts, "f", 2, fieldCount);
+            RawSend(s, parts);
+
+            var expected = new StringBuilder();
+            _ = expected.Append('*').Append(fieldCount).Append("\r\n");
+            for (var i = 0; i < fieldCount; i++)
+                _ = expected.Append("$-1\r\n");
+
+            var response = new StringBuilder();
+            var buf = new byte[64 * 1024];
+            while (response.Length < expected.Length)
+            {
+                var n = s.Receive(buf);
+                if (n == 0)
+                    break;
+
+                _ = response.Append(Encoding.ASCII.GetString(buf, 0, n));
+
+                // An error reply is short, so stop as soon as it is complete
+                if (response[0] == '-' && response.ToString().EndsWith("\r\n", StringComparison.Ordinal))
+                    break;
+            }
+
+            var actual = response.ToString();
+            ClassicAssert.AreEqual(expected.ToString(), actual, Escape(actual[..Math.Min(80, actual.Length)]));
+        }
+
         static Socket RawConnect()
         {
             var s = new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true, ReceiveTimeout = 30_000 };
@@ -7631,6 +7773,44 @@ namespace Garnet.test
 
             var response = request.SendCommands(new string('A', 4096), "PING");
             TestUtils.AssertEqualUpToExpectedLength($"-ERR unknown command '{new string('A', 128)}'\r\n+PONG\r\n", response);
+        }
+
+        [Test]
+        public void ZeroLengthRequestArrayClosesConnection([Values] bool requireAuth, [Values] bool primeParseState, [Values] bool fragmented)
+        {
+            if (requireAuth)
+            {
+                server.Dispose();
+                server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, defaultPassword: "test-password");
+                server.Start();
+            }
+
+            using var socket = RawConnect();
+            if (primeParseState)
+            {
+                RawSend(socket, "PING", "previous-message");
+                var expected = requireAuth ? "-NOAUTH Authentication required.\r\n" : "$16\r\nprevious-message\r\n";
+                ClassicAssert.AreEqual(expected, RawReadUntil(socket, requireAuth ? "\r\n" : "previous-message\r\n"));
+            }
+
+            if (fragmented)
+            {
+                ClassicAssert.AreEqual(3, socket.Send("*0\r"u8));
+                ClassicAssert.IsFalse(socket.Poll(100_000, SelectMode.SelectRead), "Incomplete array header received a response.");
+                ClassicAssert.AreEqual(1, socket.Send("\n"u8));
+            }
+            else
+            {
+                ClassicAssert.AreEqual(14, socket.Send("*0\r\n$4\r\nPING\r\n"u8));
+            }
+
+            ClassicAssert.AreEqual("-ERR Protocol Error: Invalid length '0'.\r\n", RawReadUntil(socket, "\r\n"));
+            var buffer = new byte[1];
+            ClassicAssert.AreEqual(0, socket.Receive(buffer), "Malformed request did not close the connection.");
+
+            using var healthy = RawConnect();
+            RawSend(healthy, "PING");
+            ClassicAssert.AreEqual(requireAuth ? "-NOAUTH Authentication required.\r\n" : "+PONG\r\n", RawReadUntil(healthy, "\r\n"));
         }
 
         [Test]

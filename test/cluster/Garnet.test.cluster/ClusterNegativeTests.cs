@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Sockets;
@@ -12,6 +13,7 @@ using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.cluster;
 using Garnet.common;
+using Garnet.server;
 using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -126,6 +128,113 @@ namespace Garnet.test.cluster
                 await client.GetServer(endpoint).ExecuteAsync("CLUSTER", arguments));
             Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
             await client.GetServer(endpoint).PingAsync();
+        }
+
+        [TestCase(5)]
+        [TestCase(255)]
+        [CancelAfter(30_000)]
+        public async Task ClusterFailReplicationOffsetRejectsOversizedAddressCount(int count)
+        {
+            var serialized = new byte[1 + count * sizeof(long)];
+            serialized[0] = (byte)count;
+            await AssertInvalidAddressAsync("FAILREPLICATIONOFFSET", [serialized]);
+        }
+
+        [TestCase(0, 0)]
+        [TestCase(1, 0)]
+        [TestCase(1, 2)]
+        [TestCase(8, 2)]
+        [TestCase(17, 2)]
+        [CancelAfter(30_000)]
+        public async Task ClusterFailReplicationOffsetRejectsTruncatedOrMismatchedAddresses(int byteLength, byte count)
+        {
+            var serialized = new byte[byteLength];
+            if (byteLength > 0)
+                serialized[0] = count;
+            await AssertInvalidAddressAsync("FAILREPLICATIONOFFSET", [serialized]);
+        }
+
+        [TestCase("INITIATE_REPLICA_SYNC", 3)]
+        [TestCase("INITIATE_REPLICA_SYNC", 4)]
+        [TestCase("BEGIN_REPLICA_RECOVER", 4)]
+        [TestCase("BEGIN_REPLICA_RECOVER", 5)]
+        [CancelAfter(30_000)]
+        public async Task ClusterRecoveryRejectsMalformedAddressSpans(string subcommand, int addressIndex)
+        {
+            object[] arguments = subcommand == "INITIATE_REPLICA_SYNC"
+                ? ["replica", "primary", Array.Empty<byte>(), new byte[8], new byte[8]]
+                : ["1", "0", "primary", Array.Empty<byte>(), new byte[8], new byte[8]];
+            await AssertInvalidAddressAsync(subcommand, arguments, addressIndex);
+        }
+
+        [TestCase("INITIATE_REPLICA_SYNC")]
+        [TestCase("BEGIN_REPLICA_RECOVER")]
+        [CancelAfter(30_000)]
+        public async Task ClusterRecoveryRejectsOversizedCheckpointAddressCount(string subcommand)
+        {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            writer.Write(0L);
+            writer.Write(Guid.Empty.ToByteArray());
+            writer.Write(Guid.Empty.ToByteArray());
+            writer.Write((byte)255);
+            writer.Write(new byte[255 * sizeof(long)]);
+            var checkpoint = stream.ToArray();
+            object[] arguments = subcommand == "INITIATE_REPLICA_SYNC"
+                ? ["replica", "primary", checkpoint, new byte[8], new byte[8]]
+                : ["1", "0", "primary", checkpoint, new byte[8], new byte[8]];
+            await AssertInvalidAddressAsync(subcommand, arguments);
+        }
+
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(2)]
+        [CancelAfter(30_000)]
+        public async Task ClusterAttachSyncRejectsOversizedAddressCount(int addressIndex)
+        {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            writer.Write(false);
+            writer.Write((byte)NodeRole.PRIMARY);
+            writer.Write("primary");
+            writer.Write("replid");
+            writer.Write(0L);
+            for (var i = 0; i < addressIndex; i++)
+                default(AofAddress).Serialize(writer);
+            writer.Write((byte)255);
+            writer.Write(new byte[255 * sizeof(long)]);
+            await AssertInvalidAddressAsync("ATTACH_SYNC", [stream.ToArray()]);
+        }
+
+        async Task AssertInvalidAddressAsync(string subcommand, object[] arguments, int addressIndex = -1)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+            if (addressIndex < 0)
+            {
+                await AssertRejectedAsync();
+            }
+            else
+            {
+                foreach (var byteLength in new[] { 0, 7, 9, 16, 40, 2040 })
+                {
+                    arguments[addressIndex] = new byte[byteLength];
+                    await AssertRejectedAsync();
+                }
+            }
+
+            using var freshClient = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            await freshClient.GetServer(endpoint).PingAsync();
+
+            async Task AssertRejectedAsync()
+            {
+                var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                    await server.ExecuteAsync("CLUSTER", arguments.Prepend<object>(subcommand).ToArray()));
+                Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
+                await server.PingAsync();
+            }
         }
 
         [TestCase("SEND_CKPT_METADATA")]
