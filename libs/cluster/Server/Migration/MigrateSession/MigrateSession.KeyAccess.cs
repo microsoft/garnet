@@ -39,8 +39,21 @@ namespace Garnet.cluster
 
             var keyHash = HashUtils.MurmurHash2x64A(key.ToPointer(), key.Length);
             return transferOption == TransferOption.SLOTS
-                ? CollectionBasedBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly)
+                ? CollectionBasedBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly) &&
+                    deferredKeysProtection.CanAccess(keyHash, readOnly)
                 : CollectionBasedBatchProtection<KeysMigrationFilter>.CanAccess(keysMigrateOperations, keyHash, readOnly);
+        }
+
+        /// <summary>
+        /// Keep a key that its batch transmits later, after the last batch, protected from writes until it is deleted.
+        /// Called while the key's batch is still <see cref="BatchState.Transmitting"/>, so the epoch barrier of the batch's
+        /// next transition publishes the addition before the batch stops protecting the key.
+        /// </summary>
+        /// <param name="key">The deferred key.</param>
+        void ProtectDeferredKey(ReadOnlySpan<byte> key)
+        {
+            lock (deferredKeysLock)
+                deferredKeysProtection.Protect(key);
         }
     }
 }
