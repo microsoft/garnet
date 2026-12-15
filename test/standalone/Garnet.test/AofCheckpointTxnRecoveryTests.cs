@@ -3,6 +3,7 @@
 
 #if DEBUG
 using System;
+using System.Collections.Generic;
 using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
@@ -117,6 +118,170 @@ namespace Garnet.test
             Assert.That((long)await recoveredDb.StringGetAsync("txn:{pair}:y"), Is.EqualTo(1));
             Assert.That((long)await recoveredDb.StringGetAsync("counter"), Is.EqualTo(2));
             Assert.That((string)await recoveredDb.StringGetAsync("post-checkpoint"), Is.EqualTo("committed"));
+        }
+
+        private static byte[] Resp(params string[] args)
+        {
+            var text = $"*{args.Length}\r\n";
+            foreach (var arg in args)
+                text += $"${arg.Length}\r\n{arg}\r\n";
+            return System.Text.Encoding.ASCII.GetBytes(text);
+        }
+
+        private static async Task<System.Net.Sockets.TcpClient> ConnectRawAsync()
+        {
+            var client = new System.Net.Sockets.TcpClient();
+            await client.ConnectAsync((System.Net.IPEndPoint)TestUtils.EndPoint).WaitAsync(Deadline);
+            return client;
+        }
+
+        /// <summary>Sends the commands on a raw connection (one server session) and waits for the reply to the last one.</summary>
+        private static async Task SendAsync(System.Net.Sockets.TcpClient client, string[][] commands, bool waitForReply)
+        {
+            var stream = client.GetStream();
+            foreach (var command in commands)
+            {
+                var bytes = Resp(command);
+                await stream.WriteAsync(bytes).AsTask().WaitAsync(Deadline);
+            }
+
+            if (!waitForReply)
+                return;
+
+            // MULTI and each queued command reply with a line, EXEC with an array of the replies
+            var buffer = new byte[4096];
+            var received = string.Empty;
+            while (!received.Contains("+OK\r\n") || !received.TrimEnd().EndsWith("\r\n") || received.Length < 1)
+            {
+                var count = await stream.ReadAsync(buffer).AsTask().WaitAsync(Deadline);
+                Assert.That(count, Is.GreaterThan(0));
+                received += System.Text.Encoding.ASCII.GetString(buffer, 0, count);
+                if (received.Contains("*") && received.EndsWith("\r\n"))
+                    break;
+            }
+        }
+
+        // The first run leaves an incomplete transaction in the AOF. The second run commits transactions on enough
+        // sessions that one reuses the incomplete transaction's session ID, and the third run replays both.
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task RestartReplaysWritesAfterIncompleteTransactionReusesSession(int sublogCount)
+        {
+            const ExceptionInjectionType pause = ExceptionInjectionType.Aof_Pause_After_TxnStart;
+            const int idleSessions = 10;
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+
+            CheckpointServer CreateServer(bool recover)
+            {
+                var options = TestUtils.GetGarnetServerOptions(
+                    checkpointDir: TestUtils.MethodTestDir,
+                    logDir: TestUtils.MethodTestDir,
+                    endpoint: TestUtils.EndPoint,
+                    enableCluster: false,
+                    enableAOF: true,
+                    tryRecover: recover,
+                    compactionType: LogCompactionType.None,
+                    commitFrequencyMs: 1,
+                    sublogCount: sublogCount);
+                options.FailOnRecoveryError = true;
+                return new CheckpointServer(options);
+            }
+
+            string[][] Transaction(string prefix, string value)
+            {
+                var commands = new List<string[]> { new[] { "MULTI" } };
+                for (var i = 0; i < 8; i++)
+                    commands.Add(["SET", $"{prefix}{i}", value]);
+                commands.Add(["EXEC"]);
+                return [.. commands];
+            }
+
+            // Run 1: the server stops after TxnStart is in the AOF and before the transaction commits
+            var server = CreateServer(recover: false);
+            var clients = new List<System.Net.Sockets.TcpClient>();
+            try
+            {
+                server.Start();
+
+                // Open idle sessions first, so the incomplete transaction gets a session ID that the second run reaches later
+                // (a session is created when its first command arrives)
+                for (var i = 0; i < idleSessions; i++)
+                {
+                    var idle = await ConnectRawAsync();
+                    clients.Add(idle);
+                    await idle.GetStream().WriteAsync(Resp("PING")).AsTask().WaitAsync(Deadline);
+                    Assert.That(await idle.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(Deadline), Is.GreaterThan(0));
+                }
+                var incomplete = await ConnectRawAsync();
+                clients.Add(incomplete);
+
+                ExceptionInjectionHelper.EnableException(pause);
+                try
+                {
+                    await SendAsync(incomplete, Transaction("txn:x", "1"), waitForReply: false);
+                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(Deadline);
+
+                    // The transaction is parked, so COMMITAOF cannot run; the 1 ms commit frequency flushes TxnStart
+                    await Task.Delay(500);
+                }
+                finally
+                {
+                    // Stop the server while the transaction is parked, so the AOF holds TxnStart and no TxnCommit
+                    ExceptionInjectionHelper.SuspendParking();
+                    try
+                    {
+                        ExceptionInjectionHelper.DisableException(pause);
+                        server.Dispose(false);
+                    }
+                    finally
+                    {
+                        ExceptionInjectionHelper.ResumeParking();
+                    }
+                }
+            }
+            finally
+            {
+                foreach (var client in clients)
+                    client.Dispose();
+            }
+
+            // Run 2: commit a transaction on more sessions than run 1 opened, so one reuses the incomplete transaction's session ID
+            var second = CreateServer(recover: true);
+            clients = [];
+            try
+            {
+                second.Start();
+                for (var c = 0; c < 4 * idleSessions; c++)
+                {
+                    var client = await ConnectRawAsync();
+                    clients.Add(client);
+                    await SendAsync(client, Transaction($"txn:y{c}:", "1"), waitForReply: true);
+                }
+
+                using var writer = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+                var db = writer.GetDatabase();
+                Assert.That(await db.StringSetAsync("post-restart", "committed"), Is.True);
+                _ = await db.ExecuteAsync("COMMITAOF");
+            }
+            finally
+            {
+                foreach (var client in clients)
+                    client.Dispose();
+                second.Dispose(false);
+            }
+
+            // Run 3: replay must apply the writes from run 2
+            using var recovered = CreateServer(recover: true);
+            recovered.Start();
+            using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var recoveredDb = reader.GetDatabase();
+            Assert.That((string)await recoveredDb.StringGetAsync("post-restart"), Is.EqualTo("committed"));
+            for (var i = 0; i < 8; i++)
+            {
+                Assert.That(await recoveredDb.KeyExistsAsync($"txn:x{i}"), Is.False, "the incomplete transaction must not be applied");
+                for (var c = 0; c < 4 * idleSessions; c++)
+                    Assert.That((string)await recoveredDb.StringGetAsync($"txn:y{c}:{i}"), Is.EqualTo("1"), $"transaction {c}");
+            }
         }
     }
 }

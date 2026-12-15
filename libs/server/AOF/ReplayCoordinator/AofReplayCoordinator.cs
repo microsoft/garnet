@@ -149,14 +149,23 @@ namespace Garnet.server
             {
                 var header = *(AofHeader*)ptr;
                 var replayContext = GetReplayContext(virtualSublogIdx);
+
+                // A session cannot nest transactions, so a TxnStart for a session that still has an open group means the
+                // earlier transaction never reached TxnCommit or TxnAbort (the server died while writing it), and the
+                // session ID was later reused. Its operations were never committed: discard them and start the new group.
+                if (header.opType == AofEntryType.TxnStart
+                    && aofReplayContext[virtualSublogIdx].activeTxns.Remove(header.sessionID, out var incompleteGroup))
+                {
+                    logger?.LogWarning("Discarding {count} operations of an incomplete transaction for session {sessionID}; a new transaction started before it committed", incompleteGroup.Operations.Count, header.sessionID);
+                    incompleteGroup.Discard();
+                }
+
                 // Process operation as part of a transaction if it belongs to the same sessionId and
                 // there is already a transaction group associated with it.
                 if (aofReplayContext[virtualSublogIdx].activeTxns.TryGetValue(header.sessionID, out var group))
                 {
                     switch (header.opType)
                     {
-                        case AofEntryType.TxnStart:
-                            throw new GarnetException("No nested transactions expected");
                         case AofEntryType.TxnAbort:
                             ClearSessionTxn();
                             UpdateMaxSequenceNumberFromHeader();
