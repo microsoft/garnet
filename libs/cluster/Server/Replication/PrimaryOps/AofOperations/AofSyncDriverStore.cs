@@ -659,25 +659,27 @@ namespace Garnet.cluster
             PublishShippedAddresses();
         }
 
-        [Conditional("DEBUG")]
-        public void AssertDoesNotExist(string remoteNodeId)
+#if DEBUG
+        internal AofSyncDriver TryGetDriver(string remoteNodeId)
         {
             _lock.ReadLock();
             try
             {
-                if (_disposed) return;
+                if (_disposed) return null;
 
                 for (var i = 0; i < numDrivers; i++)
                 {
                     var syncDriver = syncDrivers[i];
                     if (syncDriver.RemoteNodeId == remoteNodeId)
-                        Debug.Fail($"syncDriver with {remoteNodeId} should not exist!");
+                        return syncDriver;
                 }
+                return null;
             }
             finally
             {
                 _lock.ReadUnlock();
             }
         }
+#endif
     }
 }
