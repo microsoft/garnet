@@ -357,8 +357,6 @@ namespace Garnet.cluster
 
             Debug.Assert(aofSyncDriver != null, $"aofSyncTaskInfo should not be null {nameof(TryAddReplicationDriver)}");
 
-            AofSyncDriver replacedDriver = null;
-
             // Lock to prevent add/remove tasks and truncate operations
             _lock.WriteLock();
             try
@@ -380,7 +378,7 @@ namespace Garnet.cluster
                     if (syncDriver.RemoteNodeId == remoteNodeId)
                     {
                         syncDrivers[i] = aofSyncDriver;
-                        replacedDriver = syncDriver;
+                        syncDriver.Dispose();
                         success = true;
                         break;
                     }
@@ -416,10 +414,7 @@ namespace Garnet.cluster
             }
 
             if (success)
-            {
                 PublishShippedAddresses();
-                replacedDriver?.Dispose();
-            }
 
             return success;
         }
@@ -544,8 +539,6 @@ namespace Garnet.cluster
         /// <returns></returns>
         public bool TryRemove(AofSyncDriver aofSyncDriver)
         {
-            AofSyncDriver removedDriver = null;
-
             // Lock addition of new tasks
             _lock.WriteLock();
 
@@ -570,7 +563,12 @@ namespace Garnet.cluster
                         // Reduce the number of tasks
                         numDrivers--;
 
-                        removedDriver = syncDriver;
+                        // Kill the task
+                        try
+                        {
+                            syncDriver.Dispose();
+                        }
+                        catch { }
                         success = true;
                         break;
                     }
@@ -582,15 +580,7 @@ namespace Garnet.cluster
             }
 
             if (success)
-            {
                 PublishShippedAddresses();
-                // Kill the task outside the store lock so workers calling PublishShippedAddress cannot deadlock
-                try
-                {
-                    removedDriver?.Dispose();
-                }
-                catch { }
-            }
 
             return success;
         }
