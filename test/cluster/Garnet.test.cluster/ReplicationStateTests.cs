@@ -917,6 +917,7 @@ namespace Garnet.test.cluster
                     cleanClusterConfig: false);
                 context.nodes[replicaIndex].Start();
 
+                await context.clusterTestUtils.WaitForConnectedReplicaCountAsync(primaryIndex, 1, context.logger).WaitAsync(cancellationToken);
                 context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger, cancellationToken);
 
                 Assert.That(store.AofSyncDriverCount, Is.EqualTo(1),
