@@ -3,6 +3,7 @@
 
 using System;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
@@ -45,12 +46,18 @@ namespace Garnet.server
         /// <returns></returns>
         public long this[int i]
         {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             readonly get
             {
+                if ((uint)i >= length)
+                    ThrowIndexOutOfRange(i);
                 return addresses[i];
             }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             set
             {
+                if ((uint)i >= length)
+                    ThrowIndexOutOfRange(i);
                 addresses[i] = value;
             }
         }
@@ -75,11 +82,23 @@ namespace Garnet.server
         /// AofAddress constructor
         /// </summary>
         /// <param name="length"></param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal AofAddress(int length)
         {
-            Debug.Assert(length <= MaxSublogCount);
+            if ((uint)length > MaxSublogCount)
+                ThrowInvalidLength(length);
             this.length = (byte)length;
         }
+
+        [DoesNotReturn]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowInvalidLength(int length)
+            => throw new ArgumentOutOfRangeException(nameof(length), length, $"AOF address length must be between 0 and {MaxSublogCount}.");
+
+        [DoesNotReturn]
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowIndexOutOfRange(int index)
+            => throw new IndexOutOfRangeException($"AOF address index {index} is out of range.");
 
         /// <summary>
         /// Convert to byte array
@@ -112,7 +131,10 @@ namespace Garnet.server
         /// <returns></returns>
         public static AofAddress FromSpan(Span<byte> span)
         {
-            var length = span.Length >> 3;
+            if ((span.Length & (sizeof(long) - 1)) != 0)
+                throw new ArgumentException("AOF address data must contain whole 64-bit addresses.", nameof(span));
+
+            var length = span.Length / sizeof(long);
             var aofAddress = new AofAddress(length);
             fixed (byte* ptr = span)
             {
@@ -206,6 +228,9 @@ namespace Garnet.server
         public static AofAddress Deserialize(BinaryReader reader)
         {
             var length = reader.ReadByte();
+            if (length > MaxSublogCount)
+                throw new InvalidDataException($"AOF address length {length} exceeds the maximum of {MaxSublogCount}.");
+
             var aofAddress = new AofAddress(length);
             for (var i = 0; i < length; i++)
                 aofAddress[i] = reader.ReadInt64();
@@ -294,6 +319,8 @@ namespace Garnet.server
 
         public void MonotonicUpdate(long update, int physicalSublogIdx)
         {
+            if ((uint)physicalSublogIdx >= length)
+                ThrowIndexOutOfRange(physicalSublogIdx);
             _ = Tsavorite.core.Utility.MonotonicUpdate(ref addresses[physicalSublogIdx], update, out _);
         }
 
