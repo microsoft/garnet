@@ -903,8 +903,14 @@ namespace Garnet.server
             //
             // Note that _all_ of these bytes are <= 95 in the common case
             // and there's no need to scan the whole string in those cases.
+            //
+            // These offsets only hold when the array length and the command length
+            // are both a single digit, so check that '$' and '\r' surround the
+            // command length first. For a request like *10002\r\n$5\r\nhmget\r\n,
+            // byte 5 is a digit of the array length and the check would look at the
+            // wrong bytes.
 
-            if (len >= 12)
+            if (len >= 12 && *(ptr + 4) == (byte)'$' && *(ptr + 6) == (byte)'\r')
             {
                 var cmdLen = (uint)(*(ptr + 5) - '2');
                 if (cmdLen <= 6 && (ptr + 4 + cmdLen + sizeof(ulong)) <= (ptr + len))
