@@ -6,6 +6,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Threading.Tasks;
+using Garnet.client;
 using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
@@ -18,6 +19,7 @@ namespace Garnet.test
     {
         private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(15);
         private const int TransactionKeys = 8;
+        private const int IdleSessions = 10;
 
         private sealed class CheckpointServer(GarnetServerOptions options) : GarnetServer(options)
         {
@@ -122,40 +124,19 @@ namespace Garnet.test
             Assert.That((string)await recoveredDb.StringGetAsync("post-checkpoint"), Is.EqualTo("committed"));
         }
 
-        private static byte[] Resp(params string[] args)
+        private static async Task<GarnetClientSession> ConnectSessionAsync()
         {
-            var text = $"*{args.Length}\r\n";
-            foreach (var arg in args)
-                text += $"${arg.Length}\r\n{arg}\r\n";
-            return System.Text.Encoding.ASCII.GetBytes(text);
+            var session = TestUtils.GetGarnetClientSession();
+            await session.ConnectAsync().WaitAsync(Deadline);
+            return session;
         }
 
-        private static async Task<System.Net.Sockets.TcpClient> ConnectRawAsync()
+        /// <summary>Starts a transaction that sets <see cref="TransactionKeys"/> keys; the caller sends EXEC.</summary>
+        private static async Task QueueTransactionAsync(GarnetClientSession session, string prefix, string value)
         {
-            var client = new System.Net.Sockets.TcpClient();
-            await client.ConnectAsync((System.Net.IPEndPoint)TestUtils.EndPoint).WaitAsync(Deadline);
-            return client;
-        }
-
-        /// <summary>Sends the commands on a raw connection (one server session) and reads the given number of reply lines.</summary>
-        private static async Task SendAsync(System.Net.Sockets.TcpClient client, string[][] commands, int replyLines)
-        {
-            var stream = client.GetStream();
-            foreach (var command in commands)
-                await stream.WriteAsync(Resp(command)).AsTask().WaitAsync(Deadline);
-
-            var buffer = new byte[4096];
-            var lines = 0;
-            while (lines < replyLines)
-            {
-                var count = await stream.ReadAsync(buffer).AsTask().WaitAsync(Deadline);
-                Assert.That(count, Is.GreaterThan(0), "the connection closed before the whole reply arrived");
-                for (var i = 0; i < count; i++)
-                {
-                    if (buffer[i] == (byte)'\n')
-                        lines++;
-                }
-            }
+            Assert.That(await session.ExecuteAsync("MULTI").WaitAsync(Deadline), Is.EqualTo("OK"));
+            for (var i = 0; i < TransactionKeys; i++)
+                Assert.That(await session.ExecuteAsync("SET", $"{prefix}{i}", value).WaitAsync(Deadline), Is.EqualTo("QUEUED"));
         }
 
         /// <summary>Copies a directory that a running server may still have open.</summary>
@@ -173,63 +154,61 @@ namespace Garnet.test
                 CopyDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
         }
 
-        // The first run leaves an incomplete transaction in the AOF. The second run commits transactions on enough
-        // sessions that one reuses the incomplete transaction's session ID, and the third run replays both.
-        [TestCase(1)]
-        [TestCase(2)]
-        public async Task RestartReplaysWritesAfterIncompleteTransactionReusesSession(int sublogCount)
+        private static CheckpointServer CreateAofServer(int sublogCount, bool recover)
+        {
+            var options = TestUtils.GetGarnetServerOptions(
+                checkpointDir: TestUtils.MethodTestDir,
+                logDir: TestUtils.MethodTestDir,
+                endpoint: TestUtils.EndPoint,
+                enableCluster: false,
+                enableAOF: true,
+                tryRecover: recover,
+                compactionType: LogCompactionType.None,
+                commitFrequencyMs: 1,
+                sublogCount: sublogCount,
+                // Multi-log replay waits this long on a sublog that failed, so a failing run ends in seconds, not a minute
+                replicaSyncTimeout: 5);
+            options.FailOnRecoveryError = true;
+            return new CheckpointServer(options);
+        }
+
+        /// <summary>
+        /// Leaves the test directory holding the AOF of a server that crashed in the middle of a transaction: it has the
+        /// TxnStart record of <c>txn:x*</c> and no TxnCommit or TxnAbort. The transaction ran on the session after
+        /// <see cref="IdleSessions"/> others, so its session ID is one that a later run reaches.
+        /// </summary>
+        /// <remarks>
+        /// The AOF is copied while the transaction is parked after TxnStart and put back after the server stops, because
+        /// the parked transaction could still commit before the server stops. DEBUG PANIC is not an option, as it
+        /// exits the test host.
+        /// </remarks>
+        private static async Task CreateCrashedAofAsync(int sublogCount)
         {
             const ExceptionInjectionType pause = ExceptionInjectionType.Aof_Pause_After_TxnStart;
-            const int idleSessions = 10;
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
 
-            CheckpointServer CreateServer(bool recover)
-            {
-                var options = TestUtils.GetGarnetServerOptions(
-                    checkpointDir: TestUtils.MethodTestDir,
-                    logDir: TestUtils.MethodTestDir,
-                    endpoint: TestUtils.EndPoint,
-                    enableCluster: false,
-                    enableAOF: true,
-                    tryRecover: recover,
-                    compactionType: LogCompactionType.None,
-                    commitFrequencyMs: 1,
-                    sublogCount: sublogCount);
-                options.FailOnRecoveryError = true;
-                return new CheckpointServer(options);
-            }
-
-            string[][] Transaction(string prefix, string value)
-            {
-                var commands = new List<string[]> { new[] { "MULTI" } };
-                for (var i = 0; i < TransactionKeys; i++)
-                    commands.Add(["SET", $"{prefix}{i}", value]);
-                commands.Add(["EXEC"]);
-                return [.. commands];
-            }
-
-            // Run 1: copy the AOF while the transaction is parked after TxnStart, so the copy holds TxnStart and no TxnCommit.
-            // The server is then stopped and the copy put back, because the released transaction could still commit before it stops.
             var snapshot = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
-            var server = CreateServer(recover: false);
-            var clients = new List<System.Net.Sockets.TcpClient>();
+            var server = CreateAofServer(sublogCount, recover: false);
+            var sessions = new List<GarnetClientSession>();
+            Task<string[]> exec = null;
             try
             {
                 server.Start();
 
-                // Open idle sessions first, so the incomplete transaction gets a session ID that the second run reaches later
-                // (a session is created when its first command arrives)
-                for (var i = 0; i < idleSessions; i++)
+                // A session is created when its first command arrives, so each idle session sends one
+                for (var i = 0; i < IdleSessions; i++)
                 {
-                    var idle = await ConnectRawAsync();
-                    clients.Add(idle);
-                    await SendAsync(idle, [["PING"]], replyLines: 1);
+                    var idle = await ConnectSessionAsync();
+                    sessions.Add(idle);
+                    _ = await idle.ExecuteAsync("PING").WaitAsync(Deadline);
                 }
-                var incomplete = await ConnectRawAsync();
-                clients.Add(incomplete);
+
+                var incomplete = await ConnectSessionAsync();
+                sessions.Add(incomplete);
+                await QueueTransactionAsync(incomplete, "txn:x", "1");
 
                 ExceptionInjectionHelper.EnableException(pause);
-                await SendAsync(incomplete, Transaction("txn:x", "1"), replyLines: 0);
+                exec = incomplete.ExecuteForArrayAsync("EXEC");
                 await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(Deadline);
 
                 // The transaction is parked, so COMMITAOF cannot run; the 1 ms commit frequency flushes TxnStart
@@ -238,8 +217,11 @@ namespace Garnet.test
             }
             finally
             {
-                foreach (var client in clients)
-                    client.Dispose();
+                foreach (var session in sessions)
+                    session.Dispose();
+
+                // The dropped connection faults the pending EXEC, which nothing waits for
+                _ = exec?.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default);
 
                 // A parked request would block the shutdown, so release it
                 ExceptionInjectionHelper.SuspendParking();
@@ -263,18 +245,43 @@ namespace Garnet.test
             {
                 Directory.Delete(snapshot, recursive: true);
             }
+        }
 
-            // Run 2: commit a transaction on more sessions than run 1 opened, so one reuses the incomplete transaction's session ID
-            var second = CreateServer(recover: true);
-            clients = [];
+        // Control: the crashed AOF on its own recovers, and the incomplete transaction is not applied.
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task RestartDiscardsIncompleteTransaction(int sublogCount)
+        {
+            await CreateCrashedAofAsync(sublogCount);
+
+            using var recovered = CreateAofServer(sublogCount, recover: true);
+            recovered.Start();
+            using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var db = reader.GetDatabase();
+            for (var i = 0; i < TransactionKeys; i++)
+                Assert.That(await db.KeyExistsAsync($"txn:x{i}"), Is.False, "the incomplete transaction must not be applied");
+        }
+
+        // After the crash, a new transaction reuses the incomplete one's session ID: replay must still apply later writes.
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task RestartReplaysWritesAfterIncompleteTransactionReusesSession(int sublogCount)
+        {
+            const int sessions = 4 * IdleSessions;
+            await CreateCrashedAofAsync(sublogCount);
+
+            // Commit a transaction on more sessions than the crashed run opened, so one reuses the incomplete one's session ID
+            var second = CreateAofServer(sublogCount, recover: true);
+            var clients = new List<GarnetClientSession>();
             try
             {
                 second.Start();
-                for (var c = 0; c < 4 * idleSessions; c++)
+                for (var c = 0; c < sessions; c++)
                 {
-                    var client = await ConnectRawAsync();
+                    var client = await ConnectSessionAsync();
                     clients.Add(client);
-                    await SendAsync(client, Transaction($"txn:y{c}:", "1"), replyLines: 2 * TransactionKeys + 2);
+                    await QueueTransactionAsync(client, $"txn:y{c}:", "1");
+                    Assert.That((await client.ExecuteForArrayAsync("EXEC").WaitAsync(Deadline)).Length, Is.EqualTo(TransactionKeys));
                 }
 
                 using var writer = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
@@ -289,8 +296,8 @@ namespace Garnet.test
                 second.Dispose(false);
             }
 
-            // Run 3: replay must apply the writes from run 2
-            using var recovered = CreateServer(recover: true);
+            // Replay must apply the writes from the second run
+            using var recovered = CreateAofServer(sublogCount, recover: true);
             recovered.Start();
             using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
             var recoveredDb = reader.GetDatabase();
@@ -298,7 +305,7 @@ namespace Garnet.test
             for (var i = 0; i < TransactionKeys; i++)
             {
                 Assert.That(await recoveredDb.KeyExistsAsync($"txn:x{i}"), Is.False, "the incomplete transaction must not be applied");
-                for (var c = 0; c < 4 * idleSessions; c++)
+                for (var c = 0; c < sessions; c++)
                     Assert.That((string)await recoveredDb.StringGetAsync($"txn:y{c}:{i}"), Is.EqualTo("1"), $"transaction {c}");
             }
         }
