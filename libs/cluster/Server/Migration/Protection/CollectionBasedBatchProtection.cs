@@ -119,9 +119,6 @@ namespace Garnet.cluster
             {
                 (BatchState.Idle, BatchState.Transmitting) => true,
                 (BatchState.Transmitting, BatchState.Deleting) => true,
-                // TODO: MIGRATE ... KEYS with vector sets reuses its single batch protection for the namespace pass,
-                // which leaves it Idle without the user's keys before they are deleted. Remove this case with the fix.
-                (BatchState.Idle, BatchState.Deleting) => true,
                 _ => false,
             };
 

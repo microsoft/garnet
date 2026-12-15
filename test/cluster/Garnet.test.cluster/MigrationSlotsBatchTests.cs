@@ -10,6 +10,7 @@ using Garnet.client;
 using Garnet.cluster;
 using Garnet.common;
 using Garnet.server;
+using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
 #if DEBUG
@@ -47,6 +48,7 @@ namespace Garnet.test.cluster
             session?.Dispose();
 #if DEBUG
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
 #endif
@@ -69,6 +71,7 @@ namespace Garnet.test.cluster
                 context.TearDown();
 #if DEBUG
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
 #endif
@@ -478,6 +481,42 @@ namespace Garnet.test.cluster
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
             Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task KeysMigrationProtectsUserKeysDuringNamespacePass(CancellationToken cancellationToken)
+        {
+            const string vectorSet = "{slot-batch}vector-set";
+            await CreateOperationAsync(1, keyCount: 1, prepare: false);
+            Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", "1", "2", "3", "element")
+                .WaitAsync(cancellationToken), Is.EqualTo("1"));
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var sourceId = context.clusterTestUtils.GetNodeIdFromNode(0, NullLogger.Instance);
+            var targetId = context.clusterTestUtils.GetNodeIdFromNode(1, NullLogger.Instance);
+            Assert.That(context.clusterTestUtils.SetSlot(1, slot, "IMPORTING", sourceId), Is.EqualTo("OK"));
+            Assert.That(context.clusterTestUtils.SetSlot(0, slot, "MIGRATING", targetId), Is.EqualTo("OK"));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            var targetEndPoint = context.clusterTestUtils.GetEndPoint(1);
+            using var migrator = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            migrator.Connect();
+            var migrate = migrator.ExecuteAsync("MIGRATE", targetEndPoint.Address.ToString(), targetEndPoint.Port.ToString(),
+                "", "0", "-1", "KEYS", Key(0), vectorSet);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting, cancellationToken);
+
+            // The user keys are already on the target but deleted only after the namespace pass, so writes to them must wait.
+            using var writer = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            writer.Connect();
+            var write = writer.ExecuteAsync("SET", Key(0), "updated-during-namespace-pass");
+            Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            Assert.That(await migrate.WaitAsync(cancellationToken), Is.EqualTo("OK"));
+            var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
+            Assert.That(redirect.Message, Does.StartWith("ASK"));
+            Assert.That(await TargetAsync("GET", Key(0)), Is.EqualTo("value-0"));
+            Assert.That(await TargetAsync("VCARD", vectorSet), Is.EqualTo("1"));
         }
 
         [TestCase(1)]
