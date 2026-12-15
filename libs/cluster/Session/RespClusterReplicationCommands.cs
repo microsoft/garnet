@@ -278,8 +278,9 @@ namespace Garnet.cluster
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
 
-            var replicaAofBeginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(3).Span);
-            var replicaAofTailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
+            if (!TryReadAofAddress(3, out var replicaAofBeginAddress) ||
+                !TryReadAofAddress(4, out var replicaAofTailAddress))
+                return true;
 
             var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, clientAttachId);
 
@@ -388,8 +389,9 @@ namespace Garnet.cluster
             }
 
             var primaryReplicaId = parseState.GetString(2);
-            var beginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
-            var tailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(5).Span);
+            if (!TryReadAofAddress(4, out var beginAddress) ||
+                !TryReadAofAddress(5, out var tailAddress))
+                return true;
 
             if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
             {
@@ -518,6 +520,24 @@ namespace Garnet.cluster
         /// </summary>
         bool IsConnectionBoundToCurrentAttach()
             => clientAttachId is not Guid attachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(attachId);
+
+        bool TryReadAofAddress(int index, out AofAddress address, bool serialized = false)
+        {
+            try
+            {
+                var argument = parseState.GetArgSliceByRef(index);
+                address = serialized ? AofAddress.FromByteArray(argument.ToArray()) : AofAddress.FromSpan(argument.Span);
+                if (address.Length != clusterProvider.serverOptions.AofPhysicalSublogCount)
+                    throw new InvalidDataException("AOF address length does not match the configured sublog count.");
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException)
+            {
+                address = default;
+                WriteInvalidReplicationMetadata(ex);
+                return false;
+            }
+        }
 
         bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
         {
