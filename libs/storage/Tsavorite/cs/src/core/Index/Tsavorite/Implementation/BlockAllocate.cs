@@ -62,8 +62,10 @@ namespace Tsavorite.core
             // MinRevivAddress is also needed for operationState-based record reuse.
             var minRevivAddress = GetMinRevivifiableAddress();
 
-            // If are eliding the first record in the tag chain, then there can be no others; we are removing the only record in the chain. Otherwise, the new record must be above hei.Address.
-            if ((minRevivAddress <= stackCtx.hei.Address) && (!options.elideSourceRecord || stackCtx.hei.Address != stackCtx.recSrc.LogicalAddress))
+            // The new record must be above hei.Address. A tag chain's records are in decreasing address order, and when the source record is elided
+            // (it is the chain's only record, so it is hei.Address) an update must still not move its key to a lower address: a scan that has already
+            // passed that address would miss the key, while the source record it has yet to reach is elided.
+            if (minRevivAddress <= stackCtx.hei.Address)
                 minRevivAddress = stackCtx.hei.Address;
 
             // A (v+1) record must never land below the checkpoint's fuzzy-region start: the snapshot includes every record

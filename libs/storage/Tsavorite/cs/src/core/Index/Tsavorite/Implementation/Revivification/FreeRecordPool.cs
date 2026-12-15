@@ -84,7 +84,8 @@ namespace Tsavorite.core
 
         /// <summary>
         /// For a best-fit search: report the size of this slot's record, and whether it could be taken for <paramref name="recordSize"/>, without
-        /// taking it. A record below <paramref name="minAddress"/> is obsolete, and its slot is emptied.
+        /// taking it. A record below <paramref name="minAddress"/> cannot be taken; its slot is emptied only if the record is also below the
+        /// revivifiable region, since another request may still take it.
         /// </summary>
         /// <param name="recordSize">The allocated inline record size needed.</param>
         /// <param name="store">The store whose log holds the record; an oversize record's size is read from the record there.</param>
@@ -106,7 +107,10 @@ namespace Tsavorite.core
             var address = oldRecord.GetAddress(indexFloor);
             if (address < minAddress)
             {
-                SetEmptyAtomic(oldRecord.word);
+                // Free the slot only if the record is below the revivifiable range, which only rises, so no request can take it. A record that is
+                // just below this request's minAddress, such as the requesting key's hash-chain head, can still serve other requests.
+                if (address < store.GetMinRevivifiableAddress())
+                    SetEmptyAtomic(oldRecord.word);
                 return false;
             }
 

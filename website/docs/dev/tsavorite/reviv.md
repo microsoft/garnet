@@ -212,7 +212,7 @@ When Adding a record to the pool:
 When Taking a record, we must:
 - Determine the bin corresponding to the requested size
 - If the bin is empty, return
-- Otherwise, any returned address must maintain the invariant that hash chains point downward; the `HashTableEntry.Address` is passed as a minimum required address. This is either a valid lower address or an invalid address (below BeginAddress).
+- Otherwise, any returned address must maintain the invariant that hash chains point downward; the `HashTableEntry.Address` is passed as a minimum required address. This is either a valid lower address or an invalid address (below BeginAddress). It applies even when an update elides the chain's only record, so the record's address is the minimum: an updated key never moves to a lower address, where a log scan that has already passed that address would miss it.
 
 The operation then proceeds as:
 - The caller calls `FreeRecordPool.TryTake`.
