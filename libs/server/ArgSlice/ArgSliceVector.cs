@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections;
 using System.Collections.Generic;
@@ -50,21 +51,33 @@ namespace Garnet.server
         /// <returns>True if it succeeds to add ArgSlice, false if maxCount has been reached.</returns>
         public bool TryAddItem(ReadOnlySpan<byte> namespaceBytes, ReadOnlySpan<byte> item)
         {
+            const int MaxStackAllocBytes = 1024;
+
             Debug.Assert(!enumerating, "Cannot modify while enumerating");
             if (Count + 1 >= maxCount)
                 return false;
 
-            var insertLoc = bufferManager.ScratchBufferOffset;
+            var totalLength = checked(sizeof(int) + namespaceBytes.Length + sizeof(int) + item.Length);
+            byte[] rented = null;
+            Span<byte> toWrite = totalLength <= MaxStackAllocBytes
+                ? stackalloc byte[totalLength]
+                : (rented = ArrayPool<byte>.Shared.Rent(totalLength)).AsSpan(0, totalLength);
+            try
+            {
+                BinaryPrimitives.WriteInt32LittleEndian(toWrite, namespaceBytes.Length);
+                namespaceBytes.CopyTo(toWrite[sizeof(int)..]);
+                BinaryPrimitives.WriteInt32LittleEndian(toWrite[(sizeof(int) + namespaceBytes.Length)..], item.Length);
+                item.CopyTo(toWrite[(sizeof(int) + namespaceBytes.Length + sizeof(int))..]);
 
-            Span<byte> toWrite = stackalloc byte[sizeof(int) + namespaceBytes.Length + sizeof(int) + item.Length];
-            BinaryPrimitives.WriteInt32LittleEndian(toWrite, namespaceBytes.Length);
-            namespaceBytes.CopyTo(toWrite[sizeof(int)..]);
-            BinaryPrimitives.WriteInt32LittleEndian(toWrite[(sizeof(int) + namespaceBytes.Length)..], item.Length);
-            item.CopyTo(toWrite[(sizeof(int) + namespaceBytes.Length + sizeof(int))..]);
-
-            var entry = bufferManager.CreateArgSliceAsOffset(toWrite);
-            items.Add((entry, true));
-            return true;
+                var entry = bufferManager.CreateArgSliceAsOffset(toWrite);
+                items.Add((entry, true));
+                return true;
+            }
+            finally
+            {
+                if (rented != null)
+                    ArrayPool<byte>.Shared.Return(rented);
+            }
         }
 
         /// <summary>

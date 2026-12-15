@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Collections.Frozen;
 using System.Collections.Generic;
@@ -79,37 +80,65 @@ namespace Garnet.server
             // Fake a write for post-migration replication
             static void ReplicateMigratedElementKey(ref StringBasicContext basicCtx, VectorElementKey key, ReadOnlySpan<byte> value, ILogger logger)
             {
-                StringInput input = default;
+                const int MaxStackAllocBytes = 1024;
+                var totalLength = checked(sizeof(int) + sizeof(uint) + sizeof(int) + key.KeyBytes.Length);
 
-                // Serialize namespace and key data explicitly, we'll deserialize it in HandleVectorSetAddReplication
-                Span<byte> serializedKeyBytes = stackalloc byte[sizeof(int) + sizeof(uint) + sizeof(int) + key.KeyBytes.Length];
-                BinaryPrimitives.WriteInt32LittleEndian(serializedKeyBytes, 4);
-
-                var ns = ExtractContextFromNamespaces(key.NamespaceBytes);
-                BinaryPrimitives.WriteUInt32LittleEndian(serializedKeyBytes[sizeof(int)..], (uint)ns);
-
-                BinaryPrimitives.WriteInt32LittleEndian(serializedKeyBytes[(sizeof(int) + sizeof(uint))..], key.KeyBytes.Length);
-                key.KeyBytes.CopyTo(serializedKeyBytes[(sizeof(int) + sizeof(uint) + sizeof(int))..]);
-
-                input.header.cmd = RespCommand.VADD;
-                input.arg1 = MigrateElementKeyLogArg;
-
-                input.parseState.InitializeWithArguments([PinnedSpanByte.FromPinnedSpan(serializedKeyBytes), PinnedSpanByte.FromPinnedSpan(value)]);
-
-                ReadOnlySpan<byte> dummyKey = [];
-                StringOutput dummyOutput = new();
-
-                var res = basicCtx.RMW((FixedSpanByteKey)dummyKey, ref input, ref dummyOutput);
-
-                if (res.IsPending)
+                if (totalLength <= MaxStackAllocBytes)
                 {
-                    CompletePending(ref res, ref dummyOutput, ref basicCtx);
+                    Span<byte> serializedKeyBytes = stackalloc byte[totalLength];
+                    SerializeAndReplicate(ref basicCtx, key, value, serializedKeyBytes, logger);
+                    return;
                 }
 
-                if (!res.IsCompletedSuccessfully)
+                var rented = ArrayPool<byte>.Shared.Rent(totalLength);
+                try
                 {
-                    logger?.LogCritical("Failed to inject replication write for migrated Vector Set key/value into log, result was {res}", res);
-                    throw new GarnetException("Couldn't synthesize Vector Set write operation for key/value migration, data loss may occur");
+                    unsafe
+                    {
+                        fixed (byte* rentedPtr = rented)
+                        {
+                            SerializeAndReplicate(ref basicCtx, key, value, new Span<byte>(rentedPtr, totalLength), logger);
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(rented);
+                }
+
+                static void SerializeAndReplicate(ref StringBasicContext basicCtx, VectorElementKey key, ReadOnlySpan<byte> value, Span<byte> serializedKeyBytes, ILogger logger)
+                {
+                    StringInput input = default;
+
+                    // Serialize namespace and key data explicitly, we'll deserialize it in HandleVectorSetAddReplication
+                    BinaryPrimitives.WriteInt32LittleEndian(serializedKeyBytes, 4);
+
+                    var ns = ExtractContextFromNamespaces(key.NamespaceBytes);
+                    BinaryPrimitives.WriteUInt32LittleEndian(serializedKeyBytes[sizeof(int)..], (uint)ns);
+
+                    BinaryPrimitives.WriteInt32LittleEndian(serializedKeyBytes[(sizeof(int) + sizeof(uint))..], key.KeyBytes.Length);
+                    key.KeyBytes.CopyTo(serializedKeyBytes[(sizeof(int) + sizeof(uint) + sizeof(int))..]);
+
+                    input.header.cmd = RespCommand.VADD;
+                    input.arg1 = MigrateElementKeyLogArg;
+
+                    input.parseState.InitializeWithArguments([PinnedSpanByte.FromPinnedSpan(serializedKeyBytes), PinnedSpanByte.FromPinnedSpan(value)]);
+
+                    ReadOnlySpan<byte> dummyKey = [];
+                    StringOutput dummyOutput = new();
+
+                    var res = basicCtx.RMW((FixedSpanByteKey)dummyKey, ref input, ref dummyOutput);
+
+                    if (res.IsPending)
+                    {
+                        CompletePending(ref res, ref dummyOutput, ref basicCtx);
+                    }
+
+                    if (!res.IsCompletedSuccessfully)
+                    {
+                        logger?.LogCritical("Failed to inject replication write for migrated Vector Set key/value into log, result was {res}", res);
+                        throw new GarnetException("Couldn't synthesize Vector Set write operation for key/value migration, data loss may occur");
+                    }
                 }
 
                 // Helper to complete read/writes during vector set synthetic op goes async
@@ -513,21 +542,32 @@ namespace Garnet.server
             var readFrom = dataBytes;
 
             // Namespace length, Namespace
+            if (readFrom.Length < sizeof(int))
+                throw new GarnetException("Invalid or corrupt Vector Set element record (truncated namespace length)");
             var nsLength = BinaryPrimitives.ReadInt32LittleEndian(readFrom);
-            Debug.Assert(nsLength == sizeof(uint), "Namespace should always be 4-bytes when deserializing");
-            readFrom = readFrom[sizeof(uint)..];
+            readFrom = readFrom[sizeof(int)..];
+            if (nsLength != sizeof(uint) || readFrom.Length < nsLength)
+                throw new GarnetException("Invalid or corrupt Vector Set element record (invalid namespace length)");
             namespaceBytes = readFrom[..nsLength];
             readFrom = readFrom[nsLength..];
 
             // Key length, Key
+            if (readFrom.Length < sizeof(int))
+                throw new GarnetException("Invalid or corrupt Vector Set element record (truncated key length)");
             var keyLength = BinaryPrimitives.ReadInt32LittleEndian(readFrom);
             readFrom = readFrom[sizeof(int)..];
+            if (keyLength < 0 || readFrom.Length < keyLength)
+                throw new GarnetException("Invalid or corrupt Vector Set element record (invalid key length)");
             keyBytes = readFrom[..keyLength];
             readFrom = readFrom[keyLength..];
 
             // Value length, Value
+            if (readFrom.Length < sizeof(int))
+                throw new GarnetException("Invalid or corrupt Vector Set element record (truncated value length)");
             var valueLength = BinaryPrimitives.ReadInt32LittleEndian(readFrom);
             readFrom = readFrom[sizeof(int)..];
+            if (valueLength < 0 || readFrom.Length != valueLength)
+                throw new GarnetException("Invalid or corrupt Vector Set element record (invalid value length)");
             value = readFrom[..valueLength];
         }
 
@@ -574,19 +614,31 @@ namespace Garnet.server
             var readFrom = dataBytes;
 
             // Key length, Key
+            if (readFrom.Length < sizeof(int))
+                throw new GarnetException("Invalid or corrupt Vector Set index record (truncated key length)");
             var keyLength = BinaryPrimitives.ReadInt32LittleEndian(readFrom);
             readFrom = readFrom[sizeof(int)..];
+            if (keyLength < 0 || readFrom.Length < keyLength)
+                throw new GarnetException("Invalid or corrupt Vector Set index record (invalid key length)");
             keyBytes = readFrom[..keyLength];
             readFrom = readFrom[keyLength..];
 
             // Value length, Value
+            if (readFrom.Length < sizeof(int))
+                throw new GarnetException("Invalid or corrupt Vector Set index record (truncated value length)");
             var valueLength = BinaryPrimitives.ReadInt32LittleEndian(readFrom);
             readFrom = readFrom[sizeof(int)..];
+            if (valueLength < 0 || readFrom.Length < valueLength)
+                throw new GarnetException("Invalid or corrupt Vector Set index record (invalid value length)");
             valueBytes = readFrom[..valueLength];
             readFrom = readFrom[valueLength..];
 
             // Expiration date (0 is no expiration)
+            if (readFrom.Length != sizeof(long))
+                throw new GarnetException("Invalid or corrupt Vector Set index record (invalid expiration)");
             var expirationTicks = BinaryPrimitives.ReadInt64LittleEndian(readFrom);
+            if (expirationTicks < 0 || expirationTicks > DateTime.MaxValue.Ticks)
+                throw new GarnetException("Invalid or corrupt Vector Set index record (invalid expiration ticks)");
             expiration = expirationTicks != 0 ? new DateTime(expirationTicks, DateTimeKind.Utc) : null;
         }
     }
