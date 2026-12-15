@@ -4,6 +4,7 @@
 #if DEBUG
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.server;
@@ -16,6 +17,7 @@ namespace Garnet.test
     public class AofCheckpointTxnRecoveryTests : TestBase
     {
         private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(15);
+        private const int TransactionKeys = 8;
 
         private sealed class CheckpointServer(GarnetServerOptions options) : GarnetServer(options)
         {
@@ -135,30 +137,40 @@ namespace Garnet.test
             return client;
         }
 
-        /// <summary>Sends the commands on a raw connection (one server session) and waits for the reply to the last one.</summary>
-        private static async Task SendAsync(System.Net.Sockets.TcpClient client, string[][] commands, bool waitForReply)
+        /// <summary>Sends the commands on a raw connection (one server session) and reads the given number of reply lines.</summary>
+        private static async Task SendAsync(System.Net.Sockets.TcpClient client, string[][] commands, int replyLines)
         {
             var stream = client.GetStream();
             foreach (var command in commands)
-            {
-                var bytes = Resp(command);
-                await stream.WriteAsync(bytes).AsTask().WaitAsync(Deadline);
-            }
+                await stream.WriteAsync(Resp(command)).AsTask().WaitAsync(Deadline);
 
-            if (!waitForReply)
-                return;
-
-            // MULTI and each queued command reply with a line, EXEC with an array of the replies
             var buffer = new byte[4096];
-            var received = string.Empty;
-            while (!received.Contains("+OK\r\n") || !received.TrimEnd().EndsWith("\r\n") || received.Length < 1)
+            var lines = 0;
+            while (lines < replyLines)
             {
                 var count = await stream.ReadAsync(buffer).AsTask().WaitAsync(Deadline);
-                Assert.That(count, Is.GreaterThan(0));
-                received += System.Text.Encoding.ASCII.GetString(buffer, 0, count);
-                if (received.Contains("*") && received.EndsWith("\r\n"))
-                    break;
+                Assert.That(count, Is.GreaterThan(0), "the connection closed before the whole reply arrived");
+                for (var i = 0; i < count; i++)
+                {
+                    if (buffer[i] == (byte)'\n')
+                        lines++;
+                }
             }
+        }
+
+        /// <summary>Copies a directory that a running server may still have open.</summary>
+        private static void CopyDirectory(string source, string target)
+        {
+            _ = Directory.CreateDirectory(target);
+            foreach (var file in Directory.GetFiles(source))
+            {
+                using var input = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                using var output = new FileStream(Path.Combine(target, Path.GetFileName(file)), FileMode.Create, FileAccess.Write);
+                input.CopyTo(output);
+            }
+
+            foreach (var directory in Directory.GetDirectories(source))
+                CopyDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
         }
 
         // The first run leaves an incomplete transaction in the AOF. The second run commits transactions on enough
@@ -190,13 +202,15 @@ namespace Garnet.test
             string[][] Transaction(string prefix, string value)
             {
                 var commands = new List<string[]> { new[] { "MULTI" } };
-                for (var i = 0; i < 8; i++)
+                for (var i = 0; i < TransactionKeys; i++)
                     commands.Add(["SET", $"{prefix}{i}", value]);
                 commands.Add(["EXEC"]);
                 return [.. commands];
             }
 
-            // Run 1: the server stops after TxnStart is in the AOF and before the transaction commits
+            // Run 1: copy the AOF while the transaction is parked after TxnStart, so the copy holds TxnStart and no TxnCommit.
+            // The server is then stopped and the copy put back, because the released transaction could still commit before it stops.
+            var snapshot = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
             var server = CreateServer(recover: false);
             var clients = new List<System.Net.Sockets.TcpClient>();
             try
@@ -209,40 +223,45 @@ namespace Garnet.test
                 {
                     var idle = await ConnectRawAsync();
                     clients.Add(idle);
-                    await idle.GetStream().WriteAsync(Resp("PING")).AsTask().WaitAsync(Deadline);
-                    Assert.That(await idle.GetStream().ReadAsync(new byte[16]).AsTask().WaitAsync(Deadline), Is.GreaterThan(0));
+                    await SendAsync(idle, [["PING"]], replyLines: 1);
                 }
                 var incomplete = await ConnectRawAsync();
                 clients.Add(incomplete);
 
                 ExceptionInjectionHelper.EnableException(pause);
-                try
-                {
-                    await SendAsync(incomplete, Transaction("txn:x", "1"), waitForReply: false);
-                    await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(Deadline);
+                await SendAsync(incomplete, Transaction("txn:x", "1"), replyLines: 0);
+                await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(Deadline);
 
-                    // The transaction is parked, so COMMITAOF cannot run; the 1 ms commit frequency flushes TxnStart
-                    await Task.Delay(500);
-                }
-                finally
-                {
-                    // Stop the server while the transaction is parked, so the AOF holds TxnStart and no TxnCommit
-                    ExceptionInjectionHelper.SuspendParking();
-                    try
-                    {
-                        ExceptionInjectionHelper.DisableException(pause);
-                        server.Dispose(false);
-                    }
-                    finally
-                    {
-                        ExceptionInjectionHelper.ResumeParking();
-                    }
-                }
+                // The transaction is parked, so COMMITAOF cannot run; the 1 ms commit frequency flushes TxnStart
+                await Task.Delay(500);
+                CopyDirectory(TestUtils.MethodTestDir, snapshot);
             }
             finally
             {
                 foreach (var client in clients)
                     client.Dispose();
+
+                // A parked request would block the shutdown, so release it
+                ExceptionInjectionHelper.SuspendParking();
+                try
+                {
+                    ExceptionInjectionHelper.DisableException(pause);
+                    server.Dispose(false);
+                }
+                finally
+                {
+                    ExceptionInjectionHelper.ResumeParking();
+                }
+            }
+
+            try
+            {
+                TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+                CopyDirectory(snapshot, TestUtils.MethodTestDir);
+            }
+            finally
+            {
+                Directory.Delete(snapshot, recursive: true);
             }
 
             // Run 2: commit a transaction on more sessions than run 1 opened, so one reuses the incomplete transaction's session ID
@@ -255,7 +274,7 @@ namespace Garnet.test
                 {
                     var client = await ConnectRawAsync();
                     clients.Add(client);
-                    await SendAsync(client, Transaction($"txn:y{c}:", "1"), waitForReply: true);
+                    await SendAsync(client, Transaction($"txn:y{c}:", "1"), replyLines: 2 * TransactionKeys + 2);
                 }
 
                 using var writer = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
@@ -276,7 +295,7 @@ namespace Garnet.test
             using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
             var recoveredDb = reader.GetDatabase();
             Assert.That((string)await recoveredDb.StringGetAsync("post-restart"), Is.EqualTo("committed"));
-            for (var i = 0; i < 8; i++)
+            for (var i = 0; i < TransactionKeys; i++)
             {
                 Assert.That(await recoveredDb.KeyExistsAsync($"txn:x{i}"), Is.False, "the incomplete transaction must not be applied");
                 for (var c = 0; c < 4 * idleSessions; c++)
