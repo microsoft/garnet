@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Concurrent;
 using System.IO;
 using System.Linq;
 using System.Net.Sockets;
@@ -80,6 +81,124 @@ namespace Garnet.test.Resp.ACL
             ClassicAssert.IsTrue(auth.Authenticate(""u8, "default"u8));
             acl.ClearUsers();
             ClassicAssert.IsFalse(auth.IsAuthenticated);
+        }
+
+        [Test]
+        public void AclLoadReconcilesTheExistingDirectory()
+        {
+            var configurationFile = Path.Join(TestUtils.MethodTestDir, "users.acl");
+            var defaultRule = $"user default on >{DummyPasswordB} +@all\r\n";
+            var namedRule = $"user {TestUserA} on nopass +get\r\n";
+            File.WriteAllText(configurationFile, defaultRule + namedRule + $"user {TestUserB} on nopass +get");
+            var acl = new AccessControlList(aclConfigurationFile: configurationFile);
+            var directory = acl.GetUserHandles();
+            var defaultHandle = acl.GetDefaultUserHandle();
+            var replaced = acl.GetUserHandle(TestUserA);
+            var removed = acl.GetUserHandle(TestUserB);
+
+            File.WriteAllText(configurationFile, defaultRule + namedRule + "user added on nopass +ping");
+            acl.Load("", configurationFile);
+
+            ClassicAssert.AreSame(directory, acl.GetUserHandles());
+            ClassicAssert.AreSame(defaultHandle, acl.GetDefaultUserHandle());
+            ClassicAssert.IsTrue(defaultHandle.IsValid);
+            ClassicAssert.AreNotSame(replaced, directory[TestUserA]);
+            ClassicAssert.IsFalse(replaced.IsValid);
+            ClassicAssert.IsTrue(directory[TestUserA].IsValid);
+            ClassicAssert.IsFalse(removed.IsValid);
+            ClassicAssert.IsFalse(directory.ContainsKey(TestUserB));
+            ClassicAssert.IsTrue(directory["added"].IsValid);
+        }
+
+        [TestCase("on nopass +get +ping", "on nopass +ping +get", true)]
+        [TestCase("on nopass +@read", "on nopass +@read +get", true)]
+        [TestCase("on >first >second +get", "on >second >first +get", true)]
+        [TestCase("on nopass +custom_one -custom_two", "on nopass -custom_two +custom_one", true)]
+        [TestCase("on nopass +get", "off nopass +get", false)]
+        [TestCase("on nopass >first +get", "on >first +get", false)]
+        [TestCase("on >first +get", "on >second +get", false)]
+        [TestCase("on >first >second +get", "on >first +get", false)]
+        [TestCase("on nopass +get", "on nopass +get +set", false)]
+        [TestCase("on nopass +custom_one", "on nopass -custom_one", false)]
+        [TestCase("on nopass +@all", "on nopass", false)]
+        public void AclLoadPreservesOnlyEquivalentDefaultConfiguration(string original, string replacement, bool equivalent)
+        {
+            var configurationFile = Path.Join(TestUtils.MethodTestDir, "users.acl");
+            File.WriteAllText(configurationFile, $"user default {original}");
+            var acl = new AccessControlList(aclConfigurationFile: configurationFile);
+            var oldHandle = acl.GetDefaultUserHandle();
+
+            File.WriteAllText(configurationFile, $"user default {replacement}");
+            acl.Load("", configurationFile);
+
+            var current = acl.GetDefaultUserHandle();
+            ClassicAssert.AreEqual(equivalent, ReferenceEquals(oldHandle, current));
+            ClassicAssert.AreEqual(equivalent, oldHandle.IsValid);
+            ClassicAssert.IsTrue(current.IsValid);
+            ClassicAssert.AreSame(current, acl.GetUserHandle("default"));
+        }
+
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task AclLoadPreservesUnchangedDefaultSessionAsync(bool implicitDefault)
+        {
+            var configurationFile = Path.Join(TestUtils.MethodTestDir, "users.acl");
+            var defaultRule = implicitDefault ? "" : "user default on nopass +@all\r\n";
+            File.WriteAllText(configurationFile, defaultRule + $"user {TestUserA} on nopass +get");
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, useAcl: true, aclFile: configurationFile);
+            server.Start();
+
+            using var client = TestUtils.GetGarnetClientSession();
+            client.Connect();
+            ClassicAssert.AreEqual("PONG", await client.ExecuteAsync("PING").ConfigureAwait(false));
+            File.WriteAllText(configurationFile, defaultRule + $"user {TestUserA} on nopass +ping");
+            ClassicAssert.AreEqual("OK", await client.ExecuteAsync("ACL", "LOAD").ConfigureAwait(false));
+            ClassicAssert.AreEqual("OK", await client.ExecuteAsync("SET", "marker", "value").ConfigureAwait(false));
+            ClassicAssert.AreEqual("value", await client.ExecuteAsync("GET", "marker").ConfigureAwait(false));
+        }
+
+        [Test]
+        public async Task ConcurrentAclLoadsAndRegistrationRetireDisplacedHandlesAsync()
+        {
+            var firstFile = Path.Join(TestUtils.MethodTestDir, "first.acl");
+            var secondFile = Path.Join(TestUtils.MethodTestDir, "second.acl");
+            File.WriteAllText(firstFile, $"user default on >{DummyPassword} +get\r\nuser {TestUserA} on nopass +get");
+            File.WriteAllText(secondFile, $"user default on >{DummyPasswordB} +ping\r\nuser {TestUserB} on nopass +ping");
+            var acl = new AccessControlList(aclConfigurationFile: firstFile);
+            var directory = acl.GetUserHandles();
+            var observed = new ConcurrentBag<UserHandle>(directory.Values);
+
+            await Task.WhenAll(
+                Task.Run(() => Reload(firstFile)),
+                Task.Run(() => Reload(secondFile)),
+                Task.Run(() =>
+                {
+                    for (var i = 0; i < 64; i++)
+                    {
+                        var handle = new UserHandle(new User($"temporary-{i}"));
+                        acl.AddUserHandle(handle);
+                        observed.Add(handle);
+                        acl.DeleteUserHandle(handle.User.Name);
+                    }
+                })).WaitAsync(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
+
+            acl.Load("", firstFile);
+            ClassicAssert.AreSame(directory, acl.GetUserHandles());
+            ClassicAssert.AreSame(directory["default"], acl.GetDefaultUserHandle());
+            foreach (var handle in observed)
+                ClassicAssert.AreEqual(ReferenceEquals(acl.GetUserHandle(handle.User.Name), handle), handle.IsValid);
+            foreach (var handle in directory.Values)
+                ClassicAssert.IsTrue(handle.IsValid);
+
+            void Reload(string file)
+            {
+                for (var i = 0; i < 32; i++)
+                {
+                    acl.Load("", file);
+                    foreach (var handle in acl.GetUserHandles().Values)
+                        observed.Add(handle);
+                }
+            }
         }
 
         /// <summary>
