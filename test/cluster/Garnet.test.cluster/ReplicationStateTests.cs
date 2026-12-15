@@ -1496,6 +1496,54 @@ namespace Garnet.test.cluster
             }
         }
 
+        [TestCase(0)]
+        [TestCase(60)]
+        [CancelAfter(30_000)]
+        public async Task ReplayDisconnectCancelsIncompleteStreamInitialization(int replicaSyncTimeout)
+        {
+            context.CreateInstances(1, enableAOF: true, sublogCount: 2, replayTaskCount: 2, replicaSyncTimeout: replicaSyncTimeout);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            var cancellation = generation.ReplayCancellationToken;
+            var initialize = Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    manager.InitializeReplicaReplayDriver(0, null, out _);
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    return ex;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Task dispose = null;
+
+            try
+            {
+                Assert.That(() => generation.GetReplayDriver(0), Is.Not.Null.After(5_000, 10),
+                    "The first stream must hold its initialization lock before disposal starts.");
+                dispose = Task.Factory.StartNew(() => manager.DisposeReplicaReplayDriverStore(generation),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(cancellation.IsCancellationRequested, Is.True);
+                Assert.That(await initialize.WaitAsync(TimeSpan.FromSeconds(5)), Is.InstanceOf<OperationCanceledException>());
+            }
+            finally
+            {
+                // Supply the missing stream so cleanup also completes when cancellation is not delivered.
+                if (!initialize.IsCompleted)
+                    generation.AddReplicaReplayDriver(1, null);
+                await initialize.WaitAsync(TimeSpan.FromSeconds(5));
+                if (dispose != null)
+                    await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+                else
+                    manager.DisposeReplicaReplayDriverStore(generation);
+            }
+        }
+
         [Test, CancelAfter(30_000)]
         public async Task ReplayDisconnectCleanupCanReenterWithoutReconnect()
         {
