@@ -592,101 +592,115 @@ namespace Garnet.cluster
 #endif
 
             var payload = parseState.GetArgSliceByRef(1);
-            var payloadPtr = payload.ToPointer();
-            var lastParam = parseState.GetArgSliceByRef(parseState.Count - 1);
-            var payloadEndPtr = lastParam.ToPointer() + lastParam.Length;
+            var applied = ProcessSyncPayload(payload.ToPointer(), payload.Length);
+            if (!applied)
+                logger?.LogError("Failed to apply sync batch");
 
-            var recordCount = *(int*)payloadPtr;
-            var i = 0;
-            payloadPtr += 4;
-
-            TrackImportProgress(recordCount, recordCount == 0);
-            var storeWrapper = clusterProvider.storeWrapper;
-            var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
-            var transientObjectIdMap = storeWrapper.store.Log.TransientObjectIdMap;
-
-            DiskLogRecord diskLogRecord = default;
-            try
-            {
-                while (i < recordCount)
-                {
-                    var kind = (MigrationRecordSpanType)(*payloadPtr);
-                    payloadPtr++;
-
-                    if (kind == MigrationRecordSpanType.LogRecord)
-                    {
-
-                        if (!RespReadUtils.GetSerializedRecordSpan(out var recordSpan, ref payloadPtr, payloadEndPtr))
-                            return false;
-
-                        diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
-
-                        // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
-                        vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
-
-                        _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
-                        storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                        diskLogRecord.Dispose();
-                        diskLogRecord = default; // prevent double-trigger in catch
-                    }
-                    else if (kind == MigrationRecordSpanType.ChunkedLogRecord)
-                    {
-                        // A record too large for one send buffer arrives as chunks (possibly across commands):
-                        // [int chunkLength | continuation][chunk bytes]. GetSerializedRecordSpan cannot read these because the
-                        // continuation flag makes the length read as negative.
-                        if (payloadPtr + sizeof(int) > payloadEndPtr)
-                            return false;
-                        var rawChunkLength = *(int*)payloadPtr;
-                        payloadPtr += sizeof(int);
-                        var moreChunksFollow = (rawChunkLength & ChunkedRecordConstants.ContinuationFlag) != 0;
-                        var chunkLength = rawChunkLength & ~ChunkedRecordConstants.ContinuationFlag;
-                        if (chunkLength < 0 || payloadPtr + chunkLength > payloadEndPtr)
-                            return false;
-                        var chunkSpan = new ReadOnlySpan<byte>(payloadPtr, chunkLength);
-                        payloadPtr += chunkLength;
-
-                        chunkedRecordReassembler ??= new();
-                        if (chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow))
-                        {
-                            // The reassembler owns the inline buffer; pin it while the record it backs is used.
-                            fixed (byte* headerPtr = chunkedRecordReassembler.InlineBuffer)
-                            {
-                                diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
-
-                                // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
-                                vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
-
-                                _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
-                                storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                                diskLogRecord.Dispose();
-                                diskLogRecord = default; // prevent double-trigger in catch
-                            }
-                            chunkedRecordReassembler.Reset();
-                        }
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException($"Unexpected {nameof(MigrationRecordSpanType)}: {kind}");
-                    }
-
-                    i++;
-                }
-            }
-            catch
-            {
-                // Dispose the diskLogRecord if there was an exception in SET
-                if (diskLogRecord.IsSet)
-                {
-                    storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                    diskLogRecord.Dispose();
-                }
-                throw;
-            }
-
-            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+            var response = applied ? CmdStrings.RESP_OK : "-ERR Failed to apply sync batch\r\n"u8;
+            while (!RespWriteUtils.TryWriteDirect(response, ref dcurr, dend))
                 SendAndReset();
 
             return true;
+
+            bool ProcessSyncPayload(byte* payloadPtr, int payloadLength)
+            {
+                if (payloadLength < sizeof(int))
+                    return false;
+
+                var payloadEndPtr = payloadPtr + payloadLength;
+                var recordCount = *(int*)payloadPtr;
+                payloadPtr += sizeof(int);
+                if (recordCount < 0)
+                    return false;
+
+                var i = 0;
+
+                TrackImportProgress(recordCount, recordCount == 0);
+                var storeWrapper = clusterProvider.storeWrapper;
+                var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
+                var transientObjectIdMap = storeWrapper.store.Log.TransientObjectIdMap;
+
+                DiskLogRecord diskLogRecord = default;
+                try
+                {
+                    while (i < recordCount)
+                    {
+                        if (payloadPtr >= payloadEndPtr)
+                            return false;
+                        var kind = (MigrationRecordSpanType)(*payloadPtr);
+                        payloadPtr++;
+
+                        if (kind == MigrationRecordSpanType.LogRecord)
+                        {
+                            if (!RespReadUtils.GetSerializedRecordSpan(out var recordSpan, ref payloadPtr, payloadEndPtr))
+                                return false;
+
+                            diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
+
+                            // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
+                            vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
+
+                            _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
+                            storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                            diskLogRecord.Dispose();
+                            diskLogRecord = default; // prevent double-trigger in catch
+                        }
+                        else if (kind == MigrationRecordSpanType.ChunkedLogRecord)
+                        {
+                            // A record too large for one send buffer arrives as chunks (possibly across commands):
+                            // [int chunkLength | continuation][chunk bytes]. GetSerializedRecordSpan cannot read these because the
+                            // continuation flag makes the length read as negative.
+                            if (payloadEndPtr - payloadPtr < sizeof(int))
+                                return false;
+                            var rawChunkLength = *(int*)payloadPtr;
+                            payloadPtr += sizeof(int);
+                            var moreChunksFollow = (rawChunkLength & ChunkedRecordConstants.ContinuationFlag) != 0;
+                            var chunkLength = rawChunkLength & ~ChunkedRecordConstants.ContinuationFlag;
+                            if (chunkLength < 0 || chunkLength > payloadEndPtr - payloadPtr)
+                                return false;
+                            var chunkSpan = new ReadOnlySpan<byte>(payloadPtr, chunkLength);
+                            payloadPtr += chunkLength;
+
+                            chunkedRecordReassembler ??= new();
+                            if (chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow))
+                            {
+                                // The reassembler owns the inline buffer; pin it while the record it backs is used.
+                                fixed (byte* headerPtr = chunkedRecordReassembler.InlineBuffer)
+                                {
+                                    diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
+
+                                    // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
+                                    vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
+
+                                    _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
+                                    storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                                    diskLogRecord.Dispose();
+                                    diskLogRecord = default; // prevent double-trigger in catch
+                                }
+                                chunkedRecordReassembler.Reset();
+                            }
+                        }
+                        else
+                        {
+                            throw new InvalidOperationException($"Unexpected {nameof(MigrationRecordSpanType)}: {kind}");
+                        }
+
+                        i++;
+                    }
+                }
+                catch
+                {
+                    // Dispose the diskLogRecord if there was an exception in SET
+                    if (diskLogRecord.IsSet)
+                    {
+                        storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                        diskLogRecord.Dispose();
+                    }
+                    throw;
+                }
+
+                return payloadPtr == payloadEndPtr;
+            }
         }
 
         /// <summary>

@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -235,6 +236,107 @@ namespace Garnet.test.cluster
                 Assert.That(error.Message, Does.Contain("Invalid replication metadata"));
                 await server.PingAsync();
             }
+        }
+
+        [TestCase(0)]
+        [TestCase(1)]
+        [TestCase(3)]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncRejectsShortPayload(int byteLength)
+        {
+            await AssertClusterSyncRejectedAsync(new byte[byteLength]);
+        }
+
+        [TestCase(-1)]
+        [TestCase(int.MinValue)]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncRejectsNegativeRecordCount(int recordCount)
+        {
+            var payload = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(payload, recordCount);
+            await AssertClusterSyncRejectedAsync(payload);
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncRejectsTruncatedRecordsAndTrailingBytes()
+        {
+            // recordCount = 1 with no record bytes
+            var missingKind = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(missingKind, 1);
+
+            // recordCount = 1, LogRecord kind with truncated length header
+            var truncatedLogRecordLen = new byte[sizeof(int) + 1 + 2];
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedLogRecordLen, 1);
+            truncatedLogRecordLen[sizeof(int)] = (byte)MigrationRecordSpanType.LogRecord;
+
+            // recordCount = 1, LogRecord kind with declared length exceeding payload
+            var truncatedLogRecordBody = new byte[sizeof(int) + 1 + sizeof(int) + 2];
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedLogRecordBody, 1);
+            truncatedLogRecordBody[sizeof(int)] = (byte)MigrationRecordSpanType.LogRecord;
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedLogRecordBody.AsSpan(sizeof(int) + 1), 64);
+
+            // recordCount = 1, ChunkedLogRecord kind with truncated chunk length header
+            var truncatedChunkLen = new byte[sizeof(int) + 1 + 2];
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedChunkLen, 1);
+            truncatedChunkLen[sizeof(int)] = (byte)MigrationRecordSpanType.ChunkedLogRecord;
+
+            // recordCount = 1, ChunkedLogRecord kind with declared chunk length exceeding payload
+            var truncatedChunkBody = new byte[sizeof(int) + 1 + sizeof(int) + 2];
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedChunkBody, 1);
+            truncatedChunkBody[sizeof(int)] = (byte)MigrationRecordSpanType.ChunkedLogRecord;
+            BinaryPrimitives.WriteInt32LittleEndian(truncatedChunkBody.AsSpan(sizeof(int) + 1), 64);
+
+            // recordCount = 0 with trailing unconsumed byte
+            var trailingByte = new byte[sizeof(int) + 1];
+            BinaryPrimitives.WriteInt32LittleEndian(trailingByte, 0);
+            trailingByte[sizeof(int)] = 0xAA;
+
+            await AssertClusterSyncRejectedAsync(
+                missingKind,
+                truncatedLogRecordLen,
+                truncatedLogRecordBody,
+                truncatedChunkLen,
+                truncatedChunkBody,
+                trailingByte);
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncAcceptsEmptyBatch()
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([endpoint], allowAdmin: true));
+            var server = client.GetServer(endpoint);
+
+            var payload = new byte[sizeof(int)];
+            BinaryPrimitives.WriteInt32LittleEndian(payload, 0);
+            var result = await server.ExecuteAsync("CLUSTER", "SYNC", "source", payload);
+            Assert.That(result.ToString(), Is.EqualTo("OK"));
+            await server.PingAsync();
+        }
+
+        async Task AssertClusterSyncRejectedAsync(params byte[][] payloads)
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            var config = TestUtils.GetConfig([endpoint], allowAdmin: true);
+            config.SyncTimeout = 3000;
+            config.AsyncTimeout = 3000;
+            using var client = ConnectionMultiplexer.Connect(config);
+            var server = client.GetServer(endpoint);
+
+            foreach (var payload in payloads)
+            {
+                var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                    await server.ExecuteAsync("CLUSTER", "SYNC", "source", payload));
+                Assert.That(error.Message, Does.Contain("Failed to apply sync batch"));
+                await server.PingAsync();
+            }
+
+            using var freshClient = ConnectionMultiplexer.Connect(config);
+            await freshClient.GetServer(endpoint).PingAsync();
         }
 
         [TestCase("SEND_CKPT_METADATA")]
