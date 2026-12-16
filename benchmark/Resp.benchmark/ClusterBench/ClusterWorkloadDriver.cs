@@ -25,7 +25,7 @@ namespace Resp.benchmark
         readonly ILogger logger;
 
         PrimaryInfo[] shards;
-        ShardKeyGenerator[] keyGenerators;
+        StaticShardKeySource[] keySources;
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
 
@@ -76,10 +76,10 @@ namespace Resp.benchmark
             shards = clusterManager.DiscoverPrimaryShards();
             if (opts.Online)
             {
-                var prefixes = new PrefixGeneration();
-                var keyGenerator = new KeyGenerator(prefixes);
-                keyGenerators = shards.Select(shard => new ShardKeyGenerator(shard, opts.KeyLength, keyGenerator, opts.DbSize)).ToArray();
-                Console.WriteLine($"Online key encoding: PrefixGeneration v{PrefixGeneration.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
+                var prefixes = new SlotPrefixCatalog();
+                var keyGenerator = new SlotKeyEncoder(prefixes);
+                keySources = shards.Select(shard => new StaticShardKeySource(shard, opts.KeyLength, keyGenerator, opts.DbSize)).ToArray();
+                Console.WriteLine($"Online key encoding: SlotPrefixCatalog v{SlotPrefixCatalog.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
                 Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
             }
 
@@ -106,7 +106,7 @@ namespace Resp.benchmark
 
             for (var w = 0; w < workerCount; w++)
             {
-                workers[w] = new Worker(w, shards, opts, keyGenerators);
+                workers[w] = new Worker(w, shards, opts, keySources);
             }
 
             // Calculate totals for display
@@ -148,7 +148,7 @@ namespace Resp.benchmark
                         assignedReplica = shard.Replicas[t % replicaCount];
                     }
 
-                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t, keyGenerators?[s]);
+                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t, keySources?[s]);
                     idx++;
                 }
             }
@@ -708,7 +708,7 @@ namespace Resp.benchmark
             totalReplicaOps *= keysPerOp;
             var totalOpsPerSec = totalOps / totalElapsed.TotalSeconds;
 
-            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);  // Per key (ShardKeyGenerator enforces min 8)
+            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);  // Per key (StaticShardKeySource enforces min 8)
             var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
             var totalWireBytes = totalBytesSent + totalBytesReceived;
             var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);

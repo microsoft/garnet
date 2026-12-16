@@ -258,7 +258,7 @@ then drain all responses before starting the next round. Requests overlap across
 shards without creating additional worker threads.
 Azure benchmark configurations use `UseFixedWorkerPool` and `UseParallelFanOut`.
 
-With `--cluster-bench --online`, all workers share an immutable `PrefixGeneration`
+With `--cluster-bench --online`, all workers share an immutable `SlotPrefixCatalog`
 with one deterministic prefix per hash slot. Each primary's `--dbsize` key indexes
 are striped across its startup-owned slots in ascending slot order; subsequent
 passes advance the base-62 suffix. Uniform/Zipf selection stays within that same
@@ -287,10 +287,14 @@ Runtime ownership refresh and MOVED/ASK handling are not implemented by this
 generation change; slot selection uses the discovered startup topology.
 
 ClusterBench separates generation into three layers under `DataGeneration`:
-`PrefixGeneration` selects prefixes and maintains their slot mapping;
-`KeyGenerator` owns capacity calculations and string/`Span<byte>` `CreateKey`
-encoding; `ShardKeyGenerator` maps shard-local indexes to slots, prefixes and
-suffixes. Offline request-buffer containers live in
+`SlotPrefixCatalog` selects deterministic prefixes and maintains their hash-slot
+mapping, independently of topology; `SlotKeyEncoder` owns capacity calculations
+and string/`Span<byte>` `CreateKey` encoding from explicit slots and indexes;
+`StaticShardKeySource` maps shard-local indexes to captured slots, prefixes and
+suffixes, and owns legacy per-shard prefix selection. It assumes slot ownership
+remains fixed throughout an operation and does not refresh topology. Both Online
+and Offline currently use this static source; migration-aware Online selection
+is a separate step. Offline request-buffer containers live in
 `Common/OfflineWorkloadBuffers.cs`, separate from key generation.
 
 ```bash

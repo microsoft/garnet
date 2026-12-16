@@ -321,7 +321,7 @@ namespace Resp.benchmark
 
         internal void ValidateFastLoadKeySpace()
         {
-            var capacity = KeyGenerator.GetSuffixCapacity(opts.KeyLength - keyGen.KeyPrefix.Length);
+            var capacity = SlotKeyEncoder.GetSuffixCapacity(opts.KeyLength - keySource.KeyPrefix.Length);
             if (capacity < opts.DbSize)
                 throw new ArgumentException($"--keylength {opts.KeyLength} cannot encode {opts.DbSize} distinct keys for shard {shard}.");
         }
@@ -334,7 +334,7 @@ namespace Resp.benchmark
                 new IPEndPoint(IPAddress.Parse(primaryAddress), primaryPort),
                 first, limit, (int)Math.Min(opts.BatchSize.First(), limit - first),
                 opts.KeyLength, opts.ValueLength == 0 ? 8 : opts.ValueLength, worker,
-                index => keyGen.CreateKey(null, (int)index));
+                index => keySource.CreateKey(null, (int)index));
             Interlocked.Add(ref keysLoaded, limit - first);
         }
 
@@ -348,7 +348,7 @@ namespace Resp.benchmark
 
             for (var i = 0; i < batchSize; i++)
             {
-                var key = keyGen.CreateKey(rng, startKeyIndex + i);
+                var key = keySource.CreateKey(rng, startKeyIndex + i);
                 var value = GenerateValue();
                 _ = sb.Append($"*3\r\n$3\r\nSET\r\n${key.Length}\r\n{key}\r\n${value.Length}\r\n{value}\r\n");
             }

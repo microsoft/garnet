@@ -4,19 +4,20 @@
 namespace Resp.benchmark
 {
     /// <summary>
-    /// Creates fixed-length ASCII keys using shared slot prefixes and zero-padded base-62 indexes.
+    /// Encodes fixed-length ASCII keys from explicit slots and zero-padded base-62 indexes.
+    /// Does not select keys or track slot ownership.
     /// Instances can be shared by loaders and workload workers.
     /// </summary>
-    public sealed class KeyGenerator
+    public sealed class SlotKeyEncoder
     {
         const string Base62Digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 
         /// <summary>Immutable prefix catalog used for slot-based keys.</summary>
-        public PrefixGeneration Prefixes { get; }
+        public SlotPrefixCatalog Prefixes { get; }
 
         /// <summary>Creates a key encoder backed by the supplied prefix catalog.</summary>
         /// <param name="prefixes">Immutable prefixes shared by all shards and workers.</param>
-        public KeyGenerator(PrefixGeneration prefixes)
+        public SlotKeyEncoder(SlotPrefixCatalog prefixes)
         {
             ArgumentNullException.ThrowIfNull(prefixes);
             Prefixes = prefixes;
@@ -26,11 +27,11 @@ namespace Resp.benchmark
         /// Returns the supported key count per prefix for a total key length.
         /// Counts larger than the nonnegative Int64 index domain are capped at Int64.MaxValue.
         /// </summary>
-        /// <param name="keyLength">Total ASCII key length, at least <see cref="PrefixGeneration.PrefixLength"/>.</param>
+        /// <param name="keyLength">Total ASCII key length, at least <see cref="SlotPrefixCatalog.PrefixLength"/>.</param>
         public static long GetKeyCapacity(int keyLength)
         {
-            ArgumentOutOfRangeException.ThrowIfLessThan(keyLength, PrefixGeneration.PrefixLength);
-            return GetSuffixCapacity(keyLength - PrefixGeneration.PrefixLength);
+            ArgumentOutOfRangeException.ThrowIfLessThan(keyLength, SlotPrefixCatalog.PrefixLength);
+            return GetSuffixCapacity(keyLength - SlotPrefixCatalog.PrefixLength);
         }
 
         internal static long GetSuffixCapacity(int suffixLength)
@@ -86,12 +87,12 @@ namespace Resp.benchmark
         public void CreateKey(int slot, long keyIndex, Span<byte> destination, int prefixIndex = 0)
         {
             var prefix = Prefixes.GetPrefix(slot, prefixIndex);
-            ArgumentOutOfRangeException.ThrowIfLessThan(destination.Length, PrefixGeneration.PrefixLength, nameof(destination));
+            ArgumentOutOfRangeException.ThrowIfLessThan(destination.Length, SlotPrefixCatalog.PrefixLength, nameof(destination));
             ArgumentOutOfRangeException.ThrowIfNegative(keyIndex);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(keyIndex, GetKeyCapacity(destination.Length));
-            for (var i = 0; i < PrefixGeneration.PrefixLength; i++)
+            for (var i = 0; i < SlotPrefixCatalog.PrefixLength; i++)
                 destination[i] = (byte)prefix[i];
-            for (var i = destination.Length - 1; i >= PrefixGeneration.PrefixLength; i--)
+            for (var i = destination.Length - 1; i >= SlotPrefixCatalog.PrefixLength; i--)
             {
                 destination[i] = (byte)Base62Digits[(int)(keyIndex % Base62Digits.Length)];
                 keyIndex /= Base62Digits.Length;

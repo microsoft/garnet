@@ -10,7 +10,7 @@ namespace Resp.benchmark
     /// Immutable, endpoint-independent hash-tag prefixes for every cluster slot.
     /// Instances can be shared by loaders and workload workers.
     /// </summary>
-    public sealed class PrefixGeneration
+    public sealed class SlotPrefixCatalog
     {
         /// <summary>Version of the deterministic prefix selection.</summary>
         public const int FormatVersion = 1;
@@ -34,7 +34,7 @@ namespace Resp.benchmark
         /// Prefix selection is independent of topology, random seeds, and the requested prefix count.
         /// </summary>
         /// <param name="prefixesPerSlot">Positive number of prefixes required for every slot.</param>
-        public PrefixGeneration(int prefixesPerSlot = 1)
+        public SlotPrefixCatalog(int prefixesPerSlot = 1)
         {
             ArgumentOutOfRangeException.ThrowIfLessThan(prefixesPerSlot, 1);
             ArgumentOutOfRangeException.ThrowIfGreaterThan(prefixesPerSlot,
@@ -58,7 +58,7 @@ namespace Resp.benchmark
             return prefixes[slot * PrefixesPerSlot + prefixIndex];
         }
 
-        /// <summary>Returns the slot associated with a prefix from this map.</summary>
+        /// <summary>Returns the slot associated with a prefix from this catalog.</summary>
         /// <param name="prefix">Exact prefix, including braces.</param>
         public int GetSlot(string prefix)
         {
@@ -66,44 +66,6 @@ namespace Resp.benchmark
             if (!slotsByPrefix.TryGetValue(prefix, out var slot))
                 throw new ArgumentException("Prefix does not belong to this map.", nameof(prefix));
             return slot;
-        }
-
-        /// <summary>Selects a per-shard prefix using two-character tags, with a three-character fallback.</summary>
-        internal static unsafe string CreateLegacyPrefix(PrimaryInfo shard)
-        {
-            byte* buf = stackalloc byte[3];
-            for (byte c1 = 33; c1 < 127; c1++)
-            {
-                if (c1 is (byte)'{' or (byte)'}') continue;
-                buf[0] = c1;
-                for (byte c2 = 33; c2 < 127; c2++)
-                {
-                    if (c2 is (byte)'{' or (byte)'}') continue;
-                    buf[1] = c2;
-                    if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 2)))
-                        return $"{{{(char)c1}{(char)c2}}}";
-                }
-            }
-
-            for (byte c1 = 33; c1 < 127; c1++)
-            {
-                if (c1 is (byte)'{' or (byte)'}') continue;
-                buf[0] = c1;
-                for (byte c2 = 33; c2 < 127; c2++)
-                {
-                    if (c2 is (byte)'{' or (byte)'}') continue;
-                    buf[1] = c2;
-                    for (byte c3 = 33; c3 < 127; c3++)
-                    {
-                        if (c3 is (byte)'{' or (byte)'}') continue;
-                        buf[2] = c3;
-                        if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 3)))
-                            return $"{{{(char)c1}{(char)c2}{(char)c3}}}";
-                    }
-                }
-            }
-
-            throw new Exception($"Failed to find a hash-tag for shard {shard}");
         }
 
         static string[] CreatePrefixes(int prefixesPerSlot)

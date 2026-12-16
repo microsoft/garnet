@@ -27,7 +27,7 @@ namespace Resp.benchmark
         /// <param name="shards">All cluster shards</param>
         /// <param name="opts">Benchmark options</param>
         /// <param name="keyGenerators">Optional shared key generators, indexed by shard.</param>
-        public Worker(int id, PrimaryInfo[] shards, Options opts, ShardKeyGenerator[] keyGenerators = null)
+        public Worker(int id, PrimaryInfo[] shards, Options opts, StaticShardKeySource[] keyGenerators = null)
         {
             this.workerId = id;
             this.opts = opts;

@@ -1,14 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using Garnet.common;
+
 namespace Resp.benchmark
 {
     /// <summary>
-    /// Generates keys that route to a specific shard using Redis hash-tag mechanism.
-    /// Uses either a shared slot-prefix map or a legacy per-shard tag,
-    /// with a base-62 encoded suffix.
+    /// Maps shard-local indexes to keys using a fixed snapshot of the shard's slots.
+    /// Uses either shared slot prefixes or a legacy per-shard tag.
+    /// Assumes slot ownership remains fixed for the operation; does not refresh topology.
     /// </summary>
-    public class ShardKeyGenerator
+    public class StaticShardKeySource
     {
         /// <summary>
         /// Key length (total bytes including hash-tag wrapper).
@@ -20,7 +22,7 @@ namespace Resp.benchmark
         /// </summary>
         private readonly string keyPrefix;
 
-        readonly KeyGenerator keyGenerator;
+        readonly SlotKeyEncoder keyGenerator;
         readonly int[] slots;
         readonly int keyCount;
 
@@ -29,13 +31,13 @@ namespace Resp.benchmark
         /// </summary>
         public string KeyPrefix => keyPrefix;
 
-        public ShardKeyGenerator(PrimaryInfo shard, int keyLen)
+        public StaticShardKeySource(PrimaryInfo shard, int keyLen)
         {
             if (keyLen < 8)
                 throw new ArgumentException($"Key length must be at least 8 bytes (got {keyLen}). This is required for slot routing and base-62 encoding.", nameof(keyLen));
 
             this.keyLen = keyLen;
-            this.keyPrefix = PrefixGeneration.CreateLegacyPrefix(shard);
+            this.keyPrefix = CreateLegacyPrefix(shard);
         }
 
         /// <summary>
@@ -46,7 +48,7 @@ namespace Resp.benchmark
         /// <param name="keyLen">Total ASCII key length, at least eight bytes.</param>
         /// <param name="keyGenerator">Immutable key encoder shared by all shards and workers.</param>
         /// <param name="keyCount">Number of distinct keys in this shard's domain.</param>
-        public ShardKeyGenerator(PrimaryInfo shard, int keyLen, KeyGenerator keyGenerator, int keyCount)
+        public StaticShardKeySource(PrimaryInfo shard, int keyLen, SlotKeyEncoder keyGenerator, int keyCount)
         {
             ArgumentNullException.ThrowIfNull(shard);
             ArgumentNullException.ThrowIfNull(keyGenerator);
@@ -54,12 +56,12 @@ namespace Resp.benchmark
             ArgumentOutOfRangeException.ThrowIfLessThan(keyCount, 1);
 
             this.keyGenerator = keyGenerator;
-            this.slots = Enumerable.Range(0, PrefixGeneration.SlotCount).Where(shard.OwnsSlot).ToArray();
+            this.slots = Enumerable.Range(0, SlotPrefixCatalog.SlotCount).Where(shard.OwnsSlot).ToArray();
             if (slots.Length == 0)
                 throw new ArgumentException("The shard must own at least one slot.", nameof(shard));
 
             var prefixCount = (long)slots.Length * keyGenerator.Prefixes.PrefixesPerSlot;
-            if ((keyCount - 1) / prefixCount >= KeyGenerator.GetKeyCapacity(keyLen))
+            if ((keyCount - 1) / prefixCount >= SlotKeyEncoder.GetKeyCapacity(keyLen))
                 throw new ArgumentOutOfRangeException(nameof(keyCount), keyCount,
                     "The shard's slot prefixes and key length cannot represent the requested database size.");
 
@@ -69,7 +71,7 @@ namespace Resp.benchmark
         }
 
         /// <summary>
-        /// Creates a key that routes to this shard.
+        /// Creates a key for the captured shard slot assignment.
         /// Format: {tag} + base-62 encoded keyIndex, padded to keyLen.
         /// </summary>
         public string CreateKey(Random rng, int keyIndex = -1)
@@ -84,7 +86,45 @@ namespace Resp.benchmark
                 var suffix = idx / (slots.Length * keyGenerator.Prefixes.PrefixesPerSlot);
                 return keyGenerator.CreateKey(slot, suffix, keyLen, prefixIndex);
             }
-            return KeyGenerator.CreateKey(keyPrefix, idx, keyLen);
+            return SlotKeyEncoder.CreateKey(keyPrefix, idx, keyLen);
+        }
+
+        /// <summary>Selects a per-shard prefix using two-character tags, with a three-character fallback.</summary>
+        static unsafe string CreateLegacyPrefix(PrimaryInfo shard)
+        {
+            byte* buf = stackalloc byte[3];
+            for (byte c1 = 33; c1 < 127; c1++)
+            {
+                if (c1 is (byte)'{' or (byte)'}') continue;
+                buf[0] = c1;
+                for (byte c2 = 33; c2 < 127; c2++)
+                {
+                    if (c2 is (byte)'{' or (byte)'}') continue;
+                    buf[1] = c2;
+                    if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 2)))
+                        return $"{{{(char)c1}{(char)c2}}}";
+                }
+            }
+
+            for (byte c1 = 33; c1 < 127; c1++)
+            {
+                if (c1 is (byte)'{' or (byte)'}') continue;
+                buf[0] = c1;
+                for (byte c2 = 33; c2 < 127; c2++)
+                {
+                    if (c2 is (byte)'{' or (byte)'}') continue;
+                    buf[1] = c2;
+                    for (byte c3 = 33; c3 < 127; c3++)
+                    {
+                        if (c3 is (byte)'{' or (byte)'}') continue;
+                        buf[2] = c3;
+                        if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 3)))
+                            return $"{{{(char)c1}{(char)c2}{(char)c3}}}";
+                    }
+                }
+            }
+
+            throw new Exception($"Failed to find a hash-tag for shard {shard}");
         }
     }
 }

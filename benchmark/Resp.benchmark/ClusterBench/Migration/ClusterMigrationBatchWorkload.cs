@@ -19,7 +19,7 @@ namespace Resp.benchmark
 
         sealed record Phase(int Sequence, string Name, bool Running);
 
-        static readonly KeyGenerator Keys = new(new PrefixGeneration());
+        static readonly SlotKeyEncoder Keys = new(new SlotPrefixCatalog());
         readonly Options options;
         readonly Shard[] shards;
         readonly string[] owners = new string[16384];
@@ -462,7 +462,7 @@ namespace Resp.benchmark
             if (index < 0) throw new ArgumentOutOfRangeException(nameof(index));
             var slots = shard.EndSlot - shard.StartSlot + 1;
             var suffix = index / slots;
-            if (suffix >= KeyGenerator.GetKeyCapacity(8)) throw new ArgumentOutOfRangeException(nameof(index));
+            if (suffix >= SlotKeyEncoder.GetKeyCapacity(8)) throw new ArgumentOutOfRangeException(nameof(index));
             return Keys.CreateKey(shard.StartSlot + index % slots, suffix, 8);
         }
 
