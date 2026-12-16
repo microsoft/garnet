@@ -192,8 +192,18 @@ namespace Garnet.cluster
                 var (address, port) = clusterProvider.clusterManager.CurrentConfig.GetWorkerAddressFromNodeId(remoteNodeId);
                 logger?.LogWarning("AofSyncDriver terminated for remote node replicaId:{remoteNodeId} [{address}:{port}] startAddress: {startAddress}, previousAddress:{previousAddress}", remoteNodeId, address, port, StartAddress, PreviousAddress);
 
+#if DEBUG
+                if (ExceptionInjectionHelper.IsEnabled(ExceptionInjectionType.Replication_Hold_Before_AofSyncDriver_Removal))
+                {
+                    _ = ExceptionInjectionHelper.TriggerCondition(ExceptionInjectionType.Replication_Signal_Before_AofSyncDriver_Removal);
+                    await ExceptionInjectionHelper.WaitOnClearAsync(ExceptionInjectionType.Replication_Hold_Before_AofSyncDriver_Removal).ConfigureAwait(false);
+                }
+#endif
                 if (!aofSyncDriverStore.TryRemove(this))
                     logger?.LogError("Unable to remove {remoteNodeId} from aofTaskStore at end of ReplicaSyncTask", remoteNodeId);
+#if DEBUG
+                _ = ExceptionInjectionHelper.TriggerCondition(ExceptionInjectionType.Replication_Signal_After_AofSyncDriver_Removal);
+#endif
             }
         }
 
