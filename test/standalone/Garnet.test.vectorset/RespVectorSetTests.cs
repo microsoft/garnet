@@ -6087,6 +6087,10 @@ namespace Garnet.test
         public Task VGETATTRReuseStressAsync()
         => InternalIdReuseStressCommonAsync("VGETATTR");
 
+        [Test]
+        public Task VSIMGETATTRReuseStressAsync()
+        => InternalIdReuseStressCommonAsync("VSIM");
+
         /// <summary>
         /// Common code for stressing different commands which access DiskANN data outside of diskann calls.
         /// 
@@ -6174,6 +6178,31 @@ namespace Garnet.test
 
                                 ClassicAssert.IsTrue(attr0 == null || attr0.Equals(FirstAttribute), $"Expected {FirstAttribute} : Was {attr0}"); ;
                                 ClassicAssert.IsTrue(attr1 == null || attr1.Equals(SecondAttribute), $"Expected {SecondAttribute} : Was {attr1}");
+                            }
+                            else if(command == "VSIM")
+                            {
+                                var searchData = rand.Next(2) == 0 ? firstData : secondData;
+
+                                var search = VectorSetSimilaritySearchRequest.ByVector(searchData);
+                                search.WithAttributes = true;
+
+                                using var res = await db.VectorSetSimilaritySearchAsync(caller, search).ConfigureAwait(false);
+
+                                foreach(var item in res.Span)
+                                {
+                                    if (FirstElement.Equals(item.Member))
+                                    {
+                                        ClassicAssert.AreEqual(FirstAttribute, item.AttributesJson);
+                                    }
+                                    else if (SecondElement.Equals(item.Member))
+                                    {
+                                        ClassicAssert.AreEqual(SecondAttribute, item.AttributesJson);
+                                    }
+                                    else
+                                    {
+                                        ClassicAssert.Fail($"Unexpected member returned: {item.Member}");
+                                    }
+                                }
                             }
                             else
                             {
