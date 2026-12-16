@@ -304,6 +304,17 @@ namespace Garnet.test
         }
 
         [Test]
+        public void UnregisteredCustomObjectTypeFailsFastOnDeserialize()
+        {
+            // A custom object whose type is not registered cannot be read. Returning null would let the next checkpoint save the record without it.
+            var serializer = new GarnetObjectSerializer(new CustomCommandManager());
+            var unregisteredCustomObjectBytes = new byte[] { CustomCommandManager.CustomTypeIdStartOffset };
+
+            var exception = Assert.Throws<GarnetException>(() => serializer.Deserialize(unregisteredCustomObjectBytes));
+            StringAssert.Contains($"0x{CustomCommandManager.CustomTypeIdStartOffset:X2}", exception.Message);
+        }
+
+        [Test]
         public void ObjectSubOpsFitInByte()
         {
             // SubId occupies a single header byte (RespInputHeader.subId); every sub-op value must fit.

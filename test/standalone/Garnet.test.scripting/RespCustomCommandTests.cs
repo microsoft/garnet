@@ -787,6 +787,39 @@ namespace Garnet.test
         }
 
         [Test]
+        public void RecoveryWithUnregisteredCustomObjectFailsAndKeepsCheckpoint()
+        {
+            var factory = new MyDictFactory();
+            server.Register.NewCommand("MYDICTSET", CommandType.ReadModifyWrite, factory, new MyDictSet(), new RespCommandsInfo { Arity = 4 });
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                db.Execute("MYDICTSET", "dict", "field", "value");
+                db.StringSet("string", "value");
+                db.Execute("SAVE");
+            }
+            server.Dispose(false);
+
+            // Without the type, recovery stops instead of loading the object as null
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, failOnRecoveryError: true);
+            var exception = Assert.Throws<GarnetException>(() => server.Start());
+            StringAssert.Contains("Unregistered custom object type", exception.Message);
+            server.Dispose(false);
+
+            // The checkpoint is untouched, so registering the type recovers everything
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, failOnRecoveryError: true);
+            server.Register.NewCommand("MYDICTSET", CommandType.ReadModifyWrite, factory, new MyDictSet(), new RespCommandsInfo { Arity = 4 });
+            server.Register.NewCommand("MYDICTGET", CommandType.Read, factory, new MyDictGet(), new RespCommandsInfo { Arity = 3 });
+            server.Start();
+
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var recoveredDb = recovered.GetDatabase(0);
+            ClassicAssert.AreEqual("value", (string)recoveredDb.Execute("MYDICTGET", "dict", "field"));
+            ClassicAssert.AreEqual("value", (string)recoveredDb.StringGet("string"));
+        }
+
+        [Test]
         public void CustomObjectCommandTest3()
         {
             // Register sample custom command on object

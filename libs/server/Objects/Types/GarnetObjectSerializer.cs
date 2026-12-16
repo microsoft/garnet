@@ -97,7 +97,8 @@ namespace Garnet.server
             if (type < CustomCommandManager.CustomTypeIdStartOffset)
                 throw new GarnetException($"Unsupported object type id 0x{type:X2}; the data may have been written by an incompatible Garnet version (e.g. legacy custom objects that used a different type-id range).");
 
-            if (!customCommandManager.TryGetCustomObjectCommand(type, out var cmd)) return null;
+            if (!customCommandManager.TryGetCustomObjectCommand(type, out var cmd))
+                throw new GarnetException($"Unregistered custom object type id 0x{type:X2}; register the custom object (or load its module) that wrote this data.");
             return cmd.factory.Deserialize(type, binaryReader);
         }
 
