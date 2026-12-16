@@ -8,6 +8,7 @@ using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
+using Tsavorite.core;
 
 namespace Garnet.test
 {
@@ -206,11 +207,12 @@ namespace Garnet.test
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
             try
             {
-                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableVectorSetPreview: true);
+                using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableAOF: true, enableVectorSetPreview: true);
                 server.Start();
                 var storeWrapper = server.Provider.StoreWrapper;
                 var db = storeWrapper.DefaultDatabase;
                 var vectorManager = db.VectorManager;
+                var aofLog = storeWrapper.appendOnlyFile.Log;
 
                 var localContext = vectorManager.ResolveMigratedContextForTest(VectorManager.ContextStep);
                 var ns = new byte[sizeof(uint)];
@@ -218,10 +220,13 @@ namespace Garnet.test
 
                 // Key larger than the 1024-byte stackalloc threshold exercises the pinned ArrayPool path.
                 var largeKey = GC.AllocateArray<byte>(16 * 1024, pinned: true);
-                largeKey[0] = 0xAB;
-                largeKey[^1] = 0xCD;
+                for (var i = 0; i < largeKey.Length; i++)
+                    largeKey[i] = (byte)((i * 31 + 17) & 0xFF);
                 var value = GC.AllocateArray<byte>(64, pinned: true);
-                value[0] = 0x42;
+                for (var i = 0; i < value.Length; i++)
+                    value[i] = (byte)((i * 13 + 7) & 0xFF);
+
+                var beforeTail = aofLog.GetTailAddress(0);
 
                 using var storageSession = new StorageSession(storeWrapper, new(), new(), null, null, db.Id, null, vectorManager, null);
                 Assert.DoesNotThrow(() =>
@@ -231,6 +236,57 @@ namespace Garnet.test
                         ns,
                         largeKey,
                         value));
+
+                aofLog.Commit(spinWait: true);
+
+                var migratedRecordCount = 0;
+                using (var scan = aofLog.Scan(0, beforeTail, aofLog.GetTailAddress(0)))
+                {
+                    while (scan.GetNext(out var record, out _, out _))
+                    {
+                        unsafe
+                        {
+                            fixed (byte* recordPtr = record)
+                            {
+                                var header = *(AofHeader*)recordPtr;
+                                if (header.opType != AofEntryType.StoreRMW)
+                                    continue;
+
+                                var keyPtr = recordPtr + sizeof(AofHeader);
+                                var loggedKey = SpanByte.FromLengthPrefixedPinnedPointer(keyPtr);
+                                var payloadPtr = keyPtr + loggedKey.TotalSize();
+
+                                var parseState = new SessionParseState();
+                                parseState.Initialize();
+                                var stringInput = new StringInput { parseState = parseState };
+                                _ = stringInput.DeserializeFrom(payloadPtr);
+
+                                if (stringInput.header.cmd != RespCommand.VADD || stringInput.arg1 != VectorManager.MigrateElementKeyLogArg)
+                                    continue;
+
+                                migratedRecordCount++;
+                                ClassicAssert.AreEqual(0, loggedKey.Length);
+                                ClassicAssert.AreEqual(2, stringInput.parseState.Count);
+
+                                var elementNamespaceAndKey = stringInput.parseState.GetArgSliceByRef(0).ReadOnlySpan;
+                                var elementNsLen = BinaryPrimitives.ReadInt32LittleEndian(elementNamespaceAndKey);
+                                ClassicAssert.AreEqual(sizeof(uint), elementNsLen);
+                                var elementNsBytes = elementNamespaceAndKey.Slice(sizeof(int), elementNsLen);
+                                var elementKeyLen = BinaryPrimitives.ReadInt32LittleEndian(elementNamespaceAndKey[(sizeof(int) + elementNsLen)..]);
+                                ClassicAssert.AreEqual(largeKey.Length, elementKeyLen);
+                                ClassicAssert.AreEqual(sizeof(int) + elementNsLen + sizeof(int) + elementKeyLen, elementNamespaceAndKey.Length);
+                                var elementKeyBytes = elementNamespaceAndKey.Slice(sizeof(int) + elementNsLen + sizeof(int), elementKeyLen);
+                                var loggedValue = stringInput.parseState.GetArgSliceByRef(1).ReadOnlySpan;
+
+                                ClassicAssert.AreEqual(ns, elementNsBytes.ToArray());
+                                ClassicAssert.AreEqual(largeKey, elementKeyBytes.ToArray());
+                                ClassicAssert.AreEqual(value, loggedValue.ToArray());
+                            }
+                        }
+                    }
+                }
+
+                ClassicAssert.AreEqual(1, migratedRecordCount, "Expected exactly one AOF StoreRMW entry for the migrated Vector Set element key.");
             }
             finally
             {
