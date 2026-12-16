@@ -21,7 +21,7 @@ namespace Garnet.cluster
         /// </summary>
         /// <param name="nodeId">Primary node ID.</param>
         public bool IsConnectedTo(string nodeId)
-            => nodeId != null && primaryNodeId == nodeId && Volatile.Read(ref connected) && !Volatile.Read(ref disposed);
+            => nodeId != null && primaryNodeId == nodeId && Volatile.Read(ref connected) && Volatile.Read(ref disposed) == 0;
 
         /// <summary>
         /// Get replay driver for given sublogIdx
@@ -49,7 +49,7 @@ namespace Garnet.cluster
         /// <summary>
         /// Disposed flag
         /// </summary>
-        private bool disposed = false;
+        private int disposed;
 
         /// <summary>
         /// Cancellation token source for replay task group
@@ -69,7 +69,7 @@ namespace Garnet.cluster
             try
             {
                 _lock.ReadLock();
-                if (disposed)
+                if (Volatile.Read(ref disposed) != 0)
                     return false;
                 if (replicaReplayDrivers[physicalSublogIdx] != null)
                     return false;
@@ -90,19 +90,13 @@ namespace Garnet.cluster
         /// </summary>
         public void Dispose()
         {
-            try
-            {
-                _lock.WriteLock();
-                if (disposed)
-                    return;
-                Volatile.Write(ref disposed, true);
-            }
-            finally
-            {
-                _lock.WriteUnlock();
-            }
-
+            if (Interlocked.Exchange(ref disposed, 1) != 0)
+                return;
+            // Stream initialization holds a reader lock while waiting for sibling streams.
             cts.Cancel();
+            _lock.WriteLock();
+            _lock.WriteUnlock();
+
             var replicaReplayTasks = replicaReplayDrivers;
             if (replicaReplayTasks != null)
             {
