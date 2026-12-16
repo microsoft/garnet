@@ -19,7 +19,7 @@ namespace Resp.benchmark
 
         sealed record Phase(int Sequence, string Name, bool Running);
 
-        static readonly string[] Tags = CreateTags();
+        static readonly KeyGenerator Keys = new(new PrefixGeneration());
         readonly Options options;
         readonly Shard[] shards;
         readonly string[] owners = new string[16384];
@@ -293,7 +293,7 @@ namespace Resp.benchmark
                 for (var i = 0; i < batchSize; i++)
                 {
                     var index = partition + random.Next(count) * partitions;
-                    var key = Key(shard, index);
+                    var key = CreateKey(shard, index);
                     slots[i] = shard.StartSlot + index % (shard.EndSlot - shard.StartSlot + 1);
                     commands[i] = random.Next(100) < options.OpPercent.First()
                         ? ["GET", key]
@@ -429,7 +429,7 @@ namespace Resp.benchmark
             for (var index = id; index < options.DbSize; index += workers.Length)
             {
                 if (stop.IsCancellationRequested) throw new OperationCanceledException();
-                var key = Key(shard, index);
+                var key = CreateKey(shard, index);
                 tasks.Add(session.ExecuteAsyncBatch("SET", key, key + template[8..]));
                 if (tasks.Count == options.BatchSize.First() || index + workers.Length >= options.DbSize)
                 {
@@ -457,44 +457,13 @@ namespace Resp.benchmark
         }
 
         /// <summary>Encode a unique 8-byte key spread over the initial shard's slots.</summary>
-        public static string Key(Shard shard, int index)
+        public static string CreateKey(Shard shard, int index)
         {
             if (index < 0) throw new ArgumentOutOfRangeException(nameof(index));
             var slots = shard.EndSlot - shard.StartSlot + 1;
             var suffix = index / slots;
-            if (suffix >= 62 * 62 * 62) throw new ArgumentOutOfRangeException(nameof(index));
-            const string digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-            return string.Create(8, (Slot: shard.StartSlot + index % slots, Suffix: suffix), static (span, state) =>
-            {
-                span[0] = '{';
-                Tags[state.Slot].AsSpan().CopyTo(span[1..]);
-                span[4] = '}';
-                var value = state.Suffix;
-                for (var i = 7; i >= 5; i--)
-                {
-                    span[i] = digits[value % 62];
-                    value /= 62;
-                }
-            });
-        }
-
-        static unsafe string[] CreateTags()
-        {
-            var tags = new string[16384];
-            var remaining = tags.Length;
-            byte* bytes = stackalloc byte[3];
-            for (byte a = 33; a < 127; a++)
-                for (byte b = 33; b < 127; b++)
-                    for (byte c = 33; c < 127; c++)
-                    {
-                        if (a is 123 or 125 || b is 123 or 125 || c is 123 or 125) continue;
-                        bytes[0] = a; bytes[1] = b; bytes[2] = c;
-                        var slot = HashSlotUtils.HashSlot(bytes, 3);
-                        if (tags[slot] != null) continue;
-                        tags[slot] = new string([(char)a, (char)b, (char)c]);
-                        if (--remaining == 0) return tags;
-                    }
-            throw new InvalidOperationException($"Could not generate tags for {remaining} slots.");
+            if (suffix >= KeyGenerator.GetKeyCapacity(8)) throw new ArgumentOutOfRangeException(nameof(index));
+            return Keys.CreateKey(shard.StartSlot + index % slots, suffix, 8);
         }
 
         static void WriteJson(string path, object value)

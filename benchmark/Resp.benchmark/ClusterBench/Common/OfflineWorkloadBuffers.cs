@@ -4,14 +4,14 @@
 namespace Resp.benchmark
 {
     /// <summary>
-    /// Encapsulates pre-generated request buffers for mixed write/read workload in offline mode.
+    /// Holds pre-generated request buffers for mixed write/read workload in offline mode.
     /// Used when replicas exist and --replica-ops-percent > 0 with write operations.
     /// 
     /// Execution model: Choose ONE request per iteration based on ReadUseReplica flag:
     ///   - ReadUseReplica[i] = true  → execute ReplicaRequests[i] (read) to replica
     ///   - ReadUseReplica[i] = false → execute PrimaryRequests[i] (write) to primary
     /// </summary>
-    public struct ClusterWorkload
+    public struct OfflineWorkloadBuffers
     {
         /// <summary>
         /// Requests executed when ReadUseReplica[i] = false (writes: SET, MSET, etc.).
@@ -44,14 +44,14 @@ namespace Resp.benchmark
     /// proportional to shard-count rather than provider-count (worker-count × shard-count),
     /// which matters when running with many workers and a large --dbsize.
     ///
-    /// Because <see cref="ClusterWorkload.ReadUseReplica"/> is computed once per shard
+    /// Because <see cref="OfflineWorkloadBuffers.ReadUseReplica"/> is computed once per shard
     /// (rather than once per provider), replica routing decisions are shared across providers.
     /// The overall read distribution still approximates --replica-ops-percent.
     /// </summary>
-    public struct SharedOfflineWorkload
+    public struct SharedOfflineWorkloadBuffers
     {
         /// <summary>Pre-generated request buffers (primary + optional replica) for the shard.</summary>
-        public ClusterWorkload Workload;
+        public OfflineWorkloadBuffers Workload;
 
         /// <summary>Number of pre-generated batches in the shared collection. Each worker
         /// randomly selects a batch in [0, BatchCount) per iteration, so concurrent workers

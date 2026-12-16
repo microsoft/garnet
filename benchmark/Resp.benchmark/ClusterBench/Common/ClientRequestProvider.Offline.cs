@@ -14,7 +14,7 @@ namespace Resp.benchmark
     public unsafe partial class ClientRequestProvider
     {
         // Pre-generated request batches for offline mode
-        ClusterWorkload workload;   // Holds primary requests (always) + replica requests (conditional)
+        OfflineWorkloadBuffers workload;   // Holds primary requests (always) + replica requests (conditional)
         int batchCount;
         int offlineBufferSize;
 
@@ -46,7 +46,7 @@ namespace Resp.benchmark
         /// Only references are copied — no new request buffers are allocated — so every
         /// provider targeting the same shard shares the same read-only buffers.
         /// </summary>
-        public void SetWorkload(SharedOfflineWorkload shared)
+        public void SetWorkload(SharedOfflineWorkloadBuffers shared)
         {
             workload = shared.Workload;
             batchCount = shared.BatchCount;
@@ -61,9 +61,9 @@ namespace Resp.benchmark
         /// every provider targeting the same shard. Call once per shard, then distribute the
         /// result to all providers of that shard via <see cref="SetWorkload"/>.
         /// </summary>
-        public SharedOfflineWorkload BuildWorkload()
+        public SharedOfflineWorkloadBuffers BuildWorkload()
         {
-            var localWorkload = default(ClusterWorkload);
+            var localWorkload = default(OfflineWorkloadBuffers);
             var batchSize = opts.BatchSize.First();
             var dbSizePerShard = opts.DbSize;
             // Req 3: number of pre-generated buffer permutations per shard is decoupled from
@@ -109,7 +109,7 @@ namespace Resp.benchmark
                 }
             }
 
-            return new SharedOfflineWorkload
+            return new SharedOfflineWorkloadBuffers
             {
                 Workload = localWorkload,
                 BatchCount = localBatchCount,
@@ -120,7 +120,7 @@ namespace Resp.benchmark
         /// <summary>
         /// Compute the LightClient buffer size needed to hold the largest pre-generated request.
         /// </summary>
-        private static int ComputeOfflineBufferSize(ClusterWorkload localWorkload)
+        private static int ComputeOfflineBufferSize(OfflineWorkloadBuffers localWorkload)
         {
             var maxLen = localWorkload.PrimaryRequests.Max(r => r.ByteCount);
 
@@ -260,6 +260,12 @@ namespace Resp.benchmark
                 keysToLoad = opts.DbSize;
                 keyOffset = 0;
             }
+            else if (opts.Online)
+            {
+                keyOffset = (int)((long)opts.DbSize * shardThreadIndex / threadsPerShard);
+                var limit = (int)((long)opts.DbSize * (shardThreadIndex + 1) / threadsPerShard);
+                keysToLoad = limit - keyOffset;
+            }
             else
             {
                 // Sharded mode: Partition key space across threads
@@ -315,10 +321,7 @@ namespace Resp.benchmark
 
         internal void ValidateFastLoadKeySpace()
         {
-            var suffixLength = opts.KeyLength - keyGen.KeyPrefix.Length;
-            long capacity = 1;
-            for (var i = 0; i < suffixLength && capacity < opts.DbSize; i++)
-                capacity *= 62;
+            var capacity = KeyGenerator.GetSuffixCapacity(opts.KeyLength - keyGen.KeyPrefix.Length);
             if (capacity < opts.DbSize)
                 throw new ArgumentException($"--keylength {opts.KeyLength} cannot encode {opts.DbSize} distinct keys for shard {shard}.");
         }
@@ -331,7 +334,7 @@ namespace Resp.benchmark
                 new IPEndPoint(IPAddress.Parse(primaryAddress), primaryPort),
                 first, limit, (int)Math.Min(opts.BatchSize.First(), limit - first),
                 opts.KeyLength, opts.ValueLength == 0 ? 8 : opts.ValueLength, worker,
-                index => keyGen.GenerateKey(null, (int)index));
+                index => keyGen.CreateKey(null, (int)index));
             Interlocked.Add(ref keysLoaded, limit - first);
         }
 
@@ -345,7 +348,7 @@ namespace Resp.benchmark
 
             for (var i = 0; i < batchSize; i++)
             {
-                var key = keyGen.GenerateKey(rng, startKeyIndex + i);
+                var key = keyGen.CreateKey(rng, startKeyIndex + i);
                 var value = GenerateValue();
                 _ = sb.Append($"*3\r\n$3\r\nSET\r\n${key.Length}\r\n{key}\r\n${value.Length}\r\n{value}\r\n");
             }
@@ -574,14 +577,14 @@ namespace Resp.benchmark
                         {
                             args.Add("MGET");
                             for (int i = 0; i < batchSize; i++)
-                                args.Add(GenerateKey(dbSizePerShard));
+                                args.Add(CreateKey(dbSizePerShard));
                         }
                         else if (currentOp == OpType.MSET)
                         {
                             args.Add("MSET");
                             for (int i = 0; i < batchSize; i++)
                             {
-                                args.Add(GenerateKey(dbSizePerShard));
+                                args.Add(CreateKey(dbSizePerShard));
                                 args.Add(GenerateValue());
                             }
                         }
@@ -591,7 +594,7 @@ namespace Resp.benchmark
                     {
                         for (int i = 0; i < batchSize; i++)
                         {
-                            var key = GenerateKey(dbSizePerShard);
+                            var key = CreateKey(dbSizePerShard);
                             if (currentOp == OpType.GET)
                                 client.Execute("GET", key);
                             else if (currentOp == OpType.SET)
@@ -706,7 +709,7 @@ namespace Resp.benchmark
                         {
                             var keys = new string[batchSize];
                             for (int i = 0; i < batchSize; i++)
-                                keys[i] = GenerateKey(dbSizePerShard);
+                                keys[i] = CreateKey(dbSizePerShard);
                             client.StringGetAsync(keys).GetAwaiter().GetResult();
                         }
                         else if (currentOp == OpType.MSET)
@@ -714,7 +717,7 @@ namespace Resp.benchmark
                             var args = new List<string>();
                             for (int i = 0; i < batchSize; i++)
                             {
-                                args.Add(GenerateKey(dbSizePerShard));
+                                args.Add(CreateKey(dbSizePerShard));
                                 args.Add(GenerateValue());
                             }
                             client.ExecuteForStringResultAsync("MSET", args.ToArray()).GetAwaiter().GetResult();
@@ -725,7 +728,7 @@ namespace Resp.benchmark
                         var tasks = new Task[batchSize];
                         for (int i = 0; i < batchSize; i++)
                         {
-                            var key = GenerateKey(dbSizePerShard);
+                            var key = CreateKey(dbSizePerShard);
                             if (currentOp == OpType.GET)
                                 tasks[i] = client.StringGetAsMemoryAsync(key);
                             else if (currentOp == OpType.SET)
@@ -833,7 +836,7 @@ namespace Resp.benchmark
                         {
                             var keys = new RedisKey[batchSize];
                             for (int i = 0; i < batchSize; i++)
-                                keys[i] = GenerateKey(dbSizePerShard);
+                                keys[i] = CreateKey(dbSizePerShard);
                             db.StringGet(keys);
                         }
                         else if (currentOp == OpType.MSET)
@@ -841,7 +844,7 @@ namespace Resp.benchmark
                             var pairs = new KeyValuePair<RedisKey, RedisValue>[batchSize];
                             for (int i = 0; i < batchSize; i++)
                             {
-                                var key = GenerateKey(dbSizePerShard);
+                                var key = CreateKey(dbSizePerShard);
                                 var value = GenerateValue();
                                 pairs[i] = new KeyValuePair<RedisKey, RedisValue>(key, value);
                             }
@@ -852,7 +855,7 @@ namespace Resp.benchmark
                     {
                         for (int i = 0; i < batchSize; i++)
                         {
-                            var key = GenerateKey(dbSizePerShard);
+                            var key = CreateKey(dbSizePerShard);
                             if (currentOp == OpType.GET)
                                 db.StringGet(key);
                             else if (currentOp == OpType.SET)

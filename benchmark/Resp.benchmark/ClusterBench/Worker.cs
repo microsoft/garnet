@@ -26,7 +26,8 @@ namespace Resp.benchmark
         /// <param name="id">Unique worker ID</param>
         /// <param name="shards">All cluster shards</param>
         /// <param name="opts">Benchmark options</param>
-        public Worker(int id, PrimaryInfo[] shards, Options opts)
+        /// <param name="keyGenerators">Optional shared key generators, indexed by shard.</param>
+        public Worker(int id, PrimaryInfo[] shards, Options opts, ShardKeyGenerator[] keyGenerators = null)
         {
             this.workerId = id;
             this.opts = opts;
@@ -50,7 +51,7 @@ namespace Resp.benchmark
                 // Provider index is (workerId * shardCount + shardIndex) for global uniqueness
                 var providerIndex = (id * shards.Length) + s;
 
-                providers[s] = new ClientRequestProvider(shard, assignedReplica, opts, providerIndex, id);
+                providers[s] = new ClientRequestProvider(shard, assignedReplica, opts, providerIndex, id, keyGenerators?[s]);
             }
         }
 

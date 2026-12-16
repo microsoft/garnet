@@ -258,6 +258,41 @@ then drain all responses before starting the next round. Requests overlap across
 shards without creating additional worker threads.
 Azure benchmark configurations use `UseFixedWorkerPool` and `UseParallelFanOut`.
 
+With `--cluster-bench --online`, all workers share an immutable `PrefixGeneration`
+with one deterministic prefix per hash slot. Each primary's `--dbsize` key indexes
+are striped across its startup-owned slots in ascending slot order; subsequent
+passes advance the base-62 suffix. Uniform/Zipf selection stays within that same
+index domain, and Online preload uses identical keys, including uneven worker
+partitions. Key lengths remain at least eight bytes; insufficient suffix capacity
+is rejected before loading or starting workers.
+
+**Migration full-slot coverage invariant:** `DbSize` is the number of keys **per
+primary**, not cluster-wide. To populate every slot with this mapped key generator,
+load the complete key domain on every primary and require:
+
+```text
+DbSize >= max(number of startup-owned slots on each primary)
+```
+
+Smaller datasets are valid but leave some slots empty. Covering all 16,384 slots
+requires at least 16,384 keys cluster-wide; that total alone is not sufficient if
+keys are unevenly distributed across primaries. Six balanced primaries need
+`DbSize >= 2731`; a single primary owning all slots needs `DbSize >= 16384`.
+This guarantee does not apply to the legacy single-tag-per-shard Offline loader.
+
+This key encoding differs from the legacy single-tag-per-shard Offline and
+fast-load datasets: reload using Online mode before measuring. `--skipload` can
+reuse an Online dataset only with matching keyspace settings and slot ownership.
+Runtime ownership refresh and MOVED/ASK handling are not implemented by this
+generation change; slot selection uses the discovered startup topology.
+
+ClusterBench separates generation into three layers under `DataGeneration`:
+`PrefixGeneration` selects prefixes and maintains their slot mapping;
+`KeyGenerator` owns capacity calculations and string/`Span<byte>` `CreateKey`
+encoding; `ShardKeyGenerator` maps shard-local indexes to slots, prefixes and
+suffixes. Offline request-buffer containers live in
+`Common/OfflineWorkloadBuffers.cs`, separate from key generation.
+
 ```bash
 # Single-client GET latency (cleanest reading)
 dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 1 -b 1 --runtime 30

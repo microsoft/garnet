@@ -178,7 +178,7 @@ namespace Resp.benchmark
             }
 
             var dbSizePerShard = opts.DbSize;
-            var key = GenerateKey(dbSizePerShard);
+            var key = CreateKey(dbSizePerShard);
             var opStart = Stopwatch.GetTimestamp();
 
             // Route based on operation type
@@ -398,14 +398,14 @@ namespace Resp.benchmark
                 {
                     args.Add("MGET");
                     for (int i = 0; i < batchSize; i++)
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                 }
                 else if (opts.Op == OpType.MSET)
                 {
                     args.Add("MSET");
                     for (int i = 0; i < batchSize; i++)
                     {
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                         args.Add(GenerateValue());
                     }
                 }
@@ -416,7 +416,7 @@ namespace Resp.benchmark
                 // Execute batch of individual commands
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         session.Execute("GET", key);
                     else if (opts.Op == OpType.SET)
@@ -452,7 +452,7 @@ namespace Resp.benchmark
                 {
                     var keys = new string[batchSize];
                     for (int i = 0; i < batchSize; i++)
-                        keys[i] = GenerateKey(dbSizePerShard);
+                        keys[i] = CreateKey(dbSizePerShard);
                     client.StringGetAsync(keys).GetAwaiter().GetResult();
                 }
                 else if (opts.Op == OpType.MSET)
@@ -460,7 +460,7 @@ namespace Resp.benchmark
                     var args = new List<string>();
                     for (int i = 0; i < batchSize; i++)
                     {
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                         args.Add(GenerateValue());
                     }
                     client.ExecuteForStringResultAsync("MSET", args.ToArray()).GetAwaiter().GetResult();
@@ -472,7 +472,7 @@ namespace Resp.benchmark
                 var tasks = new Task[batchSize];
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         tasks[i] = client.StringGetAsMemoryAsync(key);
                     else if (opts.Op == OpType.SET)
@@ -507,7 +507,7 @@ namespace Resp.benchmark
                 {
                     var keys = new RedisKey[batchSize];
                     for (int i = 0; i < batchSize; i++)
-                        keys[i] = GenerateKey(dbSizePerShard);
+                        keys[i] = CreateKey(dbSizePerShard);
                     db.StringGet(keys);
                 }
                 else if (opts.Op == OpType.MSET)
@@ -515,7 +515,7 @@ namespace Resp.benchmark
                     var pairs = new KeyValuePair<RedisKey, RedisValue>[batchSize];
                     for (int i = 0; i < batchSize; i++)
                     {
-                        var key = GenerateKey(dbSizePerShard);
+                        var key = CreateKey(dbSizePerShard);
                         var value = GenerateValue();
                         pairs[i] = new KeyValuePair<RedisKey, RedisValue>(key, value);
                     }
@@ -527,7 +527,7 @@ namespace Resp.benchmark
                 // Execute batch of individual commands
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         db.StringGet(key);
                     else if (opts.Op == OpType.SET)
@@ -629,14 +629,14 @@ namespace Resp.benchmark
                 {
                     args.Add("MGET");
                     for (int i = 0; i < batchSize; i++)
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                 }
                 else if (opts.Op == OpType.MSET)
                 {
                     args.Add("MSET");
                     for (int i = 0; i < batchSize; i++)
                     {
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                         args.Add(GenerateValue());
                     }
                 }
@@ -647,7 +647,7 @@ namespace Resp.benchmark
                 // Execute batch of individual commands
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         session.Execute("GET", key);
                     else if (opts.Op == OpType.SET)
@@ -681,7 +681,7 @@ namespace Resp.benchmark
                 {
                     var keys = new string[batchSize];
                     for (int i = 0; i < batchSize; i++)
-                        keys[i] = GenerateKey(dbSizePerShard);
+                        keys[i] = CreateKey(dbSizePerShard);
                     pendingGarnetClientTask = client.StringGetAsync(keys);
                 }
                 else if (opts.Op == OpType.MSET)
@@ -689,7 +689,7 @@ namespace Resp.benchmark
                     var args = new List<string>();
                     for (int i = 0; i < batchSize; i++)
                     {
-                        args.Add(GenerateKey(dbSizePerShard));
+                        args.Add(CreateKey(dbSizePerShard));
                         args.Add(GenerateValue());
                     }
                     pendingGarnetClientTask = client.ExecuteForStringResultAsync("MSET", args.ToArray());
@@ -701,7 +701,7 @@ namespace Resp.benchmark
                 pendingGarnetClientTasks = new Task[batchSize];
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         pendingGarnetClientTasks[i] = client.StringGetAsMemoryAsync(key);
                     else if (opts.Op == OpType.SET)
@@ -735,7 +735,7 @@ namespace Resp.benchmark
                 {
                     var keys = new RedisKey[batchSize];
                     for (int i = 0; i < batchSize; i++)
-                        keys[i] = GenerateKey(dbSizePerShard);
+                        keys[i] = CreateKey(dbSizePerShard);
                     pendingGarnetClientTask = db.StringGetAsync(keys);
                 }
                 else if (opts.Op == OpType.MSET)
@@ -743,7 +743,7 @@ namespace Resp.benchmark
                     var pairs = new KeyValuePair<RedisKey, RedisValue>[batchSize];
                     for (int i = 0; i < batchSize; i++)
                     {
-                        var key = GenerateKey(dbSizePerShard);
+                        var key = CreateKey(dbSizePerShard);
                         var value = GenerateValue();
                         pairs[i] = new KeyValuePair<RedisKey, RedisValue>(key, value);
                     }
@@ -756,7 +756,7 @@ namespace Resp.benchmark
                 pendingSERedisTasks = new Task[batchSize];
                 for (int i = 0; i < batchSize; i++)
                 {
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
                     if (opts.Op == OpType.GET)
                         pendingSERedisTasks[i] = db.StringGetAsync(key);
                     else if (opts.Op == OpType.SET)
@@ -889,7 +889,7 @@ namespace Resp.benchmark
                 InitializeConnections();
 
             var dbSizePerShard = opts.DbSize;
-            var key = GenerateKey(dbSizePerShard);
+            var key = CreateKey(dbSizePerShard);
             var useReplica = ShouldUseReplica(opts.Op);
 
             switch (opts.Client)

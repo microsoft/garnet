@@ -100,7 +100,7 @@ namespace Resp.benchmark
             for (var p = 0; p < itp; p++)
             {
                 var op = SelectOpType();
-                var key = GenerateKey(opts.DbSize);
+                var key = CreateKey(opts.DbSize);
                 var request = FormatRequest(op, key);
                 var useReplica = ShouldUseReplica(op);
                 var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
@@ -174,7 +174,7 @@ namespace Resp.benchmark
                     var op = SelectOpType();
                     var useReplica = ShouldUseReplica(op);
                     var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
 
                     switch (op)
                     {
@@ -264,7 +264,7 @@ namespace Resp.benchmark
                         var op = SelectOpType();
                         var useReplica = ShouldUseReplica(op);
                         var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
-                        var key = GenerateKey(dbSizePerShard);
+                        var key = CreateKey(dbSizePerShard);
 
                         switch (op)
                         {
@@ -347,7 +347,7 @@ namespace Resp.benchmark
                     var op = SelectOpType();
                     var useReplica = ShouldUseReplica(op);
                     var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
-                    var key = GenerateKey(dbSizePerShard);
+                    var key = CreateKey(dbSizePerShard);
 
                     Task task = op switch
                     {
@@ -424,7 +424,7 @@ namespace Resp.benchmark
                         var op = SelectOpType();
                         var useReplica = ShouldUseReplica(op);
                         var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
-                        var key = GenerateKey(dbSizePerShard);
+                        var key = CreateKey(dbSizePerShard);
 
                         tasks[p] = op switch
                         {

@@ -21,7 +21,7 @@ namespace Resp.benchmark
         readonly PrimaryInfo shard;
         readonly Options opts;
         readonly int threadIndex;
-        readonly SlotKeyGenerator keyGen;
+        readonly ShardKeyGenerator keyGen;
         readonly Random rng;
         readonly ZipfGenerator zipfGenerator;
 
@@ -66,7 +66,7 @@ namespace Resp.benchmark
         /// </summary>
         private readonly int shardThreadIndex;
 
-        public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex)
+        public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, ShardKeyGenerator keyGenerator = null)
         {
             this.shard = shard;
             this.opts = opts;
@@ -76,7 +76,7 @@ namespace Resp.benchmark
             // so each worker/shard provider draws an independent buffer sequence and parallel instances
             // (distinct GUID seed) never select buffers in lockstep.
             this.rng = new Random(CombineSeed(opts.WorkloadSeed, threadIndex));
-            this.keyGen = new SlotKeyGenerator(shard, opts.KeyLength);
+            this.keyGen = keyGenerator ?? new ShardKeyGenerator(shard, opts.KeyLength);
             this.zipfGenerator = opts.Zipf
                 ? CreateZipfGenerator(CombineSeed(opts.WorkloadSeed, threadIndex), opts.DbSize)
                 : null;
@@ -122,7 +122,7 @@ namespace Resp.benchmark
         private int NextKeyIndex(int dbSize) => zipfGenerator?.Next() ?? rng.Next(dbSize);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private string GenerateKey(int dbSize) => keyGen.GenerateKey(rng, NextKeyIndex(dbSize));
+        private string CreateKey(int dbSize) => keyGen.CreateKey(rng, NextKeyIndex(dbSize));
 
         /// <summary>
         /// Builds the cumulative form of the op-percent distribution (e.g. [60,30,10] -> [60,90,100]),
@@ -311,7 +311,7 @@ namespace Resp.benchmark
             for (var i = 0; i < keyCount; i++)
             {
                 var keyIndex = zipf?.Next() ?? rng.Next(dbSize);
-                var key = keyGen.GenerateKey(rng, keyIndex);
+                var key = keyGen.CreateKey(rng, keyIndex);
                 sb.Append($"${key.Length}\r\n{key}\r\n");
                 if (hasValue)
                 {
@@ -335,7 +335,7 @@ namespace Resp.benchmark
         /// </summary>
         private int CalculateRespSentBytes(OpType op, int keyCount)
         {
-            var keyLen = Math.Max(opts.KeyLength, 8);  // SlotKeyGenerator minimum
+            var keyLen = Math.Max(opts.KeyLength, 8);  // ShardKeyGenerator minimum
             var valLen = Math.Max(opts.ValueLength, 8);  // GenerateValue minimum
 
             return op switch

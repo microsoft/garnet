@@ -25,6 +25,7 @@ namespace Resp.benchmark
         readonly ILogger logger;
 
         PrimaryInfo[] shards;
+        ShardKeyGenerator[] keyGenerators;
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
 
@@ -73,6 +74,14 @@ namespace Resp.benchmark
 
             var clusterManager = new ClusterManager(opts);
             shards = clusterManager.DiscoverPrimaryShards();
+            if (opts.Online)
+            {
+                var prefixes = new PrefixGeneration();
+                var keyGenerator = new KeyGenerator(prefixes);
+                keyGenerators = shards.Select(shard => new ShardKeyGenerator(shard, opts.KeyLength, keyGenerator, opts.DbSize)).ToArray();
+                Console.WriteLine($"Online key encoding: PrefixGeneration v{PrefixGeneration.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
+                Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
+            }
 
             if (opts.UseFixedWorkerPool)
             {
@@ -97,7 +106,7 @@ namespace Resp.benchmark
 
             for (var w = 0; w < workerCount; w++)
             {
-                workers[w] = new Worker(w, shards, opts);
+                workers[w] = new Worker(w, shards, opts, keyGenerators);
             }
 
             // Calculate totals for display
@@ -139,7 +148,7 @@ namespace Resp.benchmark
                         assignedReplica = shard.Replicas[t % replicaCount];
                     }
 
-                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t);
+                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t, keyGenerators?[s]);
                     idx++;
                 }
             }
@@ -197,8 +206,8 @@ namespace Resp.benchmark
             Console.WriteLine();
 
             // Topology table
-            Console.WriteLine($"  {"Role",-10}| {"Endpoint",-23}| {"Slots",-7}| {"     Range",-17}| {"Replicas",-10}| {"Prefix",-10}");
-            Console.WriteLine($"  {new string('-', 10)}+{new string('-', 24)}+{new string('-', 8)}+{new string('-', 18)}+{new string('-', 11)}+{new string('-', 11)}");
+            Console.WriteLine($"  {"Role",-10}| {"Endpoint",-23}| {"Slots",-7}| {"     Range",-17}| {"Replicas",-10}| {"First Prefix",-12}");
+            Console.WriteLine($"  {new string('-', 10)}+{new string('-', 24)}+{new string('-', 8)}+{new string('-', 18)}+{new string('-', 11)}+{new string('-', 13)}");
 
             for (int s = 0; s < shards.Length; s++)
             {
@@ -209,13 +218,13 @@ namespace Resp.benchmark
                 var replicaCount = shard.Replicas.Count;
 
                 // Print primary with "primary" label
-                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.TotalSlots,-7}| {range,-17}| {replicaCount,-10}| {prefix,-10}");
+                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.TotalSlots,-7}| {range,-17}| {replicaCount,-10}| {prefix,-12}");
 
                 // Print replicas with proper alignment
                 foreach (var replica in shard.Replicas)
                 {
                     var replicaEndpoint = $"{replica.Address}:{replica.Port}";
-                    Console.WriteLine($"  {"replica",-10}| {replicaEndpoint,-23}| {"",-7}| {"",-17}| {"",-10}| {"",-10}");
+                    Console.WriteLine($"  {"replica",-10}| {replicaEndpoint,-23}| {"",-7}| {"",-17}| {"",-10}| {"",-12}");
                 }
             }
 
@@ -699,7 +708,7 @@ namespace Resp.benchmark
             totalReplicaOps *= keysPerOp;
             var totalOpsPerSec = totalOps / totalElapsed.TotalSeconds;
 
-            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);  // Per key (SlotKeyGenerator enforces min 8)
+            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);  // Per key (ShardKeyGenerator enforces min 8)
             var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
             var totalWireBytes = totalBytesSent + totalBytesReceived;
             var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);

@@ -15,7 +15,7 @@ namespace Resp.benchmark
             // thread-inner, so provider index (s * threadsPerShard + t) maps to shard s.
             Console.WriteLine($"Preparing offline buffers (building {shards.Length} shared shard workload(s) for {providers.Length} providers)...");
             var threadsPerShard = opts.NumThreads.First();
-            var sharedWorkloads = new SharedOfflineWorkload[shards.Length];
+            var sharedWorkloads = new SharedOfflineWorkloadBuffers[shards.Length];
             Parallel.For(0, shards.Length, new ParallelOptions { MaxDegreeOfParallelism = LoadDataThreads },
                 s => sharedWorkloads[s] = providers[s * threadsPerShard].BuildWorkload());
 
@@ -65,7 +65,7 @@ namespace Resp.benchmark
             // Worker.Providers[s] always targets shards[s].
             var allProviders = workers.SelectMany(w => w.Providers).ToArray();
             Console.WriteLine($"Preparing offline buffers (building {shards.Length} shared shard workload(s) for {allProviders.Length} providers)...");
-            var sharedWorkloads = new SharedOfflineWorkload[shards.Length];
+            var sharedWorkloads = new SharedOfflineWorkloadBuffers[shards.Length];
             Parallel.For(0, shards.Length, new ParallelOptions { MaxDegreeOfParallelism = LoadDataThreads },
                 s => sharedWorkloads[s] = workers[0].Providers[s].BuildWorkload());
 
