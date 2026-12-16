@@ -5,10 +5,13 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using Garnet.client;
 using Garnet.common;
 using Garnet.server;
+using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using StackExchange.Redis;
 
@@ -21,8 +24,9 @@ namespace Garnet.test
         private const int TransactionKeys = 8;
         private const int IdleSessions = 10;
 
-        private sealed class CheckpointServer(GarnetServerOptions options) : GarnetServer(options)
+        private sealed class CheckpointServer(GarnetServerOptions options, ILoggerFactory loggerFactory = null) : GarnetServer(options, loggerFactory)
         {
+            internal GarnetLog Log => storeWrapper.appendOnlyFile.Log;
             internal AofAddress TailAddress => storeWrapper.appendOnlyFile.Log.TailAddress;
             internal AofAddress CheckpointAddress => storeWrapper.StoreCheckpointManager.CurrentSafeAofAddress;
             internal Task<CheckpointStatus> TakeCheckpointAsync() => storeWrapper.TakeCheckpointAsync(background: false);
@@ -124,6 +128,36 @@ namespace Garnet.test
             Assert.That((string)await recoveredDb.StringGetAsync("post-checkpoint"), Is.EqualTo("committed"));
         }
 
+        /// <summary>
+        /// Returns the transactions in the committed AOF that have no TxnCommit or TxnAbort, with the number of operations
+        /// each sublog holds for them, and checks that together they hold every SET of the crashed transaction.
+        /// </summary>
+        private static List<(int SessionId, int Operations)> ReadOpenTransactions(CheckpointServer server, int sublogCount)
+        {
+            var result = new List<(int SessionId, int Operations)>();
+            for (var sublog = 0; sublog < sublogCount; sublog++)
+            {
+                var open = new Dictionary<int, int>();
+                using var scan = server.Log.ScanSingle(sublog, server.Log.GetSubLog(sublog).BeginAddress,
+                    server.Log.CommittedUntilAddress[sublog], recover: false);
+                while (scan.GetNext(out var entry, out _, out _, out _))
+                {
+                    var header = MemoryMarshal.Read<AofHeader>(entry);
+                    if (header.opType == AofEntryType.TxnStart)
+                        open[header.sessionID] = 0;
+                    else if (header.opType is AofEntryType.TxnCommit or AofEntryType.TxnAbort)
+                        _ = open.Remove(header.sessionID);
+                    else if (open.ContainsKey(header.sessionID))
+                        open[header.sessionID]++;
+                }
+
+                result.AddRange(open.Select(static txn => (txn.Key, txn.Value)));
+            }
+
+            Assert.That(result.Sum(static txn => txn.Operations), Is.EqualTo(TransactionKeys), "the AOF must hold the incomplete transaction");
+            return result;
+        }
+
         private static async Task<GarnetClientSession> ConnectSessionAsync()
         {
             var session = TestUtils.GetGarnetClientSession();
@@ -154,7 +188,7 @@ namespace Garnet.test
                 CopyDirectory(directory, Path.Combine(target, Path.GetFileName(directory)));
         }
 
-        private static CheckpointServer CreateAofServer(int sublogCount, bool recover)
+        private static CheckpointServer CreateAofServer(int sublogCount, bool recover, ILoggerFactory loggerFactory = null)
         {
             var options = TestUtils.GetGarnetServerOptions(
                 checkpointDir: TestUtils.MethodTestDir,
@@ -164,27 +198,28 @@ namespace Garnet.test
                 enableAOF: true,
                 tryRecover: recover,
                 compactionType: LogCompactionType.None,
-                commitFrequencyMs: 1,
+                // No background commits, which could rewrite commit files while the crashed AOF is being copied
+                commitFrequencyMs: -1,
                 sublogCount: sublogCount,
                 // Multi-log replay waits this long on a sublog that failed, so a failing run ends in seconds, not a minute
                 replicaSyncTimeout: 5);
             options.FailOnRecoveryError = true;
-            return new CheckpointServer(options);
+            return new CheckpointServer(options, loggerFactory);
         }
 
         /// <summary>
         /// Leaves the test directory holding the AOF of a server that crashed in the middle of a transaction: it has the
-        /// TxnStart record of <c>txn:x*</c> and no TxnCommit or TxnAbort. The transaction ran on the session after
+        /// TxnStart and SET records of <c>txn:x*</c> and no TxnCommit or TxnAbort. The transaction ran on the session after
         /// <see cref="IdleSessions"/> others, so its session ID is one that a later run reaches.
         /// </summary>
         /// <remarks>
-        /// The AOF is copied while the transaction is parked after TxnStart and put back after the server stops, because
+        /// The AOF is copied while the transaction is parked before TxnCommit and put back after the server stops, because
         /// the parked transaction could still commit before the server stops. DEBUG PANIC is not an option, as it
         /// exits the test host.
         /// </remarks>
         private static async Task CreateCrashedAofAsync(int sublogCount)
         {
-            const ExceptionInjectionType pause = ExceptionInjectionType.Aof_Pause_After_TxnStart;
+            const ExceptionInjectionType pause = ExceptionInjectionType.Aof_Pause_Before_TxnCommit;
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
 
             var snapshot = Path.Combine(Path.GetTempPath(), Path.GetRandomFileName());
@@ -211,8 +246,12 @@ namespace Garnet.test
                 exec = incomplete.ExecuteForArrayAsync("EXEC");
                 await ExceptionInjectionHelper.WaitOnClearAsync(pause).WaitAsync(Deadline);
 
-                // The transaction is parked, so COMMITAOF cannot run; the 1 ms commit frequency flushes TxnStart
-                await Task.Delay(500);
+                // Commit everything the parked transaction has written, so that the copy holds it
+                var tail = server.Log.TailAddress;
+                await server.Log.CommitAsync().AsTask().WaitAsync(Deadline);
+                for (var i = 0; i < sublogCount; i++)
+                    Assert.That(server.Log.CommittedUntilAddress[i], Is.GreaterThanOrEqualTo(tail[i]));
+
                 CopyDirectory(TestUtils.MethodTestDir, snapshot);
             }
             finally
@@ -256,6 +295,8 @@ namespace Garnet.test
 
             using var recovered = CreateAofServer(sublogCount, recover: true);
             recovered.Start();
+            _ = ReadOpenTransactions(recovered, sublogCount);
+
             using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
             var db = reader.GetDatabase();
             for (var i = 0; i < TransactionKeys; i++)
@@ -273,9 +314,11 @@ namespace Garnet.test
             // Commit a transaction on more sessions than the crashed run opened, so one reuses the incomplete one's session ID
             var second = CreateAofServer(sublogCount, recover: true);
             var clients = new List<GarnetClientSession>();
+            List<(int SessionId, int Operations)> incomplete;
             try
             {
                 second.Start();
+                incomplete = ReadOpenTransactions(second, sublogCount);
                 for (var c = 0; c < sessions; c++)
                 {
                     var client = await ConnectSessionAsync();
@@ -297,8 +340,17 @@ namespace Garnet.test
             }
 
             // Replay must apply the writes from the second run
-            using var recovered = CreateAofServer(sublogCount, recover: true);
+            var log = new CapturingLogger();
+            using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(new CapturingLoggerProvider(log)));
+            using var recovered = CreateAofServer(sublogCount, recover: true, loggerFactory);
             recovered.Start();
+
+            // The second run must have reused the session ID, so that replay discarded the incomplete transaction
+            var discarded = log.Entries
+                .Where(static entry => entry.Level == LogLevel.Warning && entry.Message.Contains("incomplete transaction"))
+                .Select(static entry => (int.Parse(entry.Field("sessionID")), int.Parse(entry.Field("count"))));
+            Assert.That(discarded, Is.EquivalentTo(incomplete));
+
             using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
             var recoveredDb = reader.GetDatabase();
             Assert.That((string)await recoveredDb.StringGetAsync("post-restart"), Is.EqualTo("committed"));
