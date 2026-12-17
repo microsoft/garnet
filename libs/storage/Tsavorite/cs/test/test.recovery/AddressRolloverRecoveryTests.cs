@@ -77,7 +77,9 @@ namespace Tsavorite.test.recovery
             OnTearDown();
         }
 
-        LongStore CreateStore()
+        /// <summary>Create a store on the test's log device; a nonzero <paramref name="addressLimitSpan"/> and <paramref name="compactionReserve"/>
+        /// replace the address limits' 2^47 span and 8 TiB reserve.</summary>
+        LongStore CreateStore(long addressLimitSpan = 0, long compactionReserve = 0, long logMemorySize = 1L << 15)
         {
             truncationTracker = new();
             return new(new()
@@ -85,8 +87,10 @@ namespace Tsavorite.test.recovery
                 IndexSize = 1L << 16,
                 LogDevice = log,
                 PageSize = PageSize,
-                LogMemorySize = 1L << 15,
+                LogMemorySize = logMemorySize,
                 CheckpointDir = MethodTestDir,
+                AddressLimitSpan = addressLimitSpan,
+                CompactionReserve = compactionReserve,
             }, StoreFunctions.Create(new LongKeyComparerModulo(HashMod), truncationTracker), (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
         }
 
@@ -353,6 +357,81 @@ namespace Tsavorite.test.recovery
                 // New records do not revive the truncated keys.
                 _ = PadLog(store, session, store.Log.TailAddress + 8 * PageSize);
                 VerifyKeys(session, key => IsInLowerBuckets(key) ? null : key);
+            }
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(CheckpointRestoreCategory)]
+        [Category("Compaction")]
+        public async Task RecoveredAboveTheDeleteLimitCompactsThenAppends([Values(CompactionType.Lookup, CompactionType.Scan)] CompactionType compactionType)
+        {
+            // Decision D8: a store written without the address limits, as a binary without address rollover writes it, is recovered with its tail
+            // already past them. The limits are scaled down to pages from the 120 TiB and 128 TiB that such a store can pass: the tail is above the
+            // delete limit, so neither an append nor a tombstone fits, and below the allocation limit. Compaction copies may use the space up to the
+            // allocation limit, so compaction drops the superseded records and moves BeginAddress, index cleanups raise the limits, and appends resume.
+            const long numKeys = 4 * NumKeys;
+            static long Expected(long key) => key % 2 == 0 ? key : key + ValueAdd;
+
+            Guid token;
+            long firstPassEnd, tailPage;
+            using (var store = CreateStore())
+            {
+                using (var session = NewSession(store))
+                {
+                    for (long key = 0; key < numKeys; key++)
+                        Upsert(session, key, key);
+                    firstPassEnd = store.Log.TailAddress;
+
+                    // Write the odd keys again, as new records, so that their first records are superseded.
+                    store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+                    for (long key = 1; key < numKeys; key += 2)
+                        Upsert(session, key, key + ValueAdd);
+                }
+                token = await TakeCheckpointAsync(store, CheckpointType.FoldOver, withIndex: true).ConfigureAwait(false);
+                tailPage = store.Log.TailAddress & ~(PageSize - 1);
+            }
+
+            // The allocation limit is 4 pages above the tail's page and the reserve is 8 pages, so the delete limit is the start of the tail's page
+            // and the write limit is 4 pages below that. A reserve may be at most an eighth of the span. The recovered store holds the whole log in
+            // memory, which keeps the test fast; the limits do not depend on it.
+            var addressLimitSpan = tailPage + 4 * PageSize;
+            const long compactionReserve = 8 * PageSize;
+            ClassicAssert.GreaterOrEqual(addressLimitSpan, 8 * compactionReserve);
+
+            using (var store = CreateStore(addressLimitSpan, compactionReserve, logMemorySize: 1L << 20))
+            {
+                _ = await store.RecoverAsync(token).ConfigureAwait(false);
+                ClassicAssert.AreEqual(FirstValidAddress, store.Log.BeginAddress);
+                ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
+                ClassicAssert.AreEqual(addressLimitSpan, store.AllocationLimitAddress);
+                ClassicAssert.AreEqual(tailPage, store.DeleteLimitAddress);
+                ClassicAssert.AreEqual(tailPage - 4 * PageSize, store.WriteLimitAddress);
+
+                using var session = NewSession(store);
+                VerifyKeys(session, key => Expected(key), numKeys);
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Upsert(session, numKeys, numKeys));
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Delete(session, 0));
+
+                // Compaction copies the even keys' first records, which are live, and drops the odd keys' first records. Its copies pass the
+                // allocation limit that recovery set, because the index cleanups between its chunks raise the limits as BeginAddress advances.
+                var compactedUntil = session.Compact(firstPassEnd, compactionType);
+                ClassicAssert.AreEqual(compactedUntil, store.Log.BeginAddress);
+                ClassicAssert.Greater(compactedUntil, firstPassEnd - PageSize);
+                ClassicAssert.Greater(store.Log.TailAddress, addressLimitSpan);
+                ClassicAssert.Less(store.Log.TailAddress, store.AllocationLimitAddress);
+
+                _ = await store.RunIndexCleanupAsync().ConfigureAwait(false);
+                ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
+                ClassicAssert.Greater(store.WriteHeadroom, 0);
+
+                VerifyKeys(session, key => Expected(key), numKeys);
+
+                // The compaction copies are in the mutable region, so make them read-only: the delete then appends a tombstone.
+                store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+                Upsert(session, numKeys, numKeys);
+                Delete(session, 0);
+                VerifyKeys(session, key => key == 0 ? null : key == numKeys ? numKeys : Expected(key), numKeys + 1);
             }
         }
 
