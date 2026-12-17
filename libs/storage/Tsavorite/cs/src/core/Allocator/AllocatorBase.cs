@@ -578,6 +578,9 @@ namespace Tsavorite.core
         /// <summary>Synchronously (blocking) wraps <see cref="IDevice.TruncateUntilAddress(long)"/>; overridden when an allocator potentially has to interact with multiple devices</summary>
         protected virtual void TruncateUntilAddressBlocking(long toAddress) => device.TruncateUntilAddress(toAddress);
 
+        /// <summary>Treat the device segments below <paramref name="address"/> as truncated, without removing them, for a log that starts there.</summary>
+        internal void SkipDeviceSegmentsBelow(long address) => (device as StorageDeviceBase)?.SkipSegmentsBelow(address);
+
         internal virtual bool TryComplete() => device.TryComplete();
 
         /// <summary>Drain only the calling thread's affine device completion context (see <see cref="IDevice.TryCompleteMine"/>).</summary>
