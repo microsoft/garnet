@@ -278,8 +278,9 @@ namespace Garnet.cluster
             var replicaNodeId = parseState.GetString(0);
             var replicaAssignedPrimaryId = parseState.GetString(1);
 
-            var replicaAofBeginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(3).Span);
-            var replicaAofTailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
+            if (!TryReadAofAddress(3, out var replicaAofBeginAddress) ||
+                !TryReadAofAddress(4, out var replicaAofTailAddress))
+                return true;
 
             var beginPrimarySyncTask = clusterProvider.replicationManager.TryBeginDiskbasedSyncAsync(replicaNodeId, replicaAssignedPrimaryId, replicaCheckpointEntry, replicaAofBeginAddress, replicaAofTailAddress, clientAttachId);
 
@@ -388,8 +389,9 @@ namespace Garnet.cluster
             }
 
             var primaryReplicaId = parseState.GetString(2);
-            var beginAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(4).Span);
-            var tailAddress = AofAddress.FromSpan(parseState.GetArgSliceByRef(5).Span);
+            if (!TryReadAofAddress(4, out var beginAddress) ||
+                !TryReadAofAddress(5, out var tailAddress))
+                return true;
 
             if (!clusterProvider.replicationManager.TryBeginReplicaRecovery(clientAttachId, out var recovery))
             {
@@ -519,6 +521,24 @@ namespace Garnet.cluster
         bool IsConnectionBoundToCurrentAttach()
             => clientAttachId is not Guid attachId || clusterProvider.replicationManager.IsCurrentReplicaAttach(attachId);
 
+        bool TryReadAofAddress(int index, out AofAddress address, bool serialized = false)
+        {
+            try
+            {
+                var argument = parseState.GetArgSliceByRef(index);
+                address = serialized ? AofAddress.FromByteArray(argument.ToArray()) : AofAddress.FromSpan(argument.Span);
+                if (address.Length != clusterProvider.serverOptions.AofPhysicalSublogCount)
+                    throw new InvalidDataException("AOF address length does not match the configured sublog count.");
+                return true;
+            }
+            catch (Exception ex) when (ex is InvalidDataException or EndOfStreamException or ArgumentException)
+            {
+                address = default;
+                WriteInvalidReplicationMetadata(ex);
+                return false;
+            }
+        }
+
         bool TryReadReplicaCheckpoint(int index, out CheckpointEntry entry)
         {
             try
@@ -572,101 +592,160 @@ namespace Garnet.cluster
 #endif
 
             var payload = parseState.GetArgSliceByRef(1);
-            var payloadPtr = payload.ToPointer();
-            var lastParam = parseState.GetArgSliceByRef(parseState.Count - 1);
-            var payloadEndPtr = lastParam.ToPointer() + lastParam.Length;
-
-            var recordCount = *(int*)payloadPtr;
-            var i = 0;
-            payloadPtr += 4;
-
-            TrackImportProgress(recordCount, recordCount == 0);
-            var storeWrapper = clusterProvider.storeWrapper;
-            var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
-            var transientObjectIdMap = storeWrapper.store.Log.TransientObjectIdMap;
-
-            DiskLogRecord diskLogRecord = default;
-            try
+            ReadOnlySpan<byte> response;
+            if (ProcessSyncPayload(payload.ToPointer(), payload.Length))
             {
-                while (i < recordCount)
-                {
-                    var kind = (MigrationRecordSpanType)(*payloadPtr);
-                    payloadPtr++;
-
-                    if (kind == MigrationRecordSpanType.LogRecord)
-                    {
-
-                        if (!RespReadUtils.GetSerializedRecordSpan(out var recordSpan, ref payloadPtr, payloadEndPtr))
-                            return false;
-
-                        diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
-
-                        // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
-                        vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
-
-                        _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
-                        storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                        diskLogRecord.Dispose();
-                        diskLogRecord = default; // prevent double-trigger in catch
-                    }
-                    else if (kind == MigrationRecordSpanType.ChunkedLogRecord)
-                    {
-                        // A record too large for one send buffer arrives as chunks (possibly across commands):
-                        // [int chunkLength | continuation][chunk bytes]. GetSerializedRecordSpan cannot read these because the
-                        // continuation flag makes the length read as negative.
-                        if (payloadPtr + sizeof(int) > payloadEndPtr)
-                            return false;
-                        var rawChunkLength = *(int*)payloadPtr;
-                        payloadPtr += sizeof(int);
-                        var moreChunksFollow = (rawChunkLength & ChunkedRecordConstants.ContinuationFlag) != 0;
-                        var chunkLength = rawChunkLength & ~ChunkedRecordConstants.ContinuationFlag;
-                        if (chunkLength < 0 || payloadPtr + chunkLength > payloadEndPtr)
-                            return false;
-                        var chunkSpan = new ReadOnlySpan<byte>(payloadPtr, chunkLength);
-                        payloadPtr += chunkLength;
-
-                        chunkedRecordReassembler ??= new();
-                        if (chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow))
-                        {
-                            // The reassembler owns the inline buffer; pin it while the record it backs is used.
-                            fixed (byte* headerPtr = chunkedRecordReassembler.InlineBuffer)
-                            {
-                                diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
-
-                                // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
-                                vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
-
-                                _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
-                                storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                                diskLogRecord.Dispose();
-                                diskLogRecord = default; // prevent double-trigger in catch
-                            }
-                            chunkedRecordReassembler.Reset();
-                        }
-                    }
-                    else
-                    {
-                        throw new InvalidOperationException($"Unexpected {nameof(MigrationRecordSpanType)}: {kind}");
-                    }
-
-                    i++;
-                }
+                response = CmdStrings.RESP_OK;
             }
-            catch
+            else
             {
-                // Dispose the diskLogRecord if there was an exception in SET
-                if (diskLogRecord.IsSet)
-                {
-                    storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
-                    diskLogRecord.Dispose();
-                }
-                throw;
+                chunkedRecordReassembler?.Reset();
+                logger?.LogError("Failed to apply sync batch");
+                response = "-ERR Failed to apply sync batch\r\n"u8;
             }
 
-            while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
+            while (!RespWriteUtils.TryWriteDirect(response, ref dcurr, dend))
                 SendAndReset();
 
             return true;
+
+            static bool IsSyncDecodeException(Exception ex)
+                => ex is TsavoriteException
+                    or GarnetException { Panic: false }
+                    or InvalidDataException
+                    or EndOfStreamException
+                    or ArgumentException
+                    or FormatException
+                    or OverflowException;
+
+            bool ProcessSyncPayload(byte* payloadPtr, int payloadLength)
+            {
+                if (payloadLength < sizeof(int))
+                    return false;
+
+                var payloadEndPtr = payloadPtr + payloadLength;
+                var recordCount = *(int*)payloadPtr;
+                payloadPtr += sizeof(int);
+                if (recordCount < 0)
+                    return false;
+
+                var i = 0;
+
+                TrackImportProgress(recordCount, recordCount == 0);
+                var storeWrapper = clusterProvider.storeWrapper;
+                var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
+                var transientObjectIdMap = storeWrapper.store.Log.TransientObjectIdMap;
+
+                DiskLogRecord diskLogRecord = default;
+                try
+                {
+                    while (i < recordCount)
+                    {
+                        if (payloadPtr >= payloadEndPtr)
+                            return false;
+                        var kind = (MigrationRecordSpanType)(*payloadPtr);
+                        payloadPtr++;
+
+                        if (kind == MigrationRecordSpanType.LogRecord)
+                        {
+                            if (!RespReadUtils.GetSerializedRecordSpan(out var recordSpan, ref payloadPtr, payloadEndPtr))
+                                return false;
+
+                            try
+                            {
+                                diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
+                            }
+                            catch (Exception ex) when (IsSyncDecodeException(ex))
+                            {
+                                logger?.LogWarning(ex, "Invalid CLUSTER SYNC record payload");
+                                return false;
+                            }
+
+                            // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
+                            vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
+
+                            _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
+                            storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                            diskLogRecord.Dispose();
+                            diskLogRecord = default; // prevent double-trigger in catch
+                        }
+                        else if (kind == MigrationRecordSpanType.ChunkedLogRecord)
+                        {
+                            // A record too large for one send buffer arrives as chunks (possibly across commands):
+                            // [int chunkLength | continuation][chunk bytes]. GetSerializedRecordSpan cannot read these because the
+                            // continuation flag makes the length read as negative.
+                            if (payloadEndPtr - payloadPtr < sizeof(int))
+                                return false;
+                            var rawChunkLength = *(int*)payloadPtr;
+                            payloadPtr += sizeof(int);
+                            var moreChunksFollow = (rawChunkLength & ChunkedRecordConstants.ContinuationFlag) != 0;
+                            var chunkLength = rawChunkLength & ~ChunkedRecordConstants.ContinuationFlag;
+                            if (chunkLength < 0 || chunkLength > payloadEndPtr - payloadPtr)
+                                return false;
+                            var chunkSpan = new ReadOnlySpan<byte>(payloadPtr, chunkLength);
+                            payloadPtr += chunkLength;
+
+                            chunkedRecordReassembler ??= new();
+                            bool chunkComplete;
+                            try
+                            {
+                                chunkComplete = chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow);
+                            }
+                            catch (Exception ex) when (IsSyncDecodeException(ex))
+                            {
+                                logger?.LogWarning(ex, "Invalid CLUSTER SYNC chunked record payload");
+                                return false;
+                            }
+
+                            if (chunkComplete)
+                            {
+                                // The reassembler owns the inline buffer; pin it while the record it backs is used.
+                                fixed (byte* headerPtr = chunkedRecordReassembler.InlineBuffer)
+                                {
+                                    try
+                                    {
+                                        diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
+                                    }
+                                    catch (Exception ex) when (IsSyncDecodeException(ex))
+                                    {
+                                        logger?.LogWarning(ex, "Invalid CLUSTER SYNC reassembled record payload");
+                                        return false;
+                                    }
+
+                                    // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
+                                    vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
+
+                                    _ = clusterProvider.replicationManager.AofProcessor.ApplySnapshotRecord(in diskLogRecord);
+                                    storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                                    diskLogRecord.Dispose();
+                                    diskLogRecord = default; // prevent double-trigger in catch
+                                }
+                                chunkedRecordReassembler.Reset();
+                            }
+                        }
+                        else
+                        {
+                            logger?.LogWarning("Unexpected {TypeName}: {Kind}", nameof(MigrationRecordSpanType), kind);
+                            return false;
+                        }
+
+                        i++;
+                    }
+                }
+                catch
+                {
+                    // Dispose the diskLogRecord if there was an exception in SET
+                    if (diskLogRecord.IsSet)
+                    {
+                        storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
+                        diskLogRecord.Dispose();
+                    }
+                    chunkedRecordReassembler?.Reset();
+                    throw;
+                }
+
+                return payloadPtr == payloadEndPtr;
+            }
         }
 
         /// <summary>
