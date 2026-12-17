@@ -257,8 +257,12 @@ namespace Tsavorite.core
         internal readonly FullPageStatus[] PageStatusIndicator;
         internal readonly PendingFlushList[] PendingFlush;
 
+        /// <summary>Holds <see cref="TailPageOffset"/> on a cache line of its own. Every allocation updates it atomically, so a field that shared its
+        /// cache line would move between cores with each allocation.</summary>
+        private CacheLinePaddedPageOffset tailPageOffset;
+
         /// <summary>Global address of the current tail (next element to be allocated from the circular buffer) </summary>
-        internal PageOffset TailPageOffset;
+        internal ref PageOffset TailPageOffset => ref tailPageOffset.Value;
 
         /// <summary>The number of the page that <see cref="TailPageOffset"/> is on. <see cref="PageOffset.Page"/> holds only the low 32 bits of a
         /// page number, so the full number is reconstructed from this field (see <see cref="GetTailPage"/>), which changes only when the tail turns a page.</summary>
