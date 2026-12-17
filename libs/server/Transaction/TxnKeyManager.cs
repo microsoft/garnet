@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Diagnostics;
 using Garnet.common;
 using Tsavorite.core;
 
@@ -14,6 +15,36 @@ namespace Garnet.server
         public void LockEntireKeyspace()
         {
             lockEntireKeyspace = true;
+        }
+
+        /// <summary>
+        /// Indicates that the transaction runs a script, which can use any store and write to any key the transaction locks.
+        /// </summary>
+        internal void PrepareForScript()
+        {
+            AddTransactionStoreTypes(TransactionStoreTypes.Main | TransactionStoreTypes.Object | TransactionStoreTypes.Unified);
+            lockKeysExclusively = true;
+        }
+
+        /// <summary>
+        /// Whether this transaction locks every key
+        /// </summary>
+        internal bool HoldsAllLocks => lockEntireKeyspace;
+
+        /// <summary>
+        /// Whether this transaction locks at least one key
+        /// </summary>
+        internal bool HoldsAnyLock => lockEntireKeyspace || keyEntries.Count > 0;
+
+        /// <summary>
+        /// Whether this transaction, which must be running a script, holds the lock that covers <paramref name="key"/>.
+        /// 
+        /// Keys in the same hash bucket share a lock, so this can be true for a key the transaction did not ask to lock.
+        /// </summary>
+        internal bool HoldsLock(PinnedSpanByte key)
+        {
+            Debug.Assert(state == TxnState.Running && lockKeysExclusively);
+            return lockEntireKeyspace || keyEntries.IsLockedExclusive(key);
         }
 
         /// <summary>

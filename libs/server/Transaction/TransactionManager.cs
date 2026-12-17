@@ -173,6 +173,11 @@ namespace Garnet.server
         /// </summary>
         private bool lockEntireKeyspace;
 
+        /// <summary>
+        /// True if all keys need an exclusive lock, whatever the commands in the transaction asked for.
+        /// </summary>
+        private bool lockKeysExclusively;
+
         internal TransactionManager(
             StoreWrapper storeWrapper,
             RespServerSession respSession,
@@ -331,6 +336,7 @@ namespace Garnet.server
             this.vectorContextMetadataLocked = false;
             this.commandFlags = TransactionCommandFlags.None;
             this.lockEntireKeyspace = false;
+            this.lockKeysExclusively = false;
 
             // Reset cluster key parse state
             if (clusterEnabled)
@@ -574,6 +580,13 @@ namespace Garnet.server
 
                 // Acquire lock sessions
                 BeginTransaction();
+
+                if (lockKeysExclusively && keyEntries.Count > 0)
+                {
+                    // Scripts can write to keys that other commands in the transaction only read
+                    keyEntries.MakeExclusive();
+                    commandFlags |= TransactionCommandFlags.Writes;
+                }
 
                 bool lockSuccess;
                 if (fail_fast_on_lock)
