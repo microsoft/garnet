@@ -343,6 +343,29 @@ namespace Garnet.test
             }
         }
 
+        // Recovery that ends inside a transaction says so, for each transaction, so that the log can be kept.
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task RestartWarnsOfIncompleteTransaction(int sublogCount)
+        {
+            await CreateCrashedAofAsync(sublogCount);
+
+            var log = new CapturingLogger();
+            using var loggerFactory = LoggerFactory.Create(builder => builder.AddProvider(new CapturingLoggerProvider(log)));
+            using var recovered = CreateAofServer(sublogCount, recover: true, loggerFactory);
+            recovered.Start();
+            var incomplete = ReadOpenTransactions(recovered, sublogCount);
+            Assert.That(incomplete, Is.Not.Empty);
+
+            var warned = log.Entries
+                .Where(static entry => entry.Level == LogLevel.Warning && entry.Message.Contains("replay ended with an unfinished transaction"))
+                .ToArray();
+
+            // One warning per session, with the operations of all its sublogs
+            var expected = incomplete.GroupBy(static txn => txn.SessionId).Select(static txn => (txn.Key, txn.Sum(static t => t.Operations)));
+            Assert.That(warned.Select(static entry => (int.Parse(entry.Field("sessionId")), int.Parse(entry.Field("count")))), Is.EquivalentTo(expected));
+        }
+
         // Session IDs are per database. An incomplete transaction in one database's AOF must not take the writes of
         // another database whose session has the same ID.
         [TestCase(1)]

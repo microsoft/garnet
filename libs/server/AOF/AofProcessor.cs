@@ -169,7 +169,7 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Ends the replay of a database: reserves the session IDs of its unfinished transactions and discards their buffered operations
+        /// Ends the replay of a database: reserves the session IDs of its unfinished transactions, logs each, and discards their buffered operations
         /// </summary>
         internal void EndDatabaseReplay(GarnetDatabase database) => aofReplayCoordinator.EndDatabaseReplay(database);
 

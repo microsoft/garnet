@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.ExceptionServices;
@@ -109,17 +110,27 @@ namespace Garnet.server
 
             /// <summary>
             /// Ends the replay of one database. For each transaction that never committed, reserves its session ID in this
-            /// database's store, which assigns session IDs. Then discards the buffered operations, so the next database's
-            /// replay cannot add its writes to them.
+            /// database's store, which assigns session IDs, and warns about it. Then discards the buffered operations, so the
+            /// next database's replay cannot add its writes to them.
             /// </summary>
             /// <param name="database">The database whose log was replayed</param>
             internal void EndDatabaseReplay(GarnetDatabase database)
             {
-                var sessionIds = aofReplayContext.SelectMany(static context => context.activeTxns.Keys).Distinct().ToArray();
-                if (sessionIds.Length == 0)
+                // A transaction on several sublogs has a group in each
+                var operations = new Dictionary<int, int>();
+                foreach (var context in aofReplayContext)
+                {
+                    foreach (var (sessionId, group) in context.activeTxns)
+                        operations[sessionId] = operations.GetValueOrDefault(sessionId) + group.Operations.Count;
+                }
+
+                if (operations.Count == 0)
                     return;
 
-                database.Store.ReserveSessionIds(sessionIds);
+                foreach (var (sessionId, count) in operations)
+                    logger?.LogWarning("AOF replay ended with an unfinished transaction for session {sessionId}: {count} operations were not applied", sessionId, count);
+
+                database.Store.ReserveSessionIds(operations.Keys);
                 foreach (var context in aofReplayContext)
                 {
                     foreach (var group in context.activeTxns.Values)
