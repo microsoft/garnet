@@ -4,25 +4,11 @@
 using System.Diagnostics;
 using System.Net;
 using System.Runtime.CompilerServices;
-using Garnet.client;
-using Garnet.common;
-using StackExchange.Redis;
 
 namespace Resp.benchmark
 {
     public unsafe partial class ClientRequestProvider
     {
-        // Connection state for worker pool mode
-        private LightClient primaryLightClient;
-        private LightClient replicaLightClient;
-        private GarnetClientSession primaryGarnetSession;
-        private GarnetClientSession replicaGarnetSession;
-        private GarnetClient primaryGarnetClient;
-        private GarnetClient replicaGarnetClient;
-        private ConnectionMultiplexer primarySERedis;
-        private ConnectionMultiplexer replicaSERedis;
-        private IServer primarySERedisServer;
-        private IServer replicaSERedisServer;
         private bool connectionsInitialized = false;
 
         // Pipeline state: tracks pending request metadata per provider
@@ -31,7 +17,6 @@ namespace Resp.benchmark
         private long pendingBytesSent;
         private long pendingBytesReceived;  // For non-LightClient tracking
         private bool pendingUsedReplica;
-        private Task pendingGarnetClientTask;
 
         internal void InitializeConnections(CancellationToken cancellationToken = default)
         {
@@ -49,86 +34,20 @@ namespace Resp.benchmark
             {
                 var primaryEndpoint = new IPEndPoint(IPAddress.Parse(primaryAddress), primaryPort);
                 var replicaEndpoint = hasReplica ? new IPEndPoint(IPAddress.Parse(replicaAddress), replicaPort) : null;
-                var onResponse = opts.Online
-                    ? new LightClient.OnResponseDelegateUnsafe(OnResponse)
-                    : OnOfflineResponse;
-                var bufferSize = offlineBufferSize > 0 ? offlineBufferSize : (1 << 17);
                 var tls = opts.EnableTLS ? BenchUtils.GetTlsOptions(opts.TlsHost, opts.CertFileName, opts.CertPassword) : null;
                 switch (opts.Client)
                 {
                     case ClientType.LightClient:
-                        primaryLightClient = new LightClient(primaryEndpoint,
-                            (int)(opts.Online ? OpType.NONE : opts.Op), onResponse, bufferSize, tls);
-                        primaryLightClient.Connect();
-                        if (opts.Online)
-                            primaryLightClient.Authenticate(opts.Auth);
-                        else
-                            AuthenticateOfflineLightClient(primaryLightClient);
-                        if (replicaEndpoint != null)
-                        {
-                            var replicaOp = opts.Online ? OpType.NONE
-                                : workload.ReplicaRequests != null ? GetReadOperationType() : opts.Op;
-                            replicaLightClient = new LightClient(replicaEndpoint, (int)replicaOp, onResponse, bufferSize, tls);
-                            replicaLightClient.Connect();
-                            if (opts.Online)
-                            {
-                                replicaLightClient.Authenticate(opts.Auth);
-                                replicaLightClient.ReadOnly();
-                            }
-                            else
-                            {
-                                AuthenticateOfflineLightClient(replicaLightClient);
-                                SetOfflineReadOnly(replicaLightClient);
-                            }
-                        }
+                        InitializeLightClientConnections(primaryEndpoint, replicaEndpoint, tls);
                         break;
                     case ClientType.GarnetClientSession:
-                        primaryGarnetSession = new GarnetClientSession(primaryEndpoint, new(), tlsOptions: tls);
-                        primaryGarnetSession.Connect();
-                        if (!string.IsNullOrEmpty(opts.Auth))
-                            InitializeSessionCommand(primaryGarnetSession, "AUTH", opts.Auth);
-                        if (replicaEndpoint != null)
-                        {
-                            replicaGarnetSession = new GarnetClientSession(replicaEndpoint, new(), tlsOptions: tls);
-                            replicaGarnetSession.Connect();
-                            if (!string.IsNullOrEmpty(opts.Auth))
-                                InitializeSessionCommand(replicaGarnetSession, "AUTH", opts.Auth);
-                            InitializeSessionCommand(replicaGarnetSession, "READONLY");
-                        }
+                        InitializeGarnetSessionConnections(primaryEndpoint, replicaEndpoint, tls);
                         break;
                     case ClientType.GarnetClient:
-                        primaryGarnetClient = new GarnetClient(primaryEndpoint, tls, recordLatency: opts.ClientHistogram);
-                        primaryGarnetClient.Connect();
-                        if (!string.IsNullOrEmpty(opts.Auth))
-                            WaitForInitialization(primaryGarnetClient.ExecuteForStringResultAsync("AUTH", [opts.Auth]));
-                        if (replicaEndpoint != null)
-                        {
-                            replicaGarnetClient = new GarnetClient(replicaEndpoint, tls, recordLatency: opts.ClientHistogram);
-                            replicaGarnetClient.Connect();
-                            if (!string.IsNullOrEmpty(opts.Auth))
-                                WaitForInitialization(replicaGarnetClient.ExecuteForStringResultAsync("AUTH", [opts.Auth]));
-                            WaitForInitialization(replicaGarnetClient.ExecuteForStringResultAsync("READONLY"));
-                        }
+                        InitializeGarnetClientConnections(primaryEndpoint, replicaEndpoint, tls);
                         break;
                     case ClientType.SERedis:
-                        var primaryConfig = BenchUtils.GetConfig(primaryAddress, primaryPort, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost);
-                        primaryConfig.BacklogPolicy = BacklogPolicy.FailFast;
-                        primaryConfig.AsyncTimeout = OfflineRequestTimeoutMs;
-                        if (!string.IsNullOrEmpty(opts.Auth))
-                            primaryConfig.Password = opts.Auth;
-                        primarySERedis = ConnectionMultiplexer.Connect(primaryConfig);
-                        primarySERedisServer = primarySERedis.GetServer(primaryEndpoint);
-                        if (replicaEndpoint != null)
-                        {
-                            var replicaConfig = BenchUtils.GetConfig(replicaAddress, replicaPort, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost);
-                            replicaConfig.BacklogPolicy = BacklogPolicy.FailFast;
-                            replicaConfig.AsyncTimeout = OfflineRequestTimeoutMs;
-                            if (!string.IsNullOrEmpty(opts.Auth))
-                                replicaConfig.Password = opts.Auth;
-                            replicaSERedis = ConnectionMultiplexer.Connect(replicaConfig);
-                            replicaSERedisServer = replicaSERedis.GetServer(replicaEndpoint);
-                            WaitForInitialization(replicaSERedisServer.ExecuteAsync("READONLY"));
-                        }
+                        InitializeSERedisConnections(primaryEndpoint, replicaEndpoint);
                         break;
                     default:
                         throw new NotSupportedException($"Client type {opts.Client} is not supported.");
@@ -141,12 +60,6 @@ namespace Resp.benchmark
                 DisposeWorkerPoolConnections();
                 throw;
             }
-        }
-
-        private void InitializeSessionCommand(GarnetClientSession session, params string[] command)
-        {
-            session.Execute(command);
-            session.CompletePending();
         }
 
         private void WaitForInitialization(Task task)
@@ -202,72 +115,6 @@ namespace Resp.benchmark
                 _ = Interlocked.Increment(ref primaryOps);
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleLightClient(string key, bool useReplica)
-        {
-            var client = (useReplica && replicaLightClient != null) ? replicaLightClient : primaryLightClient;
-            var request = FormatRequest(opts.Op, key);
-
-            fixed (byte* bufPtr = request)
-            {
-                client.Send(bufPtr, request.Length, 1);
-                client.CompletePendingRequests();
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SendSingleLightClient(string key, bool useReplica)
-        {
-            var client = (useReplica && replicaLightClient != null) ? replicaLightClient : primaryLightClient;
-            var request = FormatRequest(opts.Op, key);
-
-            fixed (byte* bufPtr = request)
-            {
-                client.Send(bufPtr, request.Length, 1);
-            }
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleGarnetSession(string key, bool useReplica)
-        {
-            var session = (useReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-
-            if (opts.Op == OpType.GET)
-                session.Execute("GET", key);
-            else if (opts.Op == OpType.SET)
-                session.Execute("SET", key, GenerateValue());
-            else
-                session.Execute("GET", key);
-
-            session.CompletePending();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SendSingleGarnetSession(string key, bool useReplica)
-        {
-            var session = (useReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-
-            if (opts.Op == OpType.GET)
-                session.Execute("GET", key);
-            else if (opts.Op == OpType.SET)
-                session.Execute("SET", key, GenerateValue());
-            else
-                session.Execute("GET", key);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleGarnetClient(string key, bool useReplica)
-        {
-            var client = (useReplica && replicaGarnetClient != null) ? replicaGarnetClient : primaryGarnetClient;
-
-            if (opts.Op == OpType.GET)
-                client.ExecuteForStringResultAsync("GET", [key]).GetAwaiter().GetResult();
-            else if (opts.Op == OpType.SET)
-                client.ExecuteForStringResultAsync("SET", [key, GenerateValue()]).GetAwaiter().GetResult();
-            else
-                client.ExecuteForStringResultAsync("GET", [key]).GetAwaiter().GetResult();
-        }
-
         /// <summary>
         /// Send-only: issue a single online operation without waiting for the response.
         /// Called during the parallel fan-out send phase of pipeline mode.
@@ -313,13 +160,11 @@ namespace Resp.benchmark
             switch (opts.Client)
             {
                 case ClientType.LightClient:
-                    var lc = (pendingUsedReplica && replicaLightClient != null) ? replicaLightClient : primaryLightClient;
-                    lc.CompletePendingRequests();
+                    CompleteSingleLightClient(pendingUsedReplica);
                     completedTimestamp = Stopwatch.GetTimestamp();
                     break;
                 case ClientType.GarnetClientSession:
-                    var gs = (pendingUsedReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-                    gs.CompletePending();
+                    CompleteSingleGarnetSession(pendingUsedReplica);
                     completedTimestamp = Stopwatch.GetTimestamp();
                     break;
                 case ClientType.GarnetClient:
@@ -343,26 +188,6 @@ namespace Resp.benchmark
                 _ = Interlocked.Increment(ref replicaOps);
             else
                 _ = Interlocked.Increment(ref primaryOps);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SendSingleGarnetClient(string key, bool useReplica)
-        {
-            var client = (useReplica && replicaGarnetClient != null) ? replicaGarnetClient : primaryGarnetClient;
-
-            if (opts.Op == OpType.GET)
-                pendingGarnetClientTask = client.StringGetAsMemoryAsync(key);
-            else if (opts.Op == OpType.SET)
-                pendingGarnetClientTask = client.StringSetAsync(key, GenerateValue());
-            else
-                pendingGarnetClientTask = client.StringGetAsMemoryAsync(key);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void CompleteSingleGarnetClient(bool useReplica)
-        {
-            pendingGarnetClientTask?.GetAwaiter().GetResult();
-            pendingGarnetClientTask = null;
         }
 
         /// <summary>

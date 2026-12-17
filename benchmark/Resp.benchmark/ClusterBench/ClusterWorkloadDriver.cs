@@ -342,7 +342,7 @@ namespace Resp.benchmark
         /// </summary>
         public void LoadData()
         {
-            if (opts.FastLoad)
+            if (opts.FastLoad || !opts.Online)
             {
                 LoadDataFast();
                 return;

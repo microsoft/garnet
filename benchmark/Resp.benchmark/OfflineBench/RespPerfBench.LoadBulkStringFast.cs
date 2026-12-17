@@ -21,9 +21,11 @@ namespace Resp.benchmark
         /// <param name="options">Benchmark options.</param>
         internal static void ValidateFastLoad(Options options)
         {
+            var supportedOperation = options.Op is OpType.GET or OpType.SET or OpType.MGET or OpType.MSET ||
+                (options.ClusterBench && options.Op is OpType.INCR or OpType.DEL);
             if (options.Online || options.Txn || options.AofBench ||
                 options.Client == ClientType.InProc ||
-                options.Op is not (OpType.GET or OpType.SET or OpType.MGET or OpType.MSET))
+                !supportedOperation)
                 throw new ArgumentException("--fast-load supports offline network RESP string benchmarks only.");
             if (options.LoadThreads < 1 || options.DbSize < 1 || options.KeyLength < 0 ||
                 (options.ValueLength != 0 && options.ValueLength < FastLoadStampLength))

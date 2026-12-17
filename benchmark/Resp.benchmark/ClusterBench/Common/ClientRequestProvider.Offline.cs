@@ -9,7 +9,6 @@ using System.Runtime.ExceptionServices;
 using System.Text;
 using Garnet.common;
 using Garnet.common.Parsing;
-using StackExchange.Redis;
 
 namespace Resp.benchmark
 {
@@ -302,9 +301,7 @@ namespace Resp.benchmark
                     }
                     break;
                 case ClientType.SERedis:
-                    var server = pendingUsedReplica ? replicaSERedisServer : primarySERedisServer;
-                    for (var i = 0; i < request.CommandCount; i++)
-                        WaitForOfflineCommand(server.ExecuteAsync(request.OperationName, request.Arguments[i], CommandFlags.NoRedirect));
+                    ExecuteSERedis(in request, pendingUsedReplica);
                     break;
                 default:
                     throw new NotSupportedException($"Offline client {opts.Client} is not supported.");

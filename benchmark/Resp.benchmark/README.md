@@ -228,11 +228,13 @@ dotnet $RB --cluster-bench --op GET --dbsize 16777216 -t 16 -b 1024 --zipf  # sk
 
 ### Fast cluster preload
 
-Add `--fast-load` to use the streaming `GarnetClientSession` loader instead of the
-existing ClusterBench loader. The default loading path is unchanged.
+Offline ClusterBench uses the streaming `GarnetClientSession` loader by default;
+`--fast-load` is no longer required. Standalone Offline benchmarks still opt in
+with `--fast-load`. Online ClusterBench retains its existing loader and mapped
+keyspace.
 
 ```powershell
-dotnet $RB --cluster-bench --fast-load --host 127.0.0.1 --port 7000 --op GET `
+dotnet $RB --cluster-bench --host 127.0.0.1 --port 7000 --op GET `
   --dbsize 1000000 --keylength 12 --valuelength 1024 --load-threads 8 -b 256 --runtime 0
 ```
 
@@ -246,6 +248,8 @@ must accommodate the requested key count without suffix collisions.
 Writes use MSET by default (each shard's keys share a hash tag), or pipelined SET
 with `--lset`. Values must be at least eight bytes, or zero to select the eight-byte
 default. Offline string modes only; `--online` is not supported with `--fast-load`.
+ClusterBench also allows this preload for INCR and DEL; INCR still requires
+numeric data, so use `--skipload` with an appropriately seeded dataset.
 For later workloads, use `--skipload` with the same keyspace options and stable
 slot ownership. Loading does not benchmark workload throughput.
 

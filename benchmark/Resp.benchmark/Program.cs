@@ -107,7 +107,7 @@ namespace Resp.benchmark
 
         static bool DisabledFeatures(Options opts)
         {
-            if (opts.FastLoad)
+            if (opts.FastLoad || (opts.ClusterBench && !opts.Online && !opts.SkipLoad))
             {
                 try
                 {
