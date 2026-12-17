@@ -65,6 +65,9 @@ namespace Tsavorite.test.readaddress
             public long address;
             public RecordInfo recordInfo;
 
+            /// <summary>The logical address of the previous record in the chain, decoded relative to this record's <see cref="address"/>.</summary>
+            public readonly long PreviousAddress => recordInfo.DecodePreviousAddress(address);
+
             public override readonly string ToString() => $"val {value}; addr {address}; RecordInfo {recordInfo}";
         }
 
@@ -254,7 +257,7 @@ namespace Tsavorite.test.readaddress
                     ClassicAssert.AreEqual(expectedValue, actualOutput.value, $"lap({lap})");
 
                 // Check for end of loop
-                return recordInfo.PreviousAddress >= store.Log.BeginAddress;
+                return actualOutput.PreviousAddress >= store.Log.BeginAddress;
             }
 
             internal static void ProcessNoKeyRecord(Status status, RecordInfo recordInfo, ref Output actualOutput, int keyOrdinal)
@@ -321,7 +324,7 @@ namespace Tsavorite.test.readaddress
                     }
                     if (!testStore.ProcessChainRecord(lap, ref output))
                         break;
-                    readAtAddress = output.recordInfo.PreviousAddress;
+                    readAtAddress = output.PreviousAddress;
                 }
             }
         }
@@ -431,7 +434,7 @@ namespace Tsavorite.test.readaddress
 
                     if (!testStore.ProcessChainRecord(lap, ref output))
                         break;
-                    readAtAddress = output.recordInfo.PreviousAddress;
+                    readAtAddress = output.PreviousAddress;
                 }
             }
         }
@@ -474,7 +477,7 @@ namespace Tsavorite.test.readaddress
 
                     if (!testStore.ProcessChainRecord(lap, ref output))
                         break;
-                    readAtAddress = output.recordInfo.PreviousAddress;
+                    readAtAddress = output.PreviousAddress;
                 }
             }
         }

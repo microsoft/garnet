@@ -292,6 +292,7 @@ namespace Tsavorite.core
                     readcache = allocatorFactory(allocatorSettings, storeFunctions);
                     readcacheBase = readcache.GetBase<TAllocator>();
                     readcacheBase.Initialize();
+                    readCacheAllocatorForDecode = readcacheBase;
                     ReadCache = new(this, readcache);
                 }
 
@@ -909,6 +910,8 @@ namespace Tsavorite.core
         /// Total number of valid entries in hash table
         /// </summary>
         /// <returns></returns>
+        /// <remarks>Like <see cref="DumpDistribution"/>, this is a diagnostic scan without epoch protection, so a concurrent change to the table
+        /// can make it miscount.</remarks>
         private unsafe long GetEntryCount()
         {
             var version = resizeInfo.version;
@@ -919,17 +922,31 @@ namespace Tsavorite.core
 
             for (long bucket = 0; bucket < table_size_; bucket++)
             {
+                // Read the floor before the bucket, so that it decodes every entry in the bucket.
+                var floor = Volatile.Read(ref indexFloor);
                 HashBucket b = *(ptable_ + bucket);
                 while (true)
                 {
                     for (int bucket_entry = 0; bucket_entry < Constants.kOverflowBucketIndex; bucket_entry++)
-                        if (b.bucket_entries[bucket_entry] >= beginAddress)
+                        if (IsValidIndexEntry(b.bucket_entries[bucket_entry], floor, beginAddress))
                             ++total_entry_count;
                     if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask) == 0) break;
+                    floor = Volatile.Read(ref indexFloor);
                     b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask);
                 }
             }
             return total_entry_count;
+        }
+
+        /// <summary>Whether an index entry word holds a record that may still be live: a main-log address at or above
+        /// <paramref name="beginAddress"/>, or a read-cache address at or above the read cache's HeadAddress.</summary>
+        private bool IsValidIndexEntry(long word, long floor, long beginAddress)
+        {
+            HashBucketEntry entry = new() { word = word };
+            if (entry.word == Constants.kInvalidEntry || entry.Tentative)
+                return false;
+            var address = DecodeIndexWord(word, floor);
+            return entry.IsReadCache ? AbsoluteAddress(address) >= readcacheBase.HeadAddress : address >= beginAddress;
         }
 
         private unsafe string DumpDistributionInternal(int version)
@@ -955,6 +972,9 @@ namespace Tsavorite.core
                 List<int> tags = new();
                 int total_valid_records_in_this_bucket_cnt = 0;
                 int total_valid_entries_in_ofb_in_this_bucket_cnt = 0;
+
+                // Read the floor before the bucket, so that it decodes every entry in the bucket.
+                var floor = Volatile.Read(ref indexFloor);
                 HashBucket b = *(ptable_ + bucket);
                 while (true)
                 {
@@ -968,7 +988,8 @@ namespace Tsavorite.core
                         if (x.Tentative)
                             ++total_entries_with_tentative_bit_set;
 
-                        if (((!x.IsReadCache) && (x.Address >= beginAddress)) || (x.IsReadCache && (AbsoluteAddress(x.Address) >= readcacheBase.HeadAddress)))
+                        var address = DecodeIndexWord(x.word, floor);
+                        if (((!x.IsReadCache) && (address >= beginAddress)) || (x.IsReadCache && (AbsoluteAddress(address) >= readcacheBase.HeadAddress)))
                         {
                             if (tags.Contains(x.Tag) && !x.Tentative)
                                 throw new TsavoriteException("Duplicate tag found in index");
@@ -1010,6 +1031,7 @@ namespace Tsavorite.core
                     if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask) == 0)
                         break;
 
+                    floor = Volatile.Read(ref indexFloor);
                     b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask);
                     is_bucket_in_ofb_table = true;
                 }

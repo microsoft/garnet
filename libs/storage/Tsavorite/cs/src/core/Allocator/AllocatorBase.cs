@@ -20,6 +20,38 @@ namespace Tsavorite.core
     /// </summary>
     public abstract class AllocatorBase
     {
+        /// <summary>The maximum address of the immutable in-memory log region</summary>
+        public long ReadOnlyAddress;
+
+        /// <summary>The lowest fuzzy mutable address. This is set by OnPagesMarkedReadOnly as the address to which we are setting the
+        /// <see cref="ReadOnlyAddress"/> prior to actually doing the flushes. If it is less than <see cref="ReadOnlyAddress"/> then it
+        /// is the low address of the "fuzzy region" (<see cref="ReadOnlyAddress"/> is the high address of the "fuzzy region").</summary>
+        public long SafeReadOnlyAddress;
+
+        /// <summary>
+        /// The lowest in-memory address in the log. While we hold the epoch this may be changed by other threads as part of ShiftHeadAddress,
+        /// but as long as an address was >= HeadAddress while we held the epoch, it cannot be actually evicted until we release the epoch.
+        /// </summary>
+        public long HeadAddress;
+
+        /// <summary>
+        /// The lowest reliable in-memory address. This is set by OnPagesClosed as the highest address of the range it is starting to close;
+        /// thus it leads <see cref="ClosedUntilAddress"/>. As long as we hold the epoch, records above this address will not be evicted.
+        /// </summary>
+        public long SafeHeadAddress;
+
+        /// <summary>Flushed until address</summary>
+        public long FlushedUntilAddress;
+
+        /// <summary>
+        /// The highest address that has been closed by OnPagesClosed. It will catch up to <see cref="SafeHeadAddress"/>
+        /// when a region is closed.
+        /// </summary>
+        public long ClosedUntilAddress;
+
+        /// <summary>The lowest valid address in the log</summary>
+        public long BeginAddress;
+
         /// <summary>Create the circular buffers for <see cref="LogRecord"/> flushing to device. Only implemented by ObjectAllocator.</summary>
         internal virtual CircularDiskWriteBuffer CreateCircularFlushBuffers(IDevice objectLogDevice, ILogger logger) => default;
         /// <summary>Create the circular flush buffers for object deserialization from device. Only implemented by ObjectAllocator.</summary>
@@ -122,7 +154,7 @@ namespace Tsavorite.core
         /// the page is evicted (post-flush, epoch-drained via OnPagesClosed — no MAIN-log IO), which bounds the
         /// footprint; the parallel <see cref="pageArrays"/> entry is null. The outstanding-IO the owner tracks is
         /// snapshot-checkpoint flush, which reads page pointers directly and is NOT gated by
-        /// <see cref="FlushedUntilAddress"/>, so a page evicted mid-snapshot is parked rather than unmapped. See
+        /// <see cref="AllocatorBase.FlushedUntilAddress"/>, so a page evicted mid-snapshot is parked rather than unmapped. See
         /// <see cref="DirectVmBlockOwner"/> for the protocol; <see cref="FreeNativeLogPage"/> and
         /// <see cref="BeginNativeSnapshotFlush"/>/<see cref="EndNativeSnapshotFlush"/> are this allocator's uses of
         /// it, and <see cref="RecycleOrFreeNativeBlock"/> is its allocator-specific terminal disposition.</summary>
@@ -163,38 +195,6 @@ namespace Tsavorite.core
         #endregion
 
         #region Public addresses
-        /// <summary>The maximum address of the immutable in-memory log region</summary>
-        public long ReadOnlyAddress;
-
-        /// <summary>The lowest fuzzy mutable address. This is set by OnPagesMarkedReadOnly as the address to which we are setting the
-        /// <see cref="ReadOnlyAddress"/> prior to actually doing the flushes. If it is less than <see cref="ReadOnlyAddress"/> then it
-        /// is the low address of the "fuzzy region" (<see cref="ReadOnlyAddress"/> is the high address of the "fuzzy region").</summary>
-        public long SafeReadOnlyAddress;
-
-        /// <summary>
-        /// The lowest in-memory address in the log. While we hold the epoch this may be changed by other threads as part of ShiftHeadAddress,
-        /// but as long as an address was >= HeadAddress while we held the epoch, it cannot be actually evicted until we release the epoch.
-        /// </summary>
-        public long HeadAddress;
-
-        /// <summary>
-        /// The lowest reliable in-memory address. This is set by OnPagesClosed as the highest address of the range it is starting to close;
-        /// thus it leads <see cref="ClosedUntilAddress"/>. As long as we hold the epoch, records above this address will not be evicted.
-        /// </summary>
-        public long SafeHeadAddress;
-
-        /// <summary>Flushed until address</summary>
-        public long FlushedUntilAddress;
-
-        /// <summary>
-        /// The highest address that has been closed by <see cref="OnPagesClosed"/>. It will catch up to <see cref="SafeHeadAddress"/>
-        /// when a region is closed.
-        /// </summary>
-        public long ClosedUntilAddress;
-
-        /// <summary>The lowest valid address in the log</summary>
-        public long BeginAddress;
-
         /// <summary>
         /// Address until which we are currently closing. Used to coordinate linear closing of pages.
         /// Only one thread will be closing pages at a time.
@@ -2779,7 +2779,7 @@ namespace Tsavorite.core
         /// <para>The transfer must go further, because the last record that starts below <paramref name="untilAddress"/> can end above it and
         /// the scan returns that record whole. Reading only to <paramref name="untilAddress"/> leaves that record's tail in the cleared frame,
         /// so it is handed out zero-filled -- the same Scan call then returns different bytes depending on whether the page is in memory.</para>
-        /// <para>The read therefore extends to the end of the page's valid data: the lesser of the page end and <see cref="FlushedUntilAddress"/>,
+        /// <para>The read therefore extends to the end of the page's valid data: the lesser of the page end and <see cref="AllocatorBase.FlushedUntilAddress"/>,
         /// past which this page has nothing on the device. That always covers the straddling record, because records never span pages and
         /// FlushedUntilAddress is a record boundary. It stops short of a blanket full-page read, which would run past what was written for a page
         /// that is only partially flushed. And it never shortens a read below what <paramref name="untilAddress"/> alone would require.</para>
@@ -2894,7 +2894,7 @@ namespace Tsavorite.core
                 }
 
                 // Initialize to "invalid record or key does not match so get previous record" address to read
-                prevAddressToRead = recordInfo.PreviousAddress;
+                prevAddressToRead = recordInfo.DecodePreviousAddress(ctx.logicalAddress);
 
                 // Follow past copies outside a bounded scan even when they match the requested key.
                 if (recordInfo.Invalid || ctx.logicalAddress >= ctx.maxAddress) // Invalid includes IsNull

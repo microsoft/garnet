@@ -319,15 +319,14 @@ namespace Tsavorite.test
             }
         }
 
-        internal static unsafe bool FindHashBucketEntryForKey<TKey, TStoreFunctions, TAllocator>(this TsavoriteKV<TStoreFunctions, TAllocator> store, TKey key, out HashBucketEntry entry)
+        /// <summary>Find the hash entry for <paramref name="key"/>; <see cref="HashEntryInfo.Address"/> holds its decoded logical address.</summary>
+        internal static unsafe bool FindHashBucketEntryForKey<TKey, TStoreFunctions, TAllocator>(this TsavoriteKV<TStoreFunctions, TAllocator> store, TKey key, out HashEntryInfo entry)
             where TKey : IKey, allows ref struct
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
-            HashEntryInfo hei = new(store.storeFunctions.GetKeyHashCode64(key));
-            var success = store.FindTag(ref hei);
-            entry = hei.entry;
-            return success;
+            entry = new(store.storeFunctions.GetKeyHashCode64(key));
+            return store.FindTag(ref entry);
         }
 
         internal static void OnTearDown(bool waitForDelete = false, ILogger logger = null)

@@ -111,7 +111,7 @@ namespace Tsavorite.core
                     return true;
                 }
 
-                if (TraceBackForKeyMatch(key, logRecord.Info.PreviousAddress, minAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
+                if (TraceBackForKeyMatch(key, logRecord.Info.DecodePreviousAddress(recSrc.LogicalAddress), minAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
                 {
                     recSrc.SetHasMainLogSrc();
                     return true;
@@ -136,7 +136,7 @@ namespace Tsavorite.core
                     return true;
                 }
 
-                if (TraceBackForKeyMatch(key, logRecord.Info.PreviousAddress, minAddress, maxAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
+                if (TraceBackForKeyMatch(key, logRecord.Info.DecodePreviousAddress(recSrc.LogicalAddress), minAddress, maxAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
                 {
                     recSrc.SetHasMainLogSrc();
                     return true;
@@ -159,7 +159,7 @@ namespace Tsavorite.core
                 if (IsValidTracebackRecord(logRecord.Info) && storeFunctions.KeysEqual(key, logRecord))
                     return true;
 
-                foundLogicalAddress = logRecord.Info.PreviousAddress;
+                foundLogicalAddress = logRecord.Info.DecodePreviousAddress(foundLogicalAddress);
             }
             foundPhysicalAddress = kInvalidAddress;
             return false;
@@ -180,7 +180,7 @@ namespace Tsavorite.core
                 if (IsValidTracebackRecord(logRecord.Info) && foundLogicalAddress < maxAddress && storeFunctions.KeysEqual(key, logRecord))
                     return true;
 
-                foundLogicalAddress = logRecord.Info.PreviousAddress;
+                foundLogicalAddress = logRecord.Info.DecodePreviousAddress(foundLogicalAddress);
             }
             foundPhysicalAddress = kInvalidAddress;
             return false;

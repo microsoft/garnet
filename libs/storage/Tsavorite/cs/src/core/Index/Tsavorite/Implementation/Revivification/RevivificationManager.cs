@@ -67,6 +67,13 @@ namespace Tsavorite.core
             return false;
         }
 
+        /// <summary>Empty the free record pool, if there is one; used by the index cleanup before it raises the index floor.</summary>
+        internal readonly void ClearFreeRecordPool()
+        {
+            if (UseFreeRecordPool)
+                freeRecordPool.Clear();
+        }
+
         public void Dispose()
         {
             if (UseFreeRecordPool)

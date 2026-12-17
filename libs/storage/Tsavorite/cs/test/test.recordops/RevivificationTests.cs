@@ -167,7 +167,7 @@ namespace Tsavorite.test.Revivification
                 TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
-            => pool.bins[binIndex].TryTake(sizeInfo.ActualInlineRecordSize, minAddress, store, out address, ref revivStats);
+            => pool.bins[binIndex].TryTake(sizeInfo.ActualInlineRecordSize, minAddress, store.IndexFloor, store, out address, ref revivStats);
 
         internal static int GetSegmentStart<TStoreFunctions, TAllocator>(FreeRecordPool<TStoreFunctions, TAllocator> pool, int binIndex, int recordSize)
             where TStoreFunctions : IStoreFunctions
@@ -227,7 +227,7 @@ namespace Tsavorite.test.Revivification
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(store.storeFunctions.GetKeyHashCode64(key));
             ClassicAssert.IsTrue(store.FindTag(ref stackCtx.hei), $"AssertElidable: Cannot find ii {key.KeyBytes.ToShortString()}");
             var recordInfo = LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(stackCtx.hei.Address));
-            ClassicAssert.Less(recordInfo.PreviousAddress, store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
+            ClassicAssert.Less(recordInfo.DecodePreviousAddress(stackCtx.hei.Address), store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
         }
 
         internal static int GetRevivifiableRecordCount<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, int numRecords)
@@ -2093,7 +2093,7 @@ namespace Tsavorite.test.Revivification
                 RevivificationStats revivStats = new();
                 while (totalTaken < maxRecords)
                 {
-                    if (freeRecordPool.bins[0].TryTake(AddRecordSize, 0, store, out long address, ref revivStats))
+                    if (freeRecordPool.bins[0].TryTake(AddRecordSize, 0, store.IndexFloor, store, out long address, ref revivStats))
                     {
                         var addressBase = address - AddressIncrement;
                         var prevFlag = Interlocked.CompareExchange(ref flags[addressBase], RemovedBase + tid, Added);

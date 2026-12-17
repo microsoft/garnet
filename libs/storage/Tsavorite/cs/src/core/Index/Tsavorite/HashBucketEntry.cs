@@ -9,9 +9,10 @@ using static Tsavorite.core.LogAddress;
 
 namespace Tsavorite.core
 {
-    // Long value layout: [1-bit tentative][15-bit TAG][48-bit address]
-    // Physical little endian memory layout: [48-bit address][15-bit TAG][1-bit tentative]
-    // The top bit of the 48-bit address is the readcache indicator (see LogAddress).
+    // Long value layout: [1-bit tentative][15-bit TAG][48-bit stored address]
+    // Physical little endian memory layout: [48-bit stored address][15-bit TAG][1-bit tentative]
+    // The stored address holds the low LogAddress.kStoredAddressBits bits of a logical address and, above them, the read-cache flag
+    // (see LogAddress). Decoding it into a logical address needs the store's anchors, so TsavoriteBase decodes entries as it reads them.
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     internal struct HashBucketEntry
     {
@@ -33,21 +34,24 @@ namespace Tsavorite.core
         [FieldOffset(0)]
         public long word;
 
+        /// <summary>Set the entry to an in-memory logical address (or sentinel) and a tag, clearing the tentative bit.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(long address, ushort tag)
         {
-            word = (address & kAddressBitMask)
+            word = StoreAddress(address)
                  | ((tag & kTagMask) << kTagShift);
         }
 
-        public long Address
+        /// <summary>The stored address bits of this entry, including the stored read-cache flag.</summary>
+        public readonly long StoredAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get => word & kAddressBitMask;
-
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set => word = (word & ~kAddressBitMask) | (value & kAddressBitMask);
+            get => word & kAddressBitMask;
         }
+
+        /// <summary>Set the stored address bits of this entry from an in-memory logical address or sentinel.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void SetAddress(long address) => word = (word & ~kAddressBitMask) | StoreAddress(address);
 
         public ushort Tag
         {
@@ -67,16 +71,24 @@ namespace Tsavorite.core
             set => word = value ? (word | kTentativeBitMask) : (word & ~kTentativeBitMask);
         }
 
+        /// <summary>Whether this entry holds a read-cache address.</summary>
         public readonly bool IsReadCache
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => LogAddress.IsReadCache(word);
+            get => IsStoredReadCache(word);
+        }
+
+        /// <summary>Whether this entry holds <see cref="kInvalidAddress"/> or <see cref="kTempInvalidAddress"/>.</summary>
+        public readonly bool IsSentinel
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => IsStoredSentinel(word);
         }
 
         public override readonly string ToString()
         {
             static string bstr(bool value) => value ? "T" : "F";
-            return $"addr {AddressString(Address)}, tag {Tag}, tent {bstr(Tentative)}";
+            return $"addr {StoredAddressString(StoredAddress)}, tag {Tag}, tent {bstr(Tentative)}";
         }
     }
 }

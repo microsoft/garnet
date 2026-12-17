@@ -174,7 +174,7 @@ namespace Tsavorite.test.ReadCacheTests
             {
                 if (recordKey.ReadOnlySpan.AsRef<long>() == keyNum && !invalid)
                     return true;
-                (la, pa) = NextInChain(store, pa, out recordKey, out invalid, ref isReadCache);
+                (la, pa) = NextInChain(store, la, pa, out recordKey, out invalid, ref isReadCache);
             }
             return false;
         }
@@ -187,7 +187,7 @@ namespace Tsavorite.test.ReadCacheTests
             {
                 if (recordKey.ReadOnlySpan.AsRef<long>() == key.AsRef<long>())
                     return true;
-                (logicalAddress, physicalAddress) = NextInChain(store, physicalAddress, out recordKey, out invalid, ref isReadCache);
+                (logicalAddress, physicalAddress) = NextInChain(store, logicalAddress, physicalAddress, out recordKey, out invalid, ref isReadCache);
             }
             return false;
         }
@@ -217,16 +217,16 @@ namespace Tsavorite.test.ReadCacheTests
             return (entry.Address, pa);
         }
 
-        (long logicalAddress, long physicalAddress) NextInChain(long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
-            => NextInChain(store, physicalAddress, out recordKey, out invalid, ref isReadCache);
+        (long logicalAddress, long physicalAddress) NextInChain(long logicalAddress, long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
+            => NextInChain(store, logicalAddress, physicalAddress, out recordKey, out invalid, ref isReadCache);
 
-        internal static (long logicalAddress, long physicalAddress) NextInChain<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
+        internal static (long logicalAddress, long physicalAddress) NextInChain<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, long logicalAddress, long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
             var log = isReadCache ? store.readcacheBase : store.hlogBase;
             var info = LogRecord.GetInfo(physicalAddress);
-            var la = info.PreviousAddress;
+            var la = store.DecodeRecordPreviousAddress(logicalAddress, info.RawPreviousAddress);
 
             isReadCache = IsReadCache(la);
             log = isReadCache ? store.readcacheBase : store.hlogBase;
@@ -262,7 +262,7 @@ namespace Tsavorite.test.ReadCacheTests
                     ClassicAssert.AreEqual(deleted, LogRecord.GetInfo(pa).Tombstone);
                 }
 
-                (la, pa) = NextInChain(pa, out actualKey, out invalid, ref isReadCache);
+                (la, pa) = NextInChain(la, pa, out actualKey, out invalid, ref isReadCache);
                 if (!isReadCache && la < store.hlogBase.HeadAddress)
                     break;
             }
@@ -279,7 +279,7 @@ namespace Tsavorite.test.ReadCacheTests
         {
             var (la, pa) = GetHashChain(store, key, out _, out _, out bool isReadCache);
             while (isReadCache)
-                (la, pa) = NextInChain(store, pa, out _, out _, ref isReadCache);
+                (la, pa) = NextInChain(store, la, pa, out _, out _, ref isReadCache);
             return (la, pa);
         }
 

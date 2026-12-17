@@ -1566,13 +1566,14 @@ namespace Tsavorite.core
 
                 if (!info.Invalid)
                 {
+                    var recordAddress = pageStartLogicalAddress + recordOffset;
                     HashEntryInfo hei = new(storeFunctions.GetKeyHashCode64(logRecord));
                     FindOrCreateTag(ref hei, hlogBase.BeginAddress);
 
-                    if ((pageStartLogicalAddress + recordOffset) < options.fuzzyRegionStartAddress || !info.IsInNewVersion || !options.undoNextVersion)
+                    if (recordAddress < options.fuzzyRegionStartAddress || !info.IsInNewVersion || !options.undoNextVersion)
                     {
                         // Update the hash table with this record
-                        hei.entry.Set(pageStartLogicalAddress + recordOffset, hei.tag);
+                        hei.entry.Set(recordAddress, hei.tag);
                         hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
                     }
                     else
@@ -1580,9 +1581,12 @@ namespace Tsavorite.core
                         // Ignore this record
                         touched = true;
                         info.SetInvalid();
-                        if (info.PreviousAddress < recoverFromAddress)
+                        var previousAddress = info.DecodePreviousAddress(recordAddress);
+                        if (previousAddress < recoverFromAddress)
                         {
-                            hei.entry.Set(info.PreviousAddress, hei.tag);
+                            // A previous address below BeginAddress is dead. It is not linked, because an index entry decodes from the index floor,
+                            // which recovery sets to BeginAddress.
+                            hei.entry.Set(previousAddress < hlogBase.BeginAddress ? LogAddress.kInvalidAddress : previousAddress, hei.tag);
                             hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
                         }
                     }

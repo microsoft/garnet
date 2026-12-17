@@ -146,6 +146,9 @@ namespace Tsavorite.core
                 // Verify that we are not moving latched buckets
                 Debug.Assert(!HashBucket.IsLatched(src_start));
 
+                // The state machine driver runs one state machine at a time, so no index cleanup changes the floor during the split.
+                var floor = Volatile.Read(ref indexFloor);
+
                 HashBucketEntry entry = default;
                 do
                 {
@@ -155,38 +158,45 @@ namespace Tsavorite.core
                         if (Constants.kInvalidEntry == entry.word)
                             continue;
 
+                        // The stored entry words are copied unchanged; the decoded address only locates the record.
+                        var address = DecodeIndexWord(entry.word, floor);
                         LogRecord logRecord = default;
                         if (entry.IsReadCache)
                         {
                             // An index grow evicts the read cache and keeps the read cache empty until the split ends; see SuspendReadCacheInsertionsAndEvict.
                             Debug.Fail("Read-cache address in the hash index while splitting it");
-                            if (AbsoluteAddress(entry.Address) >= readcacheBase.HeadAddress)
-                                logRecord = readcache.CreateLogRecord(entry.Address);
+                            if (AbsoluteAddress(address) >= readcacheBase.HeadAddress)
+                                logRecord = readcache.CreateLogRecord(address);
                         }
-                        else if (entry.Address >= hlogBase.HeadAddress)
-                            logRecord = hlog.CreateLogRecord(entry.Address);
+                        else if (address >= hlogBase.HeadAddress)
+                            logRecord = hlog.CreateLogRecord(address);
 
                         if (logRecord.IsSet)
                         {
                             var physicalAddress = logRecord.physicalAddress;
                             var hash = storeFunctions.GetKeyHashCode64(logRecord);
+                            var previousAddress = DecodeRecordPreviousAddress(address, LogRecord.GetInfo(physicalAddress).RawPreviousAddress);
                             if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == 0)
                             {
                                 AppendToSplitChain(ref left, ref left_end, entry.word);
 
                                 // The record's previous address may belong to the other half, so start that chain too.
-                                entry.Address = TraceBackForOtherChainStart(LogRecord.GetInfo(physicalAddress).PreviousAddress, 1);
-                                if ((entry.Address != kInvalidAddress) && (entry.Address != kTempInvalidAddress))
+                                if (TryGetOtherChainStart(previousAddress, 1, out var otherChainStart))
+                                {
+                                    entry.SetAddress(otherChainStart);
                                     AppendToSplitChain(ref right, ref right_end, entry.word);
+                                }
                             }
                             else
                             {
                                 AppendToSplitChain(ref right, ref right_end, entry.word);
 
                                 // The record's previous address may belong to the other half, so start that chain too.
-                                entry.Address = TraceBackForOtherChainStart(LogRecord.GetInfo(physicalAddress).PreviousAddress, 0);
-                                if ((entry.Address != kInvalidAddress) && (entry.Address != kTempInvalidAddress))
+                                if (TryGetOtherChainStart(previousAddress, 0, out var otherChainStart))
+                                {
+                                    entry.SetAddress(otherChainStart);
                                     AppendToSplitChain(ref left, ref left_end, entry.word);
+                                }
                             }
                         }
                         else
@@ -201,6 +211,18 @@ namespace Tsavorite.core
                     src_start = (HashBucket*)overflowBucketsAllocatorResize.GetPhysicalAddress(*(((long*)src_start) + Constants.kOverflowBucketIndex));
                 } while (true);
             }
+        }
+
+        /// <summary>
+        /// Find the first record of the other half's chain, starting at <paramref name="logicalAddress"/>: the first in-memory record whose
+        /// key belongs to that half, or the first address below HeadAddress.
+        /// </summary>
+        /// <returns>False if there is no such record, or if the first address is below BeginAddress. A dead address is not linked: an index
+        /// entry decodes from the index floor, which may be above that address.</returns>
+        private bool TryGetOtherChainStart(long logicalAddress, int bit, out long otherChainStart)
+        {
+            otherChainStart = TraceBackForOtherChainStart(logicalAddress, bit);
+            return otherChainStart > kTempInvalidAddress && (IsReadCache(otherChainStart) || otherChainStart >= hlogBase.BeginAddress);
         }
 
         private long TraceBackForOtherChainStart(long logicalAddress, int bit)
@@ -224,7 +246,7 @@ namespace Tsavorite.core
                 var hash = storeFunctions.GetKeyHashCode64(logRecord);
                 if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == bit)
                     return logicalAddress;
-                logicalAddress = logRecord.Info.PreviousAddress;
+                logicalAddress = DecodeRecordPreviousAddress(logicalAddress, logRecord.Info.RawPreviousAddress);
             }
             return logicalAddress;
         }
