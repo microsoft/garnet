@@ -128,6 +128,57 @@ namespace Garnet.test
             Assert.That((string)await recoveredDb.StringGetAsync("post-checkpoint"), Is.EqualTo("committed"));
         }
 
+        // Standalone writes made after the crash, by more sessions than the crashed run opened, must not be taken as part of
+        // the incomplete transaction, whether or not their sessions then run a transaction.
+        [TestCase(false)]
+        [TestCase(true)]
+        public async Task RestartReplaysStandaloneWritesAfterIncompleteTransaction(bool thenTransaction)
+        {
+            const int sessions = 4 * IdleSessions;
+            const int sublogCount = 1;
+            await CreateCrashedAofAsync(sublogCount);
+
+            var second = CreateAofServer(sublogCount, recover: true);
+            var clients = new List<GarnetClientSession>();
+            try
+            {
+                second.Start();
+                for (var c = 0; c < sessions; c++)
+                {
+                    var client = await ConnectSessionAsync();
+                    clients.Add(client);
+                    Assert.That(await client.ExecuteAsync("SET", $"single:{c}", "1").WaitAsync(Deadline), Is.EqualTo("OK"));
+                    if (thenTransaction)
+                    {
+                        await QueueTransactionAsync(client, $"txn:y{c}:", "1");
+                        Assert.That((await client.ExecuteForArrayAsync("EXEC").WaitAsync(Deadline)).Length, Is.EqualTo(TransactionKeys));
+                    }
+                }
+
+                using var writer = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+                _ = await writer.GetDatabase().ExecuteAsync("COMMITAOF");
+            }
+            finally
+            {
+                foreach (var client in clients)
+                    client.Dispose();
+                second.Dispose(false);
+            }
+
+            using var recovered = CreateAofServer(sublogCount, recover: true);
+            recovered.Start();
+            using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var db = reader.GetDatabase();
+            var lost = new List<int>();
+            for (var c = 0; c < sessions; c++)
+            {
+                if (!await db.KeyExistsAsync($"single:{c}"))
+                    lost.Add(c);
+            }
+
+            Assert.That(lost, Is.Empty, "committed standalone writes were not replayed");
+        }
+
         /// <summary>
         /// Returns the transactions in the committed AOF that have no TxnCommit or TxnAbort, with the number of operations
         /// each sublog holds for them, and checks that together they hold every SET of the crashed transaction.
@@ -303,7 +354,8 @@ namespace Garnet.test
                 Assert.That(await db.KeyExistsAsync($"txn:x{i}"), Is.False, "the incomplete transaction must not be applied");
         }
 
-        // After the crash, a new transaction reuses the incomplete one's session ID: replay must still apply later writes.
+        // A server without reserved session IDs let a new transaction reuse the incomplete one's ID, and such logs exist:
+        // replay must still apply the later writes.
         [TestCase(1)]
         [TestCase(2)]
         public async Task RestartReplaysWritesAfterIncompleteTransactionReusesSession(int sublogCount)
@@ -319,6 +371,7 @@ namespace Garnet.test
             {
                 second.Start();
                 incomplete = ReadOpenTransactions(second, sublogCount);
+                second.Provider.StoreWrapper.store.ClearReservedSessionIds();
                 for (var c = 0; c < sessions; c++)
                 {
                     var client = await ConnectSessionAsync();

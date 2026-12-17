@@ -100,10 +100,26 @@ namespace Garnet.server
             public void Dispose()
             {
                 if (!disposed.TryWriteLock()) return;
+                ReserveIncompleteTransactionSessionIds();
                 foreach (var replayContext in aofReplayContext)
                     replayContext.Dispose();
                 leaderBarriers.Clear();
                 coordinatedTransactions.Clear();
+            }
+
+            /// <summary>
+            /// The log still holds the records of transactions that never reached TxnCommit or TxnAbort. A new session
+            /// with the same ID would have its writes taken for part of one of them on a later replay, so reserve the IDs.
+            /// </summary>
+            void ReserveIncompleteTransactionSessionIds()
+            {
+                var sessionIds = aofReplayContext.SelectMany(static context => context.activeTxns.Keys).Distinct().ToArray();
+                if (sessionIds.Length == 0)
+                    return;
+
+                // A replica replays the default database only
+                logger?.LogInformation("Reserving {count} session IDs of incomplete transactions", sessionIds.Length);
+                aofProcessor.storeWrapper.DefaultDatabase.Store.ReserveSessionIds(sessionIds);
             }
 
             /// <summary>
