@@ -297,8 +297,11 @@ namespace Tsavorite.core
         /// <remarks>
         /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
         /// which is the returned address.
-        /// <para>On failure this throws without shifting BeginAddress, so no source record is dropped. Records already copied to the tail
-        /// are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
+        /// <para>Compaction copies may use the space below <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.AllocationLimitAddress"/> that appends by
+        /// user operations may not. To keep its copies within that space, compaction runs in chunks, shifting BeginAddress after each chunk and, when
+        /// the space is low, running an index cleanup to raise the limits.</para>
+        /// <para>On failure this throws without shifting BeginAddress past the failed chunk, so no source record is dropped. Records already copied to
+        /// the tail are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
         /// reclaims the originals once it completes.</para>
         /// </remarks>
         /// <param name="untilAddress">Compact log until this address</param>
@@ -314,8 +317,11 @@ namespace Tsavorite.core
         /// <remarks>
         /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
         /// which is the returned address.
-        /// <para>On failure this throws without shifting BeginAddress, so no source record is dropped. Records already copied to the tail
-        /// are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
+        /// <para>Compaction copies may use the space below <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.AllocationLimitAddress"/> that appends by
+        /// user operations may not. To keep its copies within that space, compaction runs in chunks, shifting BeginAddress after each chunk and, when
+        /// the space is low, running an index cleanup to raise the limits.</para>
+        /// <para>On failure this throws without shifting BeginAddress past the failed chunk, so no source record is dropped. Records already copied to
+        /// the tail are left as the live versions; re-running Compact is the repair, as it skips those (a newer version now exists for the key) and
         /// reclaims the originals once it completes.</para>
         /// </remarks>
         /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>)</param>

@@ -259,6 +259,10 @@ namespace Tsavorite.core
         private void ThrowSegmentIdOutOfRange(ulong address)
             => throw new TsavoriteAddressSpaceFullException($"Address {address} is beyond the 2^31 segments of {segmentSize} bytes that device {FileName} can name");
 
+        /// <summary>Treat the segments below the one that holds <paramref name="address"/> as truncated, without removing them, for a log that
+        /// starts at that address; a later truncation then removes only segments from there on.</summary>
+        internal void SkipSegmentsBelow(long address) => _ = Utility.MonotonicUpdate(ref startSegment, GetSegmentId((ulong)address), out _);
+
         /// <summary>
         /// <see cref="IDevice.RemoveSegmentAsync(int, AsyncCallback, IAsyncResult)"/>
         /// </summary>

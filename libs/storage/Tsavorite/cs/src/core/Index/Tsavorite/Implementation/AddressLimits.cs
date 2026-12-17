@@ -77,8 +77,8 @@ namespace Tsavorite.core
         public long DeleteLimitAddress => Volatile.Read(ref deleteLimitAddress);
 
         /// <summary>
-        /// No allocation reaches this address, compaction copies included: the index floor plus 2^47, or less for a log on a storage device whose
-        /// 2^31 segments end sooner.
+        /// No allocation reaches this address, compaction copies included: the index floor plus 2^47, rounded down to a page, or less for a log on a
+        /// storage device whose 2^31 segments end sooner.
         /// </summary>
         public long AllocationLimitAddress => Volatile.Read(ref hlogBase.allocationLimitAddress);
 
@@ -120,19 +120,26 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Set the address limits from the safe index floor. The allocation limit is the floor plus <see cref="addressLimitSpan"/>, or the device
-        /// limit if that is lower; the write limit is the compaction reserve below it, and the delete limit is halfway between them.
+        /// limit if that is lower; the write limit is the compaction reserve below it, and the delete limit is halfway between them. Each limit is
+        /// page-aligned, because appends are refused, and the tail stops, at the start of a page.
         /// </summary>
         internal void UpdateAddressLimits()
         {
             var floor = Volatile.Read(ref safeIndexFloor);
-            hlogBase.SetAllocationLimitAddress(floor + addressLimitSpan);
-            var allocationLimit = Volatile.Read(ref hlogBase.allocationLimitAddress);
+            var allocationLimit = GetAllocationLimitForFloor(floor);
+            hlogBase.SetAllocationLimitAddress(allocationLimit);
 
             // A device whose segment ids end the log sooner gets a proportionally smaller reserve.
-            var reserve = Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8);
+            var reserve = RoundDownToPage(Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8));
             Volatile.Write(ref writeLimitAddress, allocationLimit - reserve);
-            Volatile.Write(ref deleteLimitAddress, allocationLimit - reserve / 2);
+            Volatile.Write(ref deleteLimitAddress, allocationLimit - RoundDownToPage(reserve / 2));
         }
+
+        /// <summary>The allocation limit for an index floor at <paramref name="floor"/>.</summary>
+        private long GetAllocationLimitForFloor(long floor) => Math.Min(RoundDownToPage(floor + addressLimitSpan), hlogBase.deviceAddressLimit);
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private long RoundDownToPage(long address) => address - hlogBase.GetOffsetOnPage(address);
 
         /// <summary>Raise the index floor; an index cleanup calls this once no index entry or free-list entry below it remains.</summary>
         internal void RaiseIndexFloor(long floor) => _ = Utility.MonotonicUpdate(ref indexFloor, floor, out _);
@@ -166,8 +173,9 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool RefuseAppend(bool isCopyToTail, bool isTombstone, out OperationStatus status)
         {
-            // Only an index cleanup raises the limits, and it raises them only if BeginAddress is above the index floor.
-            if (hlogBase.BeginAddress > Volatile.Read(ref indexFloor))
+            // Only an index cleanup raises the limits, by raising the index floor to BeginAddress. Request one only if that raises the allocation
+            // limit, which it does not if BeginAddress is within a page of the floor or a device ends the log.
+            if (GetAllocationLimitForFloor(hlogBase.BeginAddress) > Volatile.Read(ref hlogBase.allocationLimitAddress))
                 RequestIndexCleanup(force: true);
 
             if (isCopyToTail)
@@ -200,7 +208,7 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Start a background task that runs index cleanups until the index floor is in BeginAddress's cleanup period, unless one is running. If
-        /// <paramref name="force"/> is set, it runs a cleanup whenever BeginAddress is above the floor.
+        /// <paramref name="force"/> is set, it runs a cleanup even if BeginAddress is in the floor's cleanup period.
         /// </summary>
         internal void RequestIndexCleanup(bool force)
         {
@@ -299,7 +307,8 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Test hook: start the log of an empty store at <paramref name="startAddress"/>, a page-aligned address, as if earlier history had been
-        /// truncated. The index floor starts there too. If <paramref name="readCacheStartAddress"/> is nonzero, the read cache's log starts there.
+        /// truncated. The index floor starts there too, and the log device treats its segments below it as truncated. If
+        /// <paramref name="readCacheStartAddress"/> is nonzero, the read cache's log starts there.
         /// </summary>
         internal void StartLogAtAddress(long startAddress, long readCacheStartAddress = 0)
         {
@@ -310,6 +319,7 @@ namespace Tsavorite.core
 
             var address = startAddress + FirstValidAddress;
             hlogBase.RecoveryReset(address, address, address, address);
+            hlogBase.SkipDeviceSegmentsBelow(address);
             SetIndexFloor(address);
 
             if (readCacheStartAddress != 0)
