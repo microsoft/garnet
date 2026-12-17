@@ -22,7 +22,7 @@ namespace Resp.benchmark
         /// </summary>
         private readonly string keyPrefix;
 
-        readonly SlotKeyEncoder keyGenerator;
+        readonly SlotKeyEncoder slotKeyEncoder;
         readonly int[] slots;
         readonly int keyCount;
 
@@ -46,28 +46,28 @@ namespace Resp.benchmark
         /// </summary>
         /// <param name="shard">Shard whose assigned slots define the initial key domain.</param>
         /// <param name="keyLen">Total ASCII key length, at least eight bytes.</param>
-        /// <param name="keyGenerator">Immutable key encoder shared by all shards and workers.</param>
+        /// <param name="slotKeyEncoder">Immutable key encoder shared by all shards and workers.</param>
         /// <param name="keyCount">Number of distinct keys in this shard's domain.</param>
-        public StaticShardKeySource(PrimaryInfo shard, int keyLen, SlotKeyEncoder keyGenerator, int keyCount)
+        public StaticShardKeySource(PrimaryInfo shard, int keyLen, SlotKeyEncoder slotKeyEncoder, int keyCount)
         {
             ArgumentNullException.ThrowIfNull(shard);
-            ArgumentNullException.ThrowIfNull(keyGenerator);
+            ArgumentNullException.ThrowIfNull(slotKeyEncoder);
             ArgumentOutOfRangeException.ThrowIfLessThan(keyLen, 8);
             ArgumentOutOfRangeException.ThrowIfLessThan(keyCount, 1);
 
-            this.keyGenerator = keyGenerator;
+            this.slotKeyEncoder = slotKeyEncoder;
             this.slots = Enumerable.Range(0, SlotPrefixCatalog.SlotCount).Where(shard.OwnsSlot).ToArray();
             if (slots.Length == 0)
                 throw new ArgumentException("The shard must own at least one slot.", nameof(shard));
 
-            var prefixCount = (long)slots.Length * keyGenerator.Prefixes.PrefixesPerSlot;
+            var prefixCount = (long)slots.Length * slotKeyEncoder.Prefixes.PrefixesPerSlot;
             if ((keyCount - 1) / prefixCount >= SlotKeyEncoder.GetKeyCapacity(keyLen))
                 throw new ArgumentOutOfRangeException(nameof(keyCount), keyCount,
                     "The shard's slot prefixes and key length cannot represent the requested database size.");
 
             this.keyLen = keyLen;
             this.keyCount = keyCount;
-            this.keyPrefix = keyGenerator.Prefixes.GetPrefix(slots[0]);
+            this.keyPrefix = slotKeyEncoder.Prefixes.GetPrefix(slots[0]);
         }
 
         /// <summary>
@@ -76,15 +76,15 @@ namespace Resp.benchmark
         /// </summary>
         public string CreateKey(Random rng, int keyIndex = -1)
         {
-            var idx = keyIndex >= 0 ? keyIndex : rng.Next(keyGenerator == null ? int.MaxValue : keyCount);
-            if (keyGenerator != null)
+            var idx = keyIndex >= 0 ? keyIndex : rng.Next(slotKeyEncoder == null ? int.MaxValue : keyCount);
+            if (slotKeyEncoder != null)
             {
                 ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(idx, keyCount, nameof(keyIndex));
                 // Stripe indexes across slots, then prefixes, before advancing the suffix.
                 var slot = slots[idx % slots.Length];
-                var prefixIndex = idx / slots.Length % keyGenerator.Prefixes.PrefixesPerSlot;
-                var suffix = idx / (slots.Length * keyGenerator.Prefixes.PrefixesPerSlot);
-                return keyGenerator.CreateKey(slot, suffix, keyLen, prefixIndex);
+                var prefixIndex = idx / slots.Length % slotKeyEncoder.Prefixes.PrefixesPerSlot;
+                var suffix = idx / (slots.Length * slotKeyEncoder.Prefixes.PrefixesPerSlot);
+                return slotKeyEncoder.CreateKey(slot, suffix, keyLen, prefixIndex);
             }
             return SlotKeyEncoder.CreateKey(keyPrefix, idx, keyLen);
         }

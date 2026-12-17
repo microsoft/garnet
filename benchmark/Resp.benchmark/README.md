@@ -297,13 +297,35 @@ and Offline currently use this static source; migration-aware Online selection
 is a separate step. Offline request-buffer containers live in
 `Common/OfflineWorkloadBuffers.cs`, separate from key generation.
 
+ClusterBench Offline supports GET, SET, MGET, MSET, INCR and DEL against a fixed
+startup topology. All four network clients select the same finite, shared set of
+prepared batches per shard (`--offline-buffer-permutations`); the run reports its
+distinct prepared-key count separately from `--dbsize`. LightClient retains and
+sends the prepared RESP bytes directly. GCS uses cached command arrays with its
+existing void APIs and completion wait, without per-command tasks or additional
+error tracking. GarnetClient and SERedis reuse prepared arguments and wait inline
+for each task-returning command, rather than pipelining a batch. GarnetClient GET
+uses the string-returning API, so no pooled result cleanup is needed. No keys,
+values or argument arrays are generated in the measured loop.
+Fan-out overlaps requests only for LightClient and GCS; task-returning clients
+complete each command during the send phase.
+`-b` means individual commands for GET/SET/INCR/DEL, but keys in one same-slot
+command for MGET/MSET. Throughput counts keys; command counters count replies.
+Replica-read variants retain the write batch's keys and carry their actual read
+operation. INCR requires existing numeric values; the normal loader writes `v`
+values. LightClient, GarnetClient and SERedis report command errors to the worker.
+GCS assumes stable shards, discards RESP errors and uses its existing unbounded
+completion wait; it is not supported in Online cluster-bench mode. TX counts
+prepared RESP payload bytes; RX is measured for LightClient and explicitly estimated for other clients,
+excluding client-managed/background transport traffic.
+
 ```bash
 # Single-client GET latency (cleanest reading)
 dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 1 -b 1 --runtime 30
 # 50/50 GET/SET tail latency, 16 connections
-dotnet $RB --online --op-workload GET,SET --op-percent 50,50 --dbsize 1000000 -t 16 --runtime 60 --client GarnetClientSession
+dotnet $RB --online --op-workload GET,SET --op-percent 50,50 --dbsize 1000000 -t 16 --runtime 60 --client GarnetClient
 # Fixed offered load: 8 conns × 64 in-flight
-dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 8 --itp 64 --client GarnetClientSession
+dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 8 --itp 64 --client GarnetClient
 ```
 
 `--runtime -1` runs until interrupted; `0` is invalid for online.

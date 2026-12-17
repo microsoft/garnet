@@ -297,8 +297,9 @@ namespace Garnet.common
         /// <inheritdoc />
         public override void Dispose()
         {
-            networkSender.ReturnResponseObject();
+            networkSender?.ReturnResponseObject();
             networkHandler?.Dispose();
+            socket?.Dispose();
             networkPool?.Dispose();
         }
 

@@ -145,6 +145,11 @@ namespace Resp.benchmark
 
                 if (opts.ClusterBench)
                 {
+                    if (opts.Client == ClientType.GarnetClientSession)
+                    {
+                        Console.WriteLine("GarnetClientSession is supported only in Offline cluster-bench mode.");
+                        return true;
+                    }
                     // Cluster-bench online is driven by the --op-workload / --op-percent distribution (not --op).
                     var workload = opts.OpWorkload?.ToArray() ?? [];
                     var percent = opts.OpPercent?.ToArray() ?? [];

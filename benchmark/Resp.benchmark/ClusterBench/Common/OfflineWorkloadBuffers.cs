@@ -60,5 +60,7 @@ namespace Resp.benchmark
 
         /// <summary>LightClient connection buffer size needed to hold the largest request.</summary>
         public int OfflineBufferSize;
+
+        internal int DistinctKeys;
     }
 }

@@ -4,17 +4,17 @@
 namespace Resp.benchmark
 {
     /// <summary>
-    /// A pre-generated RESP request batch ready to send over the wire.
+    /// A prepared offline request batch with client-specific inputs.
     /// </summary>
     public struct Request
     {
         /// <summary>
-        /// The serialized RESP protocol bytes for this batch.
+        /// Serialized RESP protocol bytes, retained only for LightClient.
         /// </summary>
         public byte[] RespData;
 
         /// <summary>
-        /// Number of valid bytes in RespData.
+        /// Size of the prepared RESP payload in bytes.
         /// </summary>
         public int ByteCount;
 
@@ -24,5 +24,12 @@ namespace Resp.benchmark
         /// For MGET/MSET: equals 1 (single multi-key command, single response).
         /// </summary>
         public int CommandCount;
+
+        internal OpType Operation;
+        internal string OperationName;
+        internal string[] Keys;
+        internal string[][] Commands;
+        internal string[][] Arguments;
+        internal long EstimatedResponseBytes;
     }
 }

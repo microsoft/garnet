@@ -355,17 +355,8 @@ namespace Resp.benchmark
             {
                 // Worker pool mode: Use first worker's providers to load data (one per shard)
                 var firstWorker = workers[0];
-                var loadThreads = new Thread[shards.Length];
-
-                for (var s = 0; s < shards.Length; s++)
-                {
-                    var provider = firstWorker.GetProvider(s);
-                    loadThreads[s] = new Thread(() => provider.LoadData());
-                    loadThreads[s].Start();
-                }
-
-                foreach (var t in loadThreads)
-                    t.Join();
+                Parallel.For(0, shards.Length, new ParallelOptions { MaxDegreeOfParallelism = LoadDataThreads },
+                    s => firstWorker.GetProvider(s).LoadData());
 
                 // Aggregate loaded keys from first worker's providers
                 long totalKeys = 0;
@@ -603,16 +594,19 @@ namespace Resp.benchmark
             }
 
             // Throughput summary
-            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);
-            var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
+            var valueLength = opts.ValueLength == 0 ? 8 : opts.ValueLength;
+            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + valueLength;
+            var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / 1_000_000_000.0;
             var totalWireBytes = totalBytesSent + totalBytesReceived;
-            var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
+            var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / 1_000_000_000.0;
+            var receiveLabel = !opts.Online && opts.Client != ClientType.LightClient ? "estimated received" : "received";
+            var wireLabel = opts.Online ? "Wire throughput" : "RESP payload";
 
             Console.WriteLine();
             Console.WriteLine($"Duration: {totalElapsed.TotalSeconds:F1}s");
             Console.WriteLine($"Total throughput: {totalOpsPerSec:N0} ops/sec ({totalOpsPerSec / 1000:N1} Kops/sec)");
-            Console.WriteLine($"Data throughput:  {dataGBps:N3} GB/sec (logical: key={opts.KeyLength}B + val={opts.ValueLength}B = {logicalBytesPerOp}B/op)");
-            Console.WriteLine($"Wire throughput:  {wireGBps:N3} GB/sec (RESP sent: {totalBytesSent:N0} B, received: {totalBytesReceived:N0} B)");
+            Console.WriteLine($"Data throughput:  {dataGBps:N3} GB/sec (logical: key={opts.KeyLength}B + val={valueLength}B = {logicalBytesPerOp}B/op)");
+            Console.WriteLine($"{wireLabel}:  {wireGBps:N3} GB/sec (RESP sent: {totalBytesSent:N0} B, {receiveLabel}: {totalBytesReceived:N0} B)");
 
             // Show replica metrics when replicas are configured in the cluster
             if (totalOps > 0 && shards.Any(s => s.Replicas.Count > 0))
@@ -708,16 +702,19 @@ namespace Resp.benchmark
             totalReplicaOps *= keysPerOp;
             var totalOpsPerSec = totalOps / totalElapsed.TotalSeconds;
 
-            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + Math.Max(opts.ValueLength, 8);  // Per key (StaticShardKeySource enforces min 8)
-            var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
+            var valueLength = opts.ValueLength == 0 ? 8 : opts.ValueLength;
+            var logicalBytesPerOp = Math.Max(opts.KeyLength, 8) + valueLength;
+            var dataGBps = (totalOps * logicalBytesPerOp) / totalElapsed.TotalSeconds / 1_000_000_000.0;
             var totalWireBytes = totalBytesSent + totalBytesReceived;
-            var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / (1024.0 * 1024 * 1024);
+            var wireGBps = totalWireBytes / totalElapsed.TotalSeconds / 1_000_000_000.0;
+            var receiveLabel = !opts.Online && opts.Client != ClientType.LightClient ? "estimated received" : "received";
+            var wireLabel = opts.Online ? "Wire throughput" : "RESP payload";
 
             Console.WriteLine();
             Console.WriteLine($"Duration: {totalElapsed.TotalSeconds:F1}s");
             Console.WriteLine($"Total throughput: {totalOpsPerSec:N0} ops/sec ({totalOpsPerSec / 1000:N1} Kops/sec)");
-            Console.WriteLine($"Data throughput:  {dataGBps:N3} GB/sec (logical: key={opts.KeyLength}B + val={opts.ValueLength}B = {logicalBytesPerOp}B/op)");
-            Console.WriteLine($"Wire throughput:  {wireGBps:N3} GB/sec (RESP sent: {totalBytesSent:N0} B, received: {totalBytesReceived:N0} B)");
+            Console.WriteLine($"Data throughput:  {dataGBps:N3} GB/sec (logical: key={opts.KeyLength}B + val={valueLength}B = {logicalBytesPerOp}B/op)");
+            Console.WriteLine($"{wireLabel}:  {wireGBps:N3} GB/sec (RESP sent: {totalBytesSent:N0} B, {receiveLabel}: {totalBytesReceived:N0} B)");
             Console.WriteLine($"Workers: {workers.Length}, Shards: {shards.Length}, Providers: {workers.Length * shards.Length}");
 
             // Show replica metrics when replicas are configured in the cluster
@@ -812,6 +809,12 @@ namespace Resp.benchmark
             {
                 foreach (var provider in providers)
                     provider.Dispose();
+            }
+            if (workers != null)
+            {
+                foreach (var worker in workers)
+                    foreach (var provider in worker.Providers)
+                        provider.Dispose();
             }
         }
     }

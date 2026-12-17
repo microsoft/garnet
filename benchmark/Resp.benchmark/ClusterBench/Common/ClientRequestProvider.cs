@@ -22,6 +22,7 @@ namespace Resp.benchmark
         readonly Options opts;
         readonly int threadIndex;
         readonly StaticShardKeySource keySource;
+        readonly string fixedValue;
         readonly Random rng;
         readonly ZipfGenerator zipfGenerator;
 
@@ -68,6 +69,8 @@ namespace Resp.benchmark
 
         public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, StaticShardKeySource keyGenerator = null)
         {
+            if (opts.Online && opts.Client == ClientType.GarnetClientSession)
+                throw new NotSupportedException("GarnetClientSession is supported only in Offline cluster-bench mode.");
             this.shard = shard;
             this.opts = opts;
             this.threadIndex = threadIndex;
@@ -81,6 +84,7 @@ namespace Resp.benchmark
                 ? CreateZipfGenerator(CombineSeed(opts.WorkloadSeed, threadIndex), opts.DbSize)
                 : null;
             this.histogram = new LongHistogram(HISTOGRAM_LOWER_BOUND, HISTOGRAM_UPPER_BOUND, 2);
+            this.fixedValue = new string('v', opts.ValueLength == 0 ? 8 : opts.ValueLength);
 
             // Build the online op-selection distribution (single-key ops only; validated up-front in DisabledFeatures).
             this.opWorkload = opts.OpWorkload?.ToArray();
@@ -256,6 +260,8 @@ namespace Resp.benchmark
             // let the driver release the shared cache after the run.
             workload = default;
             DisposeWorkerPoolConnections();
+            offlineCompletionCancellation?.Dispose();
+            offlineFailureCancellation?.Dispose();
         }
 
         private byte[] FormatRequest(OpType op, string key)
@@ -266,89 +272,12 @@ namespace Resp.benchmark
                 OpType.SET => Encoding.ASCII.GetBytes($"*3\r\n$3\r\nSET\r\n${key.Length}\r\n{key}\r\n${opts.ValueLength}\r\n{GenerateValue()}\r\n"),
                 OpType.INCR => Encoding.ASCII.GetBytes($"*2\r\n$4\r\nINCR\r\n${key.Length}\r\n{key}\r\n"),
                 OpType.DEL => Encoding.ASCII.GetBytes($"*2\r\n$3\r\nDEL\r\n${key.Length}\r\n{key}\r\n"),
-                OpType.MGET or OpType.MSET => throw new InvalidOperationException($"{op} requires multiple keys and is only supported in offline mode (see AppendCommand)"),
+                OpType.MGET or OpType.MSET => throw new InvalidOperationException($"{op} requires multiple keys and is only supported in offline mode"),
                 _ => Encoding.ASCII.GetBytes($"*2\r\n$3\r\nGET\r\n${key.Length}\r\n{key}\r\n"),
             };
         }
 
-        /// <summary>
-        /// Append a RESP command to the string builder.
-        /// Writes the header first, then appends key(/value) pairs iteratively.
-        /// For single-key ops (GET, SET, INCR, DEL): keyCount=1, generates one key.
-        /// For multi-key ops (MGET, MSET): keyCount=N, generates N keys inline.
-        /// </summary>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void AppendCommand(StringBuilder sb, OpType op, int keyCount, Random rng, int dbSize, ZipfGenerator zipf = null)
-        {
-            // Write RESP array header
-            switch (op)
-            {
-                case OpType.GET:
-                    sb.Append($"*2\r\n$3\r\nGET\r\n");
-                    break;
-                case OpType.SET:
-                    sb.Append($"*3\r\n$3\r\nSET\r\n");
-                    break;
-                case OpType.INCR:
-                    sb.Append($"*2\r\n$4\r\nINCR\r\n");
-                    break;
-                case OpType.DEL:
-                    sb.Append($"*2\r\n$3\r\nDEL\r\n");
-                    break;
-                case OpType.MGET:
-                    sb.Append($"*{keyCount + 1}\r\n$4\r\nMGET\r\n");
-                    break;
-                case OpType.MSET:
-                    sb.Append($"*{(keyCount * 2) + 1}\r\n$4\r\nMSET\r\n");
-                    break;
-                default:
-                    sb.Append($"*2\r\n$3\r\nGET\r\n");
-                    break;
-            }
-
-            // Append key(/value) pairs
-            var hasValue = op is OpType.SET or OpType.MSET;
-            for (var i = 0; i < keyCount; i++)
-            {
-                var keyIndex = zipf?.Next() ?? rng.Next(dbSize);
-                var key = keySource.CreateKey(rng, keyIndex);
-                sb.Append($"${key.Length}\r\n{key}\r\n");
-                if (hasValue)
-                {
-                    var value = GenerateValue();
-                    sb.Append($"${value.Length}\r\n{value}\r\n");
-                }
-            }
-        }
-
-        private string GenerateValue()
-        {
-            return new string('v', opts.ValueLength == 0 ? 8 : opts.ValueLength);
-        }
-
-        /// <summary>
-        /// Calculate approximate RESP protocol bytes for a command (sent bytes).
-        /// For MGET: *N+1\r\n$4\r\nMGET\r\n$KLen\r\nK\r\n... (N keys)
-        /// For MSET: *N*2+1\r\n$4\r\nMSET\r\n$KLen\r\nK\r\n$VLen\r\nV\r\n... (N pairs)
-        /// For GET: *2\r\n$3\r\nGET\r\n$KLen\r\nK\r\n
-        /// For SET: *3\r\n$3\r\nSET\r\n$KLen\r\nK\r\n$VLen\r\nV\r\n
-        /// </summary>
-        private int CalculateRespSentBytes(OpType op, int keyCount)
-        {
-            var keyLen = Math.Max(opts.KeyLength, 8);  // StaticShardKeySource minimum
-            var valLen = Math.Max(opts.ValueLength, 8);  // GenerateValue minimum
-
-            return op switch
-            {
-                OpType.GET => 3 + 2 + 1 + 2 + 3 + 2 + keyLen.ToString().Length + 2 + keyLen + 2,  // *2\r\n$3\r\nGET\r\n$KLen\r\nK\r\n
-                OpType.SET => 3 + 2 + 1 + 2 + 3 + 2 + keyLen.ToString().Length + 2 + keyLen + 2 + valLen.ToString().Length + 2 + valLen + 2,  // *3\r\n$3\r\nSET\r\n$KLen\r\nK\r\n$VLen\r\nV\r\n
-                OpType.MGET => (keyCount + 1).ToString().Length + 2 + 2 + 4 + 2 + 4 + 2 + keyCount * (keyLen.ToString().Length + 2 + keyLen + 2),  // *N+1\r\n$4\r\nMGET\r\n + N × ($KLen\r\nK\r\n)
-                OpType.MSET => (keyCount * 2 + 1).ToString().Length + 2 + 2 + 4 + 2 + 4 + 2 + keyCount * (keyLen.ToString().Length + 2 + keyLen + 2 + valLen.ToString().Length + 2 + valLen + 2),  // *N*2+1\r\n$4\r\nMSET\r\n + N × ($KLen\r\nK\r\n$VLen\r\nV\r\n)
-                OpType.INCR => 3 + 2 + 1 + 2 + 4 + 2 + keyLen.ToString().Length + 2 + keyLen + 2,  // *2\r\n$4\r\nINCR\r\n$KLen\r\nK\r\n
-                OpType.DEL => 3 + 2 + 1 + 2 + 3 + 2 + keyLen.ToString().Length + 2 + keyLen + 2,  // *2\r\n$3\r\nDEL\r\n$KLen\r\nK\r\n
-                _ => 3 + 2 + 1 + 2 + 3 + 2 + keyLen.ToString().Length + 2 + keyLen + 2,  // Default to GET
-            };
-        }
+        private string GenerateValue() => fixedValue;
 
         /// <summary>
         /// Calculate approximate RESP protocol bytes for a response (received bytes).
@@ -359,7 +288,7 @@ namespace Resp.benchmark
         /// </summary>
         private int CalculateRespReceivedBytes(OpType op, int keyCount)
         {
-            var valLen = Math.Max(opts.ValueLength, 8);
+            var valLen = fixedValue.Length;
 
             return op switch
             {
@@ -367,9 +296,8 @@ namespace Resp.benchmark
                 OpType.SET => 5,  // +OK\r\n
                 OpType.MGET => keyCount.ToString().Length + 2 + 1 + keyCount * (valLen.ToString().Length + 2 + 1 + valLen + 2),  // *N\r\n + N × ($VLen\r\nV\r\n)
                 OpType.MSET => 5,  // +OK\r\n
-                OpType.INCR => 1 + 2 + 2,  // :1\r\n (approximate)
-                OpType.DEL => 1 + 2 + 2,  // :1\r\n (approximate)
-                _ => valLen.ToString().Length + 2 + 1 + valLen + 2,  // Default to GET
+                OpType.INCR or OpType.DEL => 4,  // :1\r\n (approximate)
+                _ => throw new NotSupportedException($"Offline operation {op} is not supported.")
             };
         }
 
