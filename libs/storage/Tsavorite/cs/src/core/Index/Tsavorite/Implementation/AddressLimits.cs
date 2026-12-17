@@ -330,5 +330,21 @@ namespace Tsavorite.core
                 readcacheBase.RecoveryReset(readCacheAddress, readCacheAddress, readCacheAddress, readCacheAddress);
             }
         }
+
+        /// <summary>
+        /// Test hook: move the tail of a log whose records are all flushed and evicted up to <paramref name="pageStart"/>, a page-aligned address
+        /// below the allocation limit, as if the addresses between had been written. BeginAddress, the index and the records on the device are kept.
+        /// </summary>
+        internal void AdvanceLogTail(long pageStart)
+        {
+            var tailAddress = hlogBase.GetTailAddress();
+            if (hlogBase.HeadAddress < tailAddress || hlogBase.FlushedUntilAddress < tailAddress)
+                throw new TsavoriteException("The log tail can be advanced only after every record is flushed and evicted");
+            if (hlogBase.GetOffsetOnPage(pageStart) != 0 || pageStart <= tailAddress || pageStart >= AllocationLimitAddress)
+                throw new TsavoriteException($"The new tail page {pageStart} must be page-aligned, above TailAddress {tailAddress} and below the allocation limit {AllocationLimitAddress}");
+
+            var address = pageStart + FirstValidAddress;
+            hlogBase.RecoveryReset(address, address, hlogBase.BeginAddress, address);
+        }
     }
 }

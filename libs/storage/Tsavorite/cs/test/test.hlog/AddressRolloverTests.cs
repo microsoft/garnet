@@ -26,7 +26,7 @@ namespace Tsavorite.test
     /// crosses that lap after a few pages of writes.
     /// </summary>
     [TestFixture]
-    internal class AddressRolloverTests : TestBase
+    internal partial class AddressRolloverTests : TestBase
     {
         /// <summary>Keys share buckets modulo this, so each hash chain interleaves records of several keys on both sides of the lap.</summary>
         const long HashMod = 512;
