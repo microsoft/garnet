@@ -174,7 +174,7 @@ namespace Tsavorite.core
             // TryAllocateRecord may stash this before WriteRecordInfo is called, leaving .PreviousAddress set to kInvalidAddress.
             // This is zero, and setting Invalid will result in recordInfo.IsNull being true, which will cause log-scan problems.
             // We don't need whatever .PreviousAddress was there, so set it to kTempInvalidAddress (which is nonzero).
-            recordInfo.PreviousAddress = kTempInvalidAddress;
+            recordInfo.SetPreviousAddress(kTempInvalidAddress);
             recordInfo.SetInvalid();    // Skip on log scan
 
             operationState.retryNewLogicalAddress = logicalAddress < hlogBase.HeadAddress ? kInvalidAddress : logicalAddress;

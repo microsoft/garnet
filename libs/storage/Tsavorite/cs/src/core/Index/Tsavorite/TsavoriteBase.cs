@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Extensions.Logging;
@@ -74,6 +75,90 @@ namespace Tsavorite.core
         readonly bool isEpochOwned;
 
         internal ResizeInfo resizeInfo;
+
+        /// <summary>
+        /// The index floor: a logical address at or below every main-log address in the hash index, the revivification free lists, and
+        /// read-cache records' previous addresses. Each of those stored addresses is decoded in the <see cref="LogAddress.kAddressLap"/>
+        /// addresses starting here (<see cref="LogAddress.DecodeFromFloor"/>). Only a completed index cleanup raises it; it is never
+        /// persisted, and recovery sets it to the recovered BeginAddress.
+        /// </summary>
+        internal long indexFloor;
+
+        /// <summary>
+        /// <see cref="indexFloor"/> as of one epoch earlier: every thread decodes with a floor at or above this value. Allocation limits are
+        /// derived from it, so the log cannot reach an address that a thread still decoding with an older floor would misread.
+        /// </summary>
+        internal long safeIndexFloor;
+
+        /// <summary>
+        /// The read cache's allocator, whose HeadAddress anchors the decoding of read-cache addresses in index entries
+        /// (<see cref="LogAddress.DecodeNear"/>); null when there is no read cache.
+        /// </summary>
+        internal AllocatorBase readCacheAllocatorForDecode;
+
+        /// <summary>The current index floor; see <see cref="indexFloor"/>.</summary>
+        public long IndexFloor => Volatile.Read(ref indexFloor);
+
+        /// <summary>Read an index entry word and decode the logical address it holds.</summary>
+        /// <param name="entryWord">The entry in a hash bucket.</param>
+        /// <param name="word">The word that was read.</param>
+        /// <remarks>The floor is read before the word, so every main-log address the word can hold lies in that floor's decode window.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeIndexEntry(ref long entryWord, out long word)
+        {
+            var floor = Volatile.Read(ref indexFloor);
+            word = Volatile.Read(ref entryWord);
+            return DecodeIndexWord(word, floor);
+        }
+
+        /// <summary>Read an index entry word and decode the logical address it holds.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeIndexEntry(ref long entryWord) => DecodeIndexEntry(ref entryWord, out _);
+
+        /// <summary>Decode the logical address held in an index entry word, using a floor read before the word.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeIndexWord(long word, long floor)
+        {
+            var storedAddress = word & kAddressBitMask;
+            if (IsStoredReadCache(storedAddress))
+                return DecodeReadCacheIndexAddress(storedAddress);
+            return storedAddress <= kTempInvalidAddress ? storedAddress : DecodeFromFloor(floor, storedAddress);
+        }
+
+        /// <summary>Decode a stored main-log address that no main-log record holds: one from an index entry, a free-list entry, or a
+        /// read-cache record's previous address.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeMainLogAddressFromFloor(long storedAddress, long floor)
+        {
+            storedAddress &= kAddressBitMask;
+            Debug.Assert(!IsStoredReadCache(storedAddress), "Expected a stored main-log address");
+            return storedAddress <= kTempInvalidAddress ? storedAddress : DecodeFromFloor(floor, storedAddress);
+        }
+
+        /// <summary>Decode a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeReadCacheIndexAddress(long storedAddress)
+        {
+            var readCache = readCacheAllocatorForDecode;
+            var anchor = readCache is null ? kInvalidAddress : readCache.HeadAddress;
+            return ToReadCacheAddress(DecodeNear(anchor, storedAddress));
+        }
+
+        /// <summary>Decode a read-cache record's previous address, given the in-memory read-cache address of that record.</summary>
+        /// <remarks>A read-cache previous address is below the record (<see cref="LogAddress.DecodePreviousAddress"/>). A main-log previous address
+        /// is decoded from the index floor; an index cleanup raises the floor only while the read cache is empty and closed to insertions.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeReadCachePreviousAddress(long readCacheRecordAddress, long rawPreviousAddress)
+            => IsStoredReadCache(rawPreviousAddress)
+                ? DecodePreviousAddress(readCacheRecordAddress, rawPreviousAddress)
+                : DecodeMainLogAddressFromFloor(rawPreviousAddress, Volatile.Read(ref indexFloor));
+
+        /// <summary>Decode the previous address of the record at <paramref name="recordAddress"/>, which may be in the main log or the read cache.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long DecodeRecordPreviousAddress(long recordAddress, long rawPreviousAddress)
+            => IsReadCache(recordAddress)
+                ? DecodeReadCachePreviousAddress(recordAddress, rawPreviousAddress)
+                : DecodePreviousAddress(recordAddress, rawPreviousAddress);
 
         /// <summary>
         /// LoggerFactory
@@ -317,8 +402,12 @@ namespace Tsavorite.core
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
             hei.slot = Constants.kInvalidEntrySlot;
-            hei.entry = default;
+            hei.ClearEntry();
+            hei.index = this;
             hei.bucketIndex = masked_entry_word;
+
+            // Read the floor before any entry, so that it decodes every entry read below.
+            var floor = Volatile.Read(ref indexFloor);
 
             do
             {
@@ -333,6 +422,7 @@ namespace Tsavorite.core
                     if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
                     {
                         hei.slot = index;
+                        hei.address = DecodeIndexWord(target_entry_word, floor);
                         return true;
                     }
                 }
@@ -343,7 +433,7 @@ namespace Tsavorite.core
                 {
                     // We lock the firstBucket, so it can't be cleared.
                     hei.bucket = default;
-                    hei.entry = default;
+                    hei.ClearEntry();
                     return false;
                 }
                 hei.bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word);
@@ -356,6 +446,7 @@ namespace Tsavorite.core
             var version = resizeInfo.version;
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.bucketIndex = masked_entry_word;
+            hei.index = this;
 
             while (true)
             {
@@ -368,8 +459,9 @@ namespace Tsavorite.core
                 // Install tentative tag in free slot
                 hei.entry = default;
                 hei.entry.Tag = hei.tag;
-                hei.entry.Address = kTempInvalidAddress;
+                hei.entry.SetAddress(kTempInvalidAddress);
                 hei.entry.Tentative = true;
+                hei.address = kTempInvalidAddress;
 
                 // Insert the tag into this slot. Failure means another session inserted a key into that slot, so continue the loop to find another free slot.
                 if (0 == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[hei.slot], hei.entry.word, 0))
@@ -404,6 +496,9 @@ namespace Tsavorite.core
             var target_entry_word = default(long);
             var entry_slot_bucket = default(HashBucket*);
 
+            // Read the floor before any entry, so that it decodes every entry read below.
+            var floor = Volatile.Read(ref indexFloor);
+
             do
             {
                 // Search through the bucket looking for our key. Last entry is reserved for the overflow pointer.
@@ -421,9 +516,11 @@ namespace Tsavorite.core
                         continue;
                     }
 
-                    // If the entry points to an address that has been truncated, it's free; try to reclaim it by setting its word to 0.
+                    // If the entry points to a main-log address that has been truncated, it's free; try to reclaim it by setting its word to 0.
+                    // A read-cache entry is not reclaimed here.
                     hei.entry.word = target_entry_word;
-                    if (hei.entry.Address < BeginAddress && hei.entry.Address != kTempInvalidAddress)
+                    var entryAddress = hei.entry.IsReadCache ? kInvalidAddress : DecodeMainLogAddressFromFloor(target_entry_word, floor);
+                    if (!hei.entry.IsReadCache && entryAddress < BeginAddress && entryAddress != kTempInvalidAddress)
                     {
                         if (hei.entry.word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
                         {
@@ -439,6 +536,7 @@ namespace Tsavorite.core
                     if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
                     {
                         hei.slot = index;
+                        hei.address = hei.entry.IsReadCache ? DecodeReadCacheIndexAddress(hei.entry.StoredAddress) : entryAddress;
                         return true;
                     }
                 }
@@ -473,13 +571,13 @@ namespace Tsavorite.core
                         // Install of new overflow bucket succeeded; the tag was not found, so return the first slot of the new bucket
                         hei.bucket = physicalBucketAddress;
                         hei.slot = 0;
-                        hei.entry = default;
+                        hei.ClearEntry();
                         return false;   // tag was not found
                     }
 
                     // Tag was not found and an empty slot was found, so return the empty slot
                     hei.bucket = entry_slot_bucket;
-                    hei.entry = default;
+                    hei.ClearEntry();
                     return false;       // tag was not found
                 }
 

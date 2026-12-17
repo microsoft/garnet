@@ -10,9 +10,9 @@ using static Tsavorite.test.TestUtils;
 namespace Tsavorite.test
 {
     /// <summary>
-    /// Verifies that <see cref="TsavoriteLog"/> uses the full logical-address range when mapping an address to a page, unlike the
-    /// main-store allocators. The read-cache indicator is bit 47 (see <see cref="LogAddress"/>); the main-store allocators mask it
-    /// off (via <c>LogAddress.GetPageOfAddress</c>), but TsavoriteLog has no read cache and must retain the full address.
+    /// Verifies that the allocators use the full logical-address range when mapping an address to a page. Bit 47 is an ordinary address bit
+    /// in memory. The main-store allocators strip only the in-memory read-cache flag, bit 62 (via <c>LogAddress.GetPageOfAddress</c>; see
+    /// <see cref="LogAddress"/>), and <see cref="TsavoriteLog"/>, which has no read cache, strips nothing.
     /// </summary>
     [TestFixture]
     internal class TsavoriteLogAddressRangeTests : TestBase
@@ -57,20 +57,19 @@ namespace Tsavorite.test
             });
 
             const long lowPage = 5;
-            long lowAddr = (lowPage << pageSizeBits) | 0x100;   // an address whose read-cache bit (bit 47) is clear
-            long highAddr = (1L << 47) | lowAddr;               // the same address with the read-cache bit set
+            long lowAddr = (lowPage << pageSizeBits) | 0x100;   // an address below bit 47
+            long highAddr = (1L << 47) | lowAddr;               // the same address one stored-address lap higher
 
-            // TsavoriteLog must NOT mask off bit 47: the computed page retains the high bit, exceeding the old 47-bit (and int) range.
-            long expectedUnmaskedPage = highAddr >> pageSizeBits;
-            ClassicAssert.AreEqual(expectedUnmaskedPage, log.AllocatorGetPage(highAddr));
+            // Neither computation masks off bit 47: the computed page retains it, exceeding the old 47-bit (and int) range.
+            long expectedPage = highAddr >> pageSizeBits;
+            ClassicAssert.AreEqual(expectedPage, log.AllocatorGetPage(highAddr));
             ClassicAssert.Greater(log.AllocatorGetPage(highAddr), (long)int.MaxValue);
+            ClassicAssert.AreEqual(expectedPage, LogAddress.GetPageOfAddress(highAddr, pageSizeBits));
 
-            // The masked (main-store) computation that the SpanByte/Object wrappers delegate to would drop bit 47, collapsing to the low page.
-            long maskedPage = LogAddress.GetPageOfAddress(highAddr, pageSizeBits);
-            ClassicAssert.AreEqual(lowPage, maskedPage);
-            ClassicAssert.AreNotEqual(maskedPage, log.AllocatorGetPage(highAddr));
+            // The main-store computation that the SpanByte/Object wrappers delegate to strips the in-memory read-cache flag.
+            ClassicAssert.AreEqual(expectedPage, LogAddress.GetPageOfAddress(LogAddress.ToReadCacheAddress(highAddr), pageSizeBits));
 
-            // Below bit 47, TsavoriteLog and the masked computation agree.
+            // Below bit 47, TsavoriteLog and the main-store computation agree.
             ClassicAssert.AreEqual(lowPage, log.AllocatorGetPage(lowAddr));
             ClassicAssert.AreEqual(LogAddress.GetPageOfAddress(lowAddr, pageSizeBits), log.AllocatorGetPage(lowAddr));
         }

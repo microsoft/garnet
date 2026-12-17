@@ -68,7 +68,7 @@ namespace Tsavorite.core
                                 goto NotFound;
 
                             // V threads cannot access V+1 records. Use the latest logical address rather than the traced address (logicalAddress) per comments in AcquireCPRLatchRMW.
-                            if (sessionFunctions.Ctx.phase == Phase.PREPARE && IsEntryVersionNew(ref stackCtx.hei.entry))
+                            if (sessionFunctions.Ctx.phase == Phase.PREPARE && IsEntryVersionNew(stackCtx.hei.Address))
                                 return OperationStatus.CPR_SHIFT_DETECTED; // Pivot thread; retry
                         }
                         else

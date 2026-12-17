@@ -21,8 +21,14 @@ namespace Tsavorite.core
         /// <summary>The hash bucket entry slot for this key</summary>
         internal int slot;
 
-        /// <summary>The hash bucket entry for this key</summary>
+        /// <summary>The hash bucket entry for this key, as stored</summary>
         internal HashBucketEntry entry;
+
+        /// <summary>The logical address decoded from <see cref="entry"/> when it was read; see <see cref="Address"/></summary>
+        internal long address;
+
+        /// <summary>The index that decodes entries re-read from <see cref="bucket"/>; set by the <see cref="TsavoriteBase"/> FindTag methods</summary>
+        internal TsavoriteBase index;
 
         /// <summary>The hash code for this key</summary>
         internal readonly long hash;
@@ -39,14 +45,17 @@ namespace Tsavorite.core
             bucket = default;
             slot = default;
             entry = default;
+            address = default;
+            index = default;
             this.hash = hash;
             tag = HashBucketEntry.GetTag(hash);
         }
 
         /// <summary>
-        /// The original address of this hash entry (at the time of FindTag, etc.)
+        /// The original logical address of this hash entry (at the time of FindTag, etc.), decoded from the stored entry when it was read.
+        /// A read-cache address carries the in-memory read-cache flag.
         /// </summary>
-        internal readonly long Address => entry.Address;
+        internal readonly long Address => address;
 
         /// <summary>
         /// The current address of this hash entry (which may have been updated (via CAS) in the bucket after FindTag, etc.)
@@ -54,7 +63,7 @@ namespace Tsavorite.core
         internal readonly long CurrentAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get { return new HashBucketEntry() { word = bucket->bucket_entries[slot] }.Address; }
+            get => index.DecodeIndexEntry(ref bucket->bucket_entries[slot]);
         }
 
         /// <summary>
@@ -70,22 +79,34 @@ namespace Tsavorite.core
         /// Set members to the current entry (which may have been updated (via CAS) in the bucket after FindTag, etc.)
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetToCurrent() => entry.word = bucket->bucket_entries[slot];
+        internal void SetToCurrent() => address = index.DecodeIndexEntry(ref bucket->bucket_entries[slot], out entry.word);
+
+        /// <summary>Set the entry to a word just read or written, with the logical address it holds.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void SetEntry(long word, long logicalAddress)
+        {
+            entry.word = word;
+            address = logicalAddress;
+        }
+
+        /// <summary>Clear the entry and its address.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ClearEntry()
+        {
+            entry = default;
+            address = kInvalidAddress;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryCAS(long newLogicalAddress)
         {
             // Insert as the first record in the hash chain.
-            HashBucketEntry updatedEntry = new()
-            {
-                Tag = tag,
-                Address = newLogicalAddress & kAddressBitMask,
-                Tentative = false
-            };
+            HashBucketEntry updatedEntry = default;
+            updatedEntry.Set(newLogicalAddress, tag);
 
             if (entry.word == Interlocked.CompareExchange(ref bucket->bucket_entries[slot], updatedEntry.word, entry.word))
             {
-                entry.word = updatedEntry.word;
+                SetEntry(updatedEntry.word, newLogicalAddress);
                 return true;
             }
             return false;
@@ -98,7 +119,7 @@ namespace Tsavorite.core
                 return false;
 
             // We have successfully updated the actual bucket; set the local copy of the entry to match.
-            entry.word = kInvalidAddress;
+            ClearEntry();
             return true;
         }
 
@@ -110,9 +131,10 @@ namespace Tsavorite.core
             if (bucket == null)
                 return $"hash {hashStr} <no bucket>";
 
-            var isNotCurr = Address == CurrentAddress ? string.Empty : "*";
+            var currentAddress = index is null ? kInvalidAddress : CurrentAddress;
+            var isNotCurr = Address == currentAddress ? string.Empty : "*";
 
-            return $"addr {AddressString(Address)}, currAddr {AddressString(CurrentAddress)}{isNotCurr}, hash {hashStr}, tag {tag}, slot {slot},"
+            return $"addr {AddressString(Address)}, currAddr {AddressString(currentAddress)}{isNotCurr}, hash {hashStr}, tag {tag}, slot {slot},"
                  + $" Bkt1 [index {bucketIndex}, {HashBucket.ToString(firstBucket)}]";
         }
     }

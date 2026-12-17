@@ -339,7 +339,7 @@ namespace Tsavorite.core
             switch (phase)
             {
                 case Phase.PREPARE: // Thread is in V
-                    if (!IsEntryVersionNew(ref stackCtx.hei.entry))
+                    if (!IsEntryVersionNew(stackCtx.hei.Address))
                         break; // Normal Processing; thread is in V, record is in V
 
                     status = OperationStatus.CPR_SHIFT_DETECTED;
@@ -482,7 +482,11 @@ namespace Tsavorite.core
 
             var newLogRecord = WriteNewRecordInfo(key, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
             if (allocOptions.elideSourceRecord)
-                newLogRecord.InfoRef.PreviousAddress = srcLogRecord.Info.PreviousAddress;
+            {
+                // CanElide found the source's previous address below BeginAddress, so the chain ends at the new record. Its stored bits are not
+                // copied, because they decode relative to the record that holds them.
+                newLogRecord.InfoRef.SetPreviousAddress(kInvalidAddress);
+            }
             stackCtx.SetNewRecord(newLogicalAddress);
 
             rmwInfo.Address = newLogicalAddress;
@@ -519,7 +523,7 @@ namespace Tsavorite.core
                     if (rmwInfo.PreserveCopyUpdaterSourceRecord)
                     {
                         allocOptions.elideSourceRecord = false;
-                        newLogRecord.InfoRef.PreviousAddress = stackCtx.recSrc.LatestLogicalAddress;
+                        newLogRecord.InfoRef.SetPreviousAddress(stackCtx.recSrc.LatestLogicalAddress);
                     }
 
                     // Note: ClearSourceValueObject disposal is deferred to after CAS success (in the post-CAS block)

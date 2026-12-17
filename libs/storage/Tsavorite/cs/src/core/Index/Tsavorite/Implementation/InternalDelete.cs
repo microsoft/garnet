@@ -229,7 +229,11 @@ namespace Tsavorite.core
 
             var newLogRecord = WriteNewRecordInfo(key, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
             if (allocOptions.elideSourceRecord)
-                newLogRecord.InfoRef.PreviousAddress = srcLogRecord.Info.PreviousAddress;
+            {
+                // CanElide found the source's previous address below BeginAddress, so the chain ends at the new tombstone. Its stored bits are not
+                // copied, because they decode relative to the record that holds them.
+                newLogRecord.InfoRef.SetPreviousAddress(LogAddress.kInvalidAddress);
+            }
             newLogRecord.InfoRef.SetTombstone();
             stackCtx.SetNewRecord(newLogicalAddress);
 

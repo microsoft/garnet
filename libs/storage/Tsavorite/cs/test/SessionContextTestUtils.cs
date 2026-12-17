@@ -17,7 +17,7 @@ namespace Tsavorite.test.ReadCacheTests
         {
             var (la, pa) = GetHashChain(store, key, out _, out _, out bool isReadCache);
             while (isReadCache)
-                (la, pa) = NextInChain(store, pa, out _, out _, ref isReadCache);
+                (la, pa) = NextInChain(store, la, pa, out _, out _, ref isReadCache);
             return (la, pa);
         }
 
@@ -37,13 +37,13 @@ namespace Tsavorite.test.ReadCacheTests
             return (entry.Address, pa);
         }
 
-        static (long logicalAddress, long physicalAddress) NextInChain<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
+        static (long logicalAddress, long physicalAddress) NextInChain<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, long logicalAddress, long physicalAddress, out PinnedSpanByte recordKey, out bool invalid, ref bool isReadCache)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
             var log = isReadCache ? store.readcacheBase : store.hlogBase;
             var info = LogRecord.GetInfo(physicalAddress);
-            var la = info.PreviousAddress;
+            var la = store.DecodeRecordPreviousAddress(logicalAddress, info.RawPreviousAddress);
 
             isReadCache = LogAddress.IsReadCache(la);
             log = isReadCache ? store.readcacheBase : store.hlogBase;

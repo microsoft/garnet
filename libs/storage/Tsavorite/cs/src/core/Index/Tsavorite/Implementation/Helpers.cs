@@ -44,33 +44,29 @@ namespace Tsavorite.core
         /// <param name="logicalAddress">The logical address of the traced record for the key</param>
         /// <returns></returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool IsRecordVersionNew(long logicalAddress)
-        {
-            HashBucketEntry entry = new() { word = logicalAddress };
-            return IsEntryVersionNew(ref entry);
-        }
+        private bool IsRecordVersionNew(long logicalAddress) => IsEntryVersionNew(logicalAddress);
 
         /// <summary>
-        /// Check the version of the passed-in entry. 
-        /// The semantics of this function are to check the tail of a bucket (indicated by entry), so we name it this way.
+        /// Check the version of the record at the passed-in hash entry address. 
+        /// The semantics of this function are to check the tail of a bucket (indicated by the entry's address), so we name it this way.
         /// </summary>
-        /// <param name="entry">the last entry of a bucket</param>
+        /// <param name="entryAddress">the logical address in the last entry of a bucket, as decoded into <see cref="HashEntryInfo.Address"/></param>
         /// <returns></returns>
         [MethodImpl(MethodImplOptions.NoInlining)]  // Called only if in PREPARE, so don't inline for the usual case
-        private bool IsEntryVersionNew(ref HashBucketEntry entry)
+        private bool IsEntryVersionNew(long entryAddress)
         {
             // A version shift can only happen in an address after the checkpoint starts, as v_new threads RCU entries to the tail.
-            if (entry.Address < _hybridLogCheckpoint.info.startLogicalAddress)
+            if (entryAddress < _hybridLogCheckpoint.info.startLogicalAddress)
                 return false;
 
             // Read cache entries are not in new version
-            if (UseReadCache && entry.IsReadCache)
+            if (UseReadCache && IsReadCache(entryAddress))
                 return false;
 
             // If the record is in memory, check if it has the new version bit set
-            if (entry.Address < hlogBase.HeadAddress)
+            if (entryAddress < hlogBase.HeadAddress)
                 return false;
-            return LogRecord.GetInfo(hlogBase.GetPhysicalAddress(entry.Address)).IsInNewVersion;
+            return LogRecord.GetInfo(hlogBase.GetPhysicalAddress(entryAddress)).IsInNewVersion;
         }
 
         // Can only elide the record if it is the tail of the tag chain (i.e. is the record in the hash bucket entry) and its
@@ -82,7 +78,7 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
-            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.PreviousAddress < hlogBase.BeginAddress
+            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.DecodePreviousAddress(stackCtx.recSrc.LogicalAddress) < hlogBase.BeginAddress
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
@@ -340,7 +336,7 @@ namespace Tsavorite.core
                     stackCtx.hei = new(stackCtx.hei.hash);
                     FindOrCreateTag(ref stackCtx.hei, hlogBase.BeginAddress);
 
-                    if (stackCtx.hei.entry.Address <= kTempInvalidAddress && stackCtx.hei.TryCAS(stackCtx.recSrc.LogicalAddress))
+                    if (stackCtx.hei.Address <= kTempInvalidAddress && stackCtx.hei.TryCAS(stackCtx.recSrc.LogicalAddress))
                         srcLogRecord.InfoRef.UnsealAndValidate();
                 }
             }
