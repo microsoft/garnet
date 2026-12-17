@@ -299,7 +299,7 @@ suffixes, and owns legacy per-shard prefix selection. It assumes slot ownership
 remains fixed throughout an operation and does not refresh topology. Both Online
 and Offline currently use this static source; migration-aware Online selection
 is a separate step. Offline request-buffer containers live in
-`Common/OfflineWorkloadBuffers.cs`, separate from key generation.
+`Workload/OfflineWorkloadBuffers.cs`, separate from key generation.
 
 ClusterBench Offline supports GET, SET, MGET, MSET, INCR and DEL against a fixed
 startup topology. All four network clients select the same finite, shared set of
