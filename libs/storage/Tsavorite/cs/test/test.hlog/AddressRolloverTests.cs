@@ -502,6 +502,8 @@ namespace Tsavorite.test
             ClassicAssert.GreaterOrEqual(tailAddress, store.WriteLimitAddress);
             ClassicAssert.Less(tailAddress, store.WriteLimitAddress + PageSize);
             ClassicAssert.AreEqual(0, store.WriteHeadroom);
+            Thread.Sleep(100);
+            ClassicAssert.AreEqual(0, store.IndexFloor);
 
             // A refused append does not move the tail, and reads continue.
             _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Upsert(session, numKeys, numKeys));
@@ -530,7 +532,7 @@ namespace Tsavorite.test
         [Test]
         [Category(TsavoriteKVTestCategory)]
         [Category("Compaction")]
-        public void DeletesThenCompactionReopenFullStore()
+        public void DeletesThenCompactionReopenFullStore([Values] bool deleteUntilRefused)
         {
             // Lookup compaction: a Scan compaction near the limits also runs in chunks, but rescans the log above each one.
             CreateSmallLimitStore();
@@ -538,11 +540,23 @@ namespace Tsavorite.test
             var numKeys = InsertUntilRefused(session, 0);
             var allocationLimitBefore = store.AllocationLimitAddress;
 
-            // Delete the oldest keys, then compact: the tombstones use half of the reserve, and compaction copies use the other half, in chunks,
-            // with index cleanups that raise the limits as BeginAddress advances.
-            const long numDeleted = 512;
-            for (long key = 0; key < numDeleted; key++)
-                ClassicAssert.IsFalse(Delete(session, key).IsFaulted);
+            // Delete the oldest keys, then compact: tombstones may use half of the reserve, and compaction copies use the other half, in chunks,
+            // with index cleanups that raise the limits as BeginAddress advances. With deleteUntilRefused, the tombstones use their whole half.
+            long numDeleted = 0;
+            if (deleteUntilRefused)
+            {
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() =>
+                {
+                    for (; numDeleted < numKeys; numDeleted++)
+                        _ = Delete(session, numDeleted);
+                });
+                ClassicAssert.GreaterOrEqual(store.Log.TailAddress, store.DeleteLimitAddress);
+            }
+            else
+            {
+                for (; numDeleted < 512; numDeleted++)
+                    ClassicAssert.IsFalse(Delete(session, numDeleted).IsFaulted);
+            }
             store.Log.Flush(wait: true);
             _ = session.Compact(store.Log.SafeReadOnlyAddress, CompactionType.Lookup);
             _ = store.RunIndexCleanupAsync().GetAwaiter().GetResult();
@@ -565,6 +579,133 @@ namespace Tsavorite.test
                     Assert.Fail($"Timed out waiting for {what}");
                 Thread.Sleep(5);
             }
+        }
+
+        /// <summary>A state machine task that holds the state machine driver, so that no other state machine can run, until it is released.</summary>
+        sealed class DriverHolder : IStateMachineTask
+        {
+            internal readonly ManualResetEventSlim holding = new(), release = new();
+
+            public void GlobalBeforeEnteringState(SystemState nextState, StateMachineDriver stateMachineDriver)
+            {
+                if (nextState.Phase == Phase.PREPARE_INDEX_CLEANUP)
+                {
+                    holding.Set();
+                    _ = release.Wait(TimeSpan.FromMinutes(2));
+                }
+            }
+
+            public void GlobalAfterEnteringState(SystemState nextState, StateMachineDriver stateMachineDriver) { }
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void RefusedAppendWaitsForABusyDriver()
+        {
+            CreateSmallLimitStore();
+            using var session = NewSession();
+            var numKeys = InsertUntilRefused(session, 0);
+            store.Log.ShiftBeginAddress(store.Log.BeginAddress + 8 * PageSize, snapToPageStart: true);
+
+            // Another state machine holds the driver, so the index cleanup that a refused append starts waits, and appends stay refused.
+            DriverHolder holder = new();
+            ClassicAssert.IsTrue(store.stateMachineDriver.Register(new IndexCleanupSM(holder)));
+            try
+            {
+                ClassicAssert.IsTrue(holder.holding.Wait(TimeSpan.FromSeconds(30)));
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Upsert(session, numKeys, numKeys));
+                Thread.Sleep(200);
+                ClassicAssert.Less(store.IndexFloor, store.Log.BeginAddress);
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Upsert(session, numKeys, numKeys));
+            }
+            finally
+            {
+                holder.release.Set();
+            }
+
+            // Once the driver is free, the cleanup runs, and appends resume.
+            WaitFor(() => store.IndexFloor == store.Log.BeginAddress, "the index cleanup");
+            ClassicAssert.IsFalse(Upsert(session, numKeys, numKeys).IsFaulted);
+            ClassicAssert.AreEqual(numKeys, Read(session, numKeys).value);
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void EvictionWithoutDeviceStartsIndexCleanup()
+        {
+            // Without a storage device, eviction moves BeginAddress, so eviction starts index cleanups. The tail stays below the write limit, so no
+            // refused append starts one.
+            CreateStore(logMemorySize: 1L << 15, device: new NullDevice(), addressLimitSpan: SmallLimitSpan, compactionReserve: SmallReserve,
+                indexCleanupPeriod: SmallCleanupPeriod);
+            var writeLimit = store.WriteLimitAddress;
+            using var session = NewSession();
+            for (long key = 0; store.Log.BeginAddress < 2 * SmallCleanupPeriod; key++)
+                ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
+            ClassicAssert.Less(store.Log.TailAddress, writeLimit);
+
+            WaitFor(() => store.IndexFloor >= SmallCleanupPeriod, "an index cleanup started by eviction");
+            ClassicAssert.LessOrEqual(store.IndexFloor, store.Log.BeginAddress);
+            ClassicAssert.Greater(store.WriteLimitAddress, writeLimit);
+        }
+
+        struct TombstoneFindingScanFunctions : IScanIteratorFunctions
+        {
+            internal long key, address;
+            internal RecordInfo recordInfo;
+
+            public readonly bool OnStart(long beginAddress, long endAddress) => true;
+
+            public bool Reader<TSourceLogRecord>(in TSourceLogRecord logRecord, RecordMetadata recordMetadata, long numberOfRecords, out CursorRecordResult cursorRecordResult)
+                where TSourceLogRecord : ISourceLogRecord
+            {
+                cursorRecordResult = CursorRecordResult.Accept;
+                if (logRecord.Info.Tombstone && logRecord.Key.AsRef<long>() == key)
+                {
+                    address = recordMetadata.Address;
+                    recordInfo = logRecord.Info;
+                }
+                return true;
+            }
+
+            public readonly void OnException(Exception exception, long numberOfRecords) => Assert.Fail(exception.ToString());
+
+            public readonly void OnStop(bool completed, long numberOfRecords) { }
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void TombstoneEndsAChainWhosePreviousAddressIsDead()
+        {
+            // A delete appends a tombstone for the only live record of a chain, whose previous address is below BeginAddress, and elides that record.
+            // The tombstone ends the chain with kInvalidAddress rather than carrying the dead address forward, where it would decode a lap high once
+            // the log is a lap past it.
+            CreateStore(hashMod: 0, logMemorySize: 1L << 20);
+            StartBelowLap(4);
+            using var session = NewSession();
+            const long key = 5;
+            ClassicAssert.IsFalse(Upsert(session, key, 100).IsFaulted);
+            var deadUntilAddress = store.Log.TailAddress;
+
+            // Fill past the lap with keys in another bucket, then update the key; its new version's previous address is its first version.
+            for (long ii = 0; store.Log.TailAddress < kAddressLap + PageSize; ii++)
+                ClassicAssert.IsFalse(Upsert(session, ii * 1024 + 6, ii).IsFaulted);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            var liveAddress = store.Log.TailAddress;
+            ClassicAssert.IsFalse(Upsert(session, key, 200).IsFaulted);
+
+            // The first version is now below BeginAddress, and the second is in the read-only region, so the delete appends a tombstone.
+            store.Log.ShiftBeginAddress(deadUntilAddress);
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            ClassicAssert.IsFalse(Delete(session, key).IsFaulted);
+
+            TombstoneFindingScanFunctions scanFunctions = new() { key = key };
+            ClassicAssert.IsTrue(store.Log.Scan(ref scanFunctions, liveAddress, store.Log.TailAddress));
+            ClassicAssert.Greater(scanFunctions.address, kAddressLap);
+            ClassicAssert.AreEqual(kInvalidAddress, scanFunctions.recordInfo.RawPreviousAddress);
+
+            ClassicAssert.IsFalse(Read(session, key).found);
+            ClassicAssert.IsFalse(Upsert(session, key, 300).IsFaulted);
+            ClassicAssert.AreEqual(300, Read(session, key).value);
         }
 
         [Test]
