@@ -108,6 +108,27 @@ namespace Garnet.server
             }
 
             /// <summary>
+            /// Ends the replay of one database. For each transaction that never committed, reserves its session ID in this
+            /// database's store, which assigns session IDs. Then discards the buffered operations, so the next database's
+            /// replay cannot add its writes to them.
+            /// </summary>
+            /// <param name="database">The database whose log was replayed</param>
+            internal void EndDatabaseReplay(GarnetDatabase database)
+            {
+                var sessionIds = aofReplayContext.SelectMany(static context => context.activeTxns.Keys).Distinct().ToArray();
+                if (sessionIds.Length == 0)
+                    return;
+
+                database.Store.ReserveSessionIds(sessionIds);
+                foreach (var context in aofReplayContext)
+                {
+                    foreach (var group in context.activeTxns.Values)
+                        group.Discard();
+                    context.activeTxns.Clear();
+                }
+            }
+
+            /// <summary>
             /// The log still holds the records of transactions that never reached TxnCommit or TxnAbort. A new session
             /// with the same ID would have its writes taken for part of one of them on a later replay, so reserve the IDs.
             /// </summary>
@@ -172,7 +193,7 @@ namespace Garnet.server
                 if (header.opType == AofEntryType.TxnStart
                     && aofReplayContext[virtualSublogIdx].activeTxns.Remove(header.sessionID, out var incompleteGroup))
                 {
-                    logger?.LogWarning("Discarding {count} operations of an incomplete transaction for session {sessionID}; a new transaction started before it committed", incompleteGroup.Operations.Count, header.sessionID);
+                    logger?.LogWarning("Discarding {count} operations of an incomplete transaction for session {sessionId}; a new transaction started before it committed", incompleteGroup.Operations.Count, header.sessionID);
                     incompleteGroup.Discard();
                 }
 

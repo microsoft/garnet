@@ -343,6 +343,53 @@ namespace Garnet.test
             }
         }
 
+        // Session IDs are per database. An incomplete transaction in one database's AOF must not take the writes of
+        // another database whose session has the same ID.
+        [TestCase(1)]
+        [TestCase(2)]
+        public async Task RestartKeepsWritesOfAnotherDatabase(int sublogCount)
+        {
+            const int sessions = 4 * IdleSessions;
+            await CreateCrashedAofAsync(sublogCount);
+
+            var second = CreateAofServer(sublogCount, recover: true);
+            var clients = new List<GarnetClientSession>();
+            try
+            {
+                second.Start();
+                for (var c = 0; c < sessions; c++)
+                {
+                    var client = await ConnectSessionAsync();
+                    clients.Add(client);
+                    Assert.That(await client.ExecuteAsync("SELECT", "1").WaitAsync(Deadline), Is.EqualTo("OK"));
+                    Assert.That(await client.ExecuteAsync("SET", $"other:{c}", "1").WaitAsync(Deadline), Is.EqualTo("OK"));
+                }
+
+                using var writer = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+                _ = await writer.GetDatabase(0).ExecuteAsync("COMMITAOF");
+                _ = await writer.GetDatabase(1).ExecuteAsync("COMMITAOF");
+            }
+            finally
+            {
+                foreach (var client in clients)
+                    client.Dispose();
+                second.Dispose(false);
+            }
+
+            using var recovered = CreateAofServer(sublogCount, recover: true);
+            recovered.Start();
+            using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var db = reader.GetDatabase(1);
+            var lost = new List<int>();
+            for (var c = 0; c < sessions; c++)
+            {
+                if (!await db.KeyExistsAsync($"other:{c}"))
+                    lost.Add(c);
+            }
+
+            Assert.That(lost, Is.Empty, "writes to the other database were lost");
+        }
+
         // Records written after recovery must be numbered above every record in the log, applied or not, or a later
         // recovery stops at the first one that is higher.
         [TestCase(2)]
@@ -439,7 +486,7 @@ namespace Garnet.test
             // The second run must have reused the session ID, so that replay discarded the incomplete transaction
             var discarded = log.Entries
                 .Where(static entry => entry.Level == LogLevel.Warning && entry.Message.Contains("incomplete transaction"))
-                .Select(static entry => (int.Parse(entry.Field("sessionID")), int.Parse(entry.Field("count"))));
+                .Select(static entry => (int.Parse(entry.Field("sessionId")), int.Parse(entry.Field("count"))));
             Assert.That(discarded, Is.EquivalentTo(incomplete));
 
             using var reader = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
