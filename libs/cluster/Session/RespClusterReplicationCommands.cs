@@ -592,11 +592,17 @@ namespace Garnet.cluster
 #endif
 
             var payload = parseState.GetArgSliceByRef(1);
-            var applied = ProcessSyncPayload(payload.ToPointer(), payload.Length);
-            if (!applied)
+            ReadOnlySpan<byte> response;
+            if (ProcessSyncPayload(payload.ToPointer(), payload.Length))
+            {
+                response = CmdStrings.RESP_OK;
+            }
+            else
+            {
                 logger?.LogError("Failed to apply sync batch");
+                response = "-ERR Failed to apply sync batch\r\n"u8;
+            }
 
-            var response = applied ? CmdStrings.RESP_OK : "-ERR Failed to apply sync batch\r\n"u8;
             while (!RespWriteUtils.TryWriteDirect(response, ref dcurr, dend))
                 SendAndReset();
 
