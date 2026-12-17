@@ -161,6 +161,44 @@ namespace Tsavorite.core
                 : DecodePreviousAddress(recordAddress, rawPreviousAddress);
 
         /// <summary>
+        /// Clear, by compare-and-swap, every index entry that holds a main-log address below <paramref name="targetFloor"/>. Tentative entries, the
+        /// entries of tags being inserted (which hold <see cref="LogAddress.kTempInvalidAddress"/>) and read-cache entries are left alone.
+        /// </summary>
+        /// <remarks>Called by an index cleanup, while the index floor cannot change. Every entry written meanwhile holds an address at or above the
+        /// target, which the current floor also decodes.</remarks>
+        internal unsafe void ClearIndexEntriesBelow(long targetFloor, CancellationToken cancellationToken)
+        {
+            var floor = Volatile.Read(ref indexFloor);
+            var version = resizeInfo.version;
+            var tableSize = state[version].size;
+            var table = state[version].tableAligned;
+            for (long bucketIndex = 0; bucketIndex < tableSize; bucketIndex++)
+            {
+                if ((bucketIndex & 0xFFFF) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                var bucket = table + bucketIndex;
+                while (true)
+                {
+                    for (var slot = 0; slot < Constants.kOverflowBucketIndex; slot++)
+                    {
+                        ref var entryWord = ref bucket->bucket_entries[slot];
+                        HashBucketEntry entry = new() { word = Volatile.Read(ref entryWord) };
+                        if (entry.word == Constants.kInvalidEntry || entry.Tentative || entry.IsReadCache || entry.StoredAddress == kTempInvalidAddress)
+                            continue;
+                        if (DecodeIndexWord(entry.word, floor) < targetFloor)
+                            _ = Interlocked.CompareExchange(ref entryWord, Constants.kInvalidEntry, entry.word);
+                    }
+
+                    var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask;
+                    if (overflowAddress == 0)
+                        break;
+                    bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(overflowAddress);
+                }
+            }
+        }
+
+        /// <summary>
         /// LoggerFactory
         /// </summary>
         protected ILoggerFactory loggerFactory;

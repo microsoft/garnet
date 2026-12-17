@@ -43,6 +43,12 @@ namespace Tsavorite.core
 
             /// <summary>If true, the source record is elidable so we can try to elide from the tag chain (and transfer it to the FreeList if we're doing Revivification).</summary>
             internal bool elideSourceRecord;
+
+            /// <summary>If true, the record is a tombstone, which may be appended up to the delete limit rather than the write limit.</summary>
+            internal bool isTombstone;
+
+            /// <summary>If true, the record is a copy to the tail. A read's copy is skipped, rather than failing, at the write limit.</summary>
+            internal bool isCopyToTail;
         };
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -84,6 +90,15 @@ namespace Tsavorite.core
                     new LogRecord(newPhysicalAddress).PrepareForRevivification(ref sizeInfo);
                     return true;
                 }
+            }
+
+            // An append that would move the tail is refused at the write limit, or at the delete limit for a tombstone, before it allocates, so that
+            // it cannot use the space reserved for compaction copies; those continue to the allocation limit.
+            if (hlogBase.GetTailPageStartAddress() >= (options.isTombstone ? deleteLimitAddress : writeLimitAddress) && !sessionFunctions.Ctx.isCompactionSession)
+            {
+                newLogicalAddress = 0;
+                newPhysicalAddress = 0;
+                return RefuseAppend(options.isCopyToTail, options.isTombstone, out status);
             }
 
             // Spin to make sure newLogicalAddress is > recSrc.LatestLogicalAddress (the .PreviousAddress and CAS comparison value).

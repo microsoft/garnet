@@ -301,6 +301,7 @@ namespace Tsavorite.core
 
                 LockTable = new OverflowBucketLockTable<TStoreFunctions, TAllocator>(this);
                 RevivificationManager = new(this, kvSettings.RevivificationSettings, logSettings);
+                InitializeAddressLimits(kvSettings);
 
                 stateMachineDriver = kvSettings.StateMachineDriver ?? new(epoch, kvSettings.logger ?? kvSettings.loggerFactory?.CreateLogger($"StateMachineDriver"));
 
@@ -894,6 +895,9 @@ namespace Tsavorite.core
         /// </summary>
         public void Dispose()
         {
+            // Stop index cleanups before disposing what they use.
+            StopIndexCleanups();
+
             hlogBase.Dispose();
             readcacheBase?.Dispose();
             LockTable.Dispose();

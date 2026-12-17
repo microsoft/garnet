@@ -49,6 +49,12 @@ namespace Tsavorite.core
 
         /// <summary>Index resizing is in progress</summary>
         IN_PROGRESS_GROW,
+
+        /// <summary>Prepare to raise the index floor: empty the read cache, then clear the index entries and free-list entries below the target floor</summary>
+        PREPARE_INDEX_CLEANUP,
+
+        /// <summary>The index floor has been raised; the safe index floor follows once every thread has refreshed its epoch</summary>
+        IN_PROGRESS_INDEX_CLEANUP,
     };
 
     /// <summary>

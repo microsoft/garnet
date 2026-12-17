@@ -80,6 +80,10 @@ namespace Tsavorite.core
             internal RevivificationStats RevivificationStats = new();
             public bool isAcquiredTransactional;
 
+            /// <summary>Whether this is a compaction's session, whose copies to the tail may use the space below the allocation limit that appends
+            /// by user operations may not.</summary>
+            internal bool isCompactionSession;
+
             public TsavoriteExecutionContext(int sessionID)
             {
                 SessionState = SystemState.Make(Phase.REST, 1);

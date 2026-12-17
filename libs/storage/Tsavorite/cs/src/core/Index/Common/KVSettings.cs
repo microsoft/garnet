@@ -204,6 +204,25 @@ namespace Tsavorite.core
         /// </summary>
         public StateMachineDriver StateMachineDriver = null;
 
+        /// <summary>Default <see cref="CompactTriggerSpan"/>: 32 TiB.</summary>
+        public const long DefaultCompactTriggerSpan = 1L << 45;
+
+        /// <summary>
+        /// The live span of the log, TailAddress - BeginAddress, at which <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.IsCompactionNeeded"/>
+        /// becomes true. Tsavorite does not compact the log on its own: the application compacts it to keep the live span well below the address
+        /// limits (see <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.WriteLimitAddress"/>).
+        /// </summary>
+        public long CompactTriggerSpan = DefaultCompactTriggerSpan;
+
+        /// <summary>Test hook: if nonzero, the span of addresses above the index floor that the log may allocate, instead of 2^47.</summary>
+        internal long AddressLimitSpan;
+
+        /// <summary>Test hook: if nonzero, the reserve below the allocation limit that only compaction copies and tombstones may use, instead of 8 TiB.</summary>
+        internal long CompactionReserve;
+
+        /// <summary>Test hook: if nonzero, the advance of BeginAddress after which a background index cleanup runs, instead of 16 TiB.</summary>
+        internal long IndexCleanupPeriod;
+
         /// <summary>
         /// Default maximum size of a key stored inline in the in-memory portion of the main log; this is the maximum inline size for <see cref="RecordDataHeader.KeyLength"/>.
         /// </summary>
