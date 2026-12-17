@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Runtime.CompilerServices;
 
 namespace Tsavorite.core
@@ -17,8 +18,10 @@ namespace Tsavorite.core
         /// is not deleted from disk. Caller is responsible for truncating the physical log on disk by taking a checkpoint or calling Log.Truncate
         /// </summary>
         /// <remarks>
-        /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
-        /// which is the returned address.
+        /// <para><paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
+        /// which is the returned address.</para>
+        /// <para>Compaction copies may use the space below <see cref="AllocationLimitAddress"/> that appends by user operations may not. To keep its
+        /// copies within that space, compaction may run in chunks, shifting BeginAddress after each; see <see cref="GetCompactionChunkEnd"/>.</para>
         /// </remarks>
         /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>).</param>
         /// <param name="untilAddress">Compact log until this address</param>
@@ -27,13 +30,58 @@ namespace Tsavorite.core
         internal long Compact<TInput, TOutput, TContext, TCompactionFunctions>(TCompactionFunctions cf, long untilAddress, CompactionType compactionType)
             where TCompactionFunctions : ICompactionFunctions
         {
-            return compactionType switch
+            if (compactionType is not CompactionType.Scan and not CompactionType.Lookup)
+                throw new TsavoriteException("Invalid compaction type");
+
+            while (true)
             {
-                CompactionType.Scan => CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(cf, untilAddress),
-                CompactionType.Lookup => CompactLookup<TInput, TOutput, TContext, TCompactionFunctions>(cf, untilAddress),
-                _ => throw new TsavoriteException("Invalid compaction type"),
-            };
+                var chunkUntilAddress = GetCompactionChunkEnd(untilAddress, compactionType);
+                var compactedUntilAddress = compactionType == CompactionType.Scan
+                    ? CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress)
+                    : CompactLookup<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress);
+                if (chunkUntilAddress >= untilAddress || compactedUntilAddress >= untilAddress)
+                    return compactedUntilAddress;
+            }
         }
+
+        /// <summary>
+        /// The end of the next compaction chunk, which starts at BeginAddress.
+        /// </summary>
+        /// <remarks>
+        /// <para>Appends by user operations stop at the write limit and tombstones at the delete limit, so the space from the delete limit, or from the
+        /// tail if it is higher, to the allocation limit is left for compaction copies. A copy may take more space than its source record, because a
+        /// record never spans pages, so a chunk is at most half of that space. When that space is low and BeginAddress is above the index floor, an index
+        /// cleanup first raises the limits. A chunk is at least two pages, so compaction always progresses where a chunk holds no live record.</para>
+        /// <para>A Lookup compaction always runs in such chunks, each of which costs little more than its scan. A Scan compaction rescans the log above
+        /// each chunk, so it runs in one pass while all of its copies fit below the write limit less the reserve.</para>
+        /// </remarks>
+        private long GetCompactionChunkEnd(long untilAddress, CompactionType compactionType)
+        {
+            var beginAddress = hlogBase.BeginAddress;
+            var remaining = untilAddress - beginAddress;
+            if (remaining <= 0)
+                return untilAddress;
+
+            if (compactionType == CompactionType.Scan && hlogBase.GetTailAddress() + 2 * remaining <= WriteLimitAddress - compactionReserve)
+                return untilAddress;
+
+            var minimumChunk = 2 * hlogBase.GetPageSize();
+            var room = GetCompactionCopyRoom();
+            if (room < 2 * minimumChunk && beginAddress > IndexFloor && !epoch.ThisInstanceProtected())
+            {
+                _ = RunIndexCleanupAsync().GetAwaiter().GetResult();
+                beginAddress = hlogBase.BeginAddress;
+                remaining = untilAddress - beginAddress;
+                room = GetCompactionCopyRoom();
+            }
+
+            var chunk = Math.Max(room / 2, minimumChunk);
+            return remaining <= chunk ? untilAddress : beginAddress + chunk;
+        }
+
+        /// <summary>The space below the allocation limit that neither appends by user operations nor tombstones can take from compaction copies.</summary>
+        private long GetCompactionCopyRoom()
+            => AllocationLimitAddress - Math.Max(hlogBase.GetTailAddress(), DeleteLimitAddress);
 
         /// <summary>
         /// Verify that a copy to the tail succeeded. Compaction drops the source records by shifting BeginAddress past them, so a copy that
@@ -84,6 +132,7 @@ namespace Tsavorite.core
                 throw new TsavoriteException("Can compact only until Log.SafeReadOnlyAddress");
 
             using var storeSession = NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new());
+            storeSession.ctx.isCompactionSession = true;
             var storebContext = storeSession.BasicContext;
 
             using (var iter1 = Log.Scan(Log.BeginAddress, untilAddress))
@@ -136,6 +185,7 @@ namespace Tsavorite.core
             var originalUntilAddress = untilAddress;
 
             using var storeSession = NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new());
+            storeSession.ctx.isCompactionSession = true;
             var storebContext = storeSession.BasicContext;
 
             var tempKVSettings = new KVSettings(baseDir: null, loggerFactory: loggerFactory)

@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace Tsavorite.core
@@ -221,7 +222,7 @@ namespace Tsavorite.core
         {
             WriteAsync(
                 alignedSourceAddress,
-                (int)(segmentSizeBits < 64 ? alignedDestinationAddress >> segmentSizeBits : 0),
+                GetSegmentId(alignedDestinationAddress),
                 alignedDestinationAddress & segmentSizeMask,
                 numBytesToWrite, callback, context);
         }
@@ -236,14 +237,27 @@ namespace Tsavorite.core
         /// <param name="context"></param>
         public void ReadAsync(ulong alignedSourceAddress, IntPtr alignedDestinationAddress, uint aligned_read_length, DeviceIOCompletionCallback callback, object context)
         {
-            var segment = segmentSizeBits < 64 ? alignedSourceAddress >> segmentSizeBits : 0;
-
             ReadAsync(
-                (int)segment,
+                GetSegmentId(alignedSourceAddress),
                 alignedSourceAddress & segmentSizeMask,
                 alignedDestinationAddress,
                 aligned_read_length, callback, context);
         }
+
+        /// <summary>The id of the segment that holds <paramref name="address"/>. Segment ids are 32-bit, so an address in a higher segment throws
+        /// rather than reaching another segment's file.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private int GetSegmentId(ulong address)
+        {
+            var segment = segmentSizeBits < 64 ? address >> segmentSizeBits : 0;
+            if (segment > int.MaxValue)
+                ThrowSegmentIdOutOfRange(address);
+            return (int)segment;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ThrowSegmentIdOutOfRange(ulong address)
+            => throw new TsavoriteAddressSpaceFullException($"Address {address} is beyond the 2^31 segments of {segmentSize} bytes that device {FileName} can name");
 
         /// <summary>
         /// <see cref="IDevice.RemoveSegmentAsync(int, AsyncCallback, IAsyncResult)"/>
@@ -442,13 +456,14 @@ namespace Tsavorite.core
         /// <param name="result"></param>
         public virtual void TruncateUntilAddressAsync(long toAddress, AsyncCallback callback, IAsyncResult result)
         {
-            if ((int)(toAddress >> segmentSizeBits) <= startSegment)
+            var toSegment = GetSegmentId((ulong)toAddress);
+            if (toSegment <= startSegment)
             {
                 callback(result);
                 return;
             }
             // Truncate only up to segment boundary if address is not aligned
-            TruncateUntilSegmentAsync((int)(toAddress >> segmentSizeBits), callback, result);
+            TruncateUntilSegmentAsync(toSegment, callback, result);
         }
 
         /// <summary>
@@ -457,7 +472,7 @@ namespace Tsavorite.core
         /// <param name="toAddress"></param>
         public virtual void TruncateUntilAddress(long toAddress)
         {
-            if ((int)(toAddress >> segmentSizeBits) <= startSegment)
+            if (GetSegmentId((ulong)toAddress) <= startSegment)
                 return;
 
             using (ManualResetEventSlim completionEvent = new(false))

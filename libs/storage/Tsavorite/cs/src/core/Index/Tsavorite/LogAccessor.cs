@@ -138,6 +138,10 @@ namespace Tsavorite.core
                 if (epochAcquired)
                     store.epoch.Suspend();
             }
+
+            // An index cleanup raises the store's address limits once BeginAddress has moved far enough.
+            if (ReferenceEquals(allocatorBase, store.hlogBase))
+                store.OnBeginAddressAdvanced();
         }
 
         /// <summary>

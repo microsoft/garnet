@@ -219,7 +219,8 @@ namespace Tsavorite.core
             AllocateOptions allocOptions = new()
             {
                 recycle = true,
-                elideSourceRecord = stackCtx.recSrc.HasMainLogSrc && CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcLogRecord.Info)
+                elideSourceRecord = stackCtx.recSrc.HasMainLogSrc && CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcLogRecord.Info),
+                isTombstone = true
             };
 
             // If the source record is elidable we will detach it from the tag chain below, after the CAS, by carrying its

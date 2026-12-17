@@ -13,7 +13,12 @@ namespace Tsavorite.core
     /// </summary>
     public struct HybridLogRecoveryInfo
     {
+        /// <summary>The version written for a checkpoint of a log that has stayed below 2^47 (<see cref="LogAddress.kAddressLap"/>).</summary>
         public const int CheckpointVersion = 7;
+
+        /// <summary>The version written for a checkpoint of a log that has reached 2^47. Its format is the same as <see cref="CheckpointVersion"/>'s;
+        /// the higher number makes binaries that predate address rollover, which accept only version 7, refuse it.</summary>
+        public const int RolledOverCheckpointVersion = 8;
 
         /// <summary>
         /// HybridLogRecoveryVersion 
@@ -130,8 +135,8 @@ namespace Tsavorite.core
             var value = reader.ReadLine();
             var cversion = int.Parse(value);
 
-            if (cversion != CheckpointVersion)
-                throw new TsavoriteException($"Invalid checkpoint version {cversion} encountered, current version is {CheckpointVersion}, cannot recover with this checkpoint");
+            if (cversion != CheckpointVersion && cversion != RolledOverCheckpointVersion)
+                throw new TsavoriteException($"Invalid checkpoint version {cversion} encountered, current version is {CheckpointVersion} or {RolledOverCheckpointVersion}, cannot recover with this checkpoint");
 
             hybridLogRecoveryVersion = cversion;
 
@@ -226,6 +231,12 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// The checkpoint version to write: <see cref="RolledOverCheckpointVersion"/> once the log has reached 2^47, else <see cref="CheckpointVersion"/>
+        /// </summary>
+        public readonly int WrittenCheckpointVersion
+            => Math.Max(finalLogicalAddress, flushedLogicalAddress) >= LogAddress.kAddressLap ? RolledOverCheckpointVersion : CheckpointVersion;
+
+        /// <summary>
         /// Write info to byte array
         /// </summary>
         public readonly byte[] ToByteArray()
@@ -234,7 +245,7 @@ namespace Tsavorite.core
             {
                 using (StreamWriter writer = new(ms))
                 {
-                    writer.WriteLine(CheckpointVersion); // checkpoint version
+                    writer.WriteLine(WrittenCheckpointVersion); // checkpoint version
                     writer.WriteLine(Checksum());
 
                     writer.WriteLine(guid);

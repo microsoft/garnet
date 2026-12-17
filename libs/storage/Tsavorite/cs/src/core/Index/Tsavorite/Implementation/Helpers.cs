@@ -218,7 +218,13 @@ namespace Tsavorite.core
             // never back to a superseded read-cache address), which is what makes the operation correct without a bucket latch.
             var result = stackCtx.hei.TryCAS(newLogicalAddress);
             if (result)
+            {
+                // A linked record's previous address is below it by less than 2^47, so it decodes to the chain address it was given.
+                Debug.Assert(IsStoredSentinel(newLogRecord.Info.RawPreviousAddress)
+                        || newLogRecord.Info.DecodePreviousAddress(newLogicalAddress) == stackCtx.recSrc.LatestLogicalAddress,
+                    $"The record at {AddressString(newLogicalAddress)} has previous address {StoredAddressString(newLogRecord.Info.RawPreviousAddress)}, which does not decode to {AddressString(stackCtx.recSrc.LatestLogicalAddress)}");
                 newLogRecord.InfoRef.UnsealAndValidate();
+            }
             return result;
         }
 

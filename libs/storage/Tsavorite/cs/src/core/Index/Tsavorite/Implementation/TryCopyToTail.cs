@@ -30,7 +30,7 @@ namespace Tsavorite.core
             var sizeInfo = new RecordSizeInfo() { FieldInfo = inputLogRecord.GetRecordFieldInfo() };
             hlog.PopulateRecordSizeInfo(ref sizeInfo);
 
-            var allocOptions = new AllocateOptions() { recycle = true };
+            var allocOptions = new AllocateOptions() { recycle = true, isCopyToTail = true };
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
             var newLogRecord = WriteNewRecordInfo(inputLogRecord, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, inNewVersion: sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);

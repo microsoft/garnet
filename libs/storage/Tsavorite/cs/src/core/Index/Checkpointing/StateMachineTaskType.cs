@@ -33,5 +33,10 @@ namespace Tsavorite.core
         /// Waiting for the hybrid log flush to complete (SnapshotCheckpointSMTask).
         /// </summary>
         SnapshotCheckpointSMTaskHybridLogFlushed,
+
+        /// <summary>
+        /// Waiting for the index cleanup's scan of the index and free lists to complete (IndexCleanupSMTask).
+        /// </summary>
+        IndexCleanupSMTaskScan,
     }
 }

@@ -88,4 +88,21 @@ namespace Tsavorite.core
             UnreadableTokenCount = unreadableTokenCount;
         }
     }
+
+    /// <summary>
+    /// Thrown when an allocation would move a log's tail past one of its address limits. A <see cref="TsavoriteKV{TStoreFunctions, TAllocator}"/>
+    /// refuses an append by a user operation at its write limit, and a tombstone append at its delete limit; compaction copies continue to its
+    /// allocation limit, which no allocation passes. Compacting or truncating the log moves BeginAddress, after which an index cleanup raises
+    /// the limits. A log on a storage device also ends after 2^31 device segments.
+    /// </summary>
+    public class TsavoriteAddressSpaceFullException : TsavoriteException
+    {
+        /// <summary>
+        /// Throw an address-space-full exception with message
+        /// </summary>
+        /// <param name="message"></param>
+        public TsavoriteAddressSpaceFullException(string message) : base(message)
+        {
+        }
+    }
 }

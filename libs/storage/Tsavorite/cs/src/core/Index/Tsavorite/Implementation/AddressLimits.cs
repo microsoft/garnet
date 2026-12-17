@@ -1,0 +1,324 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Runtime.CompilerServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
+
+namespace Tsavorite.core
+{
+#pragma warning disable IDE0065 // Misplaced using directive
+    using static LogAddress;
+
+    // Partial file for the address limits, which keep every stored address decodable, and for the index cleanup that raises them.
+    // A stored address keeps the low 47 bits of an address (see LogAddress), so the log may hold at most 2^47 bytes above the index floor.
+    public partial class TsavoriteKV<TStoreFunctions, TAllocator> : TsavoriteBase
+        where TStoreFunctions : IStoreFunctions
+        where TAllocator : IAllocator<TStoreFunctions>
+    {
+        /// <summary>Default compaction reserve below the allocation limit: 8 TiB.</summary>
+        internal const long DefaultCompactionReserve = 1L << 43;
+
+        /// <summary>Default advance of BeginAddress after which a background index cleanup runs: 16 TiB.</summary>
+        internal const long DefaultIndexCleanupPeriod = 1L << 44;
+
+        /// <summary>The longest wait between attempts to start an index cleanup while another state machine runs.</summary>
+        const int MaxIndexCleanupRetryDelayMs = 100;
+
+        /// <summary>The span of addresses above the safe index floor that the log may allocate: <see cref="kAddressLap"/>, or less in tests.</summary>
+        internal long addressLimitSpan;
+
+        /// <summary>The configured compaction reserve; <see cref="UpdateAddressLimits"/> uses less where a device ends the log sooner.</summary>
+        internal long compactionReserve;
+
+        /// <summary>A background index cleanup runs when BeginAddress enters a later multiple of this than the index floor.</summary>
+        internal long indexCleanupPeriod;
+
+        /// <summary>See <see cref="KVSettings.CompactTriggerSpan"/>.</summary>
+        internal long compactTriggerSpan;
+
+        /// <summary>Appends by user operations are refused once the tail's page starts at or above this address.</summary>
+        internal long writeLimitAddress;
+
+        /// <summary>Tombstone appends are refused once the tail's page starts at or above this address.</summary>
+        internal long deleteLimitAddress;
+
+        /// <summary>Set while a background index cleanup is requested or running; see <see cref="RequestIndexCleanup"/>.</summary>
+        int indexCleanupRequested;
+
+        /// <summary>Set when a refused append asks for an index cleanup although BeginAddress has not entered a later cleanup period.</summary>
+        int indexCleanupForced;
+
+        /// <summary>The background task that runs requested index cleanups, if one has started.</summary>
+        Task indexCleanupTask;
+
+        /// <summary>Cancelled to stop index cleanups, by <see cref="Dispose"/> and by <see cref="Reset"/>.</summary>
+        CancellationTokenSource indexCleanupCts = new();
+
+        /// <summary>
+        /// Appends by user operations, which an insert or a copy-update needs, are refused with <see cref="TsavoriteAddressSpaceFullException"/> once
+        /// the tail reaches this address. Reads, in-place updates and record revivification continue, and a read skips copying its record to the tail.
+        /// </summary>
+        /// <remarks>
+        /// A stored address keeps 47 bits, so the log may hold at most 2^47 bytes above the <see cref="TsavoriteBase.IndexFloor"/>, which follows
+        /// BeginAddress. The write limit is the <see cref="AllocationLimitAddress"/> less a reserve that compaction copies and tombstones may use.
+        /// Compacting or truncating the log moves BeginAddress, and an index cleanup then raises the index floor to it, which raises every limit.
+        /// Tsavorite runs that cleanup in the background (see <see cref="RunIndexCleanupAsync"/>).
+        /// </remarks>
+        public long WriteLimitAddress => Volatile.Read(ref writeLimitAddress);
+
+        /// <summary>
+        /// Tombstone appends, which a Delete (or an RMW that deletes) needs for a record outside the mutable region, are refused with
+        /// <see cref="TsavoriteAddressSpaceFullException"/> once the tail reaches this address, halfway between <see cref="WriteLimitAddress"/> and
+        /// <see cref="AllocationLimitAddress"/>. So a store that is full of live data can delete keys and then compact.
+        /// </summary>
+        public long DeleteLimitAddress => Volatile.Read(ref deleteLimitAddress);
+
+        /// <summary>
+        /// No allocation reaches this address, compaction copies included: the index floor plus 2^47, or less for a log on a storage device whose
+        /// 2^31 segments end sooner.
+        /// </summary>
+        public long AllocationLimitAddress => Volatile.Read(ref hlogBase.allocationLimitAddress);
+
+        /// <summary>The live span of the log: TailAddress - BeginAddress. Compaction keeps it below the address limits; see <see cref="IsCompactionNeeded"/>.</summary>
+        public long LiveSpan => hlogBase.GetTailAddress() - hlogBase.BeginAddress;
+
+        /// <summary>The space left for appends by user operations: <see cref="WriteLimitAddress"/> - TailAddress, or 0 once the tail is past the write limit.</summary>
+        public long WriteHeadroom => Math.Max(0, WriteLimitAddress - hlogBase.GetTailAddress());
+
+        /// <summary>
+        /// Whether <see cref="LiveSpan"/> has reached <see cref="KVSettings.CompactTriggerSpan"/>, so the application should compact the log.
+        /// Tsavorite does not compact on its own.
+        /// </summary>
+        public bool IsCompactionNeeded => LiveSpan >= compactTriggerSpan;
+
+        /// <summary>Validate the address-limit settings, and set the initial limits.</summary>
+        private void InitializeAddressLimits(KVSettings kvSettings)
+        {
+            addressLimitSpan = kvSettings.AddressLimitSpan > 0 ? kvSettings.AddressLimitSpan : kAddressLap;
+            compactionReserve = kvSettings.CompactionReserve > 0 ? kvSettings.CompactionReserve : DefaultCompactionReserve;
+            indexCleanupPeriod = kvSettings.IndexCleanupPeriod > 0 ? kvSettings.IndexCleanupPeriod : DefaultIndexCleanupPeriod;
+            compactTriggerSpan = kvSettings.CompactTriggerSpan;
+
+            var pageSize = hlogBase.GetPageSize();
+            if (addressLimitSpan > kAddressLap)
+                throw new TsavoriteException($"{nameof(KVSettings.AddressLimitSpan)} {addressLimitSpan} must not exceed 2^{kStoredAddressBits}");
+            if (compactionReserve < 4 * pageSize || compactionReserve > addressLimitSpan / 8)
+                throw new TsavoriteException($"The compaction reserve {compactionReserve} must be at least 4 log pages ({4 * pageSize}) and at most an eighth of the address limit span {addressLimitSpan}");
+            if (compactTriggerSpan <= 0)
+                throw new TsavoriteException($"{nameof(KVSettings.CompactTriggerSpan)} must be positive");
+
+            // An index entry's read-cache address is decoded within 2^46 of the read cache's HeadAddress.
+            if (UseReadCache && readcacheBase.MaxMemorySizeBytes >= kAddressLap / 2)
+                throw new TsavoriteException($"The read cache memory size {readcacheBase.MaxMemorySizeBytes} must be less than 2^{kStoredAddressBits - 1}");
+
+            hlogBase.beginAddressAdvancedCallback = OnBeginAddressAdvanced;
+            UpdateAddressLimits();
+        }
+
+        /// <summary>
+        /// Set the address limits from the safe index floor. The allocation limit is the floor plus <see cref="addressLimitSpan"/>, or the device
+        /// limit if that is lower; the write limit is the compaction reserve below it, and the delete limit is halfway between them.
+        /// </summary>
+        internal void UpdateAddressLimits()
+        {
+            var floor = Volatile.Read(ref safeIndexFloor);
+            hlogBase.SetAllocationLimitAddress(floor + addressLimitSpan);
+            var allocationLimit = Volatile.Read(ref hlogBase.allocationLimitAddress);
+
+            // A device whose segment ids end the log sooner gets a proportionally smaller reserve.
+            var reserve = Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8);
+            Volatile.Write(ref writeLimitAddress, allocationLimit - reserve);
+            Volatile.Write(ref deleteLimitAddress, allocationLimit - reserve / 2);
+        }
+
+        /// <summary>Raise the index floor; an index cleanup calls this once no index entry or free-list entry below it remains.</summary>
+        internal void RaiseIndexFloor(long floor) => _ = Utility.MonotonicUpdate(ref indexFloor, floor, out _);
+
+        /// <summary>Raise the safe index floor, and with it the address limits; an index cleanup calls this once every thread decodes with a floor at or above it.</summary>
+        internal void RaiseSafeIndexFloor(long floor)
+        {
+            if (Utility.MonotonicUpdate(ref safeIndexFloor, floor, out _))
+                UpdateAddressLimits();
+        }
+
+        /// <summary>Set both index floors and the address limits, for a store that is not running: after recovery, Reset, or the start of a log at an address.</summary>
+        internal void SetIndexFloor(long floor)
+        {
+            Volatile.Write(ref indexFloor, floor);
+            Volatile.Write(ref safeIndexFloor, floor);
+            UpdateAddressLimits();
+        }
+
+        /// <summary>An index cleanup's scan: clear the index entries and revivification free-list entries below <paramref name="targetFloor"/>.</summary>
+        internal void ClearAddressesBelowFloorTarget(long targetFloor, CancellationToken cancellationToken)
+        {
+            ClearIndexEntriesBelow(targetFloor, cancellationToken);
+            RevivificationManager.ClearFreeRecordPool();
+        }
+
+        /// <summary>
+        /// Refuse an append at the write or delete limit. A read's copy to the tail is skipped with <see cref="OperationStatus.SUCCESS"/>; any other
+        /// append throws <see cref="TsavoriteAddressSpaceFullException"/>.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool RefuseAppend(bool isCopyToTail, bool isTombstone, out OperationStatus status)
+        {
+            // Only an index cleanup raises the limits, and it raises them only if BeginAddress is above the index floor.
+            if (hlogBase.BeginAddress > Volatile.Read(ref indexFloor))
+                RequestIndexCleanup(force: true);
+
+            if (isCopyToTail)
+            {
+                status = OperationStatus.SUCCESS;
+                return false;
+            }
+
+            var limitName = isTombstone ? "delete" : "write";
+            var limitAddress = isTombstone ? DeleteLimitAddress : WriteLimitAddress;
+            throw new TsavoriteAddressSpaceFullException($"The log address space is full: TailAddress {hlogBase.GetTailAddress()} has reached the {limitName} limit"
+                + $" {limitAddress} (BeginAddress {hlogBase.BeginAddress}, index floor {IndexFloor}). Compact or truncate the log so that BeginAddress"
+                + " advances; an index cleanup then raises the limits.");
+        }
+
+        /// <summary>Start a background index cleanup if BeginAddress has entered a later index cleanup period than the index floor.</summary>
+        internal void OnBeginAddressAdvanced()
+        {
+            if (IsIndexCleanupDue())
+                RequestIndexCleanup(force: false);
+        }
+
+        /// <summary>Whether BeginAddress has entered a later multiple of <see cref="indexCleanupPeriod"/> than the index floor.</summary>
+        private bool IsIndexCleanupDue()
+        {
+            var floor = Volatile.Read(ref indexFloor);
+            var beginAddress = hlogBase.BeginAddress;
+            return beginAddress > floor && beginAddress / indexCleanupPeriod != floor / indexCleanupPeriod;
+        }
+
+        /// <summary>
+        /// Start a background task that runs index cleanups until the index floor is in BeginAddress's cleanup period, unless one is running. If
+        /// <paramref name="force"/> is set, it runs a cleanup whenever BeginAddress is above the floor.
+        /// </summary>
+        internal void RequestIndexCleanup(bool force)
+        {
+            if (force)
+                Volatile.Write(ref indexCleanupForced, 1);
+            if (Interlocked.CompareExchange(ref indexCleanupRequested, 1, 0) != 0)
+                return;
+            indexCleanupTask = Task.Run(RunRequestedIndexCleanupsAsync);
+        }
+
+        private async Task RunRequestedIndexCleanupsAsync()
+        {
+            var token = indexCleanupCts.Token;
+            var failed = false;
+            try
+            {
+                while (!token.IsCancellationRequested)
+                {
+                    var force = Interlocked.Exchange(ref indexCleanupForced, 0) != 0;
+                    if (!force && !IsIndexCleanupDue())
+                        break;
+                    _ = await RunIndexCleanupAsync(token).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+            }
+            catch (Exception ex)
+            {
+                failed = true;
+                logger?.LogError(ex, "Background index cleanup failed");
+            }
+            finally
+            {
+                Volatile.Write(ref indexCleanupRequested, 0);
+            }
+
+            // A request made after the loop's last check, while the flag was still set, did not start a task, so check once more.
+            if (!failed && !token.IsCancellationRequested && (Volatile.Read(ref indexCleanupForced) != 0 || IsIndexCleanupDue()))
+                RequestIndexCleanup(force: false);
+        }
+
+        /// <summary>
+        /// Run an index cleanup: empty the read cache, clear the index entries and revivification free-list entries that refer below BeginAddress,
+        /// and raise the index floor to BeginAddress, which raises the address limits (see <see cref="WriteLimitAddress"/>). Tsavorite runs a cleanup
+        /// in the background when BeginAddress advances by 16 TiB and when an append is refused at a limit; this method is for operators and tests.
+        /// </summary>
+        /// <remarks>A cleanup scans the whole hash index. It runs through the store's state machine driver, so if a checkpoint or another state
+        /// machine is running, this waits for it to finish first.</remarks>
+        /// <returns>False if the index floor is already at BeginAddress, so there is nothing to do; otherwise true once a cleanup has completed.</returns>
+        public async Task<bool> RunIndexCleanupAsync(CancellationToken cancellationToken = default)
+        {
+            if (epoch.ThisInstanceProtected())
+                throw new TsavoriteException("Cannot run an index cleanup from an epoch-protected thread");
+
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, indexCleanupCts.Token);
+            var token = linkedCts.Token;
+            var retryDelayMs = 1;
+            while (true)
+            {
+                if (Volatile.Read(ref indexFloor) >= hlogBase.BeginAddress)
+                    return false;
+
+                IndexCleanupSMTask<TStoreFunctions, TAllocator> cleanupTask = new(this, token);
+
+                // Only the scan observes the token: the driver then always waits for the scan to end, so the scan cannot outlive a cancelled cleanup.
+                if (await stateMachineDriver.RunAsync(new IndexCleanupSM(cleanupTask)).ConfigureAwait(false))
+                    return true;
+
+                // Another state machine is running; try again after it ends.
+                await Task.Delay(retryDelayMs, token).ConfigureAwait(false);
+                retryDelayMs = Math.Min(2 * retryDelayMs, MaxIndexCleanupRetryDelayMs);
+            }
+        }
+
+        /// <summary>Stop index cleanups, waiting for a running one to end unless this thread is epoch-protected.</summary>
+        private void StopIndexCleanups()
+        {
+            indexCleanupCts.Cancel();
+            var task = indexCleanupTask;
+            if (task is not null && !epoch.ThisInstanceProtected())
+            {
+                // The task logs its own failures.
+                try { task.GetAwaiter().GetResult(); } catch { }
+            }
+        }
+
+        /// <summary>Allow index cleanups again after <see cref="StopIndexCleanups"/>, for a store that continues after Reset.</summary>
+        private void RestartIndexCleanups()
+        {
+            indexCleanupCts = new();
+            indexCleanupTask = null;
+            Volatile.Write(ref indexCleanupForced, 0);
+            Volatile.Write(ref indexCleanupRequested, 0);
+        }
+
+        /// <summary>
+        /// Test hook: start the log of an empty store at <paramref name="startAddress"/>, a page-aligned address, as if earlier history had been
+        /// truncated. The index floor starts there too. If <paramref name="readCacheStartAddress"/> is nonzero, the read cache's log starts there.
+        /// </summary>
+        internal void StartLogAtAddress(long startAddress, long readCacheStartAddress = 0)
+        {
+            if (hlogBase.GetTailAddress() != FirstValidAddress || hlogBase.BeginAddress != FirstValidAddress)
+                throw new TsavoriteException("The log can be started at an address only while the store is empty");
+            if (hlogBase.GetOffsetOnPage(startAddress) != 0 || startAddress < 0)
+                throw new TsavoriteException($"The log start address {startAddress} must be page-aligned");
+
+            var address = startAddress + FirstValidAddress;
+            hlogBase.RecoveryReset(address, address, address, address);
+            SetIndexFloor(address);
+
+            if (readCacheStartAddress != 0)
+            {
+                if (!UseReadCache || readcacheBase.GetOffsetOnPage(readCacheStartAddress) != 0 || readCacheStartAddress < 0)
+                    throw new TsavoriteException($"The read cache start address {readCacheStartAddress} must be page-aligned, in a store with a read cache");
+                var readCacheAddress = readCacheStartAddress + FirstValidAddress;
+                readcacheBase.RecoveryReset(readCacheAddress, readCacheAddress, readCacheAddress, readCacheAddress);
+            }
+        }
+    }
+}
