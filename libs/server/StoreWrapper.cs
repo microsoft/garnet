@@ -95,6 +95,37 @@ namespace Garnet.server
         public IGarnetServer[] Servers => servers;
 
         /// <summary>
+        /// Close the connections whose session ID has been reserved, because the log still holds an incomplete transaction
+        /// with that ID. A connection made earlier is not covered by the reservation, and its writes could be taken for part of
+        /// that transaction. The client reconnects and gets a new session ID.
+        /// </summary>
+        /// <returns>The number of connections closed</returns>
+        public int CloseConnectionsHoldingReservedSessionIds()
+        {
+            // Without an AOF nothing is replayed, so no session ID is reserved
+            if (!serverOptions.EnableAOF)
+                return 0;
+
+            var closed = 0;
+            foreach (var server in servers)
+            {
+                if (server is not GarnetServerBase garnetServer)
+                    continue;
+
+                foreach (var consumer in garnetServer.ActiveConsumers())
+                {
+                    if (consumer is not RespServerSession session || !session.TryKillIfHoldingReservedSessionId(out var sessionId, out var endpoint))
+                        continue;
+
+                    closed++;
+                    logger?.LogWarning("Closed connection {endpoint}: session ID {sessionId} is already in use in the AOF", endpoint, sessionId);
+                }
+            }
+
+            return closed;
+        }
+
+        /// <summary>
         /// Access control list governing all commands
         /// </summary>
         public readonly AccessControlList accessControlList;

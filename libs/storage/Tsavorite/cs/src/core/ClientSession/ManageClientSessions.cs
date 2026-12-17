@@ -61,6 +61,10 @@ namespace Tsavorite.core
                 reservedSessionIds = reservedSessionIds.Concat(sessionIds).ToFrozenSet();
         }
 
+        /// <summary>Whether the session ID is reserved, so that it is never assigned to a new session.</summary>
+        /// <param name="sessionId">Session ID</param>
+        public bool IsSessionIdReserved(int sessionId) => reservedSessionIds.Contains(sessionId);
+
         /// <summary>Make all reserved session IDs assignable again. For tests.</summary>
         internal void ClearReservedSessionIds()
         {
