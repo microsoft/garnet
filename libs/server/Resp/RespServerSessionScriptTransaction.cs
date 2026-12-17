@@ -41,7 +41,16 @@ namespace Garnet.server
                 return;
             }
 
-            CheckTransactionLocks(cmd, out var usesLockedKeys, out var usesOtherKeys);
+            CheckTransactionLocks(cmd, out var usesLockedKeys, out var usesOtherKeys, out var slotsVerified);
+
+            // EXEC verified the slots of the keys it was given. Don't verify them again while holding their locks, because
+            // that can wait for a migration, or for the locks. Writes on a replica are redirected before that.
+            if (clusterSession != null && !(usesLockedKeys && slotsVerified) && (!usesLockedKeys || storeWrapper.clusterProvider.IsReplica()))
+            {
+                if (!CanServeSlot(cmd))
+                    return;
+                slotsVerified = true;
+            }
 
             if (!usesLockedKeys)
             {
@@ -49,14 +58,14 @@ namespace Garnet.server
                 return;
             }
 
-            if (usesOtherKeys)
+            if (usesOtherKeys || !slotsVerified)
             {
                 _ = AbortWithErrorMessage(CmdStrings.RESP_ERR_SCRIPT_MIXED_KEYS_IN_TXN);
                 return;
             }
 
-            // These need a lock on the Vector Set metadata, which the transaction only takes for a VADD outside of the script
-            if (cmd is RespCommand.VADD or RespCommand.XVCREATE)
+            // These need locks that the transaction only takes for a VADD outside of the script, or lock the key themselves
+            if (cmd is RespCommand.VADD or RespCommand.XVCREATE or RespCommand.XVIMPORT)
             {
                 _ = AbortWithErrorMessage(CmdStrings.RESP_ERR_SCRIPT_VADD_IN_TXN);
                 return;
@@ -85,25 +94,33 @@ namespace Garnet.server
         /// <summary>
         /// SET without options for a script that runs inside the transaction of <see cref="TransactionOwner"/>.
         /// </summary>
-        /// <returns>False if this node does not serve the key</returns>
+        /// <returns>False if this node does not serve the key, so the command must run through the RESP path</returns>
         internal bool TrySetInTransaction(PinnedSpanByte key, PinnedSpanByte value)
         {
+            if (activeDbId == TransactionOwner.activeDbId && TransactionOwner.txnManager.HoldsLock(key))
+            {
+                if (!TransactionOwner.txnManager.IsSlotVerified(key, readOnly: false))
+                    return false;
+
+                _ = TransactionOwner.transactionalGarnetApi.SET(key, value);
+                return true;
+            }
+
             if (clusterSession != null && !CanServeSlotForScriptKey(RespCommand.SET, key))
                 return false;
 
-            if (activeDbId == TransactionOwner.activeDbId && TransactionOwner.txnManager.HoldsLock(key))
-                _ = TransactionOwner.transactionalGarnetApi.SET(key, value);
-            else
-                _ = basicGarnetApi.SET(key, value);
+            _ = basicGarnetApi.SET(key, value);
             return true;
         }
 
         /// <summary>
-        /// Check whether the keys of the current command are covered by the locks of the transaction of <see cref="TransactionOwner"/>.
+        /// Check whether the keys of the current command are covered by the locks of the transaction of <see cref="TransactionOwner"/>,
+        /// and whether EXEC verified the slots of the covered keys.
         /// </summary>
-        private void CheckTransactionLocks(RespCommand cmd, out bool usesLockedKeys, out bool usesOtherKeys)
+        private void CheckTransactionLocks(RespCommand cmd, out bool usesLockedKeys, out bool usesOtherKeys, out bool slotsVerified)
         {
             usesLockedKeys = usesOtherKeys = false;
+            slotsVerified = true;
 
             // The transaction has no locks in a database the script selected
             if (activeDbId != TransactionOwner.activeDbId)
@@ -118,9 +135,11 @@ namespace Garnet.server
 
             SimpleRespKeySpec[] keySpecs;
             var isSubCommand = false;
+            var readOnly = cmd.IsReadOnly();
             if (cmd is RespCommand.CustomRawStringCmd or RespCommand.CustomObjCmd)
             {
                 keySpecs = CustomCommandSingleKeySpec;
+                readOnly = (cmd == RespCommand.CustomRawStringCmd ? currentCustomRawStringCommand.type : currentCustomObjectCommand.type) == CommandType.Read;
             }
             else
             {
@@ -139,10 +158,18 @@ namespace Garnet.server
                 if (!parseState.TryGetKeySearchArgsFromSimpleKeySpec(keySpec, isSubCommand, out var searchArgs))
                     continue;
 
+                // An optional key that is absent, such as the one of STORE
+                if (searchArgs.firstIdx < 0)
+                    continue;
+
                 for (var i = searchArgs.firstIdx; i <= searchArgs.lastIdx; i += searchArgs.step)
                 {
-                    if (TransactionOwner.txnManager.HoldsLock(parseState.GetArgSliceByRef(i)))
+                    var key = parseState.GetArgSliceByRef(i);
+                    if (TransactionOwner.txnManager.HoldsLock(key))
+                    {
                         usesLockedKeys = true;
+                        slotsVerified &= TransactionOwner.txnManager.IsSlotVerified(key, readOnly);
+                    }
                     else
                         usesOtherKeys = true;
                 }

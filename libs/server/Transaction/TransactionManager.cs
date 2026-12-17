@@ -178,6 +178,11 @@ namespace Garnet.server
         /// </summary>
         private bool lockKeysExclusively;
 
+        /// <summary>
+        /// True if the cluster slots of the keys in this transaction were verified for writes, rather than only for reads.
+        /// </summary>
+        private bool slotsVerifiedForWrites;
+
         internal TransactionManager(
             StoreWrapper storeWrapper,
             RespServerSession respSession,
@@ -337,6 +342,7 @@ namespace Garnet.server
             this.commandFlags = TransactionCommandFlags.None;
             this.lockEntireKeyspace = false;
             this.lockKeysExclusively = false;
+            this.slotsVerifiedForWrites = false;
 
             // Reset cluster key parse state
             if (clusterEnabled)
@@ -535,9 +541,11 @@ namespace Garnet.server
         internal void GetSlotVerificationInput(byte sessionAsking, out ClusterSlotVerificationInput clusterSlotVerificationInput)
         {
             watchContainer.SaveKeysToKeyList(this);
+            // A script can write to keys that the commands of the transaction only read. On a replica those writes are redirected.
+            slotsVerifiedForWrites = !keyEntries.IsReadOnly || (lockKeysExclusively && !storeWrapper.clusterProvider.IsReplica());
             clusterSlotVerificationInput = new ClusterSlotVerificationInput
             {
-                readOnly = keyEntries.IsReadOnly,
+                readOnly = !slotsVerifiedForWrites,
                 sessionAsking = sessionAsking,
                 // We don't specify key specs here as slot verification will know to iterate over all keys in this context
             };
@@ -581,7 +589,7 @@ namespace Garnet.server
                 // Acquire lock sessions
                 BeginTransaction();
 
-                if (lockKeysExclusively && keyEntries.Count > 0)
+                if (lockKeysExclusively && HoldsAnyLock)
                 {
                     // Scripts can write to keys that other commands in the transaction only read
                     keyEntries.MakeExclusive();
@@ -796,6 +804,18 @@ namespace Garnet.server
 
             // Initialize only for multi-log
             virtualSublogAccessVector = [.. Enumerable.Range(0, appendOnlyFile.Log.Size).Select(_ => new BitVector(AofShardedLogTransactionHeader.ReplayTaskAccessVectorBytes))];
+
+            // Scripts can write to any key that shares a lock with the transaction's keys, on any sublog
+            if (lockKeysExclusively)
+            {
+                for (var sublogIdx = 0; sublogIdx < appendOnlyFile.Log.Size; sublogIdx++)
+                {
+                    physicalSublogAccessVector |= 1UL << sublogIdx;
+                    for (var replayIdx = 0; replayIdx < appendOnlyFile.Log.ReplayTaskCount; replayIdx++)
+                        participantCount += virtualSublogAccessVector[sublogIdx].SetBit(replayIdx) ? 1 : 0;
+                }
+                return;
+            }
 
             // Compute the sublog access bitmap from the transaction's locked keys. keyEntries is populated in both
             // standalone and cluster mode (via SaveKeyEntryToLock), unlike txnKeysParseState which is only filled during

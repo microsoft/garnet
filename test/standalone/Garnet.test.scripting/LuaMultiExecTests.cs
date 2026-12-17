@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
+using Garnet.server;
 using NUnit.Framework;
 using StackExchange.Redis;
 
@@ -35,10 +36,10 @@ namespace Garnet.test
             TestUtils.OnTearDown();
         }
 
-        private void StartServer(bool enableAOF = false, bool tryRecover = false, bool enableCluster = false)
+        private void StartServer(bool enableAOF = false, bool tryRecover = false, bool enableCluster = false, int sublogCount = 1)
         {
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableLua: true, luaTransactionMode: luaTransactionMode,
-                enableAOF: enableAOF, tryRecover: tryRecover, enableCluster: enableCluster);
+                enableAOF: enableAOF, tryRecover: tryRecover, enableCluster: enableCluster, aofPhysicalSublogCount: sublogCount);
             server.Start();
         }
 
@@ -71,6 +72,7 @@ namespace Garnet.test
         [TestCase("redis.call('SET', KEYS[1], 'v'); return redis.call('EXPIRE', KEYS[1], 100)", "1")]
         [TestCase("redis.call('SET', KEYS[1], 'v'); return redis.call('SCAN', '0')[2]", "[k]")]
         [TestCase("redis.call('SET', KEYS[1], 'v'); return redis.call('DBSIZE')", "1")]
+        [TestCase("redis.call('GEOADD', KEYS[1], '13', '38', 'm'); return redis.call('GEORADIUS', KEYS[1], '13', '38', '1', 'km', 'ASC')", "[m]")]
         public void ScriptUsesItsKeyAndReleasesIt(string script, string expected)
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
@@ -307,6 +309,42 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task ScriptWritesAreLoggedAsPartOfTheTransactionAsync([Values(1, 4)] int sublogCount)
+        {
+            server.Dispose();
+            StartServer(enableAOF: true, sublogCount: sublogCount);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var client = redis.GetDatabase(0);
+            var log = server.Provider.StoreWrapper.appendOnlyFile.Log;
+            var begin = log.TailAddress;
+
+            // The other commands only read, and the script declares nothing, but it writes to keys the transaction locks
+            _ = Transaction(client, ["KEYS", "*"], Eval("redis.call('SET', 'a', '1'); redis.call('SET', 'b', '1')"));
+            _ = Transaction(client, ["GET", "k"], Eval("redis.call('SET', 'k', '1')"));
+            _ = await server.Store.CommitAOFAsync(default).ConfigureAwait(false);
+
+            for (var i = 0; i < sublogCount; i++)
+            {
+                var types = ReadLog(log, i, begin[i]);
+                Assert.That(types.Count(type => type == AofEntryType.TxnStart), Is.EqualTo(2), $"sublog {i}");
+                Assert.That(types.Count(type => type == AofEntryType.TxnCommit), Is.EqualTo(2), $"sublog {i}");
+            }
+        }
+
+        private static unsafe List<AofEntryType> ReadLog(GarnetLog log, int sublog, long begin)
+        {
+            var types = new List<AofEntryType>();
+            using var scan = log.Scan(sublog, begin, log.GetTailAddress(sublog));
+            while (scan.GetNext(out var record, out _, out _))
+            {
+                fixed (byte* ptr = record)
+                    types.Add(((AofHeader*)ptr)->opType);
+            }
+            return types;
+        }
+
+        [Test]
         public void ClusterStillRefusesUndeclaredKeysOfOtherNodes()
         {
             server.Dispose();
@@ -318,6 +356,7 @@ namespace Garnet.test
             // The node serves only the slot of "k"
             Assert.That(Send(client, "CLUSTER", "ADDSLOTS", "7629"), Is.EqualTo("OK"));
             Assert.That(Transaction(client, Eval("return redis.call('INCR', KEYS[1])", "k")), Is.EqualTo("[1]"));
+            Assert.That(Transaction(client, ["GET", "k"], Eval("redis.call('SET', 'k', '5'); return redis.call('INCR', 'k')")), Is.EqualTo("[1, 6]"));
 
             foreach (var command in new[] { "'SET', 'x', 'v'", "'GET', 'x'", "'INCR', 'x'" })
                 Assert.That(Transaction(client, Eval($"return redis.call({command})", "k")), Does.Contain("CLUSTERDOWN"), command);

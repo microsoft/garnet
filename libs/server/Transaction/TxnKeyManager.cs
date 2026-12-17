@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Diagnostics;
 using Garnet.common;
 using Tsavorite.core;
@@ -45,6 +46,25 @@ namespace Garnet.server
         {
             Debug.Assert(state == TxnState.Running && lockKeysExclusively);
             return lockEntireKeyspace || keyEntries.IsLockedExclusive(key);
+        }
+
+        /// <summary>
+        /// Whether EXEC verified that this node serves <paramref name="key"/>.
+        /// </summary>
+        internal bool IsSlotVerified(PinnedSpanByte key, bool readOnly)
+        {
+            if (!clusterEnabled)
+                return true;
+
+            if (!readOnly && !slotsVerifiedForWrites)
+                return false;
+
+            for (var i = 0; i < txnKeysParseState.Count; i++)
+            {
+                if (txnKeysParseState.GetArgSliceByRef(i).ReadOnlySpan.SequenceEqual(key.ReadOnlySpan))
+                    return true;
+            }
+            return false;
         }
 
         /// <summary>
