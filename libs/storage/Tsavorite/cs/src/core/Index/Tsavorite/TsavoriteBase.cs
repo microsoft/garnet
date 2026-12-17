@@ -441,7 +441,6 @@ namespace Tsavorite.core
             hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
             hei.slot = Constants.kInvalidEntrySlot;
             hei.ClearEntry();
-            hei.index = this;
             hei.bucketIndex = masked_entry_word;
 
             // Read the floor before any entry, so that it decodes every entry read below.
@@ -484,7 +483,6 @@ namespace Tsavorite.core
             var version = resizeInfo.version;
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.bucketIndex = masked_entry_word;
-            hei.index = this;
 
             while (true)
             {

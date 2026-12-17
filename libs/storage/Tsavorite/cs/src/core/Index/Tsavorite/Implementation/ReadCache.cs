@@ -110,7 +110,7 @@ namespace Tsavorite.core
                 SpinWaitUntilRecordIsClosed(logicalAddress, readcacheBase);
 
                 // Restore to hlog; we may have set readcache into Log and continued the loop, had to restart, and the matching readcache record was evicted.
-                stackCtx.UpdateRecordSourceToCurrentHashEntry(hlogBase);
+                stackCtx.UpdateRecordSourceToCurrentHashEntry(this, hlogBase);
                 return true;
             }
             return false;
@@ -384,7 +384,7 @@ namespace Tsavorite.core
                 if (hei.TryCAS(previousAddress))
                     recordInfo.SetPreviousAddress(kTempInvalidAddress);     // The record is no longer in the chain
                 else
-                    hei.SetToCurrent();
+                    hei.SetToCurrent(this);
                 address = hei.Address;
             }
         }
