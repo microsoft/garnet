@@ -599,6 +599,7 @@ namespace Garnet.cluster
             }
             else
             {
+                chunkedRecordReassembler?.Reset();
                 logger?.LogError("Failed to apply sync batch");
                 response = "-ERR Failed to apply sync batch\r\n"u8;
             }
@@ -607,6 +608,15 @@ namespace Garnet.cluster
                 SendAndReset();
 
             return true;
+
+            static bool IsSyncDecodeException(Exception ex)
+                => ex is TsavoriteException
+                    or GarnetException { Panic: false }
+                    or InvalidDataException
+                    or EndOfStreamException
+                    or ArgumentException
+                    or FormatException
+                    or OverflowException;
 
             bool ProcessSyncPayload(byte* payloadPtr, int payloadLength)
             {
@@ -641,7 +651,15 @@ namespace Garnet.cluster
                             if (!RespReadUtils.GetSerializedRecordSpan(out var recordSpan, ref payloadPtr, payloadEndPtr))
                                 return false;
 
-                            diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
+                            try
+                            {
+                                diskLogRecord = DiskLogRecord.Deserialize(recordSpan, storeWrapper.GarnetObjectSerializer, transientObjectIdMap, storeWrapper.storeFunctions);
+                            }
+                            catch (Exception ex) when (IsSyncDecodeException(ex))
+                            {
+                                logger?.LogWarning(ex, "Invalid CLUSTER SYNC record payload");
+                                return false;
+                            }
 
                             // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
                             vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
@@ -668,12 +686,31 @@ namespace Garnet.cluster
                             payloadPtr += chunkLength;
 
                             chunkedRecordReassembler ??= new();
-                            if (chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow))
+                            bool chunkComplete;
+                            try
+                            {
+                                chunkComplete = chunkedRecordReassembler.Append(chunkSpan, moreChunksFollow);
+                            }
+                            catch (Exception ex) when (IsSyncDecodeException(ex))
+                            {
+                                logger?.LogWarning(ex, "Invalid CLUSTER SYNC chunked record payload");
+                                return false;
+                            }
+
+                            if (chunkComplete)
                             {
                                 // The reassembler owns the inline buffer; pin it while the record it backs is used.
                                 fixed (byte* headerPtr = chunkedRecordReassembler.InlineBuffer)
                                 {
-                                    diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
+                                    try
+                                    {
+                                        diskLogRecord = CompleteChunkedRecordReassembly(headerPtr, storeWrapper, transientObjectIdMap);
+                                    }
+                                    catch (Exception ex) when (IsSyncDecodeException(ex))
+                                    {
+                                        logger?.LogWarning(ex, "Invalid CLUSTER SYNC reassembled record payload");
+                                        return false;
+                                    }
 
                                     // Streamed records carry the primary's native handle and bypass the RMW path that maintains the context reservation
                                     vectorManager?.SanitizeAndTrackIngestedRecordIfApplicable(ref diskLogRecord);
@@ -688,7 +725,8 @@ namespace Garnet.cluster
                         }
                         else
                         {
-                            throw new InvalidOperationException($"Unexpected {nameof(MigrationRecordSpanType)}: {kind}");
+                            logger?.LogWarning("Unexpected {TypeName}: {Kind}", nameof(MigrationRecordSpanType), kind);
+                            return false;
                         }
 
                         i++;
@@ -702,6 +740,7 @@ namespace Garnet.cluster
                         storeWrapper.storeFunctions.OnDisposeDiskRecord(ref diskLogRecord, DisposeReason.DeserializedFromDisk);
                         diskLogRecord.Dispose();
                     }
+                    chunkedRecordReassembler?.Reset();
                     throw;
                 }
 
