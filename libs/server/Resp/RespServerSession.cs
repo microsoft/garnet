@@ -674,6 +674,23 @@ namespace Garnet.server
                     networkSender.DisposeNetworkSender(true);
                 }
             }
+            catch (TsavoriteAddressSpaceFullException ex)
+            {
+                sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
+                logger?.LogWarning("Refused a write: {message}", ex.Message);
+
+                // Forward the refusal as a RESP error. The command stopped partway, so the session ends, as for other exceptions.
+                while (!RespWriteUtils.TryWriteError($"ERR {ex.Message}", ref dcurr, dend))
+                    SendAndReset();
+
+                // A failed send leaves no response buffer, and nothing further can be sent.
+                var responseHead = networkSender.GetResponseObjectHead();
+                if (responseHead != null && dcurr > responseHead)
+                    Send(responseHead);
+
+                // The session is no longer usable, dispose it
+                networkSender.DisposeNetworkSender(true);
+            }
             catch (Exception ex)
             {
                 sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
