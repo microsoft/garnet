@@ -310,7 +310,7 @@ namespace Garnet.cluster
                 // Update sequence number generator for sharded log if needed
                 if (clusterProvider.serverOptions.AofPhysicalSublogCount > 1)
                 {
-                    clusterProvider.storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator();
+                    clusterProvider.storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator(clusterProvider.replicationManager.MaxObservedSequenceNumber);
                 }
 
                 // Initialize checkpoint history

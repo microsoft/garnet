@@ -133,13 +133,15 @@ namespace Garnet.server
         /// NOTE: We need to update starting offset when recovering or failing over to ensure time moves forward.
         /// Only applicable for multi-physical-log (sharded) mode.
         /// </summary>
-        public void ResetSequenceNumberGenerator()
+        public void ResetSequenceNumberGenerator(long maxObservedSequenceNumber)
         {
             // Only reset for multi-physical-log mode; single-physical-log uses log addresses
             if (serverOptions.AofPhysicalSublogCount <= 1)
                 return;
             var physicalSublogMaxReplayedSequenceNumber = readConsistencyManager.GetPhysicalSublogMaxReplayedSequenceNumber();
-            var start = physicalSublogMaxReplayedSequenceNumber.Max();
+            // The log can hold records that were not applied, such as those of an incomplete transaction. New records must
+            // be numbered above them too, or a later recovery stops at them and skips what follows
+            var start = Math.Max(physicalSublogMaxReplayedSequenceNumber.Max(), maxObservedSequenceNumber);
             var newSeqNumGen = new SequenceNumberGenerator(start);
             _ = Interlocked.CompareExchange(ref seqNumGen, newSeqNumGen, seqNumGen);
         }

@@ -177,6 +177,33 @@ namespace Garnet.server
             aofReplayCoordinator?.Dispose();
         }
 
+        long maxObservedSequenceNumber;
+
+        /// <summary>
+        /// Highest sequence number of any record this processor has seen, including the operations of transactions that
+        /// were buffered and never applied. Do not use it for read consistency, which needs the highest applied number.
+        /// </summary>
+        public long MaxObservedSequenceNumber => Volatile.Read(ref maxObservedSequenceNumber);
+
+        void ObserveSequenceNumber(byte* ptr, long logAddressSequenceNumber)
+        {
+            var sequenceNumber = (*(AofHeader*)ptr).HeaderType switch
+            {
+                AofHeaderType.ShardedHeader or AofHeaderType.ShardedChunkHeader => (*(AofShardedHeader*)ptr).sequenceNumber,
+                AofHeaderType.ShardedLogTransactionHeader => (*(AofShardedLogTransactionHeader*)ptr).shardedHeader.sequenceNumber,
+                _ => logAddressSequenceNumber,
+            };
+
+            var current = Volatile.Read(ref maxObservedSequenceNumber);
+            while (sequenceNumber > current)
+            {
+                var seen = Interlocked.CompareExchange(ref maxObservedSequenceNumber, sequenceNumber, current);
+                if (seen == current)
+                    break;
+                current = seen;
+            }
+        }
+
         private RespServerSession ObtainServerSession()
             => new(0, networkSender: null, storeWrapper: replayAofStoreWrapper, subscribeBroker: null, authenticator: null, enableScripts: false, clusterProvider: clusterProvider);
 
@@ -261,6 +288,7 @@ namespace Garnet.server
         public void ProcessAofRecordInternal(int virtualSublogIdx, byte* ptr, int length, bool asReplica, out bool isCheckpointStart, long logAddressSequenceNumber = 0)
         {
             var header = *(AofHeader*)ptr;
+            ObserveSequenceNumber(ptr, logAddressSequenceNumber);
 
             // Reject entries written by a newer Garnet version (higher AOF header version) rather than
             // silently mis-interpreting them under this version's format.

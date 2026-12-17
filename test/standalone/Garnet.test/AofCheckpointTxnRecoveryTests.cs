@@ -23,10 +23,13 @@ namespace Garnet.test
         private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(15);
         private const int TransactionKeys = 8;
         private const int IdleSessions = 10;
+        /// <summary>Where a long-running server's multi-log sequence numbers can be, far above a restarted one's.</summary>
+        private const long LongRunningSequenceNumber = 1L << 50;
 
         private sealed class CheckpointServer(GarnetServerOptions options, ILoggerFactory loggerFactory = null) : GarnetServer(options, loggerFactory)
         {
             internal GarnetLog Log => storeWrapper.appendOnlyFile.Log;
+            internal void StartSequenceNumbersAt(long start) => storeWrapper.appendOnlyFile.seqNumGen = new SequenceNumberGenerator(start);
             internal AofAddress TailAddress => storeWrapper.appendOnlyFile.Log.TailAddress;
             internal AofAddress CheckpointAddress => storeWrapper.StoreCheckpointManager.CurrentSafeAofAddress;
             internal Task<CheckpointStatus> TakeCheckpointAsync() => storeWrapper.TakeCheckpointAsync(background: false);
@@ -130,13 +133,14 @@ namespace Garnet.test
 
         // Standalone writes made after the crash, by more sessions than the crashed run opened, must not be taken as part of
         // the incomplete transaction, whether or not their sessions then run a transaction.
-        [TestCase(false)]
-        [TestCase(true)]
-        public async Task RestartReplaysStandaloneWritesAfterIncompleteTransaction(bool thenTransaction)
+        [TestCase(1, false)]
+        [TestCase(1, true)]
+        [TestCase(2, false)]
+        [TestCase(2, true)]
+        public async Task RestartReplaysStandaloneWritesAfterIncompleteTransaction(int sublogCount, bool thenTransaction)
         {
             const int sessions = 4 * IdleSessions;
-            const int sublogCount = 1;
-            await CreateCrashedAofAsync(sublogCount);
+            await CreateCrashedAofAsync(sublogCount, LongRunningSequenceNumber);
 
             var second = CreateAofServer(sublogCount, recover: true);
             var clients = new List<GarnetClientSession>();
@@ -268,7 +272,7 @@ namespace Garnet.test
         /// the parked transaction could still commit before the server stops. DEBUG PANIC is not an option, as it
         /// exits the test host.
         /// </remarks>
-        private static async Task CreateCrashedAofAsync(int sublogCount)
+        private static async Task CreateCrashedAofAsync(int sublogCount, long sequenceStart = 0)
         {
             const ExceptionInjectionType pause = ExceptionInjectionType.Aof_Pause_Before_TxnCommit;
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
@@ -280,6 +284,8 @@ namespace Garnet.test
             try
             {
                 server.Start();
+                if (sublogCount > 1 && sequenceStart > 0)
+                    server.StartSequenceNumbersAt(sequenceStart);
 
                 // A session is created when its first command arrives, so each idle session sends one
                 for (var i = 0; i < IdleSessions; i++)
@@ -335,6 +341,38 @@ namespace Garnet.test
             {
                 Directory.Delete(snapshot, recursive: true);
             }
+        }
+
+        // Records written after recovery must be numbered above every record in the log, applied or not, or a later
+        // recovery stops at the first one that is higher.
+        [TestCase(2)]
+        public async Task RestartNumbersNewRecordsAboveEveryRecordInTheLog(int sublogCount)
+        {
+            await CreateCrashedAofAsync(sublogCount, LongRunningSequenceNumber);
+
+            using var recovered = CreateAofServer(sublogCount, recover: true);
+            recovered.Start();
+
+            var highest = 0L;
+            for (var sublog = 0; sublog < sublogCount; sublog++)
+            {
+                using var scan = recovered.Log.ScanSingle(sublog, recovered.Log.GetSubLog(sublog).BeginAddress,
+                    recovered.Log.CommittedUntilAddress[sublog], recover: false);
+                while (scan.GetNext(out var entry, out _, out _, out _))
+                {
+                    var header = MemoryMarshal.Read<AofHeader>(entry);
+                    var sequenceNumber = header.HeaderType switch
+                    {
+                        AofHeaderType.ShardedHeader or AofHeaderType.ShardedChunkHeader => MemoryMarshal.Read<AofShardedHeader>(entry).sequenceNumber,
+                        AofHeaderType.ShardedLogTransactionHeader => MemoryMarshal.Read<AofShardedLogTransactionHeader>(entry).shardedHeader.sequenceNumber,
+                        _ => 0L,
+                    };
+                    highest = Math.Max(highest, sequenceNumber);
+                }
+            }
+
+            Assert.That(highest, Is.GreaterThan(LongRunningSequenceNumber), "the crashed AOF must hold records with high sequence numbers");
+            Assert.That(recovered.Provider.StoreWrapper.appendOnlyFile.seqNumGen.GetSequenceNumber(), Is.GreaterThanOrEqualTo(highest));
         }
 
         // Control: the crashed AOF on its own recovers, and the incomplete transaction is not applied.
