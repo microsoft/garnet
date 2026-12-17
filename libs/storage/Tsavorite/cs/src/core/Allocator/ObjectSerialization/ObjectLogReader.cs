@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Buffers;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
@@ -143,6 +144,42 @@ namespace Tsavorite.core
             {
                 logRecord.OnDeserializationError(keyWasSet);
                 throw;
+            }
+        }
+
+        /// <summary>
+        /// Recovery Pass 1 (index build): read only this record's overflow key from the object log and return its hash code, without reading the value or
+        /// touching the <see cref="ObjectIdMap"/> (which is not populated until Pass 2). The caller must have called <see cref="OnBeginReadRecords"/> at the
+        /// record's object-log position, with <paramref name="keyLength"/>.
+        /// </summary>
+        internal unsafe long ReadOverflowKeyHashCodeForRecovery(in LogRecord logRecord, ObjectLogFilePositionInfo recordStartPosition, int keyLength)
+        {
+            Debug.Assert(logRecord.DataHeader.KeyIsOverflow, "Record must have an overflow key");
+            if (readBuffers is null)
+                throw new TsavoriteException("ReadBuffers are required to ReadOverflowKeyHashCodeForRecovery");
+            if (!readBuffers.OnBeginRecord(recordStartPosition))
+                throw new TsavoriteException("ReadOverflowKeyHashCodeForRecovery found no data available in ReadBuffers");
+
+            var rented = ArrayPool<byte>.Shared.Rent(keyLength);
+            try
+            {
+                var bytesRead = Read(new Span<byte>(rented, 0, keyLength));
+                if (bytesRead != keyLength)
+                    throw new TsavoriteException($"ReadOverflowKeyHashCodeForRecovery read {bytesRead} of {keyLength} key bytes");
+
+                // The namespace, if any, is inline in the record and is part of the hash for some keys.
+                var hasNamespace = logRecord.HasNamespace;
+                var namespaceBytes = hasNamespace ? logRecord.NamespaceBytes : default;
+                fixed (byte* keyPtr = rented)
+                fixed (byte* namespacePtr = namespaceBytes)
+                {
+                    var key = ConditionallyHoistedKey.CreatePinned(keyPtr, keyLength, namespacePtr, namespaceBytes.Length);
+                    return storeFunctions.GetKeyHashCode64(key);
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
             }
         }
 
