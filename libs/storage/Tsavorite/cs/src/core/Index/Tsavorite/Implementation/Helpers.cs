@@ -253,7 +253,7 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            stackCtx.hei.SetToCurrent(this);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -270,7 +270,7 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            stackCtx.hei.SetToCurrent(this);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -287,7 +287,7 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            stackCtx.hei.SetToCurrent(this);
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }

@@ -256,7 +256,7 @@ namespace Tsavorite.test.recovery
 
             // The close ends at the tail, inside the record's page, so eviction unlinks and stamps the record without freeing its page.
             store.ReadCache.FlushAndEvict(wait: true);
-            hei.SetToCurrent();
+            hei.SetToCurrent(store);
             ClassicAssert.IsFalse(hei.IsReadCache);
 
             store.epoch.Resume();
@@ -292,7 +292,7 @@ namespace Tsavorite.test.recovery
             var copy = *hei.bucket;
             var readCacheWord = hei.entry.word;
             store.ReadCache.FlushAndEvict(wait: true);
-            hei.SetToCurrent();
+            hei.SetToCurrent(store);
             var mainLogWord = hei.entry.word;
 
             // Simulate an eviction that missed the entry by putting the evicted read-cache address back into the live entry.

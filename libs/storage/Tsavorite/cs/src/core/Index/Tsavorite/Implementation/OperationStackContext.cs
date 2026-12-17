@@ -28,13 +28,13 @@ namespace Tsavorite.core
         internal void SetRecordSourceToHashEntry(AllocatorBase<TStoreFunctions, TAllocator> srcLog) => recSrc.Set(hei.Address, srcLog);
 
         /// <summary>
-        /// Sets <see cref="recSrc"/> to the current <see cref="hei"/>.<see cref="HashEntryInfo.CurrentAddress"/>, which is the current address
+        /// Sets <see cref="recSrc"/> to the address in <see cref="hei"/>'s entry as it is now, which is the current address
         /// in the hash table. This is the same effect as calling <see cref="TsavoriteBase.FindTag(ref HashEntryInfo)"/>.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void UpdateRecordSourceToCurrentHashEntry(AllocatorBase<TStoreFunctions, TAllocator> hlog)
+        internal void UpdateRecordSourceToCurrentHashEntry(TsavoriteBase index, AllocatorBase<TStoreFunctions, TAllocator> hlog)
         {
-            hei.SetToCurrent();
+            hei.SetToCurrent(index);
             SetRecordSourceToHashEntry(hlog);
         }
 
