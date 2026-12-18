@@ -330,6 +330,38 @@ namespace Garnet.test.Resp.ACL
             }
         }
 
+        [Test]
+        public async Task NoPassOverriddenResetPassAsync([Values("reset", "resetpass")]string resetType)
+        {
+            const string NoPassUser = nameof(NoPassUser);
+            const string DefaultPasssword = nameof(DefaultPasssword);
+
+            using var c = TestUtils.GetGarnetClientSession();
+            await c.ConnectAsync().ConfigureAwait(false);
+
+            // Create nopass user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, "on", "nopass", "+@all").ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("SET", "foo", "bar").ConfigureAwait(false));
+
+            // Can auth without password
+            {
+                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)).ConfigureAwait(false);
+                var db = redis.GetDatabase();
+
+                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+            }
+
+            // Reset user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, resetType).ConfigureAwait(false));
+
+            // Cannot auth without password
+            {
+                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)));
+                ClassicAssert.AreEqual("", exc.Message);
+            }
+        }
+
         private static ConfigurationOptions GetLimitedUserConfig()
             => TestUtils.GetConfig(disablePubSub: true, authUsername: TestUserA, authPassword: DummyPassword);
 
