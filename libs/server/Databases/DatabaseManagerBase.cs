@@ -501,14 +501,32 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Whether an internal session that writes must be created, or created again. The session must be created again
+        /// when its session ID is reserved by an incomplete transaction in the AOF, because a later replay would take the
+        /// session's writes for part of that transaction.
+        /// </summary>
+        bool NeedsNewInternalSession(GarnetDatabase db, StorageSession session)
+        {
+            if (session == null)
+                return true;
+
+            if (!db.Store.IsSessionIdReserved(session.SessionID))
+                return false;
+
+            Logger?.LogWarning("Replaced internal session {sessionId} of database {dbId}: its ID is already in use in the AOF", session.SessionID, db.Id);
+            return true;
+        }
+
+        /// <summary>
         /// Executes a store-wide object collect operation for the specified database
         /// </summary>
         /// <param name="db">Database for object collection</param>
         /// <param name="logger">Logger</param>
         protected void ExecuteObjectCollection(GarnetDatabase db, ILogger logger = null)
         {
-            if (db.StoreCollectionDbStorageSession == null)
+            if (NeedsNewInternalSession(db, db.StoreCollectionDbStorageSession))
             {
+                db.StoreCollectionDbStorageSession?.Dispose();
                 var scratchBufferBuilder = new ScratchBufferBuilder();
                 var scratchBufferAllocator = new ScratchBufferAllocator();
                 db.StoreCollectionDbStorageSession =
@@ -758,8 +776,9 @@ namespace Garnet.server
 
         protected (long numExpiredKeysFound, long totalRecordsScanned) StoreExpiredKeyDeletionScan(GarnetDatabase db)
         {
-            if (db.StoreExpiredKeyDeletionDbStorageSession == null)
+            if (NeedsNewInternalSession(db, db.StoreExpiredKeyDeletionDbStorageSession))
             {
+                db.StoreExpiredKeyDeletionDbStorageSession?.Dispose();
                 var scratchBufferBuilder = new ScratchBufferBuilder();
                 var scratchBufferAllocator = new ScratchBufferAllocator();
                 db.StoreExpiredKeyDeletionDbStorageSession = new StorageSession(StoreWrapper, scratchBufferBuilder, scratchBufferAllocator, null, null, db.Id, readSessionState: null, db.VectorManager, Logger);

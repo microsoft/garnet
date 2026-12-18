@@ -34,7 +34,7 @@ namespace Garnet.server
             }
             finally
             {
-                storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator();
+                storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator(MaxObservedSequenceNumber);
                 var seconds = swatch.ElapsedMilliseconds / 1000.0;
                 var aofSize = db.AppendOnlyFile.TotalSize();
                 var recordsPerSec = total_number_of_replayed_records / seconds;

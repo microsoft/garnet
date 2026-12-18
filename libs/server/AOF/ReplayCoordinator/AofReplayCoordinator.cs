@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Runtime.ExceptionServices;
@@ -100,10 +101,57 @@ namespace Garnet.server
             public void Dispose()
             {
                 if (!disposed.TryWriteLock()) return;
+                ReserveIncompleteTransactionSessionIds();
                 foreach (var replayContext in aofReplayContext)
                     replayContext.Dispose();
                 leaderBarriers.Clear();
                 coordinatedTransactions.Clear();
+            }
+
+            /// <summary>
+            /// Ends the replay of one database. For each transaction that never committed, reserves its session ID in this
+            /// database's store, which assigns session IDs, and warns about it. Then discards the buffered operations, so the
+            /// next database's replay cannot add its writes to them.
+            /// </summary>
+            /// <param name="database">The database whose log was replayed</param>
+            internal void EndDatabaseReplay(GarnetDatabase database)
+            {
+                // A transaction on several sublogs has a group in each
+                var operations = new Dictionary<int, int>();
+                foreach (var context in aofReplayContext)
+                {
+                    foreach (var (sessionId, group) in context.activeTxns)
+                        operations[sessionId] = operations.GetValueOrDefault(sessionId) + group.Operations.Count;
+                }
+
+                if (operations.Count == 0)
+                    return;
+
+                foreach (var (sessionId, count) in operations)
+                    logger?.LogWarning("AOF replay ended with an unfinished transaction for session {sessionId}: {count} operations were not applied", sessionId, count);
+
+                database.Store.ReserveSessionIds(operations.Keys);
+                foreach (var context in aofReplayContext)
+                {
+                    foreach (var group in context.activeTxns.Values)
+                        group.Discard();
+                    context.activeTxns.Clear();
+                }
+            }
+
+            /// <summary>
+            /// The log still holds the records of transactions that never reached TxnCommit or TxnAbort. A new session
+            /// with the same ID would have its writes taken for part of one of them on a later replay, so reserve the IDs.
+            /// </summary>
+            void ReserveIncompleteTransactionSessionIds()
+            {
+                var sessionIds = aofReplayContext.SelectMany(static context => context.activeTxns.Keys).Distinct().ToArray();
+                if (sessionIds.Length == 0)
+                    return;
+
+                // A replica replays the default database only
+                logger?.LogInformation("Reserving {count} session IDs of incomplete transactions", sessionIds.Length);
+                aofProcessor.storeWrapper.DefaultDatabase.Store.ReserveSessionIds(sessionIds);
             }
 
             /// <summary>
@@ -149,14 +197,23 @@ namespace Garnet.server
             {
                 var header = *(AofHeader*)ptr;
                 var replayContext = GetReplayContext(virtualSublogIdx);
+
+                // A session cannot nest transactions, so a TxnStart for a session that still has an open group means the
+                // earlier transaction never reached TxnCommit or TxnAbort (the server died while writing it), and the
+                // session ID was later reused. Its operations were never committed: discard them and start the new group.
+                if (header.opType == AofEntryType.TxnStart
+                    && aofReplayContext[virtualSublogIdx].activeTxns.Remove(header.sessionID, out var incompleteGroup))
+                {
+                    logger?.LogWarning("Discarding {count} operations of an incomplete transaction for session {sessionId}; a new transaction started before it committed", incompleteGroup.Operations.Count, header.sessionID);
+                    incompleteGroup.Discard();
+                }
+
                 // Process operation as part of a transaction if it belongs to the same sessionId and
                 // there is already a transaction group associated with it.
                 if (aofReplayContext[virtualSublogIdx].activeTxns.TryGetValue(header.sessionID, out var group))
                 {
                     switch (header.opType)
                     {
-                        case AofEntryType.TxnStart:
-                            throw new GarnetException("No nested transactions expected");
                         case AofEntryType.TxnAbort:
                             ClearSessionTxn();
                             UpdateMaxSequenceNumberFromHeader();

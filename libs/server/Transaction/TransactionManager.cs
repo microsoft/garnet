@@ -486,6 +486,9 @@ namespace Garnet.server
         {
             if (PerformWrites && appendOnlyFile != null && !functionsState.StoredProcMode)
             {
+#if DEBUG
+                ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Aof_Pause_Before_TxnCommit);
+#endif
                 ComputeSublogAccessVector(out var physicalSublogAccessVector, out var virtualSublogAccessVector, out var virtualSublogParticipantCount);
                 appendOnlyFile.Log.EnqueueTxn(AofEntryType.TxnCommit, txnVersion, stringBasicContext.Session.ID, physicalSublogAccessVector, virtualSublogAccessVector, virtualSublogParticipantCount);
             }
