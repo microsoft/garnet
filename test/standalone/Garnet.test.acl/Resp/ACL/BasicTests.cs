@@ -309,7 +309,7 @@ namespace Garnet.test.Resp.ACL
                 using var cInner = TestUtils.GetGarnetClientSession();
                 await cInner.ConnectAsync().ConfigureAwait(false);
 
-                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser).ConfigureAwait(false));
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, "").ConfigureAwait(false));
                 ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
             }
 
