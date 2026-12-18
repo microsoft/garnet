@@ -811,7 +811,9 @@ namespace Garnet.server
                         }
                         else
                         {
-                            if (clusterSession == null || CanServeSlot(cmd))
+                            if (TransactionOwner != null)
+                                ProcessScriptCommandInTransaction(cmd, ref basicApi);
+                            else if (clusterSession == null || CanServeSlot(cmd))
                                 _ = ProcessBasicCommands(cmd, ref basicApi);
                         }
 

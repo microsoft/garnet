@@ -230,6 +230,11 @@ namespace Garnet.server
                 // So if we're in a transaction, lock _everything_
                 txnManager.LockEntireKeyspace();
             }
+            else if (cmd is RespCommand.EVAL or RespCommand.EVALSHA)
+            {
+                txnManager.PrepareForScript();
+                txnManager.LockTransactionKeys(commandInfo, isSubCommand);
+            }
             else
             {
                 txnManager.LockTransactionKeys(commandInfo, isSubCommand);

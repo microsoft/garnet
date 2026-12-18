@@ -1472,6 +1472,37 @@ namespace Garnet.test.cluster
             StringAssert.Contains("ASK", exception.Message);
         }
 
+        [Test, Order(103)]
+        [Category("CLUSTER")]
+        public async Task ClusterScriptInTransactionUsesAKeyInAMigratingSlot()
+        {
+            context.CreateInstances(defaultShards, useTLS: UseTLS, enableLua: true);
+            context.CreateConnection(useTLS: UseTLS);
+            _ = context.clusterTestUtils.SimpleSetupCluster(logger: context.logger);
+
+            const int sourceNodeIndex = 1;
+            const int targetNodeIndex = 2;
+            const string key = "{abc}a";
+            var slot = ClusterTestUtils.HashSlot(Encoding.ASCII.GetBytes(key));
+            using var client = context.clusterTestUtils.CreateGarnetClientSession(sourceNodeIndex, useTLS: UseTLS);
+            client.Connect();
+            Assert.That(await client.ExecuteAsync("SET", key, "v").ConfigureAwait(false), Is.EqualTo("OK"));
+
+            var sourceNodeId = context.clusterTestUtils.GetNodeIdFromNode(sourceNodeIndex, context.logger);
+            var targetNodeId = context.clusterTestUtils.GetNodeIdFromNode(targetNodeIndex, context.logger);
+            Assert.That(context.clusterTestUtils.SetSlot(targetNodeIndex, slot, "IMPORTING", sourceNodeId, logger: context.logger), Is.EqualTo("OK"));
+            Assert.That(context.clusterTestUtils.SetSlot(sourceNodeIndex, slot, "MIGRATING", targetNodeId, logger: context.logger), Is.EqualTo("OK"));
+
+            // In a migrating slot, verifying the slot of a key looks the key up, which would wait for the lock EXEC holds
+            foreach (var (command, expected) in new[] { ("'APPEND', KEYS[1], 'w'", "2"), ("'SET', KEYS[1], 'x'", "OK"), ("'GET', KEYS[1]", "x") })
+            {
+                _ = await client.ExecuteAsync("MULTI").ConfigureAwait(false);
+                _ = await client.ExecuteAsync("EVAL", $"return redis.call({command})", "1", key).ConfigureAwait(false);
+                var reply = await client.ExecuteForArrayAsync("EXEC").WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+                Assert.That(reply, Is.EqualTo([expected]), command);
+            }
+        }
+
         [Test, Order(104)]
         [Category("CLUSTER")]
         public void ClusterMigrateSlotsDoesNotCopyReadsToTail()

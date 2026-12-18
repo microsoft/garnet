@@ -1189,7 +1189,19 @@ namespace Garnet.server
 
                 var adapter = new RespResponseAdapter(outerSession);
 
-                if (txnMode && preambleNKeys > 0)
+                if (outerSession.IsTransactionRunning)
+                {
+                    respServerSession.TransactionOwner = outerSession;
+                    try
+                    {
+                        RunCommon(ref adapter);
+                    }
+                    finally
+                    {
+                        respServerSession.TransactionOwner = null;
+                    }
+                }
+                else if (txnMode && preambleNKeys > 0)
                 {
                     RunInTransaction(ref adapter);
                 }

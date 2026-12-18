@@ -265,6 +265,9 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> RESP_ERR_INVALID_FIRST_DB_INDEX => "ERR invalid first DB index."u8;
         public static ReadOnlySpan<byte> RESP_ERR_INVALID_SECOND_DB_INDEX => "ERR invalid second DB index."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SELECT_IN_TXN_UNSUPPORTED => "ERR SELECT is currently unsupported inside a transaction."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_SCRIPT_MIXED_KEYS_IN_TXN => "ERR A script inside a transaction can't use locked and undeclared keys in the same command, declare all keys in KEYS."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_SCRIPT_KEYS_IN_TXN => "ERR KEYS from a script is unsupported inside a transaction that locks specific keys."u8;
+        public static ReadOnlySpan<byte> RESP_ERR_SCRIPT_VADD_IN_TXN => "ERR Adding to a Vector Set that a transaction locks is currently unsupported from a script."u8;
         public static ReadOnlySpan<byte> RESP_ERR_SWAPDB_IN_TXN_UNSUPPORTED => "ERR SWAPDB is currently unsupported inside a transaction."u8;
         public static ReadOnlySpan<byte> RESP_ERR_HCOLLECT_IN_TXN_UNSUPPORTED => "ERR HCOLLECT is currently unsupported inside a transaction."u8;
         public static ReadOnlySpan<byte> RESP_ERR_ZCOLLECT_IN_TXN_UNSUPPORTED => "ERR ZCOLLECT is currently unsupported inside a transaction."u8;
