@@ -290,6 +290,46 @@ namespace Garnet.test.Resp.ACL
             ClassicAssert.AreEqual("EXECABORT Transaction discarded because of previous errors.", exc1.Message);
         }
 
+        [Test]
+        public async Task NoPassOverriddenBySetPassAsync()
+        {
+            const string NoPassUser = nameof(NoPassUser);
+            const string DefaultPasssword = nameof(DefaultPasssword);
+
+            using var c = TestUtils.GetGarnetClientSession();
+            await c.ConnectAsync().ConfigureAwait(false);
+
+            // Create nopass user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, "on", "nopass", "+@all").ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("SET", "foo", "bar").ConfigureAwait(false));
+
+            // Can auth without password
+            {
+                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)).ConfigureAwait(false);
+                var db = redis.GetDatabase();
+
+                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+            }
+
+            // Add password
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, $">{DefaultPasssword}").ConfigureAwait(false));
+
+            // Cannot auth without password
+            {
+                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)));
+                ClassicAssert.AreEqual("", exc.Message);
+            }
+
+            // Can auth with new password
+            {
+                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser, authPassword: DefaultPasssword)).ConfigureAwait(false);
+                var db = redis.GetDatabase();
+
+                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+            }
+        }
+
         private static ConfigurationOptions GetLimitedUserConfig()
             => TestUtils.GetConfig(disablePubSub: true, authUsername: TestUserA, authPassword: DummyPassword);
 
