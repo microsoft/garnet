@@ -110,5 +110,10 @@ namespace Garnet.networking
         /// Returns true if the caller is the first to successfully call this method.
         /// </summary>
         bool TryClose();
+
+        /// <summary>
+        /// Whether the peer still has the connection open, as far as can be told without reading from it.
+        /// </summary>
+        bool IsPeerConnected() => true;
     }
 }

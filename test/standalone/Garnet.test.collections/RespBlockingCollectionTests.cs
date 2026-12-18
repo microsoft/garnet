@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,6 +34,37 @@ namespace Garnet.test
         {
             server.Dispose();
             TestUtils.OnTearDown();
+        }
+
+        [Test]
+        public void DisconnectedBlockedClientDoesNotConsumeItem()
+        {
+            var key = "mykey";
+            var value = "myval";
+
+            // The first client blocks on the key and disconnects while blocked
+            var endpoint = TestUtils.EndPoint;
+            using (var first = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
+            {
+                first.Connect(endpoint);
+                _ = first.Send(Encoding.ASCII.GetBytes($"*3\r\n$5\r\nBLPOP\r\n${key.Length}\r\n{key}\r\n$2\r\n30\r\n"));
+                Task.Delay(TimeSpan.FromSeconds(1)).Wait();
+            }
+
+            var blockingTask = Task.Run(() =>
+            {
+                using var lcr = TestUtils.CreateRequest();
+                var response = lcr.SendCommand($"BLPOP {key} 10", 3);
+                var expectedResponse = $"*2\r\n${key.Length}\r\n{key}\r\n${value.Length}\r\n{value}\r\n";
+                TestUtils.AssertEqualUpToExpectedLength(expectedResponse, response);
+            });
+            Task.Delay(TimeSpan.FromSeconds(1)).Wait();
+
+            using var lightClientRequest = TestUtils.CreateRequest();
+            var pushResponse = lightClientRequest.SendCommand($"LPUSH {key} {value}");
+            TestUtils.AssertEqualUpToExpectedLength(":1\r\n", pushResponse);
+
+            ClassicAssert.IsTrue(blockingTask.Wait(TimeSpan.FromSeconds(15)));
         }
 
         [Test]

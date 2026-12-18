@@ -363,6 +363,16 @@ namespace Garnet.server
                                 continue;
                             }
 
+                            // A client that disconnected while blocked must not consume the item. Its session is
+                            // still blocked, so nothing has noticed yet: unblock it and move to the next observer.
+                            if (!observer.Session.IsPeerConnected)
+                            {
+                                _ = observers.TryDequeue(out _);
+                                sessionIdToObserver.TryRemove(observer.Session.ObjectStoreSessionID, out _);
+                                observer.HandleSetResult(CollectionItemResult.Empty, true);
+                                continue;
+                            }
+
                             // Try to get next available item from object stored in key
                             if (!TryGetResult(key, observer.Session.storageSession, observer.Command, observer.CommandArgs, failOnSrcTypeMismatch: false,
                                     out _, out var result))
