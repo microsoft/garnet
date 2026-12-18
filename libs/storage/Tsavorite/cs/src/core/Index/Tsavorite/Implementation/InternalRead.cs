@@ -92,6 +92,8 @@ namespace Tsavorite.core
                         srcLogRecord = stackCtx.recSrc.CreateLogRecord();
                         if (sessionFunctions.Reader(in srcLogRecord, ref input, ref output, ref readInfo))
                         {
+                            if (isFromPending)
+                                SetCompletionRecord(in srcLogRecord, ref operationState);
                             return operationState.readCopyOptions.CopyFrom != ReadCopyFrom.AllImmutable
                                 ? OperationStatus.SUCCESS
                                 : ReadCacheCopyToTail(in srcLogRecord, sessionFunctions, ref operationState, ref stackCtx);
@@ -120,9 +122,13 @@ namespace Tsavorite.core
                     if (srcLogRecord.Info.IsClosedOrTombstoned(ref status))
                         return status;
 
-                    return sessionFunctions.Reader(in srcLogRecord, ref input, ref output, ref readInfo)
-                        ? OperationStatus.SUCCESS
-                        : CheckFalseActionStatus(ref readInfo);
+                    if (sessionFunctions.Reader(in srcLogRecord, ref input, ref output, ref readInfo))
+                    {
+                        if (isFromPending)
+                            SetCompletionRecord(in srcLogRecord, ref operationState);
+                        return OperationStatus.SUCCESS;
+                    }
+                    return CheckFalseActionStatus(ref readInfo);
                 }
 
                 if (stackCtx.recSrc.LogicalAddress >= hlogBase.HeadAddress)
@@ -134,6 +140,8 @@ namespace Tsavorite.core
 
                     if (sessionFunctions.Reader(in srcLogRecord, ref input, ref output, ref readInfo))
                     {
+                        if (isFromPending)
+                            SetCompletionRecord(in srcLogRecord, ref operationState);
                         return operationState.readCopyOptions.CopyFrom != ReadCopyFrom.AllImmutable
                             ? OperationStatus.SUCCESS
                             : CopyFromImmutable(ref srcLogRecord, ref input, ref output, userContext, ref operationState, sessionFunctions, ref stackCtx, ref status);
@@ -167,6 +175,17 @@ namespace Tsavorite.core
                 stackCtx.HandleNewRecordOnException(this);
                 EphemeralSUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
             }
+        }
+
+        /// <summary>
+        /// If a reissued pending read found the key in memory and has no disk record for it, copy the in-memory record for the ReadCompletionCallback.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void SetCompletionRecord<TInput, TOutput, TContext>(in LogRecord srcLogRecord, ref OperationState<TInput, TOutput, TContext> operationState)
+        {
+            ref var diskLogRecord = ref operationState.pendingOp.pendingState.diskLogRecord;
+            if (!diskLogRecord.IsSet)
+                diskLogRecord = DiskLogRecord.CopyForCompletion(in srcLogRecord, hlogBase.bufferPool, hlogBase.transientObjectIdMap);
         }
 
         /// <summary>

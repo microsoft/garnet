@@ -25,7 +25,8 @@ namespace Tsavorite.core
         /// <summary>
         /// Read completion
         /// </summary>
-        /// <param name="diskLogRecord">The log record that was read from disk</param>
+        /// <param name="diskLogRecord">The log record that was read from disk. If the read did not find the key on disk, but found a record for it that was added in memory
+        ///     while the read was pending (for example by compaction), this is a copy of that record. If the value is an object, the copy has an empty value.</param>
         /// <param name="input">The user input that was used in the read operation</param>
         /// <param name="output">The result of the read operation; if this is a struct, then it will be a temporary and should be copied to <paramref name="ctx"/></param>
         /// <param name="ctx">The application context passed through the pending operation</param>

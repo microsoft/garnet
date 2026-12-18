@@ -56,11 +56,21 @@ namespace Tsavorite.test
     [TestFixture(CompactionType.Scan, true)]
     internal class ReadDuringCompactionTests(CompactionType compactionType, bool useReadCache) : TestBase
     {
-        const long Key = 1, OtherKey = 2, NewerKey = 3, AbsentKey = 4;
+        const long Key = 1, OtherKey = 2, NewerKey = 3, AbsentKey = 4, CachedKey = 5;
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
         sealed class Functions : SessionFunctionsBase<PinnedSpanByte, long, Empty>
         {
+            internal int completionCount;
+            internal long? completionRecordKey, completionRecordValue;
+
+            public override void ReadCompletionCallback(ref DiskLogRecord diskLogRecord, ref PinnedSpanByte input, ref long output, Empty ctx, Status status, RecordMetadata recordMetadata)
+            {
+                completionCount++;
+                completionRecordKey = diskLogRecord.IsSet ? MemoryMarshal.Read<long>(diskLogRecord.Key) : null;
+                completionRecordValue = diskLogRecord.IsSet ? MemoryMarshal.Read<long>(diskLogRecord.ValueSpan) : null;
+            }
+
             public override bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref PinnedSpanByte input, ref long output, ref ReadInfo readInfo)
             {
                 output = MemoryMarshal.Read<long>(srcLogRecord.ValueSpan);
@@ -89,12 +99,13 @@ namespace Tsavorite.test
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
             );
 
-            // Put Key on disk, with a record for another key above it in the same hash chain. If there is a readcache, the chain starts with a readcache record.
+            // Put the keys on disk, in one hash chain: OtherKey, Key, CachedKey. If there is a readcache, the chain starts with a readcache record for CachedKey.
             using var session = NewSession();
+            Upsert(session, CachedKey);
             Upsert(session, Key);
             Upsert(session, OtherKey);
             store.Log.FlushAndEvict(wait: true);
-            AssertRead(session, OtherKey, found: true);
+            AssertRead(session, CachedKey, found: true);
         }
 
         [TearDown]
@@ -126,6 +137,8 @@ namespace Tsavorite.test
         static void AssertRead(ClientSession<TestSpanByteKey, PinnedSpanByte, long, Empty, Functions, CompactionStoreFunctions, CompactionAllocator> session,
                 long key, bool found, Action whilePending = null, Action beforeRead = null)
         {
+            var functions = session.functions;
+            functions.completionCount = 0;
             var task = Task.Run(() =>
             {
                 long output = 0;
@@ -141,31 +154,40 @@ namespace Tsavorite.test
                     _ = session.BasicContext.CompletePendingWithOutputs(out var completedOutputs, wait: true);
                     (status, output) = GetSinglePendingResult(completedOutputs);
                 }
-                return (status, output);
+                return (status, output, pending: functions.completionCount > 0);
             });
 
             Assert.That(task.Wait(Timeout), Is.True, "The read did not complete");
             Assert.That(task.Result.status.Found, Is.EqualTo(found), $"key {key}");
             if (found)
                 Assert.That(task.Result.output, Is.EqualTo(key * 100));
+            if (task.Result.pending)
+            {
+                Assert.That(functions.completionCount, Is.EqualTo(1), "ReadCompletionCallback count");
+                if (found)
+                {
+                    Assert.That(functions.completionRecordKey, Is.EqualTo(key), "Key of the record passed to ReadCompletionCallback");
+                    Assert.That(functions.completionRecordValue, Is.EqualTo(key * 100), "Value of the record passed to ReadCompletionCallback");
+                }
+            }
         }
 
         [Test]
         [Category(TsavoriteKVTestCategory), Category("Compaction"), Category(SmokeTestCategory)]
-        public void CompactWhileReadIsPending([Values(Key, AbsentKey)] long key)
+        public void CompactWhileReadIsPending([Values(Key, OtherKey, AbsentKey)] long key)
         {
             using var session = NewSession();
-            AssertRead(session, key, found: key == Key, whilePending: () => Compact(store.Log.TailAddress));
-            AssertRead(session, key, found: key == Key);
+            AssertRead(session, key, found: key != AbsentKey, whilePending: () => Compact(store.Log.TailAddress));
+            AssertRead(session, key, found: key != AbsentKey);
         }
 
         [Test]
         [Category(TsavoriteKVTestCategory), Category("Compaction"), Category(SmokeTestCategory)]
-        public void CompactAndEvictWhileReadIsPending()
+        public void CompactAndEvictWhileReadIsPending([Values(Key, OtherKey)] long key)
         {
             // The compacted copy is on disk again when the first IO completes, so the reissued read needs a second IO.
             using var session = NewSession();
-            AssertRead(session, Key, found: true, whilePending: () =>
+            AssertRead(session, key, found: true, whilePending: () =>
             {
                 Compact(store.Log.TailAddress);
                 store.Log.FlushAndEvict(wait: true);

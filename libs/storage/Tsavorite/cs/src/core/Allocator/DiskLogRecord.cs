@@ -138,6 +138,24 @@ namespace Tsavorite.core
         }
 
         /// <summary>
+        /// Copies an in-memory record for a completion callback. A value object is left out, with the value empty: the log still owns the object,
+        /// and <see cref="IRecordTriggers.OnDisposeDiskRecord"/> may dispose it when the operation completes.
+        /// </summary>
+        /// <param name="logRecord">The <see cref="LogRecord"/> to copy</param>
+        /// <param name="bufferPool">The buffer pool to allocate from</param>
+        /// <param name="transientObjectIdMap">The <see cref="ObjectIdMap"/> to hold the objects for the <see cref="LogRecord"/> for the lifetime of this <see cref="DiskLogRecord"/>.</param>
+        internal static DiskLogRecord CopyForCompletion(in LogRecord logRecord, SectorAlignedBufferPool bufferPool, ObjectIdMap transientObjectIdMap)
+        {
+            if (!logRecord.DataHeader.ValueIsObject)
+                return CopyFrom(in logRecord, bufferPool, transientObjectIdMap);
+
+            SectorAlignedMemory recordBuffer = null;
+            var diskLogRecord = CopyKeyForScan(in logRecord, bufferPool, ref recordBuffer, transientObjectIdMap);
+            diskLogRecord.recordBuffer = recordBuffer;
+            return diskLogRecord;
+        }
+
+        /// <summary>
         /// Copies a LogRecord with no out-of-line objects into our contained <see cref="LogRecord"/>.
         /// </summary>
         /// <param name="recordBuffer">The record buffer, either from IO or a copy for pending operations such as Compact or ConditionalCopyToTail.</param>
