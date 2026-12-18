@@ -96,5 +96,8 @@ namespace Garnet.networking
 
         /// <inheritdoc />
         public abstract bool TryClose();
+
+        /// <inheritdoc />
+        public virtual bool IsPeerConnected() => true;
     }
 }
