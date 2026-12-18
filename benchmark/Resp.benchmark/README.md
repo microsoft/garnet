@@ -303,6 +303,12 @@ reuse an Online dataset only with matching keyspace settings and slot ownership.
 Runtime ownership refresh and MOVED/ASK handling are not implemented by this
 generation change; slot selection uses the discovered startup topology.
 
+Each shard is represented by a shared `ShardInfo` containing its primary,
+replicas, immutable initial slot ranges and one `IKeySource`. Primaries and replicas
+use the same immutable `NodeInfo` endpoint metadata. Key sources are initialized
+before providers are created, and every provider for a shard shares that source.
+Replica assignment, connections, random/Zipf state and metrics remain provider-local.
+
 ClusterBench separates generation under `DataGeneration`:
 `SlotPrefixCatalog` selects deterministic prefixes and maintains their hash-slot
 mapping, independently of topology; `SlotKeyEncoder` owns capacity calculations

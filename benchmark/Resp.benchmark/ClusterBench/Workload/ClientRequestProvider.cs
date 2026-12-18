@@ -17,7 +17,7 @@ namespace Resp.benchmark
         static readonly long HISTOGRAM_LOWER_BOUND = 1;
         static readonly long HISTOGRAM_UPPER_BOUND = TimeStamp.Seconds(100);
 
-        readonly PrimaryInfo shard;
+        readonly ShardInfo shard;
         readonly Options opts;
         readonly int threadIndex;
         readonly IKeySource keySource;
@@ -56,7 +56,7 @@ namespace Resp.benchmark
         public long PrimaryOps => Interlocked.Read(ref primaryOps);
         public long ReplicaOps => Interlocked.Read(ref replicaOps);
         public LongHistogram Histogram => histogram;
-        public PrimaryInfo Shard => shard;
+        public ShardInfo Shard => shard;
         public string KeyPrefix => keySource.KeyPrefix;
         public bool HasReplica => hasReplica;
         public string ReplicaEndpoint => hasReplica ? $"{replicaAddress}:{replicaPort}" : null;
@@ -66,7 +66,7 @@ namespace Resp.benchmark
         /// </summary>
         private readonly int shardThreadIndex;
 
-        public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, IKeySource keyGenerator = null)
+        public ClientRequestProvider(ShardInfo shard, NodeInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex)
         {
             if (opts.Online && opts.Client is not (ClientType.GarnetClient or ClientType.SERedis))
                 throw new NotSupportedException("Online cluster-bench supports only GarnetClient or SERedis.");
@@ -78,7 +78,7 @@ namespace Resp.benchmark
             // so each worker/shard provider draws an independent buffer sequence and parallel instances
             // (distinct GUID seed) never select buffers in lockstep.
             this.rng = new Random(CombineSeed(opts.WorkloadSeed, threadIndex));
-            this.keySource = keyGenerator ?? new StaticShardKeySource(shard, opts.KeyLength);
+            this.keySource = shard.KeySource;
             this.zipfGenerator = opts.Zipf
                 ? CreateZipfGenerator(CombineSeed(opts.WorkloadSeed, threadIndex), opts.DbSize)
                 : null;
@@ -90,8 +90,8 @@ namespace Resp.benchmark
             this.opCumulativePercent = BuildCumulativePercent(opts.OpPercent?.ToArray(), opWorkload);
 
             // Primary endpoint (always set)
-            this.primaryAddress = shard.Address;
-            this.primaryPort = shard.Port;
+            this.primaryAddress = shard.Primary.Address;
+            this.primaryPort = shard.Primary.Port;
 
             // Replica endpoint (optional)
             if (assignedReplica != null)

@@ -24,8 +24,7 @@ namespace Resp.benchmark
         readonly ILoggerFactory loggerFactory;
         readonly ILogger logger;
 
-        PrimaryInfo[] shards;
-        IKeySource[] keySources;
+        ShardInfo[] shards;
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
 
@@ -73,14 +72,20 @@ namespace Resp.benchmark
             ValidateReplicaReadOptions();
 
             var clusterManager = new ClusterManager(opts);
-            shards = clusterManager.DiscoverPrimaryShards();
+            shards = clusterManager.DiscoverShards();
             if (opts.Online)
             {
                 var prefixes = new SlotPrefixCatalog();
                 var keySpace = new SlotKeySpace(prefixes, shards, opts.KeyLength, opts.DbSize);
-                keySources = shards.Select(shard => (IKeySource)new StaticShardKeySource(shard, keySpace)).ToArray();
+                foreach (var shard in shards)
+                    shard.InitializeKeySource(new StaticShardKeySource(shard, keySpace));
                 Console.WriteLine($"Online key encoding: SlotPrefixCatalog v{SlotPrefixCatalog.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
                 Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
+            }
+            else
+            {
+                foreach (var shard in shards)
+                    shard.InitializeKeySource(new StaticShardKeySource(shard, opts.KeyLength));
             }
 
             if (opts.UseFixedWorkerPool)
@@ -106,7 +111,7 @@ namespace Resp.benchmark
 
             for (var w = 0; w < workerCount; w++)
             {
-                workers[w] = new Worker(w, shards, opts, keySources);
+                workers[w] = new Worker(w, shards, opts);
             }
 
             // Calculate totals for display
@@ -142,13 +147,13 @@ namespace Resp.benchmark
                     // Round-robin replica assignment: worker t gets replica (t % replicaCount)
                     // If no replicas exist, assignedReplica will be null
                     // If replicas exist, always assign them (they will serve reads based on --replica-read-percent)
-                    ReplicaInfo assignedReplica = null;
+                    NodeInfo assignedReplica = null;
                     if (replicaCount > 0)
                     {
                         assignedReplica = shard.Replicas[t % replicaCount];
                     }
 
-                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t, keySources?[s]);
+                    providers[idx] = new ClientRequestProvider(shard, assignedReplica, opts, idx, t);
                     idx++;
                 }
             }
@@ -212,13 +217,13 @@ namespace Resp.benchmark
             for (int s = 0; s < shards.Length; s++)
             {
                 var shard = shards[s];
-                var endpoint = $"{shard.Address}:{shard.Port}";
-                var range = FormatSlotRanges(shard.SlotRanges);
+                var endpoint = $"{shard.Primary.Address}:{shard.Primary.Port}";
+                var range = FormatSlotRanges(shard.InitialSlotRanges);
                 var prefix = providers[s * threadsPerShard].KeyPrefix;
                 var replicaCount = shard.Replicas.Count;
 
                 // Print primary with "primary" label
-                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.TotalSlots,-7}| {range,-17}| {replicaCount,-10}| {prefix,-12}");
+                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.InitialSlotCount,-7}| {range,-17}| {replicaCount,-10}| {prefix,-12}");
 
                 // Print replicas with proper alignment
                 foreach (var replica in shard.Replicas)
@@ -293,12 +298,12 @@ namespace Resp.benchmark
             for (var s = 0; s < shards.Length; s++)
             {
                 var shard = shards[s];
-                var endpoint = $"{shard.Address}:{shard.Port}";
-                var range = FormatSlotRanges(shard.SlotRanges);
+                var endpoint = $"{shard.Primary.Address}:{shard.Primary.Port}";
+                var range = FormatSlotRanges(shard.InitialSlotRanges);
                 var replicaCount = shard.Replicas.Count;
 
                 // Print primary with "primary" label
-                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.TotalSlots,-7}| {range,-17}| {replicaCount,-10}");
+                Console.WriteLine($"  {"primary",-10}| {endpoint,-23}| {shard.InitialSlotCount,-7}| {range,-17}| {replicaCount,-10}");
 
                 // Print replicas with proper alignment
                 foreach (var replica in shard.Replicas)
@@ -320,7 +325,7 @@ namespace Resp.benchmark
             }
         }
 
-        private static string FormatSlotRanges(List<(int Start, int End)> ranges)
+        private static string FormatSlotRanges(IReadOnlyList<(int Start, int End)> ranges)
         {
             if (ranges.Count == 1)
                 return $"[{ranges[0].Start,5},{ranges[0].End,5}]";
@@ -360,7 +365,7 @@ namespace Resp.benchmark
 
                 // Aggregate loaded keys from first worker's providers
                 long totalKeys = 0;
-                var maxEndpointLen = shards.Max(sh => $"{sh.Address}:{sh.Port}".Length);
+                var maxEndpointLen = shards.Max(sh => $"{sh.Primary.Address}:{sh.Primary.Port}".Length);
 
                 for (var s = 0; s < shards.Length; s++)
                 {
@@ -368,7 +373,7 @@ namespace Resp.benchmark
                     var shardKeys = provider.KeysLoaded;
                     totalKeys += shardKeys;
 
-                    var endpoint = $"{shards[s].Address}:{shards[s].Port}";
+                    var endpoint = $"{shards[s].Primary.Address}:{shards[s].Primary.Port}";
                     Console.WriteLine($"   Loaded {shardKeys} keys to {endpoint.PadLeft(maxEndpointLen)}");
                 }
 
@@ -389,7 +394,7 @@ namespace Resp.benchmark
                 // Per-shard summary
                 var threadsPerShard = opts.NumThreads.First();
                 long totalKeys = 0;
-                var maxEndpointLen = shards.Max(s => $"{s.Address}:{s.Port}".Length);
+                var maxEndpointLen = shards.Max(s => $"{s.Primary.Address}:{s.Primary.Port}".Length);
 
                 for (var s = 0; s < shards.Length; s++)
                 {
@@ -398,7 +403,7 @@ namespace Resp.benchmark
                         shardKeys += providers[s * threadsPerShard + t].KeysLoaded;
                     totalKeys += shardKeys;
 
-                    var endpoint = $"{shards[s].Address}:{shards[s].Port}";
+                    var endpoint = $"{shards[s].Primary.Address}:{shards[s].Primary.Port}";
                     Console.WriteLine($"   Loaded {shardKeys} keys to {endpoint.PadLeft(maxEndpointLen)}");
                 }
 
@@ -432,7 +437,7 @@ namespace Resp.benchmark
             sw.Stop();
 
             foreach (var loader in loaders)
-                Console.WriteLine($"   Loaded {loader.KeysLoaded} keys to {loader.Shard.Address}:{loader.Shard.Port}");
+                Console.WriteLine($"   Loaded {loader.KeysLoaded} keys to {loader.Shard.Primary.Address}:{loader.Shard.Primary.Port}");
             var totalKeys = loaders.Sum(loader => loader.KeysLoaded);
             Console.WriteLine($" Total: {totalKeys} keys ({shards.Length} shards) in {sw.ElapsedMilliseconds}ms");
             Console.WriteLine($" [Throughput]: {totalKeys / sw.Elapsed.TotalSeconds:N2} ops/sec");
@@ -492,14 +497,14 @@ namespace Resp.benchmark
 
                 try
                 {
-                    var config = BenchUtils.GetConfig(shards[s].Address, shards[s].Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true);
+                    var config = BenchUtils.GetConfig(shards[s].Primary.Address, shards[s].Primary.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true);
                     config.AbortOnConnectFail = false;
                     using var redis = ConnectionMultiplexer.Connect(config);
 
-                    var server = redis.GetServer(shards[s].Address, shards[s].Port);
+                    var server = redis.GetServer(shards[s].Primary.Address, shards[s].Primary.Port);
                     var actualKeys = server.DatabaseSize();
 
-                    var endpoint = $"{shards[s].Address}:{shards[s].Port}";
+                    var endpoint = $"{shards[s].Primary.Address}:{shards[s].Primary.Port}";
                     if (actualKeys == expectedKeys)
                     {
                         Console.WriteLine($"   [OK] {endpoint.PadRight(25)} DBSIZE={actualKeys} (expected={expectedKeys})");
@@ -512,7 +517,7 @@ namespace Resp.benchmark
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"   [ERROR] {shards[s].Address}:{shards[s].Port} - DBSIZE failed: {ex.Message}");
+                    Console.WriteLine($"   [ERROR] {shards[s].Primary.Address}:{shards[s].Primary.Port} - DBSIZE failed: {ex.Message}");
                     allValid = false;
                 }
             }
@@ -566,7 +571,7 @@ namespace Resp.benchmark
                 totalBytesReceived += shardBytesRcvd;
 
                 var shardOpsPerSec = shardOps / totalElapsed.TotalSeconds;
-                Console.WriteLine($"{s,-8}{shards[s].Address + ":" + shards[s].Port,-25}{threadsPerShard,-10}{shardOps,-15}{shardOpsPerSec,-15:N0}");
+                Console.WriteLine($"{s,-8}{shards[s].Primary.Address + ":" + shards[s].Primary.Port,-25}{threadsPerShard,-10}{shardOps,-15}{shardOpsPerSec,-15:N0}");
             }
 
             Console.WriteLine(new string('-', 73));
@@ -757,9 +762,9 @@ namespace Resp.benchmark
                 try
                 {
                     using var redis = ConnectionMultiplexer.Connect(
-                        BenchUtils.GetConfig(shards[s].Address, shards[s].Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true));
+                        BenchUtils.GetConfig(shards[s].Primary.Address, shards[s].Primary.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true));
 
-                    var server = redis.GetServer(new System.Net.IPEndPoint(System.Net.IPAddress.Parse(shards[s].Address), shards[s].Port));
+                    var server = redis.GetServer(new System.Net.IPEndPoint(System.Net.IPAddress.Parse(shards[s].Primary.Address), shards[s].Primary.Port));
                     var info = server.Info("STATS");
 
                     // Parse garnet_hit_rate from info
@@ -776,7 +781,7 @@ namespace Resp.benchmark
                         }
                     }
 
-                    var endpoint = $"{shards[s].Address}:{shards[s].Port}";
+                    var endpoint = $"{shards[s].Primary.Address}:{shards[s].Primary.Port}";
                     Console.WriteLine($"  {endpoint.PadRight(25)} garnet_hit_rate: {hitRate:F2}");
 
                     totalHitRate += hitRate;
@@ -784,7 +789,7 @@ namespace Resp.benchmark
                 }
                 catch (Exception ex)
                 {
-                    Console.WriteLine($"  {shards[s].Address}:{shards[s].Port} - INFO STATS failed: {ex.Message}");
+                    Console.WriteLine($"  {shards[s].Primary.Address}:{shards[s].Primary.Port} - INFO STATS failed: {ex.Message}");
                 }
             }
 

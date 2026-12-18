@@ -25,7 +25,7 @@ namespace Resp.benchmark
         /// <param name="shards">Initial primary shards, with disjoint slot assignments.</param>
         /// <param name="keyLength">Total ASCII key length, at least eight bytes.</param>
         /// <param name="keysPerShard">Number of distinct keys loaded on each initial primary.</param>
-        public SlotKeySpace(SlotPrefixCatalog prefixes, IReadOnlyList<PrimaryInfo> shards, int keyLength, int keysPerShard)
+        public SlotKeySpace(SlotPrefixCatalog prefixes, IReadOnlyList<ShardInfo> shards, int keyLength, int keysPerShard)
         {
             ArgumentNullException.ThrowIfNull(prefixes);
             ArgumentNullException.ThrowIfNull(shards);
@@ -46,7 +46,7 @@ namespace Resp.benchmark
                 ArgumentNullException.ThrowIfNull(shard);
                 var slotCount = 0;
                 for (var slot = 0; slot < slots.Length; slot++)
-                    if (shard.OwnsSlot(slot))
+                    if (shard.OwnsInitialSlot(slot))
                         slots[slotCount++] = (ushort)slot;
                 if (slotCount == 0)
                     throw new ArgumentException("Each initial shard must own at least one slot.", nameof(shards));

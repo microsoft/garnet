@@ -26,8 +26,7 @@ namespace Resp.benchmark
         /// <param name="id">Unique worker ID</param>
         /// <param name="shards">All cluster shards</param>
         /// <param name="opts">Benchmark options</param>
-        /// <param name="keyGenerators">Optional shared key generators, indexed by shard.</param>
-        public Worker(int id, PrimaryInfo[] shards, Options opts, IKeySource[] keyGenerators = null)
+        public Worker(int id, ShardInfo[] shards, Options opts)
         {
             this.workerId = id;
             this.opts = opts;
@@ -42,7 +41,7 @@ namespace Resp.benchmark
                 // Round-robin replica assignment within this worker's providers
                 // If shard has 2 replicas and we create providers [0,1,2,3] for that shard,
                 // they get replicas [0,1,0,1]
-                ReplicaInfo assignedReplica = null;
+                NodeInfo assignedReplica = null;
                 if (shard.Replicas.Count > 0)
                 {
                     assignedReplica = shard.Replicas[s % shard.Replicas.Count];
@@ -51,7 +50,7 @@ namespace Resp.benchmark
                 // Provider index is (workerId * shardCount + shardIndex) for global uniqueness
                 var providerIndex = (id * shards.Length) + s;
 
-                providers[s] = new ClientRequestProvider(shard, assignedReplica, opts, providerIndex, id, keyGenerators?[s]);
+                providers[s] = new ClientRequestProvider(shard, assignedReplica, opts, providerIndex, id);
             }
         }
 

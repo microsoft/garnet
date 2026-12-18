@@ -32,7 +32,7 @@ namespace Resp.benchmark
         /// </summary>
         public string KeyPrefix => keyPrefix;
 
-        public StaticShardKeySource(PrimaryInfo shard, int keyLen)
+        public StaticShardKeySource(ShardInfo shard, int keyLen)
         {
             if (keyLen < 8)
                 throw new ArgumentException($"Key length must be at least 8 bytes (got {keyLen}). This is required for slot routing and base-62 encoding.", nameof(keyLen));
@@ -47,7 +47,7 @@ namespace Resp.benchmark
         /// </summary>
         /// <param name="shard">Shard whose assigned slots define the initial key domain.</param>
         /// <param name="keySpace">Immutable dataset shared by all shards and workers.</param>
-        public StaticShardKeySource(PrimaryInfo shard, SlotKeySpace keySpace)
+        public StaticShardKeySource(ShardInfo shard, SlotKeySpace keySpace)
         {
             ArgumentNullException.ThrowIfNull(shard);
             ArgumentNullException.ThrowIfNull(keySpace);
@@ -55,7 +55,7 @@ namespace Resp.benchmark
             this.keySpace = keySpace;
             slots = new ushort[SlotPrefixCatalog.SlotCount];
             for (var slot = 0; slot < slots.Length; slot++)
-                if (shard.OwnsSlot(slot))
+                if (shard.OwnsInitialSlot(slot))
                     slots[slotCount++] = (ushort)slot;
             if (slotCount == 0)
                 throw new ArgumentException("The shard must own at least one slot.", nameof(shard));
@@ -85,7 +85,7 @@ namespace Resp.benchmark
         }
 
         /// <summary>Selects a per-shard prefix using two-character tags, with a three-character fallback.</summary>
-        static unsafe string CreateLegacyPrefix(PrimaryInfo shard)
+        static unsafe string CreateLegacyPrefix(ShardInfo shard)
         {
             var buf = stackalloc byte[3];
             for (byte c1 = 33; c1 < 127; c1++)
@@ -96,7 +96,7 @@ namespace Resp.benchmark
                 {
                     if (c2 is (byte)'{' or (byte)'}') continue;
                     buf[1] = c2;
-                    if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 2)))
+                    if (shard.OwnsInitialSlot(HashSlotUtils.HashSlot(buf, 2)))
                         return $"{{{(char)c1}{(char)c2}}}";
                 }
             }
@@ -113,7 +113,7 @@ namespace Resp.benchmark
                     {
                         if (c3 is (byte)'{' or (byte)'}') continue;
                         buf[2] = c3;
-                        if (shard.OwnsSlot(HashSlotUtils.HashSlot(buf, 3)))
+                        if (shard.OwnsInitialSlot(HashSlotUtils.HashSlot(buf, 3)))
                             return $"{{{(char)c1}{(char)c2}{(char)c3}}}";
                     }
                 }

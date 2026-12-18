@@ -20,10 +20,10 @@ namespace Resp.benchmark
         }
 
         /// <summary>
-        /// Connect to the configured node (--host/--port) and parse CLUSTER NODES to get primary shard info.
+        /// Connect to the configured node (--host/--port) and parse CLUSTER NODES to get shard topology.
         /// Validates that all 16384 slots are assigned.
         /// </summary>
-        public PrimaryInfo[] DiscoverPrimaryShards()
+        public ShardInfo[] DiscoverShards()
         {
             using var redis = ConnectionMultiplexer.Connect(
                 BenchUtils.GetConfig(opts.Address, opts.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true));
@@ -38,12 +38,12 @@ namespace Resp.benchmark
         }
 
         /// <summary>
-        /// Convert SERedis ClusterConfiguration into PrimaryInfo array with replica mapping.
+        /// Convert SERedis ClusterConfiguration into shard aggregates with replica mapping.
         /// </summary>
-        private static PrimaryInfo[] ParseClusterConfig(ClusterConfiguration clusterConfig)
+        private static ShardInfo[] ParseClusterConfig(ClusterConfiguration clusterConfig)
         {
-            var shards = new List<PrimaryInfo>();
-            var replicas = new List<ReplicaInfo>();
+            var primaries = new List<(NodeInfo Primary, (int Start, int End)[] Slots, List<NodeInfo> Replicas)>();
+            var replicas = new List<(NodeInfo Node, string ParentId)>();
 
             // First pass: collect all primaries and replicas
             foreach (var node in clusterConfig.Nodes)
@@ -54,67 +54,53 @@ namespace Resp.benchmark
                     continue;
                 }
 
+                var nodeInfo = new NodeInfo(
+                    node.NodeId,
+                    node.EndPoint is IPEndPoint ipEp ? ipEp.Address.ToString() : node.EndPoint.ToString(),
+                    node.EndPoint is IPEndPoint ipEp2 ? ipEp2.Port : 0);
+
                 if (node.IsReplica)
                 {
-                    // Collect replica information
-                    var replica = new ReplicaInfo
-                    {
-                        NodeId = node.NodeId,
-                        Address = node.EndPoint is IPEndPoint ipEp ? ipEp.Address.ToString() : node.EndPoint.ToString(),
-                        Port = node.EndPoint is IPEndPoint ipEp2 ? ipEp2.Port : 0,
-                        ParentId = node.ParentNodeId
-                    };
-                    replicas.Add(replica);
+                    replicas.Add((nodeInfo, node.ParentNodeId));
                 }
                 else
                 {
-                    // Collect primary shard
-                    var shard = new PrimaryInfo
-                    {
-                        NodeId = node.NodeId,
-                        Address = node.EndPoint is IPEndPoint ipEp ? ipEp.Address.ToString() : node.EndPoint.ToString(),
-                        Port = node.EndPoint is IPEndPoint ipEp2 ? ipEp2.Port : 0,
-                    };
-
-                    // Collect slot ranges from this node's slots
-                    foreach (var slot in node.Slots)
-                        shard.SlotRanges.Add((slot.From, slot.To));
-
-                    if (shard.SlotRanges.Count > 0)
-                        shards.Add(shard);
+                    var slots = node.Slots.Select(slot => (Start: slot.From, End: slot.To)).ToArray();
+                    if (slots.Length > 0)
+                        primaries.Add((nodeInfo, slots, new List<NodeInfo>()));
                 }
             }
 
-            if (shards.Count == 0)
+            if (primaries.Count == 0)
                 throw new Exception("No primary shards with assigned slots found in CLUSTER NODES response.");
 
             // Second pass: map replicas to their primaries
             foreach (var replica in replicas)
             {
-                var primary = shards.FirstOrDefault(s => s.NodeId == replica.ParentId);
-                if (primary != null)
+                var primary = primaries.FirstOrDefault(s => s.Primary.NodeId == replica.ParentId);
+                if (primary.Primary != null)
                 {
-                    primary.Replicas.Add(replica);
+                    primary.Replicas.Add(replica.Node);
                 }
                 else
                 {
-                    Console.WriteLine($"Warning: Replica {replica.NodeId} references unknown primary {replica.ParentId}, skipping.");
+                    Console.WriteLine($"Warning: Replica {replica.Node.NodeId} references unknown primary {replica.ParentId}, skipping.");
                 }
             }
 
-            return shards.ToArray();
+            return primaries.Select(primary => new ShardInfo(primary.Primary, primary.Slots, primary.Replicas)).ToArray();
         }
 
         /// <summary>
         /// Validate that all 16384 slots (0-16383) are assigned across the discovered shards.
         /// </summary>
-        private static void ValidateFullSlotCoverage(PrimaryInfo[] shards)
+        private static void ValidateFullSlotCoverage(ShardInfo[] shards)
         {
             var covered = new bool[16384];
 
             foreach (var shard in shards)
             {
-                foreach (var (start, end) in shard.SlotRanges)
+                foreach (var (start, end) in shard.InitialSlotRanges)
                 {
                     for (int s = start; s <= end; s++)
                         covered[s] = true;

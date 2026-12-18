@@ -61,7 +61,7 @@ namespace Resp.benchmark
             var distinctKeys = new HashSet<string>(StringComparer.Ordinal);
             for (var b = 0; b < localWorkload.PrimaryRequests.Length; b++)
             {
-                var seed = CombineSeed(CombineSeed(opts.WorkloadSeed, shard.Port), b);
+                var seed = CombineSeed(CombineSeed(opts.WorkloadSeed, shard.Primary.Port), b);
                 var deterministicRng = new Random(seed);
                 var zipf = opts.Zipf ? CreateZipfGenerator(seed, opts.DbSize) : null;
                 var keys = new string[batchSize];
