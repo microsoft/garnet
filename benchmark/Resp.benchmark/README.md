@@ -255,11 +255,18 @@ slot ownership. Loading does not benchmark workload throughput.
 
 ## Online (latency)
 
-Standard ClusterBench Online workloads require `--client GarnetClient`.
-SERedis Online support is pending; LightClient and GarnetClientSession are
-Offline workload clients only. This does not change standalone Online clients
+Standard ClusterBench Online workloads support `--client GarnetClient` or
+`--client SERedis`. LightClient and GarnetClientSession are Offline workload
+clients only. This does not change standalone Online clients
 or the dedicated migration workload drivers. Online preload may still use
 LightClient internally, independently of the workload client.
+
+SERedis supports GET, SET, INCR, and DEL with the configured operation mix and
+primary/replica read routing. It sends directly to the captured shard endpoints
+with `NoRedirect`: slot ownership must remain static, and MOVED/ASK replies are
+surfaced as errors without retries or topology refresh. Sharded mode pipelines
+`--itp` commands per iteration; the fixed worker pool sends one command per
+selected provider, or one per shard in each fan-out round.
 
 For ClusterBench, `--use-fixed-worker-pool` makes `--threads` the total worker count
 across all shards; without it, `--threads` is the worker count per shard. Add
@@ -371,7 +378,7 @@ dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 8 --i
 |---|---|
 | `Skipload not supported with --online` | drop `-s` or use offline |
 | `-b N>1` warning in online | tool forces `-b 1`; use `--itp` for concurrency |
-| Client rejected with `--cluster-bench --online` | use `--client GarnetClient`; SERedis support is pending |
+| Client rejected with `--cluster-bench --online` | use `--client GarnetClient` or `--client SERedis` |
 | `--use-fixed-worker-pool` rejected with `LightClient` in standalone online mode | use another client supported by standalone Online |
 | Disk-bound throughput far below KV.benchmark | server-side bottleneck — profile with `dotnet-trace` |
 | `--dbsize % loadThreads != 0` | round `--dbsize` to a multiple of the loader thread count |

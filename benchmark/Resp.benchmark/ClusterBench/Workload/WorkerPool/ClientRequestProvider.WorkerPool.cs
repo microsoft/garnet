@@ -89,15 +89,26 @@ namespace Resp.benchmark
             if (!connectionsInitialized)
                 InitializeConnections();
 
+            var op = opts.Client == ClientType.SERedis ? SelectOpType() : opts.Op;
             var dbSizePerShard = opts.DbSize;
             var key = CreateKey(dbSizePerShard);
             pendingStartTimestamp = Stopwatch.GetTimestamp();
-            var useReplica = ShouldUseReplica(opts.Op);
+            var useReplica = ShouldUseReplica(op);
             pendingBatchSize = 1;
             pendingBytesSent = 0;
             pendingUsedReplica = useReplica;
 
-            SendSingleGarnetClient(key, useReplica);
+            switch (opts.Client)
+            {
+                case ClientType.GarnetClient:
+                    SendSingleGarnetClient(key, useReplica);
+                    break;
+                case ClientType.SERedis:
+                    SendSingleSERedis(op, key, useReplica);
+                    break;
+                default:
+                    throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+            }
         }
 
         /// <summary>
@@ -107,7 +118,17 @@ namespace Resp.benchmark
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompletePendingAndRecordOnlineMetrics()
         {
-            CompleteSingleGarnetClient(pendingUsedReplica);
+            switch (opts.Client)
+            {
+                case ClientType.GarnetClient:
+                    CompleteSingleGarnetClient(pendingUsedReplica);
+                    break;
+                case ClientType.SERedis:
+                    CompleteSingleSERedis();
+                    break;
+                default:
+                    throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+            }
 
             // Record latency
             var elapsed = Stopwatch.GetTimestamp() - pendingStartTimestamp;

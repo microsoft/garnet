@@ -68,8 +68,8 @@ namespace Resp.benchmark
 
         public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, StaticShardKeySource keyGenerator = null)
         {
-            if (opts.Online && opts.Client != ClientType.GarnetClient)
-                throw new NotSupportedException("Online cluster-bench supports only GarnetClient. SERedis support is pending.");
+            if (opts.Online && opts.Client is not (ClientType.GarnetClient or ClientType.SERedis))
+                throw new NotSupportedException("Online cluster-bench supports only GarnetClient or SERedis.");
             this.shard = shard;
             this.opts = opts;
             this.threadIndex = threadIndex;

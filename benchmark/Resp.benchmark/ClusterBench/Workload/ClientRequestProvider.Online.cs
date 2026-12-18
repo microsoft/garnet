@@ -30,6 +30,9 @@ namespace Resp.benchmark
                     else
                         RunOnlineGarnetClient(primaryEndpoint, replicaEndpoint, startSignal, runTime);
                     break;
+                case ClientType.SERedis:
+                    RunOnlineSERedis(startSignal, runTime);
+                    break;
                 default:
                     throw new NotSupportedException($"Client type {opts.Client} not supported in cluster bench mode.");
             }

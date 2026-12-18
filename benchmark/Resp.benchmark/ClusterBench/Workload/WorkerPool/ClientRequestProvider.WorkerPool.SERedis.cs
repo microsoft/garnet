@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Diagnostics;
 using System.Net;
 using System.Runtime.CompilerServices;
 using StackExchange.Redis;
@@ -13,6 +14,7 @@ namespace Resp.benchmark
         private ConnectionMultiplexer replicaSERedis;
         private IServer primarySERedisServer;
         private IServer replicaSERedisServer;
+        private Task<RedisResult> pendingSERedisTask;
 
         private void InitializeSERedisConnections(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint)
         {
@@ -42,6 +44,69 @@ namespace Resp.benchmark
             var server = useReplica ? replicaSERedisServer : primarySERedisServer;
             for (var i = 0; i < request.CommandCount; i++)
                 WaitForOfflineCommand(server.ExecuteAsync(request.OperationName, request.Arguments[i], CommandFlags.NoRedirect));
+        }
+
+        private void RunOnlineSERedis(ManualResetEventSlim startSignal, TimeSpan runTime)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(opts.IntraThreadParallelism, 1);
+            InitializeConnections();
+            var tasks = new Task[opts.IntraThreadParallelism];
+            startSignal.Wait();
+
+            var sw = Stopwatch.StartNew();
+            while (!done && sw.Elapsed < runTime)
+            {
+                var opStart = Stopwatch.GetTimestamp();
+                var primaryCount = 0;
+                var replicaCount = 0;
+                for (var i = 0; i < tasks.Length; i++)
+                {
+                    var op = SelectOpType();
+                    var key = CreateKey(opts.DbSize);
+                    var useReplica = ShouldUseReplica(op);
+                    tasks[i] = SendSERedisCommand(op, key, useReplica);
+                    if (useReplica)
+                        replicaCount++;
+                    else
+                        primaryCount++;
+                }
+
+                Task.WaitAll(tasks);
+
+                var elapsed = Stopwatch.GetTimestamp() - opStart;
+                if (elapsed > HISTOGRAM_LOWER_BOUND && elapsed < HISTOGRAM_UPPER_BOUND)
+                    histogram.RecordValue(elapsed);
+                _ = Interlocked.Add(ref opsCompleted, tasks.Length);
+                _ = Interlocked.Add(ref primaryOps, primaryCount);
+                _ = Interlocked.Add(ref replicaOps, replicaCount);
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private Task<RedisResult> SendSERedisCommand(OpType op, string key, bool useReplica)
+        {
+            var server = useReplica ? replicaSERedisServer : primarySERedisServer;
+            return op switch
+            {
+                OpType.GET => server.ExecuteAsync("GET", [key], CommandFlags.NoRedirect),
+                OpType.SET => server.ExecuteAsync("SET", [key, GenerateValue()], CommandFlags.NoRedirect),
+                OpType.INCR => server.ExecuteAsync("INCR", [key], CommandFlags.NoRedirect),
+                OpType.DEL => server.ExecuteAsync("DEL", [key], CommandFlags.NoRedirect),
+                _ => throw new NotSupportedException($"Online SERedis operation {op} is not supported.")
+            };
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void SendSingleSERedis(OpType op, string key, bool useReplica)
+        {
+            pendingSERedisTask = SendSERedisCommand(op, key, useReplica);
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void CompleteSingleSERedis()
+        {
+            pendingSERedisTask.GetAwaiter().GetResult();
+            pendingSERedisTask = null;
         }
     }
 }

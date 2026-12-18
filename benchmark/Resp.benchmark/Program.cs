@@ -145,11 +145,9 @@ namespace Resp.benchmark
 
                 if (opts.ClusterBench)
                 {
-                    // Dedicated migration workloads use their own SERedis driver.
-                    if (opts.Client != ClientType.GarnetClient &&
-                        !(opts.Client == ClientType.SERedis && opts.MigrationWorkloadDirectory != null))
+                    if (opts.Client is not (ClientType.GarnetClient or ClientType.SERedis))
                     {
-                        Console.WriteLine("Online cluster-bench supports only GarnetClient. SERedis support is pending.");
+                        Console.WriteLine("Online cluster-bench supports only GarnetClient or SERedis.");
                         return true;
                     }
                     // Cluster-bench online is driven by the --op-workload / --op-percent distribution (not --op).
@@ -170,6 +168,11 @@ namespace Resp.benchmark
                         if (wop is OpType.MGET or OpType.MSET)
                         {
                             Console.WriteLine($"{wop} is not supported in online cluster-bench (single-key ops only). Remove it from --op-workload.");
+                            return true;
+                        }
+                        if (opts.Client == ClientType.SERedis && wop is not (OpType.GET or OpType.SET or OpType.INCR or OpType.DEL))
+                        {
+                            Console.WriteLine($"{wop} is not supported in SERedis online cluster-bench. Use GET, SET, INCR, or DEL.");
                             return true;
                         }
                     }
