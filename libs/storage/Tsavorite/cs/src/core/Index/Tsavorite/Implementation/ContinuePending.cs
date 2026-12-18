@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 
 namespace Tsavorite.core
 {
@@ -34,8 +35,18 @@ namespace Tsavorite.core
                                                         TSessionFunctionsWrapper sessionFunctions)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
-            if (request.logicalAddress < hlogBase.BeginAddress || request.logicalAddress < pendingState.minAddress)
+            if (request.logicalAddress < pendingState.minAddress)
                 goto NotFound;
+
+            if (request.logicalAddress < hlogBase.BeginAddress)
+            {
+                // Either the search reached the end of the hash chain, or BeginAddress moved past the record while the IO was in flight. The latter may be
+                // due to compaction, which copies live records to the tail before it shifts BeginAddress. In that case there are records in the chain that are
+                // newer than the ones this operation has searched, so reissue the Read(). Otherwise, the key does not exist. DiskLogRecord may not be set here.
+                if (operationState.IsReadAtAddress || !HasNewerMainLogRecord(pendingState.keyHash, request.logicalAddress, operationState.initialLatestLogicalAddress))
+                    goto NotFound;
+                return ReissuePendingRead(ref operationState, ref pendingState, sessionFunctions);
+            }
 
             if (operationState.IsReadAtAddress && !operationState.IsNoKey && !storeFunctions.KeysEqual(pendingState.DiskLogRecord, pendingState.requestKey))
                 goto NotFound;
@@ -83,43 +94,7 @@ namespace Tsavorite.core
                             if (stackCtx.recSrc.LogicalAddress > operationState.initialLatestLogicalAddress
                                 && (!pendingState.HasMinAddress || stackCtx.recSrc.LogicalAddress >= pendingState.minAddress))
                             {
-                                // Re-issue InternalRead. If it goes pending again, CreatePendingReadContext needs a fresh op
-                                // to hold the pendingState (the current op is being drained). Rent a fresh op and MOVE the populated
-                                // pendingState to it so the heap-owning fields (requestKey, input, diskLogRecord) transfer without
-                                // re-allocation. Clear this pendingState so the drain does not double-dispose.
-                                //
-                                // We set newOp.pendingState but NOT newOp.baseOperationState here: the pendingState must be in place BEFORE
-                                // the InternalRead call so CreatePendingReadContext finds a populated pendingState (and the call can
-                                // read newOp.pendingState.input/etc. by ref). The baseOperationState, by contrast, is snapshotted by
-                                // HandleOperationStatus's RECORD_ON_DISK branch AFTER the Internal call has mutated
-                                // operationState (logicalAddress, initialEntryAddress, initialLatestLogicalAddress).
-                                // Setting it here would just be overwritten with a stale value.
-                                var newOp = sessionFunctions.Ctx.RentPendingIoContext();
-                                newOp.pendingState = pendingState;
-                                pendingState = default;
-                                operationState.pendingOp = newOp;
-
-                                OperationStatus internalStatus;
-                                do
-                                {
-                                    internalStatus = InternalRead(newOp.pendingState.DiskLogRecord, newOp.pendingState.keyHash, ref newOp.pendingState.input.Get(), ref newOp.pendingState.output,
-                                        newOp.pendingState.userContext, ref operationState, sessionFunctions, isFromPending: true);
-                                }
-                                while (HandleImmediateRetryStatus(internalStatus, sessionFunctions, ref operationState));
-
-                                // If the re-issued read did NOT go pending (it succeeded in-memory or returned NOTFOUND), move the
-                                // pendingState back to the caller's pendingState so the completion callback / completedOutputs.TransferFrom can read
-                                // its key/input/output. Return the unused fresh op to the pool. For RECORD_ON_DISK (which
-                                // HandleOperationStatus already consumed via newOp), newOp's pendingState now lives on a different in-flight
-                                // op, so there's nothing to move back.
-                                if (internalStatus != OperationStatus.RECORD_ON_DISK)
-                                {
-                                    pendingState = newOp.pendingState;
-                                    newOp.pendingState = default;
-                                    operationState.pendingOp = null;
-                                    sessionFunctions.Ctx.ReturnPendingIoContext(newOp);
-                                }
-                                return internalStatus;
+                                return ReissuePendingRead(ref operationState, ref pendingState, sessionFunctions);
                             }
                         }
                     }
@@ -211,6 +186,53 @@ namespace Tsavorite.core
 
         NotFound:
             return OperationStatus.NOTFOUND;
+        }
+
+        /// <summary>
+        /// Reissue a pending Read() by key, because records were added to the hash chain after the search that went pending.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private OperationStatus ReissuePendingRead<TInput, TOutput, TContext, TSessionFunctionsWrapper>(ref OperationState<TInput, TOutput, TContext> operationState,
+                                                        ref PendingState<TInput, TOutput, TContext> pendingState, TSessionFunctionsWrapper sessionFunctions)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            // Re-issue InternalRead. If it goes pending again, CreatePendingReadContext needs a fresh op
+            // to hold the pendingState (the current op is being drained). Rent a fresh op and MOVE the populated
+            // pendingState to it so the heap-owning fields (requestKey, input, diskLogRecord) transfer without
+            // re-allocation. Clear this pendingState so the drain does not double-dispose.
+            //
+            // We set newOp.pendingState but NOT newOp.baseOperationState here: the pendingState must be in place BEFORE
+            // the InternalRead call so CreatePendingReadContext finds a populated pendingState (and the call can
+            // read newOp.pendingState.input/etc. by ref). The baseOperationState, by contrast, is snapshotted by
+            // HandleOperationStatus's RECORD_ON_DISK branch AFTER the Internal call has mutated
+            // operationState (logicalAddress, initialEntryAddress, initialLatestLogicalAddress).
+            // Setting it here would just be overwritten with a stale value.
+            var newOp = sessionFunctions.Ctx.RentPendingIoContext();
+            newOp.pendingState = pendingState;
+            pendingState = default;
+            operationState.pendingOp = newOp;
+
+            OperationStatus internalStatus;
+            do
+            {
+                internalStatus = InternalRead(newOp.pendingState.requestKey, newOp.pendingState.keyHash, ref newOp.pendingState.input.Get(), ref newOp.pendingState.output,
+                    newOp.pendingState.userContext, ref operationState, sessionFunctions, isFromPending: true);
+            }
+            while (HandleImmediateRetryStatus(internalStatus, sessionFunctions, ref operationState));
+
+            // If the re-issued read did NOT go pending (it succeeded in-memory or returned NOTFOUND), move the
+            // pendingState back to the caller's pendingState so the completion callback / completedOutputs.TransferFrom can read
+            // its key/input/output. Return the unused fresh op to the pool. For RECORD_ON_DISK (which
+            // HandleOperationStatus already consumed via newOp), newOp's pendingState now lives on a different in-flight
+            // op, so there's nothing to move back.
+            if (internalStatus != OperationStatus.RECORD_ON_DISK)
+            {
+                pendingState = newOp.pendingState;
+                newOp.pendingState = default;
+                operationState.pendingOp = null;
+                sessionFunctions.Ctx.ReturnPendingIoContext(newOp);
+            }
+            return internalStatus;
         }
 
         /// <summary>
