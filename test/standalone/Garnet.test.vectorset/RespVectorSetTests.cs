@@ -6091,6 +6091,12 @@ namespace Garnet.test
         public Task VSIMGETATTRReuseStressAsync()
         => InternalIdReuseStressCommonAsync("VSIM");
 
+        [Test]
+        public async Task RecoveryFaultAsync()
+        {
+            // save between VREM and AOF commit ; replay faults
+        }
+
         /// <summary>
         /// Common code for stressing different commands which access DiskANN data outside of diskann calls.
         /// 
@@ -6179,7 +6185,7 @@ namespace Garnet.test
                                 ClassicAssert.IsTrue(attr0 == null || attr0.Equals(FirstAttribute), $"Expected {FirstAttribute} : Was {attr0}"); ;
                                 ClassicAssert.IsTrue(attr1 == null || attr1.Equals(SecondAttribute), $"Expected {SecondAttribute} : Was {attr1}");
                             }
-                            else if(command == "VSIM")
+                            else if (command == "VSIM")
                             {
                                 var searchData = rand.Next(2) == 0 ? firstData : secondData;
 
@@ -6188,7 +6194,7 @@ namespace Garnet.test
 
                                 using var res = await db.VectorSetSimilaritySearchAsync(caller, search).ConfigureAwait(false);
 
-                                foreach(var item in res.Span)
+                                foreach (var item in res.Span)
                                 {
                                     if (FirstElement.Equals(item.Member))
                                     {
