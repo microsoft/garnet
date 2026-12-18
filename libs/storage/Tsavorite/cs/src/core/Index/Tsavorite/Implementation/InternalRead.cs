@@ -3,6 +3,7 @@
 
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Tsavorite.core
 {
@@ -153,6 +154,10 @@ namespace Tsavorite.core
                     return OperationStatus.RECORD_ON_DISK;
                 }
 
+                // Compaction copies live records to the tail before it shifts BeginAddress. If that happened after we read the hash entry, the key may be in a newer record.
+                if (HasNewerMainLogRecord(keyHash, stackCtx.recSrc.LogicalAddress, stackCtx.recSrc.LatestLogicalAddress))
+                    return OperationStatus.RETRY_NOW;
+
                 // No record found
                 Debug.Assert(!sessionFunctions.IsTransactionalLocking || LockTable.IsLocked(ref stackCtx.hei), "A Transactional-session Read() of a non-existent key requires a LockTable lock");
                 return OperationStatus.NOTFOUND;
@@ -162,6 +167,35 @@ namespace Tsavorite.core
                 stackCtx.HandleNewRecordOnException(this);
                 EphemeralSUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
             }
+        }
+
+        /// <summary>
+        /// Whether the hash chain for <paramref name="keyHash"/> has a main-log record above <paramref name="latestLogicalAddress"/>, the highest main-log address
+        /// the caller saw in that chain. Call this only after the caller has seen that <paramref name="lowestLogicalAddress"/>, where its search of the chain ended,
+        /// is below BeginAddress.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool HasNewerMainLogRecord(long keyHash, long lowestLogicalAddress, long latestLogicalAddress)
+        {
+            // If the search reached the start of the chain, it has seen every record that was there, so none can have been moved away from it.
+            return lowestLogicalAddress > kTempInvalidAddress && HasNewerMainLogRecordSlow(keyHash, latestLogicalAddress);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool HasNewerMainLogRecordSlow(long keyHash, long latestLogicalAddress)
+        {
+            // The caller's read of BeginAddress must precede our read of the hash entry; compaction updates them in the opposite order.
+            Volatile.ReadBarrier();
+
+            OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(keyHash);
+            if (!FindTag(ref stackCtx.hei))
+                return false;
+            stackCtx.SetRecordSourceToHashEntry(hlogBase);
+
+            // A new main-log record is spliced in below any readcache records, so the hash entry itself may be unchanged.
+            if (stackCtx.hei.IsReadCache)
+                SkipReadCache(ref stackCtx, out _);
+            return stackCtx.recSrc.LatestLogicalAddress > latestLogicalAddress;
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
