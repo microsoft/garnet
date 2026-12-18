@@ -177,7 +177,7 @@ namespace Garnet
         public int MigrateKeySendBatchSize { get; set; }
 
         [OptionValidation]
-        [Option("use-scan-ahead-migration", Required = false, HelpText = "Gather the next slot-migration key batch while the active batch is shipped (default: false). When false, scan only after shipping and deletion complete.")]
+        [Option("use-scan-ahead-migration", Required = false, HelpText = "DEPRECATED: ignored. Slot migration always scans the next batch after the current batch is shipped and deleted.")]
         public bool? UseScanAheadMigration { get; set; }
 
         [MemorySizeValidation(isRequired: false)]
@@ -191,6 +191,9 @@ namespace Garnet
         [IntRangeValidation(1, int.MaxValue)]
         [Option("migrate-delete-batch-size", Required = false, HelpText = "Maximum eligible source keys deleted per epoch-protected migration scope (positive integer, default: 256). Larger values hold epoch protection longer.")]
         public int MigrationDeleteBatchSize { get; set; }
+
+        [Option("migrate-protection", Required = false, HelpText = "How slot migration protects keys of in-flight batches from concurrent requests. Value options: CollectionBased")]
+        public MigrationProtectionType MigrationProtection { get; set; }
 
         [Option("auth", Required = false, HelpText = "Authentication mode of Garnet. This impacts how AUTH command is processed and how clients are authenticated against Garnet. Value options: NoAuth, Password, Aad, ACL")]
         public GarnetAuthenticationMode AuthenticationMode { get; set; }
@@ -860,6 +863,9 @@ namespace Garnet
                 DeviceType = DeviceType.Native;
             }
 
+            if (UseScanAheadMigration.GetValueOrDefault())
+                logger?.LogWarning("The --use-scan-ahead-migration option is deprecated and ignored.");
+
             var deviceType = GetDeviceType(logger);
 
             var useAzureStorage = deviceType == DeviceType.AzureStorage;
@@ -998,10 +1004,10 @@ namespace Garnet
                 CleanClusterConfig = CleanClusterConfig.GetValueOrDefault(),
                 ParallelMigrateTaskCount = ParallelMigrateTaskCount,
                 MigrateKeySendBatchSize = MigrateKeySendBatchSize,
-                UseScanAheadMigration = UseScanAheadMigration.GetValueOrDefault(),
                 MigrationSendBufferSize = MigrationSendBufferSize,
                 MigrationPipelineDepth = MigrationPipelineDepth,
                 MigrationDeleteBatchSize = MigrationDeleteBatchSize,
+                MigrationProtection = MigrationProtection,
                 AuthSettings = GetAuthenticationSettings(logger),
                 AclStrictCustomCommands = AclStrictCustomCommands.GetValueOrDefault(true),
                 EnableAOF = EnableAOF.GetValueOrDefault(),

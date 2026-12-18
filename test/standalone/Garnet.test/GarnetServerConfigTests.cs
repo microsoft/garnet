@@ -416,23 +416,18 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
-        [TestCase(null)]
         [TestCase(true)]
         [TestCase(false)]
-        public void ScanAheadMigrationOptions(bool? enabled)
+        public void DeprecatedScanAheadMigrationOptionIsAccepted(bool enabled)
         {
-            string[] args = enabled.HasValue ? ["--use-scan-ahead-migration", enabled.Value.ToString()] : [];
-            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(args, out var options, out _, out _, out _, silentMode: true), Is.True);
-            Assert.That(options.GetServerOptions().UseScanAheadMigration, Is.EqualTo(enabled.GetValueOrDefault()));
-        }
+            // Existing command lines and garnet.conf files that still set the option must keep parsing.
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--use-scan-ahead-migration", enabled.ToString()],
+                out var options, out _, out _, out _, silentMode: true), Is.True);
+            Assert.That(options.GetServerOptions(), Is.Not.Null);
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public void ScanAheadMigrationConfiguration(bool enabled)
-        {
             var json = JsonSerializer.Serialize(new { UseScanAheadMigration = enabled });
-            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.True);
-            Assert.That(options.GetServerOptions().UseScanAheadMigration, Is.EqualTo(enabled));
+            Assert.That(TryParseGarnetConfOptions(json, out options, out _, out _), Is.True);
+            Assert.That(options.GetServerOptions(), Is.Not.Null);
         }
 
         [TestCase(1, true)]
@@ -457,6 +452,36 @@ namespace Garnet.test
         public void MigrationPipelineRejectsInvalidServerDepth(int depth)
         {
             var options = new GarnetServerOptions { MigrationPipelineDepth = depth };
+            Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
+        }
+
+        [Test]
+        public void MigrationProtectionOptions()
+        {
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments([], out var defaults, out _, out _, out _, silentMode: true), Is.True);
+            Assert.That(defaults.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            foreach (var protection in new[] { "CollectionBased", "collectionbased" })
+            {
+                Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", protection], out var options, out _, out _, out _, silentMode: true), Is.True);
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            }
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", "Unknown"], out _, out _, out _, out _, silentMode: true), Is.False);
+        }
+
+        [TestCase("CollectionBased", true)]
+        [TestCase("Unknown", false)]
+        public void MigrationProtectionConfiguration(string protection, bool valid)
+        {
+            var json = JsonSerializer.Serialize(new { MigrationProtection = protection });
+            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.EqualTo(valid));
+            if (valid)
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+        }
+
+        [Test]
+        public void MigrationProtectionRejectsUndefinedServerValue()
+        {
+            var options = new GarnetServerOptions { MigrationProtection = (MigrationProtectionType)byte.MaxValue };
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 

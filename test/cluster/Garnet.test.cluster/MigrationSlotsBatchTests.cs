@@ -20,7 +20,7 @@ using Tsavorite.core;
 namespace Garnet.test.cluster
 {
     [TestFixture, NonParallelizable]
-    internal class MigrationScanAheadTests : TestBase
+    internal class MigrationSlotsBatchTests : TestBase
     {
         const int KeySendBatchSize = 1024;
         const int KeyCount = KeySendBatchSize + 7;
@@ -28,7 +28,7 @@ namespace Garnet.test.cluster
         ClusterTestContext context;
         ClusterProvider provider;
         MigrateSession session;
-        MigrateSession.MigrateOperation<BucketedBloomFilter> operation;
+        MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>> operation;
         GarnetClientSession source;
         GarnetClientSession target;
         Task<bool> migration;
@@ -46,7 +46,6 @@ namespace Garnet.test.cluster
             operation?.Dispose();
             session?.Dispose();
 #if DEBUG
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
@@ -61,7 +60,7 @@ namespace Garnet.test.cluster
                     }
                     catch (OperationCanceledException)
                     {
-                        // Cancellation joins the prefetched scan before releasing its storage session.
+                        // A cancelled migration completes by throwing.
                     }
                 }
             }
@@ -69,7 +68,6 @@ namespace Garnet.test.cluster
             {
                 context.TearDown();
 #if DEBUG
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Before_Batch_Response);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
@@ -77,9 +75,9 @@ namespace Garnet.test.cluster
             }
         }
 
-        static string Key(int index) => $"{{scan-ahead}}{index:D2}";
+        static string Key(int index) => $"{{slot-batch}}{index:D2}";
 
-        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, bool useScanAheadMigration = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false)
+        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false)
         {
             context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k",
                 migrationSendBufferSize: "16k", migrationPipelineDepth: depth, enableRangeIndexPreview: enableRangeIndexPreview);
@@ -87,7 +85,6 @@ namespace Garnet.test.cluster
             foreach (var options in context.nodeOptions)
             {
                 options.ParallelMigrateTaskCount = 1;
-                options.UseScanAheadMigration = useScanAheadMigration;
                 options.MigrationDeleteBatchSize = deleteBatchSize;
                 options.MigrateKeySendBatchSize = keySendBatchSize;
             }
@@ -119,8 +116,8 @@ namespace Garnet.test.cluster
                 null, null, sourceId, copy, false, 10000, [slot], null, TransferOption.SLOTS);
             Assert.That(await session.TrySetSlotRangesAsync(sourceId, MigrateState.IMPORT), Is.True);
             Assert.That(session.TryPrepareLocalForMigration(), Is.True);
-            operation = ((MigrateSession.MigrateOperation<BucketedBloomFilter>[])typeof(MigrateSession)
-                .GetField("migrateOperation", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(session))[0];
+            operation = ((MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[])typeof(MigrateSession)
+                .GetField("slotsParallelMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(session))[0];
             Assert.That(await operation.InitializeAsync(), Is.True);
         }
 
@@ -171,11 +168,11 @@ namespace Garnet.test.cluster
                 null, null, false, false, 10000, [slot], null, TransferOption.SLOTS, out session), Is.True);
 
             // Replace the worker before starting: a small internal capacity avoids hundreds of native snapshots.
-            var operations = (MigrateSession.MigrateOperation<BucketedBloomFilter>[])typeof(MigrateSession)
-                .GetField("migrateOperation", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(session);
+            var operations = (MigrateSession.MigrateOperation<CollectionBasedBatchProtection<BucketedBloomFilter>>[])typeof(MigrateSession)
+                .GetField("slotsParallelMigrateOperations", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(session);
             operations[0].Dispose();
             provider.serverOptions.MigrateKeySendBatchSize = batchSize;
-            operations[0] = new(session, new(new BucketedBloomFilter(batchSize), maxBatchSize: batchSize + 1));
+            operations[0] = new(session, new(new BucketedBloomFilter(batchSize)), maxBatchSize: batchSize + 1);
             provider.serverOptions.MigrateKeySendBatchSize = KeySendBatchSize;
 
             var updatedKey = -1;
@@ -230,9 +227,9 @@ namespace Garnet.test.cluster
         }
 
         [Test]
-        public async Task TransfersAcrossSmallBatches([Values(1, 3)] int depth, [Values] bool copy, [Values] bool useScanAheadMigration)
+        public async Task TransfersAcrossSmallBatches([Values(1, 3)] int depth, [Values] bool copy)
         {
-            await CreateOperationAsync(depth, copy, useScanAheadMigration: useScanAheadMigration);
+            await CreateOperationAsync(depth, copy);
             Assert.That(await StartMigration().WaitAsync(TimeSpan.FromSeconds(20)), Is.True);
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(copy ? KeyCount.ToString() : "0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
@@ -241,10 +238,10 @@ namespace Garnet.test.cluster
         }
 
         [Test]
-        public async Task TransfersMixedInlineAndChunkedRecords([Values(1, 3)] int depth, [Values] bool useScanAheadMigration, [Values] bool evict)
+        public async Task TransfersMixedInlineAndChunkedRecords([Values(1, 3)] int depth, [Values] bool evict)
         {
             const int count = 48;
-            await CreateOperationAsync(depth, keyCount: count, useScanAheadMigration: useScanAheadMigration);
+            await CreateOperationAsync(depth, keyCount: count);
             var expected = new string[count];
             for (var i = 0; i < count; i++)
             {
@@ -295,14 +292,14 @@ namespace Garnet.test.cluster
             {
                 var key = Encoding.ASCII.GetBytes(Key(i));
                 Assert.That(i == 1
-                    ? operation.sketch.TryHashAndStore([1], key)
-                    : operation.sketch.TryHashAndStore(key), Is.True);
+                    ? operation.BatchKeys.TryAddItem([1], key)
+                    : operation.BatchKeys.TryAddItem(key), Is.True);
             }
 
             operation.DeleteKeys();
 
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("3"));
-            foreach (var (_, key, hasNamespace) in operation.sketch.argSliceVector)
+            foreach (var (_, key, hasNamespace) in operation.BatchKeys)
             {
                 var retained = hasNamespace || key.ReadOnlySpan.SequenceEqual(vectorKey) || key.ReadOnlySpan.SequenceEqual(rangeKey);
                 Assert.That(operation.LocalSession.BasicGarnetApi.EXISTS(key), Is.EqualTo(retained ? GarnetStatus.OK : GarnetStatus.NOTFOUND));
@@ -310,93 +307,61 @@ namespace Garnet.test.cluster
         }
 
         [Test]
-        public async Task EmptyScanCompletesWithoutShipping([Values] bool useScanAheadMigration)
+        public async Task EmptyScanCompletesWithoutShipping()
         {
-            await CreateOperationAsync(3, keyCount: 0, useScanAheadMigration: useScanAheadMigration);
+            await CreateOperationAsync(3, keyCount: 0);
             Assert.That(await StartMigration().WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
         }
 
         [Test]
-        public async Task CompletedScanRetiresBatchWithoutClearingMembership([Values] bool useScanAheadMigration)
+        public async Task CompletedScanRetiresBatchWithoutClearingMembership()
         {
-            await CreateOperationAsync(3, keyCount: 1, useScanAheadMigration: useScanAheadMigration);
+            await CreateOperationAsync(3, keyCount: 1);
             Assert.That(await StartMigration().WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await TargetAsync("GET", Key(0)), Is.EqualTo("value-0"));
-            Assert.That(operation.sketch.argSliceVector.IsEmpty, Is.True);
+            Assert.That(operation.BatchKeys.IsEmpty, Is.True);
             var hash = HashUtils.MurmurHash2x64A(Encoding.ASCII.GetBytes(Key(0)));
-            Assert.That(operation.sketch.Probe(hash, out var status), Is.True,
+            Assert.That(operation.BatchProtection.Contains(hash), Is.True,
                 "Completion must not physically clear the final batch's bitmap.");
-            Assert.That(status, Is.EqualTo(SketchStatus.INITIALIZING));
+            Assert.That(operation.State, Is.EqualTo(BatchState.Idle));
         }
 
 #if DEBUG
-        [TestCase(1024, false)]
-        [TestCase(1024, true)]
-        [TestCase(1025, false)]
-        [TestCase(1025, true)]
-        [TestCase(4096, false)]
-        [TestCase(4096, true)]
+        [TestCase(1024)]
+        [TestCase(1025)]
+        [TestCase(4096)]
         [CancelAfter(30000)]
-        public async Task ConfiguredCollectionLimitAppliesToCollectedBatches(int collectionBatchSize, bool useScanAheadMigration, CancellationToken cancellationToken)
+        public async Task ConfiguredCollectionLimitAppliesToCollectedBatches(int collectionBatchSize, CancellationToken cancellationToken)
         {
             var keyCount = collectionBatchSize + 7;
-            await CreateOperationAsync(3, keyCount: keyCount,
-                useScanAheadMigration: useScanAheadMigration, keySendBatchSize: collectionBatchSize);
+            await CreateOperationAsync(3, keyCount: keyCount, keySendBatchSize: collectionBatchSize);
             for (var i = 0; i < collectionBatchSize; i++)
-                Assert.That(operation.sketch.TryHashAndStore(Encoding.ASCII.GetBytes(Key(i))), Is.True);
-            Assert.That(operation.sketch.TryHashAndStore(Encoding.ASCII.GetBytes(Key(collectionBatchSize))), Is.False);
-            operation.sketch.Clear();
-            var sketch = operation.sketch;
-            var collection = sketch.argSliceVector;
+                Assert.That(operation.BatchKeys.TryAddItem(Encoding.ASCII.GetBytes(Key(i))), Is.True);
+            Assert.That(operation.BatchKeys.TryAddItem(Encoding.ASCII.GetBytes(Key(collectionBatchSize))), Is.False);
+            operation.BatchKeys.Clear();
+            var collection = operation.BatchKeys;
 
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             _ = StartMigration();
             await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
-            Assert.That(operation.sketch, Is.SameAs(sketch));
-            if (!useScanAheadMigration)
-                Assert.That(operation.sketch.argSliceVector, Is.SameAs(collection));
-            Assert.That(operation.sketch.argSliceVector.Count, Is.EqualTo(collectionBatchSize));
+            Assert.That(operation.BatchKeys, Is.SameAs(collection));
+            Assert.That(operation.BatchKeys.Count, Is.EqualTo(collectionBatchSize));
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             Assert.That(await migration.WaitAsync(cancellationToken), Is.True);
-            Assert.That(operation.sketch, Is.SameAs(sketch));
+            Assert.That(operation.BatchKeys, Is.SameAs(collection));
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
             for (var i = 0; i < keyCount; i++)
                 Assert.That(await TargetAsync("GET", Key(i)), Is.EqualTo($"value-{i}"));
         }
 
-        [TestCase(1)]
-        [TestCase(3)]
-        [CancelAfter(30000)]
-        public async Task DisabledScanAheadWaitsForShippingBeforeScanning(int depth, CancellationToken cancellationToken)
-        {
-            await CreateOperationAsync(depth, useScanAheadMigration: false);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
-            _ = StartMigration();
-            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
-
-            Assert.That(ExceptionInjectionHelper.IsEnabled(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead), Is.True);
-            Assert.That(migration.IsCompleted, Is.False);
-            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
-            RecreateKey(KeySendBatchSize, "updated-before-scan");
-
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
-            Assert.That(await migration.WaitAsync(cancellationToken), Is.True);
-            Assert.That(ExceptionInjectionHelper.IsEnabled(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead), Is.True,
-                "Disabled scan-ahead must not launch a background scan");
-            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
-            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
-            Assert.That(await TargetAsync("GET", Key(KeySendBatchSize)), Is.EqualTo("updated-before-scan"));
-        }
-
         [Test]
         [CancelAfter(30000)]
-        public async Task DisabledScanAheadRetainsUnacknowledgedKeysOnCancellationOrDisconnect([Values] bool cancel, CancellationToken cancellationToken)
+        public async Task RetainsUnacknowledgedKeysOnCancellationOrDisconnect([Values] bool cancel, CancellationToken cancellationToken)
         {
-            await CreateOperationAsync(3, useScanAheadMigration: false);
+            await CreateOperationAsync(3);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             _ = StartMigration();
             await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
@@ -415,19 +380,16 @@ namespace Garnet.test.cluster
                 await Task.Delay(10, token);
         }
 
-        async Task PauseOverlappingStagesAsync(int depth, CancellationToken token)
+        async Task PauseFirstBatchBeforeAcknowledgmentAsync(int depth, CancellationToken token)
         {
             await CreateOperationAsync(depth);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             _ = StartMigration();
-            await Task.WhenAll(
-                WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead, token),
-                WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, token));
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, token);
             Assert.That(migration.IsCompleted, Is.False);
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()), "Unacknowledged keys must not be deleted");
-            Assert.That(operation.sketch.Status, Is.EqualTo(SketchStatus.TRANSMITTING));
-            Assert.That(operation.sketch.argSliceVector.Count, Is.EqualTo(KeySendBatchSize));
+            Assert.That(operation.State, Is.EqualTo(BatchState.Transmitting));
+            Assert.That(operation.BatchKeys.Count, Is.EqualTo(KeySendBatchSize));
         }
 
         unsafe void RecreateKey(int index, string value, bool hash = false)
@@ -470,35 +432,60 @@ namespace Garnet.test.cluster
             const int batchSize = (1 << 18) - 1;
             const int keyCount = batchSize + 7;
             await CreateOperationAsync(3, keyCount: keyCount, prepare: false, keySendBatchSize: batchSize);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
             context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
-            await Task.WhenAll(
-                WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead, cancellationToken),
-                WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken));
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
 
             Assert.That(CanAccessKey(0, readOnly: false), Is.False);
             Assert.That(CanAccessKey(0, readOnly: true), Is.True);
-            // Bloom-filter false positives may conservatively protect some keys in the pending batch.
+            // Bloom-filter false positives may conservatively protect some keys of the next, not yet scanned, batch.
             var pendingKey = Enumerable.Range(batchSize, 7).First(index => CanAccessKey(index, readOnly: false));
-            Assert.That(await source.ExecuteAsync("SET", Key(pendingKey), "updated-after-prefetch")
+            Assert.That(await source.ExecuteAsync("SET", Key(pendingKey), "updated-before-scan")
                 .WaitAsync(cancellationToken), Is.EqualTo("OK"));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
-            Assert.That(await target.ExecuteAsync("GET", Key(pendingKey)), Is.EqualTo("updated-after-prefetch"));
+            Assert.That(await target.ExecuteAsync("GET", Key(pendingKey)), Is.EqualTo("updated-before-scan"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task ProtectedWriteWaitsForBatchThenRedirects(CancellationToken cancellationToken)
+        {
+            const int keyCount = 8;
+            await CreateOperationAsync(3, keyCount: keyCount, prepare: false);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
+
+            // The only batch is transmitting: reads of its keys are served, writes wait for it.
+            Assert.That(await source.ExecuteAsync("GET", Key(0)).WaitAsync(cancellationToken), Is.EqualTo("value-0"));
+            using var writer = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            writer.Connect();
+            var write = writer.ExecuteAsync("SET", Key(0), "updated-while-transmitting");
+            Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
+
+            // The waiting writer must release its epoch, or the barrier before deleting the batch never completes.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
+            Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
+
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
+            Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
         }
 
         [TestCase(1)]
         [TestCase(3)]
         [CancelAfter(30000)]
-        public async Task PrefetchedKeysReadCurrentValuesOnlyAfterProtection(int depth, CancellationToken cancellationToken)
+        public async Task KeysChangedBeforeTheirBatchIsScannedShipCurrentValues(int depth, CancellationToken cancellationToken)
         {
-            await PauseOverlappingStagesAsync(depth, cancellationToken);
+            await PauseFirstBatchBeforeAcknowledgmentAsync(depth, cancellationToken);
             var grownValue = new string('x', 128 * 1024);
             RecreateKey(KeySendBatchSize, grownValue);
             Assert.That(await source.ExecuteAsync("DEL", Key(KeySendBatchSize + 1)), Is.EqualTo("1"));
@@ -512,7 +499,6 @@ namespace Garnet.test.cluster
             Assert.That(await source.ExecuteAsync("PERSIST", Key(KeySendBatchSize + 5)), Is.EqualTo("1"));
             Assert.That(await source.ExecuteAsync("SET", Key(KeySendBatchSize + 6), "updated"), Is.EqualTo("OK"));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             Assert.That(await migration.WaitAsync(cancellationToken), Is.True);
 
@@ -530,20 +516,6 @@ namespace Garnet.test.cluster
             Assert.That(await TargetAsync("GET", Key(KeySendBatchSize + 6)), Is.EqualTo("updated"));
         }
 
-        [TestCase(false)]
-        [TestCase(true)]
-        [CancelAfter(30000)]
-        public async Task CancellationOrDisconnectJoinsScanAheadAndRetainsUnacknowledgedKeys(bool cancel, CancellationToken cancellationToken)
-        {
-            await PauseOverlappingStagesAsync(3, cancellationToken);
-            if (cancel)
-                session.Dispose();
-            else
-                operation.Dispose();
-            Assert.That(await migration.WaitAsync(cancellationToken), Is.False);
-            Assert.That(session.Status, Is.EqualTo(MigrateState.FAIL));
-            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
-        }
 #endif
     }
 }
