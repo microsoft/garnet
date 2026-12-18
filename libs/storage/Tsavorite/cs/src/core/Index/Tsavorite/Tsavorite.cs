@@ -183,7 +183,7 @@ namespace Tsavorite.core
         private readonly object pauseRevivLock = new();
 
         /// <summary>
-        /// Pause Revivification
+        /// Pause record elision and revivification so bounded scans retain keys and record addresses.
         /// </summary>
         /// <param name="timeout"></param>
         /// /// <param name="token"></param>

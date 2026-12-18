@@ -16,12 +16,15 @@ namespace Tsavorite.core
         internal RevivificationStats stats = new();
 
         internal readonly bool IsEnabled => revivSuspendCount == 0;
+        internal readonly bool IsPaused => revivSuspendCount < unpausedSuspendCount;
         internal bool restoreDeletedRecordsIfBinIsFull;
         internal bool useFreeRecordPoolForCTT;
 
         internal double revivifiableFraction;
 
         internal int revivSuspendCount = -1;
+        // Disabled revivification uses -1 as its unpaused state.
+        readonly int unpausedSuspendCount = -1;
 
         public void PauseRevivification() => Interlocked.Decrement(ref revivSuspendCount);
 
@@ -40,7 +43,7 @@ namespace Tsavorite.core
             if (!revivSettings.EnableRevivification)
                 return;
 
-            revivSuspendCount = 0;
+            revivSuspendCount = unpausedSuspendCount = 0;
             if (revivSettings.FreeRecordBins?.Length > 0)
             {
                 freeRecordPool = new FreeRecordPool<TStoreFunctions, TAllocator>(store, revivSettings);
@@ -56,12 +59,12 @@ namespace Tsavorite.core
         // Method redirectors
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly bool TryAdd(long logicalAddress, ref LogRecord logRecord, ref RevivificationStats revivStats)
-            => UseFreeRecordPool && freeRecordPool.TryAdd(logicalAddress, ref logRecord, ref revivStats);
+            => IsEnabled && UseFreeRecordPool && freeRecordPool.TryAdd(logicalAddress, ref logRecord, ref revivStats);
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly bool TryTake(int actualInlineRecordSize, long minAddress, out long address, ref RevivificationStats revivStats)
         {
-            if (UseFreeRecordPool)
+            if (IsEnabled && UseFreeRecordPool)
                 return freeRecordPool.TryTake(actualInlineRecordSize, minAddress, out address, ref revivStats);
             address = 0;
             return false;

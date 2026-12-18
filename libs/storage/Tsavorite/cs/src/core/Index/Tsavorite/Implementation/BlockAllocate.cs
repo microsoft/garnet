@@ -47,7 +47,7 @@ namespace Tsavorite.core
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         bool TryAllocateRecord<TInput, TOutput, TContext, TSessionFunctionsWrapper>(TSessionFunctionsWrapper sessionFunctions, ref OperationState<TInput, TOutput, TContext> operationState,
-                                                       ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref RecordSizeInfo sizeInfo, AllocateOptions options,
+                                                       ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx, ref RecordSizeInfo sizeInfo, ref AllocateOptions options,
                                                        out long newLogicalAddress, out long newPhysicalAddress, out OperationStatus status)
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
@@ -98,7 +98,13 @@ namespace Tsavorite.core
                 if (VerifyInMemoryAddresses(ref stackCtx))
                 {
                     if (newLogicalAddress > stackCtx.recSrc.LatestLogicalAddress)
+                    {
+                        // Allocation retries can refresh the epoch after CanElide. A tail allocation is above the source,
+                        // so retaining the source during a newly acquired pause preserves chain address ordering.
+                        if (options.elideSourceRecord && RevivificationManager.IsPaused)
+                            options.elideSourceRecord = false;
                         return true;
+                    }
 
                     // This allocation is below the necessary address so put it on the free list or abandon it, then repeat the loop.
                     if (RevivificationManager.UseFreeRecordPool)
