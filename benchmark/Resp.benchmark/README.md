@@ -303,15 +303,31 @@ reuse an Online dataset only with matching keyspace settings and slot ownership.
 Runtime ownership refresh and MOVED/ASK handling are not implemented by this
 generation change; slot selection uses the discovered startup topology.
 
-ClusterBench separates generation into three layers under `DataGeneration`:
+ClusterBench separates generation under `DataGeneration`:
 `SlotPrefixCatalog` selects deterministic prefixes and maintains their hash-slot
 mapping, independently of topology; `SlotKeyEncoder` owns capacity calculations
-and string `CreateKey` encoding from explicit slots and indexes;
-`StaticShardKeySource` maps shard-local indexes to captured slots, prefixes and
-suffixes, and owns legacy per-shard prefix selection. It assumes slot ownership
-remains fixed throughout an operation and does not refresh topology. Both Online
-and Offline currently use this static source; migration-aware Online selection
-is a separate step. Offline request-buffer containers live in
+and string `CreateKey` encoding from caller-supplied prefixes and suffix indexes,
+without owning a prefix catalog or topology. Providers and workers use
+`IKeySource`; the default `StaticShardKeySource` maps shard-local indexes to captured
+slots, prefixes and suffixes, and owns legacy per-shard prefix selection. It assumes
+slot ownership remains fixed throughout an operation and does not refresh topology.
+Both Online and Offline currently use this static source; migration-aware Online
+selection is a separate step.
+
+For catalog-mapped sources, one immutable `SlotKeySpace` is constructed from the
+initial topology and preload configuration and shared by all sources and workers.
+It owns the prefix catalog, key length and a private array of precomputed
+`SlotKeyDomain` bounds for every slot, including uneven preload remainders and empty
+domains. Domain entries contain only population metadata, not catalog references
+or formatting state. `GetSlotKeyDomain` exposes read-only bounds, and `CreateKey`
+validates the selected suffix before delegating formatting to `SlotKeyEncoder`.
+Ownership changes do not resize these domains. Slot membership remains internal
+to each key source; domain lookup is not part of `IKeySource`.
+Runtime selection still uses the existing shard-local ordinal
+distribution; dynamic ownership updates and new distribution policies are not
+enabled by these hooks.
+
+Offline request-buffer containers live in
 `Workload/OfflineWorkloadBuffers.cs`, separate from key generation.
 
 ClusterBench Offline supports GET, SET, MGET, MSET, INCR and DEL against a fixed

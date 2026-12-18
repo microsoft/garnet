@@ -20,7 +20,7 @@ namespace Resp.benchmark
         readonly PrimaryInfo shard;
         readonly Options opts;
         readonly int threadIndex;
-        readonly StaticShardKeySource keySource;
+        readonly IKeySource keySource;
         readonly string fixedValue;
         readonly Random rng;
         readonly ZipfGenerator zipfGenerator;
@@ -66,7 +66,7 @@ namespace Resp.benchmark
         /// </summary>
         private readonly int shardThreadIndex;
 
-        public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, StaticShardKeySource keyGenerator = null)
+        public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, IKeySource keyGenerator = null)
         {
             if (opts.Online && opts.Client is not (ClientType.GarnetClient or ClientType.SERedis))
                 throw new NotSupportedException("Online cluster-bench supports only GarnetClient or SERedis.");

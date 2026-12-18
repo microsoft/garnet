@@ -25,7 +25,7 @@ namespace Resp.benchmark
         readonly ILogger logger;
 
         PrimaryInfo[] shards;
-        StaticShardKeySource[] keySources;
+        IKeySource[] keySources;
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
 
@@ -77,8 +77,8 @@ namespace Resp.benchmark
             if (opts.Online)
             {
                 var prefixes = new SlotPrefixCatalog();
-                var keyGenerator = new SlotKeyEncoder(prefixes);
-                keySources = shards.Select(shard => new StaticShardKeySource(shard, opts.KeyLength, keyGenerator, opts.DbSize)).ToArray();
+                var keySpace = new SlotKeySpace(prefixes, shards, opts.KeyLength, opts.DbSize);
+                keySources = shards.Select(shard => (IKeySource)new StaticShardKeySource(shard, keySpace)).ToArray();
                 Console.WriteLine($"Online key encoding: SlotPrefixCatalog v{SlotPrefixCatalog.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
                 Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
             }
