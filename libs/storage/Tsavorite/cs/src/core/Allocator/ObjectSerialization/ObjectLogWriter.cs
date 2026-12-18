@@ -105,7 +105,7 @@ namespace Tsavorite.core
         /// field (low 12/22 bits) + the int* slot at keyAddress/valueAddress (next 32 bits) — see
         /// <see cref="LogRecord.SetObjectLogRecordStartPositionAndLength"/>. The reader reconstructs the length from those fields.</para></remarks>
         /// <returns>The number of bytes written for the value object, if any.</returns>
-        public ulong WriteRecordObjects(in OverflowByteArray keyOverflow, in OverflowByteArray valueOverflow, in IHeapObject valueObject)
+        public ulong WriteRecordObjects(in OverflowByteArray keyOverflow, in OverflowByteArray valueOverflow, in IHeapObject valueObject, bool valueIsObject)
         {
             // If the key is overflow, start with that.
             if (!keyOverflow.IsEmpty)
@@ -114,8 +114,11 @@ namespace Tsavorite.core
             // Now do value overflow or object, if either is present.
             if (!valueOverflow.IsEmpty)
                 WriteDirect(valueOverflow);
-            else if (valueObject is not null)
+            else if (valueIsObject)
+            {
+                // A null object is serialized too: the record says it has an object, so recovery reads one.
                 DoSerialize(valueObject);
+            }
 
             // Signal completion.
             flushBuffers.OnRecordComplete();

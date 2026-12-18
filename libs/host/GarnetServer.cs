@@ -235,7 +235,7 @@ namespace Garnet
             // Flush initialization logs from memory logger
             FlushMemoryLogger(this.initLogger, "ArgParser", this.loggerFactory);
 
-            var customCommandManager = new CustomCommandManager();
+            var customCommandManager = new CustomCommandManager(this.logger);
 
             ThreadPool.GetMinThreads(out var minThreads, out var minCPThreads);
             ThreadPool.GetMaxThreads(out var maxThreads, out var maxCPThreads);
