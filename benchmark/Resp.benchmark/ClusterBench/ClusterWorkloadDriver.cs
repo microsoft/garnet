@@ -391,10 +391,10 @@ namespace Resp.benchmark
                 long totalKeys = 0;
                 var maxEndpointLen = shards.Max(s => $"{s.Address}:{s.Port}".Length);
 
-                for (int s = 0; s < shards.Length; s++)
+                for (var s = 0; s < shards.Length; s++)
                 {
                     long shardKeys = 0;
-                    for (int t = 0; t < threadsPerShard; t++)
+                    for (var t = 0; t < threadsPerShard; t++)
                         shardKeys += providers[s * threadsPerShard + t].KeysLoaded;
                     totalKeys += shardKeys;
 
@@ -444,21 +444,13 @@ namespace Resp.benchmark
         /// </summary>
         public void Run()
         {
-            if (opts.UseFixedWorkerPool)
+            if (opts.Online)
             {
-                // Worker pool architecture
-                if (opts.Online)
-                    RunWorkerPoolOnline();
-                else
-                    RunWorkerPoolOffline();
+                RunOnline();
             }
             else
             {
-                // Sharded architecture
-                if (opts.Online)
-                    RunOnline();
-                else
-                    RunOffline();
+                RunOffline();
             }
         }
 
@@ -470,7 +462,7 @@ namespace Resp.benchmark
         private void ValidateDBSize(long totalKeysLoaded)
         {
             // Check 1MB threshold
-            long estimatedDataSize = (long)opts.DbSize * opts.KeyLength * opts.ValueLength;
+            var estimatedDataSize = (long)opts.DbSize * opts.KeyLength * opts.ValueLength;
             if (estimatedDataSize > 1024 * 1024)
             {
                 Console.WriteLine($" Skipping DBSIZE validation (estimated data size {estimatedDataSize / (1024.0 * 1024):F2} MB > 1 MB threshold)");
@@ -479,9 +471,9 @@ namespace Resp.benchmark
             }
 
             Console.WriteLine(" Validating DBSIZE per shard...");
-            bool allValid = true;
+            var allValid = true;
 
-            for (int s = 0; s < shards.Length; s++)
+            for (var s = 0; s < shards.Length; s++)
             {
                 long expectedKeys = 0;
 
@@ -493,8 +485,8 @@ namespace Resp.benchmark
                 else
                 {
                     // Sharded mode: Sum across all threads for this shard
-                    int threadsPerShard = opts.NumThreads.First();
-                    for (int t = 0; t < threadsPerShard; t++)
+                    var threadsPerShard = opts.NumThreads.First();
+                    for (var t = 0; t < threadsPerShard; t++)
                         expectedKeys += providers[s * threadsPerShard + t].KeysLoaded;
                 }
 
@@ -616,8 +608,8 @@ namespace Resp.benchmark
                 var replicaOpsPerSec = totalReplicaOps / totalElapsed.TotalSeconds;
 
                 // Determine operation types for display
-                string primaryOpType = opts.Op.ToString();
-                string replicaOpType = opts.Op.ToString();
+                var primaryOpType = opts.Op.ToString();
+                var replicaOpType = opts.Op.ToString();
 
                 // If mixed workload (write op with replicas and percentage > 0), show read operation type
                 if (opts.ReplicaOpsPercent > 0 && OperationClassifier.IsWriteOperation(opts.Op))
@@ -725,8 +717,8 @@ namespace Resp.benchmark
                 var replicaOpsPerSec = totalReplicaOps / totalElapsed.TotalSeconds;
 
                 // Determine operation types for display
-                string primaryOpType = opts.Op.ToString();
-                string replicaOpType = opts.Op.ToString();
+                var primaryOpType = opts.Op.ToString();
+                var replicaOpType = opts.Op.ToString();
 
                 // If mixed workload (write op with replicas and percentage > 0), show read operation type
                 if (opts.ReplicaOpsPercent > 0 && OperationClassifier.IsWriteOperation(opts.Op))

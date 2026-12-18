@@ -9,6 +9,14 @@ namespace Resp.benchmark
 {
     public partial class ClusterBench
     {
+        private void RunOnline()
+        {
+            if (opts.UseFixedWorkerPool)
+                RunWorkerPoolOnline();
+            else
+                RunShardedOnline();
+        }
+
         private void RunWorkerPoolOnline()
         {
             var runTime = TimeSpan.FromSeconds(opts.RunTime == -1 ? int.MaxValue : opts.RunTime);
@@ -45,7 +53,7 @@ namespace Resp.benchmark
             PrintWorkerPoolFinalReport(sw.Elapsed);
         }
 
-        private void RunOnline()
+        private void RunShardedOnline()
         {
             var runTime = TimeSpan.FromSeconds(opts.RunTime == -1 ? int.MaxValue : opts.RunTime);
             var startSignal = new ManualResetEventSlim(false);

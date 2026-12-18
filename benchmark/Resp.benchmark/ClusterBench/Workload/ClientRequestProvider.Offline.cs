@@ -26,11 +26,6 @@ namespace Resp.benchmark
         CancellationTokenSource offlineCompletionCancellation;
 
         /// <summary>
-        /// Pre-generate request buffers for offline mode.
-        /// </summary>
-        public void PrepareBuffers() => SetWorkload(BuildWorkload());
-
-        /// <summary>
         /// Attach immutable batches shared by all providers targeting this shard.
         /// </summary>
         public void SetWorkload(SharedOfflineWorkloadBuffers shared)
@@ -272,33 +267,13 @@ namespace Resp.benchmark
             switch (opts.Client)
             {
                 case ClientType.LightClient:
-                    var light = pendingUsedReplica ? replicaLightClient : primaryLightClient;
-                    light.Send(request.RespData, request.ByteCount, request.CommandCount);
+                    ExecuteLightClient(in request, pendingUsedReplica);
                     break;
                 case ClientType.GarnetClientSession:
-                    var session = pendingUsedReplica ? replicaGarnetSession : primaryGarnetSession;
-                    if (request.Operation == OpType.MGET)
-                        session.ExecuteForArray(request.Commands[0]);
-                    else
-                        for (var i = 0; i < request.CommandCount; i++)
-                            session.ExecuteBatch(request.Commands[i]);
-                    session.CompletePending(wait: false);
+                    ExecuteGarnetClientSession(in request, pendingUsedReplica);
                     break;
                 case ClientType.GarnetClient:
-                    var client = pendingUsedReplica ? replicaGarnetClient : primaryGarnetClient;
-                    for (var i = 0; i < request.CommandCount; i++)
-                    {
-                        WaitForOfflineCommand(request.Operation switch
-                        {
-                            OpType.GET => client.StringGetAsync(request.Keys[i]),
-                            OpType.SET => client.StringSetAsync(request.Keys[i], fixedValue),
-                            OpType.MGET => client.StringGetAsync(request.Keys),
-                            OpType.MSET => client.ExecuteForStringResultAsync("MSET", request.Arguments[0]),
-                            OpType.INCR => client.StringIncrement(request.Keys[i]),
-                            OpType.DEL => client.KeyDeleteAsync(request.Keys[i]),
-                            _ => throw new NotSupportedException($"Offline operation {request.Operation} is not supported.")
-                        });
-                    }
+                    ExecuteGarnetClient(in request, pendingUsedReplica);
                     break;
                 case ClientType.SERedis:
                     ExecuteSERedis(in request, pendingUsedReplica);

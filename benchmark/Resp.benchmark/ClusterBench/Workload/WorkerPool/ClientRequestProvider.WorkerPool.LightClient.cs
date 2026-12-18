@@ -46,16 +46,10 @@ namespace Resp.benchmark
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleLightClient(string key, bool useReplica)
+        private void ExecuteLightClient(in Request request, bool useReplica)
         {
-            var client = (useReplica && replicaLightClient != null) ? replicaLightClient : primaryLightClient;
-            var request = FormatRequest(opts.Op, key);
-
-            fixed (byte* bufPtr = request)
-            {
-                client.Send(bufPtr, request.Length, 1);
-                client.CompletePendingRequests();
-            }
+            var client = useReplica ? replicaLightClient : primaryLightClient;
+            client.Send(request.RespData, request.ByteCount, request.CommandCount);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

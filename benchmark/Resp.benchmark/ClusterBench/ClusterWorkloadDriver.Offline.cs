@@ -9,11 +9,7 @@ namespace Resp.benchmark
 {
     public partial class ClusterBench
     {
-        private void RunOffline() => RunPreparedOffline();
-
-        private void RunWorkerPoolOffline() => RunPreparedOffline();
-
-        private void RunPreparedOffline()
+        private void RunOffline()
         {
             var allProviders = opts.UseFixedWorkerPool ? workers.SelectMany(w => w.Providers).ToArray() : providers;
             var shardProviders = allProviders.GroupBy(p => p.Shard).Select(g => g.ToArray()).ToArray();

@@ -31,6 +31,25 @@ namespace Resp.benchmark
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private void ExecuteGarnetClient(in Request request, bool useReplica)
+        {
+            var client = useReplica ? replicaGarnetClient : primaryGarnetClient;
+            for (var i = 0; i < request.CommandCount; i++)
+            {
+                WaitForOfflineCommand(request.Operation switch
+                {
+                    OpType.GET => client.StringGetAsync(request.Keys[i]),
+                    OpType.SET => client.StringSetAsync(request.Keys[i], fixedValue),
+                    OpType.MGET => client.StringGetAsync(request.Keys),
+                    OpType.MSET => client.ExecuteForStringResultAsync("MSET", request.Arguments[0]),
+                    OpType.INCR => client.StringIncrement(request.Keys[i]),
+                    OpType.DEL => client.KeyDeleteAsync(request.Keys[i]),
+                    _ => throw new NotSupportedException($"Offline operation {request.Operation} is not supported.")
+                });
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void ExecuteSingleGarnetClient(string key, bool useReplica)
         {
             var client = (useReplica && replicaGarnetClient != null) ? replicaGarnetClient : primaryGarnetClient;

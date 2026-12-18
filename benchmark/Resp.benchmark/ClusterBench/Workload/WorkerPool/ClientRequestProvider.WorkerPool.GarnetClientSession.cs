@@ -13,7 +13,7 @@ namespace Resp.benchmark
         private GarnetClientSession primaryGarnetSession;
         private GarnetClientSession replicaGarnetSession;
 
-        private void InitializeGarnetSessionConnections(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint, SslClientAuthenticationOptions tls)
+        private void InitializeGarnetClientSessionConnections(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint, SslClientAuthenticationOptions tls)
         {
             primaryGarnetSession = new GarnetClientSession(primaryEndpoint, new(), tlsOptions: tls);
             primaryGarnetSession.Connect();
@@ -36,38 +36,15 @@ namespace Resp.benchmark
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleGarnetSession(string key, bool useReplica)
+        private void ExecuteGarnetClientSession(in Request request, bool useReplica)
         {
-            var session = (useReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-
-            if (opts.Op == OpType.GET)
-                session.Execute("GET", key);
-            else if (opts.Op == OpType.SET)
-                session.Execute("SET", key, GenerateValue());
+            var session = useReplica ? replicaGarnetSession : primaryGarnetSession;
+            if (request.Operation == OpType.MGET)
+                session.ExecuteForArray(request.Commands[0]);
             else
-                session.Execute("GET", key);
-
-            session.CompletePending();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void SendSingleGarnetSession(string key, bool useReplica)
-        {
-            var session = (useReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-
-            if (opts.Op == OpType.GET)
-                session.Execute("GET", key);
-            else if (opts.Op == OpType.SET)
-                session.Execute("SET", key, GenerateValue());
-            else
-                session.Execute("GET", key);
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void CompleteSingleGarnetSession(bool useReplica)
-        {
-            var session = (useReplica && replicaGarnetSession != null) ? replicaGarnetSession : primaryGarnetSession;
-            session.CompletePending();
+                for (var i = 0; i < request.CommandCount; i++)
+                    session.ExecuteBatch(request.Commands[i]);
+            session.CompletePending(wait: false);
         }
     }
 }

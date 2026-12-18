@@ -1,7 +1,6 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-using System.Collections.Frozen;
 using Garnet.common;
 
 namespace Resp.benchmark
@@ -24,7 +23,6 @@ namespace Resp.benchmark
         const int TagAlphabetSize = 92;
 
         readonly string[] prefixes;
-        readonly FrozenDictionary<string, int> slotsByPrefix;
 
         /// <summary>Number of distinct prefixes available for each slot.</summary>
         public int PrefixesPerSlot { get; }
@@ -42,8 +40,6 @@ namespace Resp.benchmark
 
             PrefixesPerSlot = prefixesPerSlot;
             prefixes = CreatePrefixes(prefixesPerSlot);
-            slotsByPrefix = prefixes.Select((prefix, index) => (Prefix: prefix, Slot: index / prefixesPerSlot))
-                .ToFrozenDictionary(entry => entry.Prefix, entry => entry.Slot, StringComparer.Ordinal);
         }
 
         /// <summary>Returns a prefix, including braces, for the specified slot.</summary>
@@ -56,16 +52,6 @@ namespace Resp.benchmark
             ArgumentOutOfRangeException.ThrowIfNegative(prefixIndex);
             ArgumentOutOfRangeException.ThrowIfGreaterThanOrEqual(prefixIndex, PrefixesPerSlot);
             return prefixes[slot * PrefixesPerSlot + prefixIndex];
-        }
-
-        /// <summary>Returns the slot associated with a prefix from this catalog.</summary>
-        /// <param name="prefix">Exact prefix, including braces.</param>
-        public int GetSlot(string prefix)
-        {
-            ArgumentNullException.ThrowIfNull(prefix);
-            if (!slotsByPrefix.TryGetValue(prefix, out var slot))
-                throw new ArgumentException("Prefix does not belong to this map.", nameof(prefix));
-            return slot;
         }
 
         static string[] CreatePrefixes(int prefixesPerSlot)

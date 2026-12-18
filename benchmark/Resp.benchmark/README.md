@@ -293,7 +293,7 @@ generation change; slot selection uses the discovered startup topology.
 ClusterBench separates generation into three layers under `DataGeneration`:
 `SlotPrefixCatalog` selects deterministic prefixes and maintains their hash-slot
 mapping, independently of topology; `SlotKeyEncoder` owns capacity calculations
-and string/`Span<byte>` `CreateKey` encoding from explicit slots and indexes;
+and string `CreateKey` encoding from explicit slots and indexes;
 `StaticShardKeySource` maps shard-local indexes to captured slots, prefixes and
 suffixes, and owns legacy per-shard prefix selection. It assumes slot ownership
 remains fixed throughout an operation and does not refresh topology. Both Online

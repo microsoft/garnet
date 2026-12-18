@@ -29,7 +29,7 @@ namespace Resp.benchmark
         /// Per-iteration routing decision: which request array to use.
         /// True = execute ReplicaRequests[i] to replica
         /// False = execute PrimaryRequests[i] to primary
-        /// Computed during PrepareBuffers() based on --replica-ops-percent.
+        /// Computed during BuildWorkload() based on --replica-ops-percent.
         /// </summary>
         public bool[] ReadUseReplica;
     }

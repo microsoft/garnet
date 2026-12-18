@@ -7,7 +7,7 @@ using System.Runtime.CompilerServices;
 
 namespace Resp.benchmark
 {
-    public unsafe partial class ClientRequestProvider
+    public partial class ClientRequestProvider
     {
         private bool connectionsInitialized = false;
 
@@ -41,7 +41,7 @@ namespace Resp.benchmark
                         InitializeLightClientConnections(primaryEndpoint, replicaEndpoint, tls);
                         break;
                     case ClientType.GarnetClientSession:
-                        InitializeGarnetSessionConnections(primaryEndpoint, replicaEndpoint, tls);
+                        InitializeGarnetClientSessionConnections(primaryEndpoint, replicaEndpoint, tls);
                         break;
                     case ClientType.GarnetClient:
                         InitializeGarnetClientConnections(primaryEndpoint, replicaEndpoint, tls);
@@ -93,12 +93,6 @@ namespace Resp.benchmark
 
             switch (opts.Client)
             {
-                case ClientType.LightClient:
-                    ExecuteSingleLightClient(key, useReplica);
-                    break;
-                case ClientType.GarnetClientSession:
-                    ExecuteSingleGarnetSession(key, useReplica);
-                    break;
                 case ClientType.GarnetClient:
                     ExecuteSingleGarnetClient(key, useReplica);
                     break;
@@ -109,10 +103,7 @@ namespace Resp.benchmark
             _ = Interlocked.Increment(ref opsCompleted);
 
             // Track per-endpoint metrics
-            if (useReplica && hasReplica)
-                _ = Interlocked.Increment(ref replicaOps);
-            else
-                _ = Interlocked.Increment(ref primaryOps);
+            _ = useReplica && hasReplica ? Interlocked.Increment(ref replicaOps) : Interlocked.Increment(ref primaryOps);
         }
 
         /// <summary>
@@ -133,9 +124,6 @@ namespace Resp.benchmark
             {
                 case ClientType.LightClient:
                     SendSingleLightClient(key, useReplica);
-                    break;
-                case ClientType.GarnetClientSession:
-                    SendSingleGarnetSession(key, useReplica);
                     break;
                 case ClientType.GarnetClient:
                     // GarnetClient is async-based; send without awaiting
@@ -161,10 +149,6 @@ namespace Resp.benchmark
             {
                 case ClientType.LightClient:
                     CompleteSingleLightClient(pendingUsedReplica);
-                    completedTimestamp = Stopwatch.GetTimestamp();
-                    break;
-                case ClientType.GarnetClientSession:
-                    CompleteSingleGarnetSession(pendingUsedReplica);
                     completedTimestamp = Stopwatch.GetTimestamp();
                     break;
                 case ClientType.GarnetClient:
