@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 using System.Runtime.CompilerServices;
-using System.Text;
 using HdrHistogram;
 
 namespace Resp.benchmark
@@ -69,8 +68,8 @@ namespace Resp.benchmark
 
         public ClientRequestProvider(PrimaryInfo shard, ReplicaInfo assignedReplica, Options opts, int threadIndex, int shardThreadIndex, StaticShardKeySource keyGenerator = null)
         {
-            if (opts.Online && opts.Client == ClientType.GarnetClientSession)
-                throw new NotSupportedException("GarnetClientSession is supported only in Offline cluster-bench mode.");
+            if (opts.Online && opts.Client != ClientType.GarnetClient)
+                throw new NotSupportedException("Online cluster-bench supports only GarnetClient. SERedis support is pending.");
             this.shard = shard;
             this.opts = opts;
             this.threadIndex = threadIndex;
@@ -262,19 +261,6 @@ namespace Resp.benchmark
             DisposeWorkerPoolConnections();
             offlineCompletionCancellation?.Dispose();
             offlineFailureCancellation?.Dispose();
-        }
-
-        private byte[] FormatRequest(OpType op, string key)
-        {
-            return op switch
-            {
-                OpType.GET => Encoding.ASCII.GetBytes($"*2\r\n$3\r\nGET\r\n${key.Length}\r\n{key}\r\n"),
-                OpType.SET => Encoding.ASCII.GetBytes($"*3\r\n$3\r\nSET\r\n${key.Length}\r\n{key}\r\n${opts.ValueLength}\r\n{GenerateValue()}\r\n"),
-                OpType.INCR => Encoding.ASCII.GetBytes($"*2\r\n$4\r\nINCR\r\n${key.Length}\r\n{key}\r\n"),
-                OpType.DEL => Encoding.ASCII.GetBytes($"*2\r\n$3\r\nDEL\r\n${key.Length}\r\n{key}\r\n"),
-                OpType.MGET or OpType.MSET => throw new InvalidOperationException($"{op} requires multiple keys and is only supported in offline mode"),
-                _ => Encoding.ASCII.GetBytes($"*2\r\n$3\r\nGET\r\n${key.Length}\r\n{key}\r\n"),
-            };
         }
 
         private string GenerateValue() => fixedValue;

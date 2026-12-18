@@ -145,9 +145,11 @@ namespace Resp.benchmark
 
                 if (opts.ClusterBench)
                 {
-                    if (opts.Client == ClientType.GarnetClientSession)
+                    // Dedicated migration workloads use their own SERedis driver.
+                    if (opts.Client != ClientType.GarnetClient &&
+                        !(opts.Client == ClientType.SERedis && opts.MigrationWorkloadDirectory != null))
                     {
-                        Console.WriteLine("GarnetClientSession is supported only in Offline cluster-bench mode.");
+                        Console.WriteLine("Online cluster-bench supports only GarnetClient. SERedis support is pending.");
                         return true;
                     }
                     // Cluster-bench online is driven by the --op-workload / --op-percent distribution (not --op).
@@ -179,7 +181,7 @@ namespace Resp.benchmark
                     return true;
                 }
 
-                if (opts.Client == ClientType.LightClient && opts.UseFixedWorkerPool && (!opts.ClusterBench || opts.UseParallelFanOut))
+                if (!opts.ClusterBench && opts.Client == ClientType.LightClient && opts.UseFixedWorkerPool)
                 {
                     Console.WriteLine("--use-fixed-worker-pool is not supported for LightClient in this mode");
                     return true;

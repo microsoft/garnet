@@ -50,29 +50,16 @@ namespace Resp.benchmark
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private void ExecuteSingleGarnetClient(string key, bool useReplica)
-        {
-            var client = (useReplica && replicaGarnetClient != null) ? replicaGarnetClient : primaryGarnetClient;
-
-            if (opts.Op == OpType.GET)
-                client.ExecuteForStringResultAsync("GET", [key]).GetAwaiter().GetResult();
-            else if (opts.Op == OpType.SET)
-                client.ExecuteForStringResultAsync("SET", [key, GenerateValue()]).GetAwaiter().GetResult();
-            else
-                client.ExecuteForStringResultAsync("GET", [key]).GetAwaiter().GetResult();
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void SendSingleGarnetClient(string key, bool useReplica)
         {
             var client = (useReplica && replicaGarnetClient != null) ? replicaGarnetClient : primaryGarnetClient;
 
             if (opts.Op == OpType.GET)
-                pendingGarnetClientTask = client.StringGetAsMemoryAsync(key);
+                pendingGarnetClientTask = client.StringGetAsync(key);
             else if (opts.Op == OpType.SET)
                 pendingGarnetClientTask = client.StringSetAsync(key, GenerateValue());
             else
-                pendingGarnetClientTask = client.StringGetAsMemoryAsync(key);
+                pendingGarnetClientTask = client.StringGetAsync(key);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -255,6 +255,12 @@ slot ownership. Loading does not benchmark workload throughput.
 
 ## Online (latency)
 
+Standard ClusterBench Online workloads require `--client GarnetClient`.
+SERedis Online support is pending; LightClient and GarnetClientSession are
+Offline workload clients only. This does not change standalone Online clients
+or the dedicated migration workload drivers. Online preload may still use
+LightClient internally, independently of the workload client.
+
 For ClusterBench, `--use-fixed-worker-pool` makes `--threads` the total worker count
 across all shards; without it, `--threads` is the worker count per shard. Add
 `--use-parallel-fan-out` to have each worker send shard-specific work to every shard,
@@ -365,7 +371,8 @@ dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 8 --i
 |---|---|
 | `Skipload not supported with --online` | drop `-s` or use offline |
 | `-b N>1` warning in online | tool forces `-b 1`; use `--itp` for concurrency |
-| `--use-fixed-worker-pool` rejected with `LightClient` in online mode | use ClusterBench without parallel fan-out, or another client supported by the selected mode |
+| Client rejected with `--cluster-bench --online` | use `--client GarnetClient`; SERedis support is pending |
+| `--use-fixed-worker-pool` rejected with `LightClient` in standalone online mode | use another client supported by standalone Online |
 | Disk-bound throughput far below KV.benchmark | server-side bottleneck — profile with `dotnet-trace` |
 | `--dbsize % loadThreads != 0` | round `--dbsize` to a multiple of the loader thread count |
 

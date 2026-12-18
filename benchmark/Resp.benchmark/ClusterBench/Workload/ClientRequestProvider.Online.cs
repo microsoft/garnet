@@ -4,7 +4,6 @@
 using System.Diagnostics;
 using System.Net;
 using Garnet.client;
-using Garnet.common;
 
 namespace Resp.benchmark
 {
@@ -25,9 +24,6 @@ namespace Resp.benchmark
 
             switch (opts.Client)
             {
-                case ClientType.LightClient:
-                    RunOnlineLightClient(primaryEndpoint, replicaEndpoint, startSignal, runTime);
-                    break;
                 case ClientType.GarnetClient:
                     if (opts.IntraThreadParallelism > 1)
                         RunOnlineGarnetClientParallel(primaryEndpoint, replicaEndpoint, startSignal, runTime);
@@ -37,89 +33,6 @@ namespace Resp.benchmark
                 default:
                     throw new NotSupportedException($"Client type {opts.Client} not supported in cluster bench mode.");
             }
-        }
-
-        private void RunOnlineLightClient(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint, ManualResetEventSlim startSignal, TimeSpan runTime)
-        {
-            var onResponse = new LightClient.OnResponseDelegateUnsafe(OnResponse);
-
-            using var primaryClient = new LightClient(
-                primaryEndpoint,
-                (int)OpType.NONE, // Mixed workload: use the generic response-counting branch in OnResponse.
-                onResponse,
-                1 << 17, // Buffer size in bytes
-                opts.EnableTLS ? BenchUtils.GetTlsOptions(opts.TlsHost, opts.CertFileName, opts.CertPassword) : null);
-
-            primaryClient.Connect();
-            primaryClient.Authenticate(opts.Auth);
-
-            // Create replica client if assigned
-            LightClient replicaClient = null;
-            if (replicaEndpoint != null)
-            {
-                replicaClient = new LightClient(
-                    replicaEndpoint,
-                    (int)OpType.NONE, // Mixed workload: use the generic response-counting branch in OnResponse.
-                    onResponse,
-                    1 << 17,
-                    opts.EnableTLS ? BenchUtils.GetTlsOptions(opts.TlsHost, opts.CertFileName, opts.CertPassword) : null);
-
-                replicaClient.Connect();
-                replicaClient.Authenticate(opts.Auth);
-            }
-
-            try
-            {
-                startSignal.Wait();
-
-                var sw = Stopwatch.StartNew();
-                while (!done && sw.Elapsed < runTime)
-                {
-                    ExecuteOnlineLightClientBatch(primaryClient, replicaClient);
-                }
-            }
-            finally
-            {
-                replicaClient?.Dispose();
-            }
-        }
-
-        private void ExecuteOnlineLightClientBatch(LightClient primaryClient, LightClient replicaClient)
-        {
-            var opStart = Stopwatch.GetTimestamp();
-            var primaryCount = 0;
-            var replicaCount = 0;
-            var itp = opts.IntraThreadParallelism;
-
-            for (var p = 0; p < itp; p++)
-            {
-                var op = SelectOpType();
-                var key = CreateKey(opts.DbSize);
-                var request = FormatRequest(op, key);
-                var useReplica = ShouldUseReplica(op);
-                var client = (useReplica && replicaClient != null) ? replicaClient : primaryClient;
-
-                fixed (byte* bufPtr = request)
-                {
-                    client.Send(bufPtr, request.Length, 1);
-                }
-
-                if (useReplica && replicaClient != null)
-                    replicaCount++;
-                else
-                    primaryCount++;
-            }
-
-            _ = primaryClient.CompletePendingRequests();
-            _ = replicaClient?.CompletePendingRequests();
-
-            var elapsed = Stopwatch.GetTimestamp() - opStart;
-            if (elapsed > HISTOGRAM_LOWER_BOUND && elapsed < HISTOGRAM_UPPER_BOUND)
-                histogram.RecordValue(elapsed);
-
-            _ = Interlocked.Add(ref opsCompleted, itp);
-            _ = Interlocked.Add(ref primaryOps, primaryCount);
-            _ = Interlocked.Add(ref replicaOps, replicaCount);
         }
 
         private void RunOnlineGarnetClient(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint, ManualResetEventSlim startSignal, TimeSpan runTime)

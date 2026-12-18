@@ -69,46 +69,19 @@ namespace Resp.benchmark
         }
 
         /// <summary>
-        /// Execute a single operation for worker pool mode.
+        /// Execute and complete an online operation for worker pool mode.
         /// Worker calls this repeatedly, selecting providers randomly.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void ExecuteSingleOnlineOperation()
         {
-            // Lazy initialization of connections
-            if (!connectionsInitialized)
-                InitializeConnections();
-
-            if (opts.Client == ClientType.LightClient)
-            {
-                ExecuteOnlineLightClientBatch(primaryLightClient, replicaLightClient);
-                return;
-            }
-            var dbSizePerShard = opts.DbSize;
-            var key = CreateKey(dbSizePerShard);
-            var opStart = Stopwatch.GetTimestamp();
-
-            // Route based on operation type
-            var useReplica = ShouldUseReplica(opts.Op);
-
-            switch (opts.Client)
-            {
-                case ClientType.GarnetClient:
-                    ExecuteSingleGarnetClient(key, useReplica);
-                    break;
-            }
-            var elapsed = Stopwatch.GetTimestamp() - opStart;
-            if (elapsed > HISTOGRAM_LOWER_BOUND && elapsed < HISTOGRAM_UPPER_BOUND)
-                histogram.RecordValue(elapsed);
-            _ = Interlocked.Increment(ref opsCompleted);
-
-            // Track per-endpoint metrics
-            _ = useReplica && hasReplica ? Interlocked.Increment(ref replicaOps) : Interlocked.Increment(ref primaryOps);
+            SendSingleOnlineOperation();
+            CompletePendingAndRecordOnlineMetrics();
         }
 
         /// <summary>
         /// Send-only: issue a single online operation without waiting for the response.
-        /// Called during the parallel fan-out send phase of pipeline mode.
+        /// Shared by single-operation execution and the parallel fan-out send phase.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SendSingleOnlineOperation()
@@ -118,50 +91,26 @@ namespace Resp.benchmark
 
             var dbSizePerShard = opts.DbSize;
             var key = CreateKey(dbSizePerShard);
-            var useReplica = ShouldUseReplica(opts.Op);
-
-            switch (opts.Client)
-            {
-                case ClientType.LightClient:
-                    SendSingleLightClient(key, useReplica);
-                    break;
-                case ClientType.GarnetClient:
-                    // GarnetClient is async-based; send without awaiting
-                    SendSingleGarnetClient(key, useReplica);
-                    break;
-            }
-            // Record pending state for completion phase
             pendingStartTimestamp = Stopwatch.GetTimestamp();
+            var useReplica = ShouldUseReplica(opts.Op);
             pendingBatchSize = 1;
             pendingBytesSent = 0;
             pendingUsedReplica = useReplica;
+
+            SendSingleGarnetClient(key, useReplica);
         }
 
         /// <summary>
         /// Complete pending for a previously sent online operation and record metrics.
-        /// Called during the parallel fan-out complete phase of pipeline mode.
+        /// Shared by single-operation execution and the parallel fan-out completion phase.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompletePendingAndRecordOnlineMetrics()
         {
-            long completedTimestamp;
-            switch (opts.Client)
-            {
-                case ClientType.LightClient:
-                    CompleteSingleLightClient(pendingUsedReplica);
-                    completedTimestamp = Stopwatch.GetTimestamp();
-                    break;
-                case ClientType.GarnetClient:
-                    CompleteSingleGarnetClient(pendingUsedReplica);
-                    completedTimestamp = Stopwatch.GetTimestamp();
-                    break;
-                default:
-                    completedTimestamp = Stopwatch.GetTimestamp();
-                    break;
-            }
+            CompleteSingleGarnetClient(pendingUsedReplica);
 
             // Record latency
-            var elapsed = completedTimestamp - pendingStartTimestamp;
+            var elapsed = Stopwatch.GetTimestamp() - pendingStartTimestamp;
             if (elapsed > HISTOGRAM_LOWER_BOUND && elapsed < HISTOGRAM_UPPER_BOUND)
                 histogram.RecordValue(elapsed);
 
