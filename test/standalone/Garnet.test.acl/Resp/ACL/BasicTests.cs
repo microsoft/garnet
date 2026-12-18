@@ -337,7 +337,7 @@ namespace Garnet.test.Resp.ACL
         }
 
         [Test]
-        public async Task NoPassOverriddenResetPassAsync([Values("reset", "resetpass")]string resetType)
+        public async Task NoPassOverriddenResetPassAsync([Values("reset", "resetpass")] string resetType)
         {
             const string NoPassUser = nameof(NoPassUser);
             const string DefaultPasssword = nameof(DefaultPasssword);
