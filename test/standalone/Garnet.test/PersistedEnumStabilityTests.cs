@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.Linq;
 using Garnet.common;
 using Garnet.server;
+using Microsoft.Extensions.Logging;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 
@@ -304,14 +305,19 @@ namespace Garnet.test
         }
 
         [Test]
-        public void UnregisteredCustomObjectTypeFailsFastOnDeserialize()
+        public void UnregisteredCustomObjectTypeLoadsAsNullAndLogsErrorOnce()
         {
-            // A custom object whose type is not registered cannot be read. Returning null would let the next checkpoint save the record without it.
-            var serializer = new GarnetObjectSerializer(new CustomCommandManager());
+            // An object of a custom type that is not registered cannot be read: it loads as null, and the log says why, once per type
+            var log = new CapturingLogger();
+            var serializer = new GarnetObjectSerializer(new CustomCommandManager(log));
             var unregisteredCustomObjectBytes = new byte[] { CustomCommandManager.CustomTypeIdStartOffset };
 
-            var exception = Assert.Throws<GarnetException>(() => serializer.Deserialize(unregisteredCustomObjectBytes));
-            StringAssert.Contains($"0x{CustomCommandManager.CustomTypeIdStartOffset:X2}", exception.Message);
+            Assert.That(serializer.Deserialize(unregisteredCustomObjectBytes), Is.Null);
+            Assert.That(serializer.Deserialize(unregisteredCustomObjectBytes), Is.Null);
+
+            var errors = log.Entries.Where(static entry => entry.Level == LogLevel.Error).ToList();
+            Assert.That(errors, Has.Count.EqualTo(1), "one error for the type, not one per object");
+            StringAssert.Contains($"0x{CustomCommandManager.CustomTypeIdStartOffset:X2}", errors[0].Message);
         }
 
         [Test]
