@@ -6092,9 +6092,138 @@ namespace Garnet.test
         => InternalIdReuseStressCommonAsync("VSIM");
 
         [Test]
-        public async Task RecoveryFaultAsync()
+        public async Task RecoveryAfterFaultBeforeAofAppendAsync([Values("VADD", "VREM", "VSETATTR", "XVCREATE", "XVIMPORT")] string suspendOp)
         {
-            // save between VREM and AOF commit ; replay faults
+            const string VectorSet = nameof(RecoveryAfterFaultBeforeAofAppendAsync);
+            const string FirstPartialVectorSet = VectorSet + "_Partial";
+            const string SecondPartialVectorSet = FirstPartialVectorSet + "_2";
+
+            const string FirstElement = nameof(FirstElement);
+            const string SecondElement = nameof(SecondElement);
+            const string ThirdElement = nameof(ThirdElement);
+
+            float[] firstData = [1, 2, 3];
+            float[] secondData = [4, 5, 6];
+            float[] thirdData = [7, 8, 9];
+
+#if !DEBUG
+            Assert.Ignore($"Depends on {nameof(ExceptionInjectionHelper)}, which is disabled in non-Debug builds");
+#endif
+
+            // Initialize Vector Set
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false))
+            {
+                var db = redis.GetDatabase();
+
+                ClassicAssert.IsTrue(await db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(FirstElement, firstData)).ConfigureAwait(false));
+
+                ClassicAssert.AreEqual("OK", (string)await db.ExecuteAsync("XVCREATE", FirstPartialVectorSet, "DIM", 3, "NOQUANT", "M", 4, "START_POINT", 42).ConfigureAwait(false));
+            }
+
+            using var waitForSave = new SemaphoreSlim(0, 1);
+
+            // Perform some interrupted op followed by another VADD
+            var operateTask = Task.Run(
+                async () =>
+                {
+                    await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+
+                    var db = redis.GetDatabase();
+
+                    // Start an op to interrupt
+                    Task interruptedOpTask;
+                    switch (suspendOp)
+                    {
+                        case "VREM":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof);
+
+                            interruptedOpTask = db.VectorSetRemoveAsync(VectorSet, FirstElement).ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "VADD":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof);
+
+                            interruptedOpTask = db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(ThirdElement, thirdData)).ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "VSETATTR":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof);
+
+                            interruptedOpTask = db.VectorSetSetAttributesJsonAsync(VectorSet, FirstElement, "{\"id\": 0}").ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "XVIMPORT":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof);
+
+                            interruptedOpTask = db.ExecuteAsync("XVIMPORT", FirstPartialVectorSet, "VECTOR", new byte[] { 1, 0, 0, 0 }, MemoryMarshal.AsBytes(firstData).ToArray());
+                            break;
+
+                        case "XVCREATE":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_XVCREATE_Aof);
+
+                            interruptedOpTask = db.ExecuteAsync("XVCREATE", SecondPartialVectorSet, "DIM", 3, "NOQUANT", "M", 4, "START_POINT", 42);
+                            break;
+
+                        default:
+                            Assert.Fail("Unexpected suspended op");
+                            throw new Exception();
+                    }
+
+                    // Let our outer save task go
+                    waitForSave.Release();
+
+                    // Wait for save to complete, then op to unblock and complete
+                    await Task.WhenAll(interruptedOpTask, waitForSave.WaitAsync()).ConfigureAwait(false);
+
+                    // Add another op so we can tell if AOF replay was broken
+                    ClassicAssert.True(await db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(SecondElement, secondData)).ConfigureAwait(false));
+                }
+            );
+
+            await waitForSave.WaitAsync().ConfigureAwait(false);
+
+            // Force a save
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false))
+            {
+#pragma warning disable CS0618 // Synchronous save is the point
+                await redis.GetServers().Single().SaveAsync(SaveType.ForegroundSave).ConfigureAwait(false);
+#pragma warning restore CS0618
+            }
+
+            var exceptionType =
+                suspendOp switch
+                {
+                    "VADD" => ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof,
+                    "VREM" => ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof,
+                    "VSETATTR" => ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof,
+                    "XVCREATE" => ExceptionInjectionType.VectorSet_Pause_Before_XVCREATE_Aof,
+                    "XVIMPORT" => ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof,
+                    _ => throw new InvalidOperationException("Unexpected suspendOp"),
+                };
+
+            ExceptionInjectionHelper.DisableException(exceptionType);
+
+            // Allow remove AOF addition and subsequent op to proceed
+            waitForSave.Release();
+            await operateTask.ConfigureAwait(false);
+
+            // Commit the AOF
+            await server.Store.CommitAOFAsync(default).ConfigureAwait(false);
+
+            // Recover
+            server.Dispose(deleteDir: false);
+            server = CreateGarnetServer(tryRecover: true);
+            server.Start();
+
+            // Check that AOF replay succeeded
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false))
+            {
+                var db = redis.GetDatabase();
+
+                using var vemb = await db.VectorSetGetApproximateVectorAsync(VectorSet, SecondElement).ConfigureAwait(false);
+
+                ClassicAssert.IsTrue(secondData.SequenceEqual(vemb.Span));
+            }
         }
 
         /// <summary>

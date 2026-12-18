@@ -326,5 +326,25 @@ namespace Garnet.common
         /// Pause an admitted replica attach transfer before it executes.
         /// </summary>
         Replication_Pause_Attach_Transfer,
+        /// <summary>
+        /// Pause AOF append for VREM.
+        /// </summary>
+        VectorSet_Pause_Before_VREM_Aof,
+        /// <summary>
+        /// Pause AOF append for VADD.
+        /// </summary>
+        VectorSet_Pause_Before_VADD_Aof,
+        /// <summary>
+        /// Pause AOF append for VSETATTR.
+        /// </summary>
+        VectorSet_Pause_Before_VSETATTR_Aof,
+        /// <summary>
+        /// Pause AOF append for XVIMPORT.
+        /// </summary>
+        VectorSet_Pause_Before_XVIMPORT_Aof,
+        /// <summary>
+        /// Pause AOF append for XVCREATE.
+        /// </summary>
+        VectorSet_Pause_Before_XVCREATE_Aof,
     }
 }
