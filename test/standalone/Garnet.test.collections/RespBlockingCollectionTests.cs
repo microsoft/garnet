@@ -3,7 +3,9 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Text;
 using System.Threading;
@@ -37,34 +39,85 @@ namespace Garnet.test
         }
 
         [Test]
-        public void DisconnectedBlockedClientDoesNotConsumeItem()
+        [TestCase(false)]
+        [TestCase(true)]
+        public void DisconnectedBlockedClientDoesNotConsumeItem(bool useTls)
         {
             var key = "mykey";
             var value = "myval";
 
-            // The first client blocks on the key and disconnects while blocked
-            var endpoint = TestUtils.EndPoint;
-            using (var first = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp))
+            if (useTls)
             {
-                first.Connect(endpoint);
-                _ = first.Send(Encoding.ASCII.GetBytes($"*3\r\n$5\r\nBLPOP\r\n${key.Length}\r\n{key}\r\n$2\r\n30\r\n"));
+                server.Dispose();
+                TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+                server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, enableTLS: true);
+                server.Start();
+            }
+
+            // The first client blocks on the key and disconnects while blocked
+            using (var first = ConnectRaw(useTls))
+            {
+                first.Write(Encoding.ASCII.GetBytes(BlockingPop(key, 30)));
                 Task.Delay(TimeSpan.FromSeconds(1)).Wait();
             }
 
             var blockingTask = Task.Run(() =>
             {
-                using var lcr = TestUtils.CreateRequest();
+                using var lcr = TestUtils.CreateRequest(useTLS: useTls);
                 var response = lcr.SendCommand($"BLPOP {key} 10", 3);
                 var expectedResponse = $"*2\r\n${key.Length}\r\n{key}\r\n${value.Length}\r\n{value}\r\n";
                 TestUtils.AssertEqualUpToExpectedLength(expectedResponse, response);
             });
             Task.Delay(TimeSpan.FromSeconds(1)).Wait();
 
-            using var lightClientRequest = TestUtils.CreateRequest();
+            using var lightClientRequest = TestUtils.CreateRequest(useTLS: useTls);
             var pushResponse = lightClientRequest.SendCommand($"LPUSH {key} {value}");
             TestUtils.AssertEqualUpToExpectedLength(":1\r\n", pushResponse);
 
             ClassicAssert.IsTrue(blockingTask.Wait(TimeSpan.FromSeconds(15)));
+        }
+
+        [Test]
+        public void ClientGoneBeforeBlockingDoesNotConsumeItem()
+        {
+            var key = "mykey";
+
+            using var lightClientRequest = TestUtils.CreateRequest();
+            var pushResponse = lightClientRequest.SendCommand($"LPUSH {key} myval");
+            TestUtils.AssertEqualUpToExpectedLength(":1\r\n", pushResponse);
+
+            // The first command keeps the session busy, so the client is gone before the second reaches the broker
+            using (var first = ConnectRaw(useTls: false))
+            {
+                first.Write(Encoding.ASCII.GetBytes(BlockingPop("otherkey", 1) + BlockingPop(key, 30)));
+                Task.Delay(TimeSpan.FromMilliseconds(200)).Wait();
+            }
+            Task.Delay(TimeSpan.FromSeconds(3)).Wait();
+
+            var lengthResponse = lightClientRequest.SendCommand($"LLEN {key}");
+            TestUtils.AssertEqualUpToExpectedLength(":1\r\n", lengthResponse);
+        }
+
+        private static string BlockingPop(string key, int timeout)
+            => $"*3\r\n$5\r\nBLPOP\r\n${key.Length}\r\n{key}\r\n${timeout.ToString().Length}\r\n{timeout}\r\n";
+
+        private static Stream ConnectRaw(bool useTls)
+        {
+            var endpoint = TestUtils.EndPoint;
+            var socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
+            socket.Connect(endpoint);
+            var stream = new NetworkStream(socket, ownsSocket: true);
+            if (!useTls)
+                return stream;
+
+            var ssl = new SslStream(stream, leaveInnerStreamOpen: false, TestUtils.ValidateServerCertificate);
+            ssl.AuthenticateAsClient(new SslClientAuthenticationOptions
+            {
+                ClientCertificates = [TestUtils.GetClientCertificate()],
+                TargetHost = "GarnetTest",
+                AllowRenegotiation = false,
+            });
+            return ssl;
         }
 
         [Test]
