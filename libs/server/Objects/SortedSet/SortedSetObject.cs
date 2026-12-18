@@ -720,6 +720,11 @@ namespace Garnet.server
             if (!sortedSetDict.ContainsKey(key))
                 return (int)SortedSetExpireResult.KeyNotFound;
 
+            var currentExpiration = 0L;
+            var hasExpiration = expirationTimes is not null && expirationTimes.TryGetValue(key, out currentExpiration);
+            if (!IsExpireConditionMet(expireOption, hasExpiration, currentExpiration, expiration))
+                return (int)SortedSetExpireResult.ExpireConditionNotMet;
+
             if (expiration <= DateTimeOffset.UtcNow.Ticks)
             {
                 _ = sortedSetDict.Remove(key, out var value);
@@ -730,29 +735,17 @@ namespace Garnet.server
 
             InitializeExpirationStructures();
 
-            if (expirationTimes.TryGetValue(key, out var currentExpiration))
+            expirationTimes[key] = expiration;
+            expirationQueue.Enqueue(key, expiration);
+
+            if (hasExpiration)
             {
-                if (expireOption.HasFlag(ExpireOption.NX) ||
-                    (expireOption.HasFlag(ExpireOption.GT) && expiration <= currentExpiration) ||
-                    (expireOption.HasFlag(ExpireOption.LT) && expiration >= currentExpiration))
-                {
-                    return (int)SortedSetExpireResult.ExpireConditionNotMet;
-                }
-
-                expirationTimes[key] = expiration;
-                expirationQueue.Enqueue(key, expiration);
-
                 // LogMemorySize of dictionary entry already accounted for as the key already exists.
                 // DiskSize of expiration already accounted for as the key already exists in expirationTimes.
                 HeapMemorySize += IntPtr.Size + sizeof(long) + MemoryUtils.PriorityQueueEntryOverhead;
             }
             else
             {
-                if ((expireOption & ExpireOption.XX) == ExpireOption.XX || (expireOption & ExpireOption.GT) == ExpireOption.GT)
-                    return (int)SortedSetExpireResult.ExpireConditionNotMet;
-
-                expirationTimes[key] = expiration;
-                expirationQueue.Enqueue(key, expiration);
                 UpdateExpirationSize(add: true);
             }
 

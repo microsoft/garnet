@@ -7,7 +7,6 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Garnet.common;
 using Tsavorite.core;
 
@@ -523,6 +522,11 @@ namespace Garnet.server
             if (!ContainsKey(key, out var keyArray))
                 return ExpireResult.KeyNotFound;
 
+            var currentExpiration = 0L;
+            var hasExpiration = HasExpirableItems && expirationTimeSpanLookup.TryGetValue(key, out currentExpiration);
+            if (!IsExpireConditionMet(expireOption, hasExpiration, currentExpiration, expiration))
+                return ExpireResult.ExpireConditionNotMet;
+
             if (expiration <= DateTimeOffset.UtcNow.Ticks)
             {
                 _ = Remove(key, out _);
@@ -531,33 +535,17 @@ namespace Garnet.server
 
             InitializeExpirationStructures();
 
-            // Avoid multiple hash calculations by acquiring ref to the dictionary value.
-            // The ref is unsafe to read/write to if the expiration dictionary is mutated.
-            ref var expirationTimeRef =
-                ref CollectionsMarshal.GetValueRefOrAddDefault(expirationTimeSpanLookup, key, out var exists);
-            if (exists)
+            expirationTimes[keyArray] = expiration;
+            expirationQueue.Enqueue(keyArray, expiration);
+
+            if (hasExpiration)
             {
-                if ((expireOption & ExpireOption.NX) == ExpireOption.NX ||
-                    ((expireOption & ExpireOption.GT) == ExpireOption.GT && expiration <= expirationTimeRef) ||
-                    ((expireOption & ExpireOption.LT) == ExpireOption.LT && expiration >= expirationTimeRef))
-                {
-                    return ExpireResult.ExpireConditionNotMet;
-                }
-
-                expirationTimeRef = expiration;
-                expirationQueue.Enqueue(keyArray, expiration);
-
                 // LogMemorySize of dictionary entry already accounted for as the key already exists.
                 // SerializedSize of expiration is already accounted for as the key already exists in expirationTimes.
                 HeapMemorySize += IntPtr.Size + sizeof(long) + MemoryUtils.PriorityQueueEntryOverhead;
             }
             else
             {
-                if ((expireOption & ExpireOption.XX) == ExpireOption.XX || (expireOption & ExpireOption.GT) == ExpireOption.GT)
-                    return ExpireResult.ExpireConditionNotMet;
-
-                expirationTimeRef = expiration;
-                expirationQueue.Enqueue(keyArray, expiration);
                 UpdateExpirationSize(add: true, includePQ: true);
             }
 
