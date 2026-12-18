@@ -306,10 +306,11 @@ namespace Garnet.test.Resp.ACL
 
             // Can auth without password
             {
-                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)).ConfigureAwait(false);
-                var db = redis.GetDatabase();
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
 
-                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser).ConfigureAwait(false));
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
             }
 
             // Add password
@@ -317,16 +318,21 @@ namespace Garnet.test.Resp.ACL
 
             // Cannot auth without password
             {
-                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)));
-                ClassicAssert.AreEqual("", exc.Message);
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                var exc = ClassicAssert.ThrowsAsync<Exception>(() => cInner.ExecuteAsync("AUTH", NoPassUser, ""));
+                ClassicAssert.AreEqual("WRONGPASS Invalid username/password combination", exc.Message);
             }
 
             // Can auth with new password
             {
-                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser, authPassword: DefaultPasssword)).ConfigureAwait(false);
-                var db = redis.GetDatabase();
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
 
-                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, DefaultPasssword).ConfigureAwait(false));
+
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
             }
         }
 
@@ -346,19 +352,23 @@ namespace Garnet.test.Resp.ACL
 
             // Can auth without password
             {
-                await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)).ConfigureAwait(false);
-                var db = redis.GetDatabase();
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
 
-                ClassicAssert.AreEqual("bar", await db.StringGetAsync("foo").ConfigureAwait(false));
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, "").ConfigureAwait(false));
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
             }
 
             // Reset user
-            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, resetType).ConfigureAwait(false));
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, resetType, "on").ConfigureAwait(false));
 
             // Cannot auth without password
             {
-                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: NoPassUser)));
-                ClassicAssert.AreEqual("", exc.Message);
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                var exc = ClassicAssert.ThrowsAsync<Exception>(() => cInner.ExecuteAsync("AUTH", NoPassUser, ""));
+                ClassicAssert.AreEqual("WRONGPASS Invalid username/password combination", exc.Message);
             }
         }
 
