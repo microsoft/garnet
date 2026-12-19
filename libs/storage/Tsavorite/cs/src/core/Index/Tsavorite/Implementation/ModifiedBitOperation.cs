@@ -34,7 +34,7 @@ namespace Tsavorite.core
                 var logRecord = hlog.CreateLogRecord(logicalAddress);
                 if (logRecord.Info.Invalid || !storeFunctions.KeysEqual(key, logRecord))
                 {
-                    logicalAddress = logRecord.Info.ExpandPreviousAddress(logicalAddress);
+                    logicalAddress = logRecord.Info.ExpandMainLogPreviousAddress(logicalAddress);
                     TraceBackForKeyMatch(key, logicalAddress, hlogBase.HeadAddress, out logicalAddress, out _);
                 }
             }

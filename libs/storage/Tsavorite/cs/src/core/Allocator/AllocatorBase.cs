@@ -2957,7 +2957,7 @@ namespace Tsavorite.core
                 }
 
                 // Initialize to "invalid record or key does not match so get previous record" address to read
-                prevAddressToRead = recordInfo.ExpandPreviousAddress(ctx.logicalAddress);
+                prevAddressToRead = recordInfo.ExpandMainLogPreviousAddress(ctx.logicalAddress);
 
                 // Follow past copies outside a bounded scan even when they match the requested key.
                 if (recordInfo.Invalid || ctx.logicalAddress >= ctx.maxAddress) // Invalid includes IsNull
