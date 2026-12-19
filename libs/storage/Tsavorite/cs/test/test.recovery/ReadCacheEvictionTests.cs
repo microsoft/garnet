@@ -214,12 +214,12 @@ namespace Tsavorite.test.recovery
                                 ClassicAssert.AreEqual(bucketIndex, hash & table.size_mask, $"{where} holds a key of another bucket");
                                 ClassicAssert.AreEqual(entry.Tag, HashBucketEntry.GetTag(hash), $"{where} holds a key of another tag");
 
-                                address = store.ExpandReadCachePreviousAddress(address, logRecord.Info.RawPreviousAddress);
+                                address = store.ExpandReadCacheRecordPreviousAddress(address, logRecord.Info.StoredPreviousAddress);
                                 ClassicAssert.Greater(address, kTempInvalidAddress, $"{where} has PreviousAddress {address}, which eviction skips");
                             }
                         }
 
-                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask;
+                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask;
                         if (overflowAddress == 0)
                             break;
                         bucket = (HashBucket*)store.overflowBucketsAllocator.GetPhysicalAddress(overflowAddress);

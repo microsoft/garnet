@@ -3,6 +3,7 @@
 
 #pragma warning disable CS1591 // Missing XML comment for publicly visible type or member
 
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -77,7 +78,7 @@ namespace Tsavorite.core
         public RecordInfo()
         {
             Valid = true;
-            RawPreviousAddress = kTempInvalidAddress;
+            StoredPreviousAddress = kTempInvalidAddress;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -175,17 +176,18 @@ namespace Tsavorite.core
             }
         }
 
-        /// <summary>Atomically replace the stored previous address if it still holds <paramref name="expectedRawPreviousAddress"/>.</summary>
-        /// <param name="expectedRawPreviousAddress">The expected stored bits, as returned by <see cref="RawPreviousAddress"/>.</param>
-        /// <param name="newRawPreviousAddress">The new stored bits.</param>
+        /// <summary>Atomically replace the stored previous address if it still holds <paramref name="expectedStoredPreviousAddress"/>.</summary>
+        /// <param name="expectedStoredPreviousAddress">The expected stored field, as <see cref="StoredPreviousAddress"/> returns it.</param>
+        /// <param name="newStoredPreviousAddress">The new stored field.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryUpdateAddress(long expectedRawPreviousAddress, long newRawPreviousAddress)
+        public bool TryUpdateAddress(long expectedStoredPreviousAddress, long newStoredPreviousAddress)
         {
+            Debug.Assert((expectedStoredPreviousAddress & ~kStoredAddressMask) == 0, "Expected a stored address field, as StoredPreviousAddress returns it");
             var expected_word = word;
             RecordInfo newRI = new(expected_word);
-            if (newRI.RawPreviousAddress != (expectedRawPreviousAddress & kAddressBitMask))
+            if (newRI.StoredPreviousAddress != expectedStoredPreviousAddress)
                 return false;
-            newRI.RawPreviousAddress = newRawPreviousAddress;
+            newRI.StoredPreviousAddress = newStoredPreviousAddress;
             return expected_word == Interlocked.CompareExchange(ref word, newRI.word, expected_word);
         }
 
@@ -272,36 +274,29 @@ namespace Tsavorite.core
         public readonly bool SkipOnScan => IsClosedWord(word);
 
         /// <summary>
-        /// The stored bits of this record's previous address: the low <see cref="kStoredAddressBits"/> bits of the previous record's logical address,
-        /// and its read-cache flag. Below <see cref="kAddressLap"/> a main-log value equals the address; use <see cref="ExpandPreviousAddress"/>
+        /// The stored field of this record's previous address: the low <see cref="kStoredAbsAddressBits"/> bits of the previous record's logical address,
+        /// and its read-cache flag. Below <see cref="kAddressLap"/> a main-log value equals the address; use <see cref="ExpandMainLogPreviousAddress"/>
         /// to get the logical address at any address.
         /// </summary>
-        public long RawPreviousAddress
+        public long StoredPreviousAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get { return word & kAddressBitMask; }
+            readonly get { return word & kStoredAddressMask; }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { word = (word & ~kAddressBitMask) | (value & kAddressBitMask); }
+            set { word = (word & ~kStoredAddressMask) | (value & kStoredAddressMask); }
         }
 
         /// <summary>
-        /// Expand this record's previous address into a logical address; see <see cref="LogAddress.ExpandPreviousAddress(long, long)"/>.
-        /// </summary>
-        /// <param name="containingRecordAddress">The logical address of the record that holds this <see cref="RecordInfo"/>.</param>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly long ExpandPreviousAddress(long containingRecordAddress) => LogAddress.ExpandPreviousAddress(containingRecordAddress, RawPreviousAddress);
-
-        /// <summary>
-        /// Expand the previous address of a record known to be in the main log; see <see cref="LogAddress.ExpandMainLogPreviousAddress(long, long)"/>.
+        /// Expand the previous address of a main-log record into a logical address; see <see cref="LogAddress.ExpandMainLogPreviousAddress(long, long)"/>.
         /// </summary>
         /// <param name="containingRecordAddress">The logical address of the main-log record that holds this <see cref="RecordInfo"/>.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal readonly long ExpandMainLogPreviousAddress(long containingRecordAddress) => LogAddress.ExpandMainLogPreviousAddress(containingRecordAddress, RawPreviousAddress);
+        public readonly long ExpandMainLogPreviousAddress(long containingRecordAddress) => LogAddress.ExpandMainLogPreviousAddress(containingRecordAddress, StoredPreviousAddress);
 
         /// <summary>Set the previous address from an in-memory logical address or sentinel.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetPreviousAddress(long address) => RawPreviousAddress = StoreAddress(address);
+        internal void SetPreviousAddress(long address) => StoredPreviousAddress = ToStoredAddress(address);
 
         /// <summary>Whether the stored previous address is a read-cache address.</summary>
         internal readonly bool IsPreviousAddressReadCache => (word & kIsReadCacheBitMask) != 0;
@@ -380,7 +375,7 @@ namespace Tsavorite.core
             var unusedStr = $"{bstr01(Unused0)}{bstr01(Unused1)}{bstr01(Unused2)}{bstr01(Unused3)}"
                           + $"|{bstr01(Unused4)}{bstr01(Unused5)}{bstr01(Unused6)}{bstr01(Unused7)}"
                           + $"|{bstr01(Unused8)}{bstr01(Unused9)}{bstr01(Unused10)}";
-            return $"prev {StoredAddressString(RawPreviousAddress)}, valid {bstr(Valid)}, tomb {bstr(Tombstone)}, seal {bstr(IsSealed)}, rc {bstr(IsPreviousAddressReadCache)},"
+            return $"prev {StoredAddressString(StoredPreviousAddress)}, valid {bstr(Valid)}, tomb {bstr(Tombstone)}, seal {bstr(IsSealed)}, rc {bstr(IsPreviousAddressReadCache)},"
                  + $" mod {bstr(Modified)}, inv {bstr(IsInNewVersion)},"
                  + $" Unused0-10 {unusedStr}";
         }

@@ -227,7 +227,7 @@ namespace Tsavorite.test.Revivification
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(store.storeFunctions.GetKeyHashCode64(key));
             ClassicAssert.IsTrue(store.FindTag(ref stackCtx.hei), $"AssertElidable: Cannot find ii {key.KeyBytes.ToShortString()}");
             var recordInfo = LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(stackCtx.hei.Address));
-            ClassicAssert.Less(recordInfo.ExpandPreviousAddress(stackCtx.hei.Address), store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
+            ClassicAssert.Less(recordInfo.ExpandMainLogPreviousAddress(stackCtx.hei.Address), store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
         }
 
         internal static int GetRevivifiableRecordCount<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, int numRecords)

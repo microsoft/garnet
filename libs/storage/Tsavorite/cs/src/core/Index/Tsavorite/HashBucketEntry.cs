@@ -11,7 +11,7 @@ namespace Tsavorite.core
 {
     // Long value layout: [1-bit tentative][15-bit TAG][48-bit stored address]
     // Physical little endian memory layout: [48-bit stored address][15-bit TAG][1-bit tentative]
-    // The stored address holds the low LogAddress.kStoredAddressBits bits of a logical address and, above them, the read-cache flag
+    // The stored address holds the low LogAddress.kStoredAbsAddressBits bits of a logical address and, above them, the read-cache flag
     // (see LogAddress). Expanding it into a logical address needs the store's base addresses, so TsavoriteBase expands entries as it reads them.
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     internal struct HashBucketEntry
@@ -20,7 +20,7 @@ namespace Tsavorite.core
         public const int kTentativeBitShift = 63;
         public const long kTentativeBitMask = 1L << kTentativeBitShift;
 
-        public const int kTagSize = 63 - kAddressBits;
+        public const int kTagSize = 63 - kStoredAddressBits;
         public const int kTagShift = 63 - kTagSize;
         public const long kTagMask = (1L << kTagSize) - 1;
         public const long kTagPositionMask = kTagMask << kTagShift;
@@ -38,7 +38,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Set(long address, ushort tag)
         {
-            word = StoreAddress(address)
+            word = ToStoredAddress(address)
                  | ((tag & kTagMask) << kTagShift);
         }
 
@@ -46,12 +46,12 @@ namespace Tsavorite.core
         public readonly long StoredAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            get => word & kAddressBitMask;
+            get => word & kStoredAddressMask;
         }
 
         /// <summary>Set the stored address bits of this entry from an in-memory logical address or sentinel.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public void SetAddress(long address) => word = (word & ~kAddressBitMask) | StoreAddress(address);
+        public void SetAddress(long address) => word = (word & ~kStoredAddressMask) | ToStoredAddress(address);
 
         public ushort Tag
         {

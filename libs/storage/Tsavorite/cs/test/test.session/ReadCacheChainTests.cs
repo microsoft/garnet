@@ -226,7 +226,7 @@ namespace Tsavorite.test.ReadCacheTests
         {
             var log = isReadCache ? store.readcacheBase : store.hlogBase;
             var info = LogRecord.GetInfo(physicalAddress);
-            var la = store.ExpandRecordPreviousAddress(logicalAddress, info.RawPreviousAddress);
+            var la = store.ExpandRecordPreviousAddress(logicalAddress, info.StoredPreviousAddress);
 
             isReadCache = IsReadCache(la);
             log = isReadCache ? store.readcacheBase : store.hlogBase;

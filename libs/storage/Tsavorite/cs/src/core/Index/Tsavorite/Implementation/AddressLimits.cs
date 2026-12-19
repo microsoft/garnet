@@ -104,7 +104,7 @@ namespace Tsavorite.core
 
             var pageSize = hlogBase.GetPageSize();
             if (addressLimitSpan > kAddressLap)
-                throw new TsavoriteException($"{nameof(KVSettings.AddressLimitSpan)} {addressLimitSpan} must not exceed 2^{kStoredAddressBits}");
+                throw new TsavoriteException($"{nameof(KVSettings.AddressLimitSpan)} {addressLimitSpan} must not exceed 2^{kStoredAbsAddressBits}");
             if (compactionReserve < 4 * pageSize || compactionReserve > addressLimitSpan / 8)
                 throw new TsavoriteException($"The compaction reserve {compactionReserve} must be at least 4 log pages ({4 * pageSize}) and at most an eighth of the address limit span {addressLimitSpan}");
             if (compactTriggerSpan <= 0)
@@ -112,7 +112,7 @@ namespace Tsavorite.core
 
             // An index entry's read-cache address is expanded within 2^46 of the read cache's HeadAddress.
             if (UseReadCache && readcacheBase.MaxMemorySizeBytes >= kAddressLap / 2)
-                throw new TsavoriteException($"The read cache memory size {readcacheBase.MaxMemorySizeBytes} must be less than 2^{kStoredAddressBits - 1}");
+                throw new TsavoriteException($"The read cache memory size {readcacheBase.MaxMemorySizeBytes} must be less than 2^{kStoredAbsAddressBits - 1}");
 
             hlogBase.beginAddressAdvancedCallback = OnBeginAddressAdvanced;
             UpdateAddressLimits();
