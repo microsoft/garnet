@@ -50,7 +50,7 @@ namespace Tsavorite.core
         /// Check the version of the record at the passed-in hash entry address. 
         /// The semantics of this function are to check the tail of a bucket (indicated by the entry's address), so we name it this way.
         /// </summary>
-        /// <param name="entryAddress">the logical address in the last entry of a bucket, as decoded into <see cref="HashEntryInfo.Address"/></param>
+        /// <param name="entryAddress">the logical address in the last entry of a bucket, as expanded into <see cref="HashEntryInfo.Address"/></param>
         /// <returns></returns>
         [MethodImpl(MethodImplOptions.NoInlining)]  // Called only if in PREPARE, so don't inline for the usual case
         private bool IsEntryVersionNew(long entryAddress)
@@ -78,7 +78,7 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
-            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.DecodePreviousAddress(stackCtx.recSrc.LogicalAddress) < hlogBase.BeginAddress
+            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.ExpandPreviousAddress(stackCtx.recSrc.LogicalAddress) < hlogBase.BeginAddress
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
@@ -219,10 +219,10 @@ namespace Tsavorite.core
             var result = stackCtx.hei.TryCAS(newLogicalAddress);
             if (result)
             {
-                // A linked record's previous address is below it by less than 2^47, so it decodes to the chain address it was given.
+                // A linked record's previous address is below it by less than 2^47, so it expands to the chain address it was given.
                 Debug.Assert(IsStoredSentinel(newLogRecord.Info.RawPreviousAddress)
-                        || newLogRecord.Info.DecodePreviousAddress(newLogicalAddress) == stackCtx.recSrc.LatestLogicalAddress,
-                    $"The record at {AddressString(newLogicalAddress)} has previous address {StoredAddressString(newLogRecord.Info.RawPreviousAddress)}, which does not decode to {AddressString(stackCtx.recSrc.LatestLogicalAddress)}");
+                        || newLogRecord.Info.ExpandPreviousAddress(newLogicalAddress) == stackCtx.recSrc.LatestLogicalAddress,
+                    $"The record at {AddressString(newLogicalAddress)} has previous address {StoredAddressString(newLogRecord.Info.RawPreviousAddress)}, which does not expand to {AddressString(stackCtx.recSrc.LatestLogicalAddress)}");
                 newLogRecord.InfoRef.UnsealAndValidate();
             }
             return result;

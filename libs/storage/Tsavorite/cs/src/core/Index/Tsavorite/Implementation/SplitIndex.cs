@@ -158,8 +158,8 @@ namespace Tsavorite.core
                         if (Constants.kInvalidEntry == entry.word)
                             continue;
 
-                        // The stored entry words are copied unchanged; the decoded address only locates the record.
-                        var address = DecodeIndexWord(entry.word, floor);
+                        // The stored entry words are copied unchanged; the expanded address only locates the record.
+                        var address = ExpandIndexWord(entry.word, floor);
                         LogRecord logRecord = default;
                         if (entry.IsReadCache)
                         {
@@ -175,7 +175,7 @@ namespace Tsavorite.core
                         {
                             var physicalAddress = logRecord.physicalAddress;
                             var hash = storeFunctions.GetKeyHashCode64(logRecord);
-                            var previousAddress = DecodeRecordPreviousAddress(address, LogRecord.GetInfo(physicalAddress).RawPreviousAddress);
+                            var previousAddress = ExpandRecordPreviousAddress(address, LogRecord.GetInfo(physicalAddress).RawPreviousAddress);
                             if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == 0)
                             {
                                 AppendToSplitChain(ref left, ref left_end, entry.word);
@@ -218,7 +218,7 @@ namespace Tsavorite.core
         /// key belongs to that half, or the first address below HeadAddress.
         /// </summary>
         /// <returns>False if there is no such record, or if the first address is below BeginAddress. A dead address is not linked: an index
-        /// entry decodes from the index floor, which may be above that address.</returns>
+        /// entry expands from the index floor, which may be above that address.</returns>
         private bool TryGetOtherChainStart(long logicalAddress, int bit, out long otherChainStart)
         {
             otherChainStart = TraceBackForOtherChainStart(logicalAddress, bit);
@@ -246,7 +246,7 @@ namespace Tsavorite.core
                 var hash = storeFunctions.GetKeyHashCode64(logRecord);
                 if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == bit)
                     return logicalAddress;
-                logicalAddress = DecodeRecordPreviousAddress(logicalAddress, logRecord.Info.RawPreviousAddress);
+                logicalAddress = ExpandRecordPreviousAddress(logicalAddress, logRecord.Info.RawPreviousAddress);
             }
             return logicalAddress;
         }

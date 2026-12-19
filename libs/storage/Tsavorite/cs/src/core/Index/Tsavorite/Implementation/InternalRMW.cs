@@ -485,7 +485,7 @@ namespace Tsavorite.core
             if (allocOptions.elideSourceRecord)
             {
                 // CanElide found the source's previous address below BeginAddress, so the chain ends at the new record. Its stored bits are not
-                // copied, because they decode relative to the record that holds them.
+                // copied, because they expand relative to the record that holds them.
                 newLogRecord.InfoRef.SetPreviousAddress(kInvalidAddress);
             }
             stackCtx.SetNewRecord(newLogicalAddress);

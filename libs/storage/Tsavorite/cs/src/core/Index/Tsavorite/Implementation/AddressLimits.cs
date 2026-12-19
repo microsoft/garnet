@@ -12,7 +12,7 @@ namespace Tsavorite.core
 #pragma warning disable IDE0065 // Misplaced using directive
     using static LogAddress;
 
-    // Partial file for the address limits, which keep every stored address decodable, and for the index cleanup that raises them.
+    // Partial file for the address limits, which keep every stored address expandable, and for the index cleanup that raises them.
     // A stored address keeps the low 47 bits of an address (see LogAddress), so the log may hold at most 2^47 bytes above the index floor.
     public partial class TsavoriteKV<TStoreFunctions, TAllocator> : TsavoriteBase
         where TStoreFunctions : IStoreFunctions
@@ -110,7 +110,7 @@ namespace Tsavorite.core
             if (compactTriggerSpan <= 0)
                 throw new TsavoriteException($"{nameof(KVSettings.CompactTriggerSpan)} must be positive");
 
-            // An index entry's read-cache address is decoded within 2^46 of the read cache's HeadAddress.
+            // An index entry's read-cache address is expanded within 2^46 of the read cache's HeadAddress.
             if (UseReadCache && readcacheBase.MaxMemorySizeBytes >= kAddressLap / 2)
                 throw new TsavoriteException($"The read cache memory size {readcacheBase.MaxMemorySizeBytes} must be less than 2^{kStoredAddressBits - 1}");
 
@@ -144,7 +144,7 @@ namespace Tsavorite.core
         /// <summary>Raise the index floor; an index cleanup calls this once no index entry or free-list entry below it remains.</summary>
         internal void RaiseIndexFloor(long floor) => _ = Utility.MonotonicUpdate(ref indexFloor, floor, out _);
 
-        /// <summary>Raise the safe index floor, and with it the address limits; an index cleanup calls this once every thread decodes with a floor at or above it.</summary>
+        /// <summary>Raise the safe index floor, and with it the address limits; an index cleanup calls this once every thread expands with a floor at or above it.</summary>
         internal void RaiseSafeIndexFloor(long floor)
         {
             if (Utility.MonotonicUpdate(ref safeIndexFloor, floor, out _))

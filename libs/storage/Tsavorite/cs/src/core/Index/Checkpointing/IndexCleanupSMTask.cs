@@ -8,7 +8,7 @@ using System.Threading.Tasks;
 namespace Tsavorite.core
 {
     /// <summary>
-    /// Raises the index floor to BeginAddress, which raises the store's address limits. Every main-log address that is decoded from the index floor
+    /// Raises the index floor to BeginAddress, which raises the store's address limits. Every main-log address that is expanded from the index floor
     /// must be at or above it: those in index entries, in revivification free-list entries, and in read-cache records' previous addresses. So the
     /// cleanup clears the index entries and free-list entries below the target, with the read cache empty, before it raises the floor.
     /// </summary>
@@ -18,7 +18,7 @@ namespace Tsavorite.core
     ///     <item>PREPARE_INDEX_CLEANUP, after every thread has refreshed its epoch, so every operation that read an older BeginAddress has
     ///         finished its index compare-and-swap: clear the index entries and free-list entries below the target.</item>
     ///     <item>IN_PROGRESS_INDEX_CLEANUP, before it is published: raise the index floor to the target.</item>
-    ///     <item>IN_PROGRESS_INDEX_CLEANUP, after every thread has refreshed its epoch, so no thread decodes with the older floor: raise the safe index
+    ///     <item>IN_PROGRESS_INDEX_CLEANUP, after every thread has refreshed its epoch, so no thread expands with the older floor: raise the safe index
     ///         floor, and with it the address limits.</item>
     ///     <item>REST: allow read-cache insertions again.</item>
     /// </list>
@@ -46,7 +46,7 @@ namespace Tsavorite.core
                 case Phase.PREPARE_INDEX_CLEANUP:
                     targetFloor = store.hlogBase.BeginAddress;
 
-                    // A read-cache record's main-log previous address is decoded from the floor, so the read cache stays empty while the floor rises.
+                    // A read-cache record's main-log previous address is expanded from the floor, so the read cache stays empty while the floor rises.
                     if (store.UseReadCache)
                         store.SuspendReadCacheInsertionsAndEvict();
                     break;

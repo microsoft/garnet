@@ -1584,7 +1584,7 @@ namespace Tsavorite.core
                     continue;
                 }
 
-                // A record below the recovered BeginAddress is dead. Its address is not installed in the index, whose entries decode from the index
+                // A record below the recovered BeginAddress is dead. Its address is not installed in the index, whose entries expand from the index
                 // floor, which recovery sets to the recovered BeginAddress.
                 var recordAddress = pageStartLogicalAddress + recordOffset;
                 if (!info.Invalid && recordAddress >= options.beginAddress)
@@ -1603,7 +1603,7 @@ namespace Tsavorite.core
                         // Ignore this record
                         touched = true;
                         info.SetInvalid();
-                        var previousAddress = info.DecodePreviousAddress(recordAddress);
+                        var previousAddress = info.ExpandPreviousAddress(recordAddress);
                         if (previousAddress < recoverFromAddress)
                         {
                             // A previous address below the recovered BeginAddress is dead, and is not installed.

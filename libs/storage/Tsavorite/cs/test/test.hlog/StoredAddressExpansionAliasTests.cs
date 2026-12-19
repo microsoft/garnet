@@ -18,10 +18,10 @@ namespace Tsavorite.test
     /// <summary>
     /// Tests of stored addresses whose 47 bits are also those of another address: a dead previous address whose bits are a live record's, an index
     /// entry that a newer record leaves with the same bits while an operation waits on IO, and the addresses reported to callers past 2^47. Each
-    /// stored address decodes relative to its anchor, so each gives the address it was written with.
+    /// stored address expands relative to its base address, so each gives the address it was written with.
     /// <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.AdvanceLogTail"/> moves the log to the addresses where the bits coincide.
     /// </summary>
-    internal partial class AddressRolloverTests
+    internal partial class StoredAddressExpansionTests
     {
         const long GiB = 1L << 30;
         const long TiB = 1L << 40;
@@ -29,7 +29,7 @@ namespace Tsavorite.test
         /// <summary>A lookup that does not end within this fails its test rather than hanging it, if a chain has become a cycle.</summary>
         static readonly TimeSpan LookupTimeout = TimeSpan.FromSeconds(30);
 
-        /// <summary>The index entry of <paramref name="key"/>'s bucket; its <see cref="HashEntryInfo.Address"/> is the decoded address.</summary>
+        /// <summary>The index entry of <paramref name="key"/>'s bucket; its <see cref="HashEntryInfo.Address"/> is the expanded address.</summary>
         HashEntryInfo FindEntry(long key)
         {
             ClassicAssert.IsTrue(store.FindHashBucketEntryForKey(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), out var entry), $"key {key} has no index entry");
@@ -38,7 +38,7 @@ namespace Tsavorite.test
 
         /// <summary>
         /// Overwrite the previous address of the in-memory record at the head of <paramref name="key"/>'s chain with <paramref name="previousAddress"/>,
-        /// as a binary without address rollover can leave it: there, a copy-update that elides its source record carries the source's previous
+        /// as a binary without stored-address expansion can leave it: there, a copy-update that elides its source record carries the source's previous
         /// address forward even when that address is dead, while this code ends the chain instead.
         /// </summary>
         void SetPreviousAddressOfChainHead(long key, long previousAddress)
@@ -62,7 +62,7 @@ namespace Tsavorite.test
         {
             // BeginAddress is 100 TiB, and the record at the head of a chain has a dead previous address of 5 GiB + 64, almost 100 TiB below it. That
             // address selects the same page-buffer slot and offset as the record itself, so a lookup that took it to be in memory would read the record
-            // again, without end. Decoded below its record, the address is below BeginAddress, so the chain ends there.
+            // again, without end. Expanded below its record, the address is below BeginAddress, so the chain ends there.
             CreateStore();
             store.StartLogAtAddress(100 * TiB);
             using var session = NewSession();
@@ -74,7 +74,7 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(store.hlogBase.GetPhysicalAddress(recordAddress), store.hlogBase.GetPhysicalAddress(deadAddress));
 
             SetPreviousAddressOfChainHead(key, deadAddress);
-            ClassicAssert.AreEqual(deadAddress, LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(recordAddress)).DecodePreviousAddress(recordAddress));
+            ClassicAssert.AreEqual(deadAddress, LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(recordAddress)).ExpandPreviousAddress(recordAddress));
             if (evict)
                 store.Log.FlushAndEvict(wait: true);
 
@@ -95,8 +95,8 @@ namespace Tsavorite.test
         public void DeadPreviousAddressWithTheBitsOfALiveRecordEndsTheChain([Values] bool evict)
         {
             // BeginAddress is 120 TiB, and the record at the head of a chain is at 127 TiB with a dead previous address of 5 GiB + 64. The log then
-            // passes 2^47 + 5 GiB, and the next record of the chain is at 2^47 + 5 GiB + 64, whose stored bits are those of the dead address. Decoded
-            // below the record that holds it, the dead address stays 5 GiB + 64. Decoded from the index floor, as an index entry is, it would be the
+            // passes 2^47 + 5 GiB, and the next record of the chain is at 2^47 + 5 GiB + 64, whose stored bits are those of the dead address. Expanded
+            // below the record that holds it, the dead address stays 5 GiB + 64. Expanded from the index floor, as an index entry is, it would be the
             // newer record, and a lookup would go from that record to the one at 127 TiB and back, without end.
             CreateStore();
             store.StartLogAtAddress(120 * TiB);
@@ -127,7 +127,7 @@ namespace Tsavorite.test
         {
             // An RMW waits on the IO for a key's record. Meanwhile BeginAddress passes that record, an index cleanup clears its index entry and raises
             // the floor, and the key is written again exactly 2^47 above the record, so its new index entry has the same bits as the entry that the
-            // RMW read. The continued RMW decodes the entry from the raised floor, sees a newer record, and updates it rather than the one it read.
+            // RMW read. The continued RMW expands the entry from the raised floor, sees a newer record, and updates it rather than the one it read.
             CreateStore();
             using var session = NewSession();
             const long key = 1;

@@ -273,7 +273,7 @@ namespace Tsavorite.core
 
         /// <summary>
         /// The stored bits of this record's previous address: the low <see cref="kStoredAddressBits"/> bits of the previous record's logical address,
-        /// and its read-cache flag. Below <see cref="kAddressLap"/> a main-log value equals the address; use <see cref="DecodePreviousAddress"/>
+        /// and its read-cache flag. Below <see cref="kAddressLap"/> a main-log value equals the address; use <see cref="ExpandPreviousAddress"/>
         /// to get the logical address at any address.
         /// </summary>
         public long RawPreviousAddress
@@ -286,11 +286,12 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Decode this record's previous address into a logical address; see <see cref="LogAddress.DecodePreviousAddress(long, long)"/>.
+        /// Expand this record's previous address into a logical address; see <see cref="LogAddress.ExpandPreviousAddress(long, long)"/>.
         /// </summary>
         /// <param name="containingRecordAddress">The logical address of the record that holds this <see cref="RecordInfo"/>.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly long DecodePreviousAddress(long containingRecordAddress) => LogAddress.DecodePreviousAddress(containingRecordAddress, RawPreviousAddress);
+        public readonly long ExpandPreviousAddress(long containingRecordAddress) => LogAddress.ExpandPreviousAddress(containingRecordAddress, RawPreviousAddress);
+
 
         /// <summary>Set the previous address from an in-memory logical address or sentinel.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

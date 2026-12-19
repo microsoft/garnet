@@ -24,7 +24,7 @@ namespace Tsavorite.core
         /// <summary>The hash bucket entry for this key, as stored</summary>
         internal HashBucketEntry entry;
 
-        /// <summary>The logical address decoded from <see cref="entry"/> when it was read; see <see cref="Address"/></summary>
+        /// <summary>The logical address expanded from <see cref="entry"/> when it was read; see <see cref="Address"/></summary>
         internal long address;
 
         /// <summary>The hash code for this key</summary>
@@ -48,7 +48,7 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// The original logical address of this hash entry (at the time of FindTag, etc.), decoded from the stored entry when it was read.
+        /// The original logical address of this hash entry (at the time of FindTag, etc.), expanded from the stored entry when it was read.
         /// A read-cache address carries the in-memory read-cache flag.
         /// </summary>
         internal readonly long Address => address;
@@ -65,14 +65,14 @@ namespace Tsavorite.core
         /// <summary>
         /// Set members to the current entry (which may have been updated (via CAS) in the bucket after FindTag, etc.)
         /// </summary>
-        /// <param name="index">The index that holds the entry; its floor decodes a changed entry.</param>
+        /// <param name="index">The index that holds the entry; its floor expands a changed entry.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetToCurrent(TsavoriteBase index)
         {
-            // An unchanged word still holds the address decoded when it was read: an index cleanup clears an entry before it raises the floor
+            // An unchanged word still holds the address expanded when it was read: an index cleanup clears an entry before it raises the floor
             // past the entry's address.
             if (Volatile.Read(ref bucket->bucket_entries[slot]) != entry.word)
-                address = index.DecodeIndexEntry(ref bucket->bucket_entries[slot], out entry.word);
+                address = index.ExpandIndexEntry(ref bucket->bucket_entries[slot], out entry.word);
         }
 
         /// <summary>Set the entry to a word just read or written, with the logical address it holds.</summary>
@@ -125,7 +125,7 @@ namespace Tsavorite.core
             if (bucket == null)
                 return $"hash {hashStr} <no bucket>";
 
-            // The current word is shown as stored, because decoding it needs the index's floor.
+            // The current word is shown as stored, because expanding it needs the index's floor.
             var currentWord = bucket->bucket_entries[slot];
             var isNotCurr = entry.word == currentWord ? string.Empty : "*";
 

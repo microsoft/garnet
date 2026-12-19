@@ -13,19 +13,19 @@ namespace Tsavorite.core
     /// <para>A logical address in memory is a 64-bit value that only increases; a read-cache address carries <see cref="kReadCacheBitMask"/>.
     /// Three fields store an address in fewer bits: a hash-index entry, a record's <see cref="RecordInfo.RawPreviousAddress"/>, and a
     /// revivification free-list entry. Such a field keeps the low <see cref="kStoredAddressBits"/> bits of the address and, at bit
-    /// <see cref="kStoredAddressBits"/>, the read-cache flag. Every encode goes through <see cref="StoreAddress"/> and every decode through the
-    /// Decode* methods here.</para>
-    /// <para>A stored value repeats every <see cref="kAddressLap"/> bytes, so a decode needs an anchor that fixes a window of
+    /// <see cref="kStoredAddressBits"/>, the read-cache flag. Every such field is written through <see cref="StoreAddress"/>, and read back
+    /// through the Expand* methods here, which expand the stored address to the full logical address.</para>
+    /// <para>A stored value repeats every <see cref="kAddressLap"/> bytes, so an expansion needs a base address that fixes a window of
     /// <see cref="kAddressLap"/> addresses known to contain the true address:</para>
     /// <list type="number">
-    ///     <item>A record's previous address in the record's own log is below the record by less than <see cref="kAddressLap"/>, so it is decoded by
-    ///         subtracting that distance from the address of the record that holds it (<see cref="DecodePreviousAddress"/>).</item>
+    ///     <item>A record's previous address in the record's own log is below the record by less than <see cref="kAddressLap"/>, so it is expanded by
+    ///         subtracting that distance from the address of the record that holds it (<see cref="ExpandPreviousAddress"/>).</item>
     ///     <item>A main-log address that is not held by a main-log record (an index entry, a free-list entry, or a read-cache record's previous
-    ///         address) is at or above the store's index floor and less than <see cref="kAddressLap"/> above it (<see cref="DecodeFromFloor"/>).</item>
+    ///         address) is at or above the store's index floor and less than <see cref="kAddressLap"/> above it (<see cref="ExpandFromFloor"/>).</item>
     ///     <item>A read-cache address in an index entry is within half of <see cref="kAddressLap"/> of the read cache's HeadAddress
-    ///         (<see cref="DecodeNear"/>).</item>
+    ///         (<see cref="ExpandNear"/>).</item>
     /// </list>
-    /// <para>Below <see cref="kAddressLap"/> every stored value equals the address it encodes, so the stored format is unchanged.</para>
+    /// <para>Below <see cref="kAddressLap"/> every stored value equals the address it holds, so the stored format is unchanged.</para>
     /// </remarks>
     public static class LogAddress
     {
@@ -82,7 +82,8 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ToReadCacheAddress(long absoluteAddress) => absoluteAddress | kReadCacheBitMask;
 
-        /// <summary>Encode an in-memory logical address, or a sentinel, into the bits of a stored address field.</summary>
+        /// <summary>Store an in-memory logical address, or a sentinel, in the bits of a stored address field: its low
+        /// <see cref="kStoredAddressBits"/> bits, and the read-cache flag.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long StoreAddress(long address)
             => (address & kStoredAddressMask) | ((address >> (kReadCacheBitShift - kStoredReadCacheBitShift)) & kStoredReadCacheBitMask);
@@ -92,54 +93,54 @@ namespace Tsavorite.core
         internal static bool IsStoredReadCache(long storedAddress) => (storedAddress & kStoredReadCacheBitMask) != 0;
 
         /// <summary>Whether a stored address field holds <see cref="kInvalidAddress"/> or <see cref="kTempInvalidAddress"/>.</summary>
-        /// <remarks>No record address encodes to either value, because every lap starts at a page boundary and every page starts with a
+        /// <remarks>No record address stores as either value, because every lap starts at a page boundary and every page starts with a
         /// <see cref="PageHeader"/>.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsStoredSentinel(long storedAddress) => (storedAddress & kAddressBitMask) <= kTempInvalidAddress;
 
         /// <summary>
-        /// Decode a record's stored previous address into a logical address, given the logical address of the record that holds it.
+        /// Expand a record's stored previous address into a logical address, given the logical address of the record that holds it.
         /// </summary>
         /// <param name="containingRecordAddress">The logical address of the record whose <see cref="RecordInfo"/> holds the previous address.</param>
         /// <param name="rawPreviousAddress">The stored bits, as returned by <see cref="RecordInfo.RawPreviousAddress"/>.</param>
         /// <returns>The logical address of the previous record, or the sentinel <see cref="kInvalidAddress"/> or <see cref="kTempInvalidAddress"/>.</returns>
         /// <remarks>A previous address always refers to an older record, less than <see cref="kAddressLap"/> below the record that holds it,
-        /// so the decode subtracts that distance, which the stored bits give modulo <see cref="kAddressLap"/>. Every record in the main log refers
-        /// only to the main log. A read-cache record that refers to the main log cannot be decoded here; Tsavorite decodes those internally.</remarks>
+        /// so the expansion subtracts that distance, which the stored bits give modulo <see cref="kAddressLap"/>. Every record in the main log refers
+        /// only to the main log. A read-cache record that refers to the main log cannot be expanded here; Tsavorite expands those internally.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public static long DecodePreviousAddress(long containingRecordAddress, long rawPreviousAddress)
+        public static long ExpandPreviousAddress(long containingRecordAddress, long rawPreviousAddress)
         {
             var storedAddress = rawPreviousAddress & kAddressBitMask;
             if (storedAddress <= kTempInvalidAddress)
                 return storedAddress;
             if (!IsStoredReadCache(storedAddress))
             {
-                Debug.Assert(!IsReadCache(containingRecordAddress), "A read-cache record's main-log previous address is decoded from the index floor");
-                return DecodeBelow(containingRecordAddress, storedAddress);
+                Debug.Assert(!IsReadCache(containingRecordAddress), "A read-cache record's main-log previous address is expanded from the index floor");
+                return ExpandBelow(containingRecordAddress, storedAddress);
             }
             Debug.Assert(IsReadCache(containingRecordAddress), "Only a read-cache record can refer to a read-cache record");
-            return ToReadCacheAddress(DecodeBelow(AbsoluteAddress(containingRecordAddress), storedAddress));
+            return ToReadCacheAddress(ExpandBelow(AbsoluteAddress(containingRecordAddress), storedAddress));
         }
 
-        /// <summary>Rule 1: the highest address at or below <paramref name="anchor"/> whose low <see cref="kStoredAddressBits"/> bits are those of
-        /// <paramref name="storedAddress"/>. A true previous address is from 1 to <see cref="kAddressLap"/> - 1 bytes below its anchor.</summary>
+        /// <summary>Rule 1: the highest address at or below <paramref name="baseAddress"/> whose low <see cref="kStoredAddressBits"/> bits are those of
+        /// <paramref name="storedAddress"/>. A true previous address is from 1 to <see cref="kAddressLap"/> - 1 bytes below its base address.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static long DecodeBelow(long anchor, long storedAddress) => anchor - ((anchor - storedAddress) & kStoredAddressMask);
+        static long ExpandBelow(long baseAddress, long storedAddress) => baseAddress - ((baseAddress - storedAddress) & kStoredAddressMask);
 
         /// <summary>
-        /// Rule 2: decode a stored main-log address that lies in the <see cref="kAddressLap"/> addresses starting at <paramref name="floor"/>.
+        /// Rule 2: expand a stored main-log address that lies in the <see cref="kAddressLap"/> addresses starting at <paramref name="floor"/>.
         /// </summary>
         /// <remarks>The caller handles sentinels and read-cache addresses.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static long DecodeFromFloor(long floor, long storedAddress) => floor + ((storedAddress - floor) & kStoredAddressMask);
+        internal static long ExpandFromFloor(long floor, long storedAddress) => floor + ((storedAddress - floor) & kStoredAddressMask);
 
         /// <summary>
-        /// Rule 3: decode a stored address that lies within half of <see cref="kAddressLap"/> of <paramref name="anchor"/>, returning an absolute address.
+        /// Rule 3: expand a stored address that lies within half of <see cref="kAddressLap"/> of <paramref name="baseAddress"/>, returning an absolute address.
         /// </summary>
         /// <remarks>The caller handles sentinels and adds the in-memory read-cache flag.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static long DecodeNear(long anchor, long storedAddress)
-            => anchor + (((storedAddress - anchor) << (64 - kStoredAddressBits)) >> (64 - kStoredAddressBits));
+        internal static long ExpandNear(long baseAddress, long storedAddress)
+            => baseAddress + (((storedAddress - baseAddress) << (64 - kStoredAddressBits)) >> (64 - kStoredAddressBits));
 
         /// <summary>Utility shared between AllocatorBase and ScanIteratorBase</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

@@ -184,7 +184,7 @@ namespace Tsavorite.test.LockTests
             ClassicAssert.AreEqual(collidingKeyNum, lookupKey.AsRef<long>(), "Expected collidingKey");
 
             // Backtrace to deleteKey
-            physicalAddress = store.hlogBase.GetPhysicalAddress(LogRecord.GetInfo(physicalAddress).DecodePreviousAddress(hei.Address));
+            physicalAddress = store.hlogBase.GetPhysicalAddress(LogRecord.GetInfo(physicalAddress).ExpandPreviousAddress(hei.Address));
             lookupKey = LogRecord.GetInlineKey(physicalAddress);
             ClassicAssert.AreEqual(deleteKey.AsRef<long>(), lookupKey.AsRef<long>(), "Expected deleteKey");
             ClassicAssert.IsFalse(LogRecord.GetInfo(physicalAddress).Tombstone, "Tombstone should be false");

@@ -186,7 +186,7 @@ namespace Tsavorite.core
                 if (storeFunctions.CallOnDiskRead)
                     storeFunctions.OnDiskRead(ref request.diskLogRecord.logRecord);
                 stop = !scanFunctions.Reader(in request.diskLogRecord, new RecordMetadata(request.logicalAddress), numRecords, out _);
-                logicalAddress = request.diskLogRecord.Info.DecodePreviousAddress(request.logicalAddress);
+                logicalAddress = request.diskLogRecord.Info.ExpandPreviousAddress(request.logicalAddress);
             }
             finally
             {

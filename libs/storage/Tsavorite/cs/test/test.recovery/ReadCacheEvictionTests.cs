@@ -199,7 +199,7 @@ namespace Tsavorite.test.recovery
                     {
                         for (var slot = 0; slot < Constants.kOverflowBucketIndex; slot++)
                         {
-                            var entryAddress = store.DecodeIndexEntry(ref bucket->bucket_entries[slot], out var entryWord);
+                            var entryAddress = store.ExpandIndexEntry(ref bucket->bucket_entries[slot], out var entryWord);
                             var entry = new HashBucketEntry { word = entryWord };
                             if (entry.word == 0 || entry.Tentative)
                                 continue;
@@ -214,7 +214,7 @@ namespace Tsavorite.test.recovery
                                 ClassicAssert.AreEqual(bucketIndex, hash & table.size_mask, $"{where} holds a key of another bucket");
                                 ClassicAssert.AreEqual(entry.Tag, HashBucketEntry.GetTag(hash), $"{where} holds a key of another tag");
 
-                                address = store.DecodeReadCachePreviousAddress(address, logRecord.Info.RawPreviousAddress);
+                                address = store.ExpandReadCachePreviousAddress(address, logRecord.Info.RawPreviousAddress);
                                 ClassicAssert.Greater(address, kTempInvalidAddress, $"{where} has PreviousAddress {address}, which eviction skips");
                             }
                         }

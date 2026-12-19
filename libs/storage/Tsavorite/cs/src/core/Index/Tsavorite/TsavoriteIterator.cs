@@ -245,7 +245,7 @@ namespace Tsavorite.core
                 if (stackCtx.recSrc.LogicalAddress == mainKvIter.CurrentAddress)
                 {
                     // The tag chain starts with this record, so we won't see this key again; remove it from tempKv if we've seen it before.
-                    if (mainKvRecordInfo.DecodePreviousAddress(mainKvIter.CurrentAddress) >= store.Log.BeginAddress)
+                    if (mainKvRecordInfo.ExpandPreviousAddress(mainKvIter.CurrentAddress) >= store.Log.BeginAddress)
                     {
                         // Check if it's in-memory first so we don't spuriously create a tombstone record.
                         if (tempbContext.ContainsKeyInMemory(key, out _).Found)

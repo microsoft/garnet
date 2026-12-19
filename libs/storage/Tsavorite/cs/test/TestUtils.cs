@@ -319,7 +319,7 @@ namespace Tsavorite.test
             }
         }
 
-        /// <summary>Find the hash entry for <paramref name="key"/>; <see cref="HashEntryInfo.Address"/> holds its decoded logical address.</summary>
+        /// <summary>Find the hash entry for <paramref name="key"/>; <see cref="HashEntryInfo.Address"/> holds its expanded logical address.</summary>
         internal static unsafe bool FindHashBucketEntryForKey<TKey, TStoreFunctions, TAllocator>(this TsavoriteKV<TStoreFunctions, TAllocator> store, TKey key, out HashEntryInfo entry)
             where TKey : IKey, allows ref struct
             where TStoreFunctions : IStoreFunctions

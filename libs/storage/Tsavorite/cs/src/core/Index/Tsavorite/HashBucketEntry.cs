@@ -12,7 +12,7 @@ namespace Tsavorite.core
     // Long value layout: [1-bit tentative][15-bit TAG][48-bit stored address]
     // Physical little endian memory layout: [48-bit stored address][15-bit TAG][1-bit tentative]
     // The stored address holds the low LogAddress.kStoredAddressBits bits of a logical address and, above them, the read-cache flag
-    // (see LogAddress). Decoding it into a logical address needs the store's anchors, so TsavoriteBase decodes entries as it reads them.
+    // (see LogAddress). Expanding it into a logical address needs the store's base addresses, so TsavoriteBase expands entries as it reads them.
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     internal struct HashBucketEntry
     {
