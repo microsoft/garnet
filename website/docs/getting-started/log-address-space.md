@@ -23,6 +23,7 @@ address that the index refers to between the **index floor** and the index floor
 
 Moving BeginAddress forward is therefore what lets the log continue: compaction copies the live records from the oldest part of the log
 to the tail and then moves BeginAddress past them, and the next index cleanup raises the index floor, and with it every limit below.
+[Stored-Address Expansion](../dev/tsavorite/stored-address-expansion.md) describes how the store reads those 47-bit addresses back.
 
 ## The limits
 
@@ -100,5 +101,21 @@ Compaction also runs an index cleanup when it needs room for its copies.
 
 ## Checkpoint compatibility
 
-A checkpoint of a log whose tail has passed 2^47 is written with checkpoint version 8; earlier Garnet versions reject it rather than
-misread it. A checkpoint of a log below 2^47 keeps version 7, which earlier versions can recover.
+A checkpoint of a log below 2^47 is written with checkpoint version 7, which earlier Garnet versions can recover. A checkpoint of a log
+whose tail has passed 2^47 is written with checkpoint version 8, which earlier versions cannot read, so they never misread its addresses.
+
+:::warning Downgrade compatibility
+
+Once a store's log has passed 2^47, do not run an earlier Garnet version on it. An earlier version skips every checkpoint that it cannot
+read, and starts from the newest checkpoint that it can read, or with an empty store if there is none:
+
+* Without cluster mode, Garnet keeps only the latest checkpoint, so an earlier version starts with an empty store. Version 2.2.0 and later
+  log an error that no checkpoint could be read, and refuse to start only if `--fail-on-recovery-error` is set; earlier versions log at
+  most a warning.
+* In cluster mode, Garnet keeps older checkpoints while replicas may read them, so an earlier version may recover a checkpoint from before
+  the log passed 2^47, and serve that older data.
+
+Back up the checkpoint directory before any downgrade, and set `--fail-on-recovery-error` wherever an earlier version could be started on
+the store by mistake.
+
+:::
