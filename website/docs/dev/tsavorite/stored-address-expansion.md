@@ -7,7 +7,7 @@ title: Stored-Address Expansion
 # Stored-Address Expansion
 
 A logical address in Tsavorite's log is a 64-bit byte position that only increases. Three fields store an address in fewer bits: a hash-index
-entry, a record's previous address (`RecordInfo.RawPreviousAddress`), and a revivification free-list entry. Each keeps the low 47 bits of
+entry, a record's previous address (`RecordInfo.StoredPreviousAddress`), and a revivification free-list entry. Each keeps the low 47 bits of
 the address, plus a read-cache flag. Once a log passes 2^47 bytes (128 TiB), two addresses a multiple of 2^47 apart store the same bits, so
 the stored bits alone no longer identify an address.
 
@@ -23,8 +23,10 @@ described in [Log Address Space](../../getting-started/log-address-space.md).
 
 - **Lap**: 2^47 bytes (`LogAddress.kAddressLap`), the range of a stored address. Two addresses that differ by a multiple of a lap store the
   same bits. An address's lap number is its top 17 bits.
-- **Stored address**: the 48-bit value that a field holds: the low 47 bits of the address (`kStoredAddressMask`) and, at bit 47, the
-  read-cache flag (`kStoredReadCacheBitMask`).
+- **Stored address**: the 48-bit value that a field holds (`kStoredAddressBits`, `kStoredAddressMask`): the low 47 bits of the address
+  (`kStoredAbsAddressBits`, `kStoredAbsAddressMask`) and, at bit 47, the read-cache flag (`kStoredReadCacheBitMask`). In `LogAddress`, a name
+  with "Stored" describes this stored form, and a name without it the full 64-bit address (`kReadCacheBitMask`, `kAbsoluteAddressBitMask`);
+  `kInvalidAddress`, `kTempInvalidAddress` and `kAddressLap` are the same in both.
 - **Base address**: an address that the reader holds, from which it expands a stored address. Each kind of field has its own base address,
   chosen so that the true address lies in a known window of at most a lap around it.
 - **Index floor** (`TsavoriteBase.IndexFloor`): an address at or below every main-log address in the hash index, in the revivification free
@@ -35,7 +37,7 @@ described in [Log Address Space](../../getting-started/log-address-space.md).
 
 ## The stored form
 
-`LogAddress.StoreAddress` produces a stored address: the address modulo 2^47, with the read-cache flag moved from bit 62, where an
+`LogAddress.ToStoredAddress` produces a stored address: the address modulo 2^47, with the read-cache flag moved from bit 62, where an
 in-memory read-cache address carries it (`kReadCacheBitMask`), to bit 47. This is the same 47-bit form that Tsavorite always stored. Nothing
 is added to records, index entries or checkpoints.
 
@@ -53,7 +55,7 @@ Each rule picks the one address in its window whose low 47 bits match the stored
 | A main-log address in a hash-index entry, a free-list entry, or a read-cache record's previous address | The index floor `F` | `F` to `F + 2^47 - 1` | `F + ((s - F) & Mask47)` |
 | A read-cache address in a hash-index entry | The read cache's HeadAddress `H` | `H - 2^46` to `H + 2^46 - 1` | `H` plus `s - H` read as a signed 47-bit number |
 
-`Mask47` is `kStoredAddressMask`, so `& Mask47` is "modulo 2^47". Each expansion is a subtraction, a mask and an addition or subtraction;
+`Mask47` is `kStoredAbsAddressMask`, so `& Mask47` is "modulo 2^47". Each expansion is a subtraction, a mask and an addition or subtraction;
 none needs to know which lap an address is in.
 
 **Examples of the first rule**, in TiB, where 2^47 bytes is 128 TiB:
@@ -66,18 +68,20 @@ none needs to know which lap an address is in.
 
 ### The methods
 
-Every read of a stored field goes through one of these methods; every write goes through `StoreAddress`.
+Every read of a stored field goes through one of these methods; every write goes through `ToStoredAddress`. Each method's caller knows
+which log the record is in, and each method asserts what it assumes: the log, the read-cache flag, and whether the caller has handled the
+sentinels.
 
 | Method | Rule | Used for |
 |---|---|---|
-| `LogAddress.ExpandPreviousAddress`, `RecordInfo.ExpandPreviousAddress` (public) | First | A previous address, in either log. Tests the stored read-cache flag. |
-| `LogAddress.ExpandMainLogPreviousAddress`, `RecordInfo.ExpandMainLogPreviousAddress` | First | A previous address of a record known to be in the main log, which never refers to the read cache, so there is no flag to test: the hash-chain walk (`TraceBackForKeyMatch`), `ModifiedBitOperation`, and the disk-read completions that follow a chain. |
+| `LogAddress.ExpandMainLogPreviousAddress`, `RecordInfo.ExpandMainLogPreviousAddress` (public) | First | A main-log record's previous address, which is always in the main log: the hash-chain walk (`TraceBackForKeyMatch`), scans and iterators, recovery, `ModifiedBitOperation`, and the disk-read completions that follow a chain. |
+| `LogAddress.ExpandReadCachePreviousAddress` | First | A read-cache record's previous address that is in the read cache. The result keeps the in-memory read-cache flag of the record's address. |
 | `LogAddress.ExpandFromFloor`, `TsavoriteBase.ExpandMainLogAddressFromFloor` | Second | A main-log address in an index entry or a free-list entry, or a read-cache record's main-log previous address. |
 | `LogAddress.ExpandNear`, `TsavoriteBase.ExpandReadCacheIndexAddress` | Third | A read-cache address in an index entry. |
-| `TsavoriteBase.ExpandIndexEntry`, `ExpandIndexWord`, `ExpandReadCachePreviousAddress`, `ExpandRecordPreviousAddress` | All | Readers that may meet either kind of address. |
+| `TsavoriteBase.ExpandIndexEntry`, `ExpandIndexWord`, `ExpandReadCacheRecordPreviousAddress`, `ExpandRecordPreviousAddress` | All | Readers that may meet either kind of address. Each tests the read-cache flag once and calls one of the methods above. A read-cache record's previous address is tested by its stored flag, because the chain's last read-cache record refers to the main log. |
 
-The fields' accessors were renamed so that the compiler lists every reader: `RecordInfo.PreviousAddress` became `RawPreviousAddress`, and a
-hash-bucket entry's address is `HashBucketEntry.StoredAddress`. A reader must either expand the stored bits or explicitly use them raw, for
+The fields' accessors were renamed so that the compiler lists every reader: `RecordInfo.PreviousAddress` became `StoredPreviousAddress`, and a
+hash-bucket entry's address is `HashBucketEntry.StoredAddress`. A reader must either expand the stored field or use it as stored, for
 example to compare-and-swap an unchanged word.
 
 ## What keeps each window exact

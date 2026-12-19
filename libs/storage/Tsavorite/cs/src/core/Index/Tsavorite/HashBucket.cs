@@ -13,11 +13,11 @@ namespace Tsavorite.core
     internal unsafe struct HashBucket
     {
         // We use the first overflow bucket for latching, reusing all bits after the address.
-        const int kSharedLatchBits = 63 - kAddressBits;
+        const int kSharedLatchBits = 63 - kStoredAddressBits;
         const int kExclusiveLatchBits = 1;
 
         // Shift positions of latches in word
-        const int kSharedLatchBitOffset = kAddressBits;
+        const int kSharedLatchBitOffset = kStoredAddressBits;
         const int kExclusiveLatchBitOffset = kSharedLatchBitOffset + kSharedLatchBits;
 
         // Shared latch constants

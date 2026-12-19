@@ -403,7 +403,7 @@ namespace Tsavorite.test
                 versions.Add(output);
                 addresses.Add(session.functions.address);
 
-                var previousAddress = session.functions.recordInfo.ExpandPreviousAddress(session.functions.address);
+                var previousAddress = session.functions.recordInfo.ExpandMainLogPreviousAddress(session.functions.address);
                 if (previousAddress < store.Log.BeginAddress)
                     break;
                 status = bContext.ReadAtAddress(previousAddress, key, ref input, ref output, ref readOptions, out _);
@@ -701,7 +701,7 @@ namespace Tsavorite.test
             TombstoneFindingScanFunctions scanFunctions = new() { key = key };
             ClassicAssert.IsTrue(store.Log.Scan(ref scanFunctions, liveAddress, store.Log.TailAddress));
             ClassicAssert.Greater(scanFunctions.address, kAddressLap);
-            ClassicAssert.AreEqual(kInvalidAddress, scanFunctions.recordInfo.RawPreviousAddress);
+            ClassicAssert.AreEqual(kInvalidAddress, scanFunctions.recordInfo.StoredPreviousAddress);
 
             ClassicAssert.IsFalse(Read(session, key).found);
             ClassicAssert.IsFalse(Upsert(session, key, 300).IsFaulted);

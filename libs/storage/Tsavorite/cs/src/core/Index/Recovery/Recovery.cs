@@ -1603,7 +1603,7 @@ namespace Tsavorite.core
                         // Ignore this record
                         touched = true;
                         info.SetInvalid();
-                        var previousAddress = info.ExpandPreviousAddress(recordAddress);
+                        var previousAddress = info.ExpandMainLogPreviousAddress(recordAddress);
                         if (previousAddress < recoverFromAddress)
                         {
                             // A previous address below the recovered BeginAddress is dead, and is not installed.

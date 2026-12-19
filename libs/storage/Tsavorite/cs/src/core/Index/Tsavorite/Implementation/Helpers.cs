@@ -78,7 +78,7 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
         {
             Debug.Assert(!stackCtx.recSrc.HasReadCacheSrc, "Should not call CanElide() for readcache records");
-            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.ExpandPreviousAddress(stackCtx.recSrc.LogicalAddress) < hlogBase.BeginAddress
+            return stackCtx.hei.Address == stackCtx.recSrc.LogicalAddress && srcRecordInfo.ExpandMainLogPreviousAddress(stackCtx.recSrc.LogicalAddress) < hlogBase.BeginAddress
                         && !IsFrozen<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcRecordInfo);
         }
 
@@ -220,9 +220,9 @@ namespace Tsavorite.core
             if (result)
             {
                 // A linked record's previous address is below it by less than 2^47, so it expands to the chain address it was given.
-                Debug.Assert(IsStoredSentinel(newLogRecord.Info.RawPreviousAddress)
-                        || newLogRecord.Info.ExpandPreviousAddress(newLogicalAddress) == stackCtx.recSrc.LatestLogicalAddress,
-                    $"The record at {AddressString(newLogicalAddress)} has previous address {StoredAddressString(newLogRecord.Info.RawPreviousAddress)}, which does not expand to {AddressString(stackCtx.recSrc.LatestLogicalAddress)}");
+                Debug.Assert(IsStoredSentinel(newLogRecord.Info.StoredPreviousAddress)
+                        || newLogRecord.Info.ExpandMainLogPreviousAddress(newLogicalAddress) == stackCtx.recSrc.LatestLogicalAddress,
+                    $"The record at {AddressString(newLogicalAddress)} has previous address {StoredAddressString(newLogRecord.Info.StoredPreviousAddress)}, which does not expand to {AddressString(stackCtx.recSrc.LatestLogicalAddress)}");
                 newLogRecord.InfoRef.UnsealAndValidate();
             }
             return result;

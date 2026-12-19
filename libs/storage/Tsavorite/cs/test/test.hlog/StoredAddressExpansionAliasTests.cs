@@ -45,7 +45,7 @@ namespace Tsavorite.test
         {
             var headAddress = FindEntry(key).Address;
             ClassicAssert.GreaterOrEqual(headAddress, store.Log.HeadAddress, "the chain's head record must be in memory");
-            LogRecord.GetInfoRef(store.hlogBase.GetPhysicalAddress(headAddress)).RawPreviousAddress = StoreAddress(previousAddress);
+            LogRecord.GetInfoRef(store.hlogBase.GetPhysicalAddress(headAddress)).StoredPreviousAddress = ToStoredAddress(previousAddress);
         }
 
         /// <summary>Read <paramref name="key"/> on another thread, failing if the read does not end within <see cref="LookupTimeout"/>.</summary>
@@ -74,7 +74,7 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(store.hlogBase.GetPhysicalAddress(recordAddress), store.hlogBase.GetPhysicalAddress(deadAddress));
 
             SetPreviousAddressOfChainHead(key, deadAddress);
-            ClassicAssert.AreEqual(deadAddress, LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(recordAddress)).ExpandPreviousAddress(recordAddress));
+            ClassicAssert.AreEqual(deadAddress, LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(recordAddress)).ExpandMainLogPreviousAddress(recordAddress));
             if (evict)
                 store.Log.FlushAndEvict(wait: true);
 
@@ -112,7 +112,7 @@ namespace Tsavorite.test
             ClassicAssert.IsFalse(Upsert(session, newerKey, 20).IsFaulted);
             var entry = FindEntry(newerKey);
             ClassicAssert.AreEqual(kAddressLap + deadAddress, entry.Address);
-            ClassicAssert.AreEqual(StoreAddress(deadAddress), entry.entry.StoredAddress);
+            ClassicAssert.AreEqual(ToStoredAddress(deadAddress), entry.entry.StoredAddress);
             if (evict)
                 store.Log.FlushAndEvict(wait: true);
 

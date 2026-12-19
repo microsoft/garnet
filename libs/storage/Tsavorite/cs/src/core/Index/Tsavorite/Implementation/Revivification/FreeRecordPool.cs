@@ -18,8 +18,8 @@ namespace Tsavorite.core
     internal struct FreeRecord
     {
 #pragma warning disable IDE1006 // Naming Styles
-        internal const int kSizeBits = 64 - kAddressBits;        // 16 currently
-        const int kSizeShiftInWord = kAddressBits;
+        internal const int kSizeBits = 64 - kStoredAddressBits;        // 16 currently
+        const int kSizeShiftInWord = kStoredAddressBits;
 
         const long kSizeMask = RevivificationBin.MaxInlineRecordSize - 1;
         const long kSizeMaskInWord = kSizeMask << kSizeShiftInWord;
@@ -43,7 +43,7 @@ namespace Tsavorite.core
         public readonly int Size => (int)((word & kSizeMaskInWord) >> kSizeShiftInWord);
 
         /// <inheritdoc/>
-        public override readonly string ToString() => $"address {StoredAddressString(word & kAddressBitMask)}, size {Size}";
+        public override readonly string ToString() => $"address {StoredAddressString(word & kStoredAddressMask)}, size {Size}";
 
         internal readonly bool IsSet => word != EmptyWord;
 
@@ -55,7 +55,7 @@ namespace Tsavorite.core
             if (oldRecord.IsSet && oldRecord.GetAddress(indexFloor) >= minAddress)
                 return false;
 
-            var newWord = (recordSize << kSizeShiftInWord) | StoreAddress(address);
+            var newWord = (recordSize << kSizeShiftInWord) | ToStoredAddress(address);
             return Interlocked.CompareExchange(ref word, newWord, oldRecord.word) == oldRecord.word;
         }
 

@@ -257,11 +257,11 @@ namespace Tsavorite.core
                     for (int bucket_entry = 0; bucket_entry < Constants.kOverflowBucketIndex; bucket_entry++)
                     {
                         entry.word = b->bucket_entries[bucket_entry];
-                        if (entry.Tentative || (entry.word != 0 && !entry.IsReadCache && ExpandMainLogAddressFromFloor(entry.word, recoveryIndexFloor) < beginAddress))
+                        if (entry.Tentative || (entry.word != 0 && !entry.IsReadCache && ExpandMainLogAddressFromFloor(entry.StoredAddress, recoveryIndexFloor) < beginAddress))
                             b->bucket_entries[bucket_entry] = 0;
                     }
                     // Reset any ephemeral bucket level locks
-                    b->bucket_entries[Constants.kOverflowBucketIndex] &= (long)LogAddress.kAddressBitMask;
+                    b->bucket_entries[Constants.kOverflowBucketIndex] &= (long)LogAddress.kStoredAddressMask;
                     if (b->bucket_entries[Constants.kOverflowBucketIndex] == 0) break;
                     b = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b->bucket_entries[Constants.kOverflowBucketIndex]);
                 }

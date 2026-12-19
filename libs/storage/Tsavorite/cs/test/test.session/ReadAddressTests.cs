@@ -66,7 +66,7 @@ namespace Tsavorite.test.readaddress
             public RecordInfo recordInfo;
 
             /// <summary>The logical address of the previous record in the chain, expanded relative to this record's <see cref="address"/>.</summary>
-            public readonly long PreviousAddress => recordInfo.ExpandPreviousAddress(address);
+            public readonly long PreviousAddress => recordInfo.ExpandMainLogPreviousAddress(address);
 
             public override readonly string ToString() => $"val {value}; addr {address}; RecordInfo {recordInfo}";
         }

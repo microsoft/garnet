@@ -175,7 +175,7 @@ namespace Tsavorite.core
                         {
                             var physicalAddress = logRecord.physicalAddress;
                             var hash = storeFunctions.GetKeyHashCode64(logRecord);
-                            var previousAddress = ExpandRecordPreviousAddress(address, LogRecord.GetInfo(physicalAddress).RawPreviousAddress);
+                            var previousAddress = ExpandRecordPreviousAddress(address, LogRecord.GetInfo(physicalAddress).StoredPreviousAddress);
                             if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == 0)
                             {
                                 AppendToSplitChain(ref left, ref left_end, entry.word);
@@ -246,7 +246,7 @@ namespace Tsavorite.core
                 var hash = storeFunctions.GetKeyHashCode64(logRecord);
                 if ((hash & state[resizeInfo.version].size_mask) >> (state[resizeInfo.version].size_bits - 1) == bit)
                     return logicalAddress;
-                logicalAddress = ExpandRecordPreviousAddress(logicalAddress, logRecord.Info.RawPreviousAddress);
+                logicalAddress = ExpandRecordPreviousAddress(logicalAddress, logRecord.Info.StoredPreviousAddress);
             }
             return logicalAddress;
         }
