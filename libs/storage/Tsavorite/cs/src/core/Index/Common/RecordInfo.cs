@@ -292,6 +292,12 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly long ExpandPreviousAddress(long containingRecordAddress) => LogAddress.ExpandPreviousAddress(containingRecordAddress, RawPreviousAddress);
 
+        /// <summary>
+        /// Expand the previous address of a record known to be in the main log; see <see cref="LogAddress.ExpandMainLogPreviousAddress(long, long)"/>.
+        /// </summary>
+        /// <param name="containingRecordAddress">The logical address of the main-log record that holds this <see cref="RecordInfo"/>.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly long ExpandMainLogPreviousAddress(long containingRecordAddress) => LogAddress.ExpandMainLogPreviousAddress(containingRecordAddress, RawPreviousAddress);
 
         /// <summary>Set the previous address from an in-memory logical address or sentinel.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

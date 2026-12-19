@@ -122,6 +122,22 @@ namespace Tsavorite.core
             return ToReadCacheAddress(ExpandBelow(AbsoluteAddress(containingRecordAddress), storedAddress));
         }
 
+        /// <summary>
+        /// Expand the stored previous address of a record that is known to be in the main log, given the record's logical address.
+        /// </summary>
+        /// <returns>The logical address of the previous record, or the sentinel <see cref="kInvalidAddress"/> or <see cref="kTempInvalidAddress"/>.</returns>
+        /// <remarks>A main-log record refers only to the main log, so its stored read-cache flag is always clear. This form omits
+        /// <see cref="ExpandPreviousAddress"/>'s test of that flag; the <see cref="kStoredAddressBits"/>-bit mask removes the flag with the rest
+        /// of the word. Use it where the reader knows the record's log, such as a hash-chain walk in the main log.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static long ExpandMainLogPreviousAddress(long containingRecordAddress, long rawPreviousAddress)
+        {
+            Debug.Assert(!IsReadCache(containingRecordAddress), "Expected a main-log record");
+            Debug.Assert(IsStoredSentinel(rawPreviousAddress) || !IsStoredReadCache(rawPreviousAddress), "A main-log record refers only to the main log");
+            var storedAddress = rawPreviousAddress & kStoredAddressMask;
+            return storedAddress <= kTempInvalidAddress ? storedAddress : ExpandBelow(containingRecordAddress, storedAddress);
+        }
+
         /// <summary>Rule 1: the highest address at or below <paramref name="baseAddress"/> whose low <see cref="kStoredAddressBits"/> bits are those of
         /// <paramref name="storedAddress"/>. A true previous address is from 1 to <see cref="kAddressLap"/> - 1 bytes below its base address.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
