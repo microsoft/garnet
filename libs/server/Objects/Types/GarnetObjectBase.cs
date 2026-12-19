@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.IO;
 using Garnet.common;
@@ -14,12 +15,113 @@ namespace Garnet.server
     /// </summary>
     public abstract class GarnetObjectBase : HeapObjectBase, IGarnetObject
     {
+        private const int MaxInitialDeserializationCapacity = 4096;
+        private const int MaxUnboundedReadChunkSize = 64 * 1024;
+
         /// <inheritdoc />
         public abstract byte Type { get; }
 
         protected GarnetObjectBase(long heapMemorySize)
         {
             HeapMemorySize = heapMemorySize;
+        }
+
+        /// <summary>
+        /// Validates a serialized element count before allocating collection storage and computes a safe initial capacity.
+        /// </summary>
+        internal static int ReadValidatedElementCount(BinaryReader reader, int minEntryBytes, out int initialCapacity)
+        {
+            var count = reader.ReadInt32();
+            if (count < 0)
+                throw new GarnetException($"Invalid serialized object element count: {count}");
+
+            if (TryGetRemainingBytes(reader, out var remainingBytes))
+            {
+                if (count > remainingBytes / minEntryBytes)
+                    throw new EndOfStreamException($"Serialized object element count {count} exceeds remaining stream bytes ({remainingBytes}).");
+
+                // Safe to pre-size directly because count is bounded by remainingBytes / minEntryBytes.
+                initialCapacity = count;
+            }
+            else
+            {
+                initialCapacity = Math.Min(count, MaxInitialDeserializationCapacity);
+            }
+
+            return count;
+        }
+
+        /// <summary>
+        /// Reads exactly <paramref name="length"/> bytes from <paramref name="reader"/>, rejecting negative lengths and truncated streams.
+        /// </summary>
+        internal static byte[] ReadExactBytes(BinaryReader reader, int length)
+        {
+            if (length < 0)
+                throw new GarnetException($"Invalid serialized element length: {length}");
+            if (length == 0)
+                return [];
+
+            if (TryGetRemainingBytes(reader, out var remainingBytes))
+            {
+                if (length > remainingBytes)
+                    throw new EndOfStreamException($"Serialized element length {length} exceeds remaining stream bytes ({remainingBytes}).");
+
+                var bytes = reader.ReadBytes(length);
+                if (bytes.Length != length)
+                    throw new EndOfStreamException($"Unexpected end of stream: expected {length} bytes, got {bytes.Length}.");
+                return bytes;
+            }
+
+            if (length <= MaxUnboundedReadChunkSize)
+            {
+                var bytes = reader.ReadBytes(length);
+                if (bytes.Length != length)
+                    throw new EndOfStreamException($"Unexpected end of stream: expected {length} bytes, got {bytes.Length}.");
+                return bytes;
+            }
+
+            return ReadExactBytesChunked(reader, length);
+        }
+
+        private static byte[] ReadExactBytesChunked(BinaryReader reader, int length)
+        {
+            var rented = ArrayPool<byte>.Shared.Rent(MaxUnboundedReadChunkSize);
+            try
+            {
+                using var ms = new MemoryStream(MaxUnboundedReadChunkSize);
+                var remaining = length;
+                while (remaining > 0)
+                {
+                    var toRead = Math.Min(remaining, rented.Length);
+                    var read = reader.Read(rented, 0, toRead);
+                    if (read == 0)
+                        throw new EndOfStreamException($"Unexpected end of stream: expected {length} bytes, got {length - remaining}.");
+
+                    ms.Write(rented, 0, read);
+                    remaining -= read;
+                }
+
+                return ms.Length == ms.Capacity && ms.TryGetBuffer(out var segment) && segment.Offset == 0 && segment.Count == length
+                    ? segment.Array
+                    : ms.ToArray();
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(rented);
+            }
+        }
+
+        private static bool TryGetRemainingBytes(BinaryReader reader, out long remainingBytes)
+        {
+            var stream = reader.BaseStream;
+            if (stream.CanSeek || stream is ReadOnlySequenceStream)
+            {
+                remainingBytes = stream.Length - stream.Position;
+                return remainingBytes >= 0;
+            }
+
+            remainingBytes = 0;
+            return false;
         }
 
         protected GarnetObjectBase(BinaryReader reader, long heapMemorySize)
