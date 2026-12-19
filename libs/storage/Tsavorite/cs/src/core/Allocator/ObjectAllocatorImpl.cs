@@ -1274,7 +1274,7 @@ namespace Tsavorite.core
 
             // ReadRecordObjects returned false because the Overflow key did not match. The base call transferred ctx.record to diskLogRecord,
             // so get the previous record's address from it; the caller disposes the record.
-            prevAddressToRead = diskLogRecord.Info.DecodePreviousAddress(ctx.logicalAddress);
+            prevAddressToRead = diskLogRecord.Info.ExpandPreviousAddress(ctx.logicalAddress);
             return false;
         }
 

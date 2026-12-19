@@ -9,12 +9,12 @@ using static Tsavorite.core.LogAddress;
 namespace Tsavorite.test
 {
     /// <summary>
-    /// Unit tests of the stored-address encoding and its three decode rules (see <see cref="LogAddress"/>): a record's previous address decodes
-    /// below the record that holds it, a main-log address in the index decodes from the index floor, and a read-cache address in the index decodes
+    /// Unit tests of the stored-address form and its three expansion rules (see <see cref="LogAddress"/>): a record's previous address expands
+    /// below the record that holds it, a main-log address in the index expands from the index floor, and a read-cache address in the index expands
     /// near the read cache's HeadAddress.
     /// </summary>
     [TestFixture]
-    internal class LogAddressDecodeTests : TestBase
+    internal class LogAddressExpansionTests : TestBase
     {
         const long TiB = 1L << 40;
 
@@ -49,67 +49,67 @@ namespace Tsavorite.test
 
         [Test]
         [Category("TsavoriteKV")]
-        public void PreviousAddressDecodesBelowItsRecord()
+        public void PreviousAddressExpandsBelowItsRecord()
         {
             // A record at 140 TiB that refers to 130 TiB stores 2 TiB; a record at 31 TiB that refers to 12 TiB stores 12 TiB.
-            ClassicAssert.AreEqual(130 * TiB, DecodePreviousAddress(140 * TiB, StoreAddress(130 * TiB)));
-            ClassicAssert.AreEqual(12 * TiB, DecodePreviousAddress(31 * TiB, StoreAddress(12 * TiB)));
+            ClassicAssert.AreEqual(130 * TiB, ExpandPreviousAddress(140 * TiB, StoreAddress(130 * TiB)));
+            ClassicAssert.AreEqual(12 * TiB, ExpandPreviousAddress(31 * TiB, StoreAddress(12 * TiB)));
 
             // A record in lap 1 refers to a record in lap 0, at the smallest and the largest distance.
             var recordAddress = kAddressLap + 1000;
-            ClassicAssert.AreEqual(recordAddress - 1, DecodePreviousAddress(recordAddress, StoreAddress(recordAddress - 1)));
-            ClassicAssert.AreEqual(recordAddress - (kAddressLap - 1), DecodePreviousAddress(recordAddress, StoreAddress(recordAddress - (kAddressLap - 1))));
-            ClassicAssert.AreEqual(kAddressLap - FirstValidAddress, DecodePreviousAddress(kAddressLap + FirstValidAddress, StoreAddress(kAddressLap - FirstValidAddress)));
+            ClassicAssert.AreEqual(recordAddress - 1, ExpandPreviousAddress(recordAddress, StoreAddress(recordAddress - 1)));
+            ClassicAssert.AreEqual(recordAddress - (kAddressLap - 1), ExpandPreviousAddress(recordAddress, StoreAddress(recordAddress - (kAddressLap - 1))));
+            ClassicAssert.AreEqual(kAddressLap - FirstValidAddress, ExpandPreviousAddress(kAddressLap + FirstValidAddress, StoreAddress(kAddressLap - FirstValidAddress)));
 
-            // Several laps up, the decode depends only on the distance.
+            // Several laps up, the expansion depends only on the distance.
             var highAddress = 5 * kAddressLap + 3 * TiB;
-            ClassicAssert.AreEqual(highAddress - 100 * TiB, DecodePreviousAddress(highAddress, StoreAddress(highAddress - 100 * TiB)));
+            ClassicAssert.AreEqual(highAddress - 100 * TiB, ExpandPreviousAddress(highAddress, StoreAddress(highAddress - 100 * TiB)));
 
-            // The sentinels decode to themselves.
-            ClassicAssert.AreEqual(kInvalidAddress, DecodePreviousAddress(recordAddress, kInvalidAddress));
-            ClassicAssert.AreEqual(kTempInvalidAddress, DecodePreviousAddress(recordAddress, kTempInvalidAddress));
+            // The sentinels expand to themselves.
+            ClassicAssert.AreEqual(kInvalidAddress, ExpandPreviousAddress(recordAddress, kInvalidAddress));
+            ClassicAssert.AreEqual(kTempInvalidAddress, ExpandPreviousAddress(recordAddress, kTempInvalidAddress));
 
-            // RecordInfo keeps the stored bits and decodes them through LogAddress.
+            // RecordInfo keeps the stored bits and expands them through LogAddress.
             RecordInfo recordInfo = new();
             recordInfo.SetPreviousAddress(recordAddress - 1);
             ClassicAssert.AreEqual(StoreAddress(recordAddress - 1), recordInfo.RawPreviousAddress);
-            ClassicAssert.AreEqual(recordAddress - 1, recordInfo.DecodePreviousAddress(recordAddress));
-            ClassicAssert.AreEqual(recordAddress - 1, LogAddress.DecodePreviousAddress(recordAddress, recordInfo.RawPreviousAddress));
+            ClassicAssert.AreEqual(recordAddress - 1, recordInfo.ExpandPreviousAddress(recordAddress));
+            ClassicAssert.AreEqual(recordAddress - 1, LogAddress.ExpandPreviousAddress(recordAddress, recordInfo.RawPreviousAddress));
         }
 
         [Test]
         [Category("TsavoriteKV")]
-        public void ReadCachePreviousAddressDecodesBelowItsRecord()
+        public void ReadCachePreviousAddressExpandsBelowItsRecord()
         {
             // A read-cache record in lap 1 of the read cache's log refers to a read-cache record in lap 0.
             var recordAddress = ToReadCacheAddress(kAddressLap + 200);
             var previousAddress = ToReadCacheAddress(kAddressLap - 300);
-            ClassicAssert.AreEqual(previousAddress, DecodePreviousAddress(recordAddress, StoreAddress(previousAddress)));
+            ClassicAssert.AreEqual(previousAddress, ExpandPreviousAddress(recordAddress, StoreAddress(previousAddress)));
         }
 
         [Test]
         [Category("TsavoriteKV")]
-        public void FloorDecodesItsLap()
+        public void AddressExpandsInTheLapAboveTheFloor()
         {
             var floor = kAddressLap - 10 * TiB;
             foreach (var address in new[] { floor, floor + 1, kAddressLap - 1, kAddressLap, kAddressLap + FirstValidAddress, floor + kAddressLap - 1 })
-                ClassicAssert.AreEqual(address, DecodeFromFloor(floor, StoreAddress(address)), $"address {address}");
+                ClassicAssert.AreEqual(address, ExpandFromFloor(floor, StoreAddress(address)), $"address {address}");
 
             // Outside the window, an address aliases the one a lap away.
-            ClassicAssert.AreEqual(floor, DecodeFromFloor(floor, StoreAddress(floor + kAddressLap)));
-            ClassicAssert.AreEqual(floor + kAddressLap - 1, DecodeFromFloor(floor, StoreAddress(floor - 1)));
+            ClassicAssert.AreEqual(floor, ExpandFromFloor(floor, StoreAddress(floor + kAddressLap)));
+            ClassicAssert.AreEqual(floor + kAddressLap - 1, ExpandFromFloor(floor, StoreAddress(floor - 1)));
         }
 
         [Test]
         [Category("TsavoriteKV")]
-        public void ReadCacheHeadDecodesHalfALapEachSide()
+        public void ReadCacheHeadExpandsHalfALapEachSide()
         {
-            var anchor = kAddressLap + 5;
-            foreach (var address in new[] { anchor - kAddressLap / 2, anchor - 1, anchor, anchor + 1, anchor + kAddressLap / 2 - 1 })
-                ClassicAssert.AreEqual(address, DecodeNear(anchor, StoreAddress(address) & kStoredAddressMask), $"address {address}");
+            var baseAddress = kAddressLap + 5;
+            foreach (var address in new[] { baseAddress - kAddressLap / 2, baseAddress - 1, baseAddress, baseAddress + 1, baseAddress + kAddressLap / 2 - 1 })
+                ClassicAssert.AreEqual(address, ExpandNear(baseAddress, StoreAddress(address) & kStoredAddressMask), $"address {address}");
 
-            // Half a lap above the anchor aliases half a lap below it.
-            ClassicAssert.AreEqual(anchor - kAddressLap / 2, DecodeNear(anchor, StoreAddress(anchor + kAddressLap / 2) & kStoredAddressMask));
+            // Half a lap above the base address aliases half a lap below it.
+            ClassicAssert.AreEqual(baseAddress - kAddressLap / 2, ExpandNear(baseAddress, StoreAddress(baseAddress + kAddressLap / 2) & kStoredAddressMask));
         }
     }
 }

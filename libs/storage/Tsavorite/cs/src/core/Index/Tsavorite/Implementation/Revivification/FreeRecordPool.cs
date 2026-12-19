@@ -34,10 +34,10 @@ namespace Tsavorite.core
 
         internal const int StructSize = sizeof(long);
 
-        /// <summary>LogicalAddress of the recordPtr, decoded from its stored bits with the index floor read before the record (see
-        /// <see cref="LogAddress.DecodeFromFloor"/>); a free record is always a main-log record in the mutable region.</summary>
+        /// <summary>LogicalAddress of the recordPtr, expanded from its stored bits with the index floor read before the record (see
+        /// <see cref="LogAddress.ExpandFromFloor"/>); a free record is always a main-log record in the mutable region.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly long GetAddress(long indexFloor) => DecodeFromFloor(indexFloor, word & kStoredAddressMask);
+        public readonly long GetAddress(long indexFloor) => ExpandFromFloor(indexFloor, word & kStoredAddressMask);
 
         /// <summary>Inline size of the recordPtr. May contain overflow allocations.</summary>
         public readonly int Size => (int)((word & kSizeMaskInWord) >> kSizeShiftInWord);
@@ -538,7 +538,7 @@ namespace Tsavorite.core
             var recordSize = logRecord.AllocatedSize;
             if (logicalAddress < minAddress || (!GetBinIndex(recordSize, out var binIndex)))
                 return false;
-            // Read the floor before any free record, so that it decodes every free record read below.
+            // Read the floor before any free record, so that it expands every free record read below.
             var indexFloor = Volatile.Read(ref store.indexFloor);
             if (!bins[binIndex].TryAdd(logicalAddress, recordSize, store, minAddress, indexFloor, ref revivStats))
                 return false;
@@ -570,7 +570,7 @@ namespace Tsavorite.core
             var allocatedInlineRecordSize = RoundUp(actualInlineRecordSize, Constants.kRecordAlignment);
             if (GetBinIndex(allocatedInlineRecordSize, out var index))
             {
-                // Read the floor before any free record, so that it decodes every free record read below.
+                // Read the floor before any free record, so that it expands every free record read below.
                 var indexFloor = Volatile.Read(ref store.indexFloor);
 
                 // Try to Take from the initial bin and if unsuccessful, try the next-highest bin if requested.

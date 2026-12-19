@@ -22,11 +22,11 @@ namespace Tsavorite.test
 
     /// <summary>
     /// Tests of a log whose addresses pass 2^47, where a stored address wraps, and of the address limits and index cleanup that keep every
-    /// stored address decodable. A store started just below 2^47 (<see cref="TsavoriteKV{TStoreFunctions, TAllocator}.StartLogAtAddress"/>)
+    /// stored address expandable. A store started just below 2^47 (<see cref="TsavoriteKV{TStoreFunctions, TAllocator}.StartLogAtAddress"/>)
     /// crosses that lap after a few pages of writes.
     /// </summary>
     [TestFixture]
-    internal partial class AddressRolloverTests : TestBase
+    internal partial class StoredAddressExpansionTests : TestBase
     {
         /// <summary>Keys share buckets modulo this, so each hash chain interleaves records of several keys on both sides of the lap.</summary>
         const long HashMod = 512;
@@ -60,7 +60,7 @@ namespace Tsavorite.test
             RevivificationSettings revivificationSettings = null, long addressLimitSpan = 0, long compactionReserve = 0, long indexCleanupPeriod = 0,
             long compactTriggerSpan = KVSettings.DefaultCompactTriggerSpan, IDevice device = null)
         {
-            log = device ?? Devices.CreateLogDevice(Path.Join(MethodTestDir, "rollover.log"), deleteOnClose: true);
+            log = device ?? Devices.CreateLogDevice(Path.Join(MethodTestDir, "expansion.log"), deleteOnClose: true);
             store = new(new()
             {
                 IndexSize = indexSize,
@@ -316,7 +316,7 @@ namespace Tsavorite.test
             ClassicAssert.GreaterOrEqual(store.Log.BeginAddress, compactUntilAddress);
             VerifyKeys(session, ExpectedAfterChains);
 
-            // A cleanup raises the floor past the lap, and every entry still decodes. BeginAddress has entered a later cleanup period, so compaction
+            // A cleanup raises the floor past the lap, and every entry still expands to its address. BeginAddress has entered a later cleanup period, so compaction
             // has started one in the background, which this cleanup waits for.
             _ = store.RunIndexCleanupAsync().GetAwaiter().GetResult();
             ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
@@ -403,7 +403,7 @@ namespace Tsavorite.test
                 versions.Add(output);
                 addresses.Add(session.functions.address);
 
-                var previousAddress = session.functions.recordInfo.DecodePreviousAddress(session.functions.address);
+                var previousAddress = session.functions.recordInfo.ExpandPreviousAddress(session.functions.address);
                 if (previousAddress < store.Log.BeginAddress)
                     break;
                 status = bContext.ReadAtAddress(previousAddress, key, ref input, ref output, ref readOptions, out _);
@@ -677,7 +677,7 @@ namespace Tsavorite.test
         public void TombstoneEndsAChainWhosePreviousAddressIsDead()
         {
             // A delete appends a tombstone for the only live record of a chain, whose previous address is below BeginAddress, and elides that record.
-            // The tombstone ends the chain with kInvalidAddress rather than carrying the dead address forward, where it would decode a lap high once
+            // The tombstone ends the chain with kInvalidAddress rather than carrying the dead address forward, where it would expand a lap high once
             // the log is a lap past it.
             CreateStore(hashMod: 0, logMemorySize: 1L << 20);
             StartBelowLap(4);
@@ -752,7 +752,7 @@ namespace Tsavorite.test
             ClassicAssert.Greater(firstLiveKey, 0);
             VerifyKeys(session, key => key < firstLiveKey ? null : key, numKeys);
 
-            // Each key has its own bucket entry. The cleanup cleared the entries of the keys below BeginAddress, which the raised floor would decode
+            // Each key has its own bucket entry. The cleanup cleared the entries of the keys below BeginAddress, which the raised floor would expand
             // to addresses a lap above it.
             ClassicAssert.AreEqual(numKeys - firstLiveKey, store.EntryCount);
         }

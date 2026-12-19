@@ -346,7 +346,7 @@ namespace Tsavorite.core
                 epoch?.Resume();
 
                 logRecord = hlogBase._wrapper.CreateLogRecord(currentAddress);
-                nextAddress = logRecord.Info.DecodePreviousAddress(currentAddress);
+                nextAddress = logRecord.Info.ExpandPreviousAddress(currentAddress);
 
                 // Do not SkipOnScan here; we Seal previous versions.
                 if (logRecord.Info.IsNull || !hlogBase.storeFunctions.KeysEqual(logRecord, key))

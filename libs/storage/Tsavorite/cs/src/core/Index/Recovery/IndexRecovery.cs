@@ -236,10 +236,10 @@ namespace Tsavorite.core
 
         /// <summary>
         /// After an index checkpoint is loaded, delete its tentative entries, and the entries whose main-log address is below
-        /// <paramref name="beginAddress"/>. Every other entry keeps its stored bits, which an index floor of <paramref name="beginAddress"/> decodes to
+        /// <paramref name="beginAddress"/>. Every other entry keeps its stored bits, which an index floor of <paramref name="beginAddress"/> expands to
         /// the same address.
         /// </summary>
-        /// <param name="recoveryIndexFloor">An index floor that decodes every entry of the checkpoint.</param>
+        /// <param name="recoveryIndexFloor">An index floor that expands every entry of the checkpoint.</param>
         /// <param name="beginAddress">The BeginAddress that recovery restores.</param>
         internal unsafe void DeleteTentativeEntries(long recoveryIndexFloor = 0, long beginAddress = 0)
         {
@@ -257,7 +257,7 @@ namespace Tsavorite.core
                     for (int bucket_entry = 0; bucket_entry < Constants.kOverflowBucketIndex; bucket_entry++)
                     {
                         entry.word = b->bucket_entries[bucket_entry];
-                        if (entry.Tentative || (entry.word != 0 && !entry.IsReadCache && DecodeMainLogAddressFromFloor(entry.word, recoveryIndexFloor) < beginAddress))
+                        if (entry.Tentative || (entry.word != 0 && !entry.IsReadCache && ExpandMainLogAddressFromFloor(entry.word, recoveryIndexFloor) < beginAddress))
                             b->bucket_entries[bucket_entry] = 0;
                     }
                     // Reset any ephemeral bucket level locks

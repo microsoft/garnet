@@ -15,15 +15,15 @@ using static Tsavorite.test.TestUtils;
 
 namespace Tsavorite.test.recovery
 {
-    using LongSession = ClientSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, StoreFunctions<LongKeyComparerModulo, AddressRolloverRecoveryTests.TruncationTracker>, SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, AddressRolloverRecoveryTests.TruncationTracker>>>;
-    using LongStore = TsavoriteKV<StoreFunctions<LongKeyComparerModulo, AddressRolloverRecoveryTests.TruncationTracker>, SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, AddressRolloverRecoveryTests.TruncationTracker>>>;
+    using LongSession = ClientSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, StoreFunctions<LongKeyComparerModulo, StoredAddressExpansionRecoveryTests.TruncationTracker>, SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, StoredAddressExpansionRecoveryTests.TruncationTracker>>>;
+    using LongStore = TsavoriteKV<StoreFunctions<LongKeyComparerModulo, StoredAddressExpansionRecoveryTests.TruncationTracker>, SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, StoredAddressExpansionRecoveryTests.TruncationTracker>>>;
 
     /// <summary>
     /// Tests of checkpoints and recovery of a log whose addresses pass 2^47, where a stored address wraps. The index and the log are recovered with
-    /// an index floor at the recovered BeginAddress, so every recovered address must decode relative to it.
+    /// an index floor at the recovered BeginAddress, so every recovered address must expand relative to it.
     /// </summary>
     [TestFixture]
-    internal class AddressRolloverRecoveryTests : TestBase
+    internal class StoredAddressExpansionRecoveryTests : TestBase
     {
         /// <summary>Keys share buckets modulo this, so each hash chain interleaves records of several keys on both sides of the lap.</summary>
         const long HashMod = 512;
@@ -66,7 +66,7 @@ namespace Tsavorite.test.recovery
         {
             DeleteDirectory(MethodTestDir, wait: true);
             RecreateDirectory(MethodTestDir);
-            log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "rollover.log"), deleteOnClose: false);
+            log = Devices.CreateLogDevice(Path.Join(MethodTestDir, "expansion.log"), deleteOnClose: false);
         }
 
         [TearDown]
@@ -212,7 +212,7 @@ namespace Tsavorite.test.recovery
                 using (var session = NewSession(store))
                     WriteAcrossLap(store, session);
                 token = await TakeCheckpointAsync(store, checkpointType, withIndex).ConfigureAwait(false);
-                ClassicAssert.AreEqual(HybridLogRecoveryInfo.RolledOverCheckpointVersion, GetCheckpointVersion(store, token));
+                ClassicAssert.AreEqual(HybridLogRecoveryInfo.PastLapCheckpointVersion, GetCheckpointVersion(store, token));
             }
 
             // Without an index checkpoint, recovery rebuilds the index by replaying the log from BeginAddress.
@@ -239,7 +239,7 @@ namespace Tsavorite.test.recovery
         public async Task CheckpointVersionChangesWhenTheLogReachesTheLap()
         {
             // A checkpoint below the lap has the existing version, which recovers; the recovered store then crosses the lap, and its next checkpoint
-            // has the version that a build without rollover rejects.
+            // has the version that a build without stored-address expansion rejects.
             Guid belowLapToken, pastLapToken;
             using (var store = CreateStore())
             {
@@ -265,7 +265,7 @@ namespace Tsavorite.test.recovery
                 }
                 ClassicAssert.Greater(store.Log.TailAddress, kAddressLap);
                 pastLapToken = await TakeCheckpointAsync(store, CheckpointType.FoldOver, withIndex: true).ConfigureAwait(false);
-                ClassicAssert.AreEqual(HybridLogRecoveryInfo.RolledOverCheckpointVersion, GetCheckpointVersion(store, pastLapToken));
+                ClassicAssert.AreEqual(HybridLogRecoveryInfo.PastLapCheckpointVersion, GetCheckpointVersion(store, pastLapToken));
             }
 
             using (var store = CreateStore())
@@ -296,13 +296,13 @@ namespace Tsavorite.test.recovery
                 var metadata = Encoding.UTF8.GetString(store.CheckpointManager.GetLogCheckpointMetadata(token));
                 var firstLineEnd = metadata.IndexOfAny(['\r', '\n']);
                 ClassicAssert.AreEqual(HybridLogRecoveryInfo.CheckpointVersion.ToString(), metadata[..firstLineEnd]);
-                store.CheckpointManager.CommitLogCheckpointMetadata(token, Encoding.UTF8.GetBytes((HybridLogRecoveryInfo.RolledOverCheckpointVersion + 1) + metadata[firstLineEnd..]));
+                store.CheckpointManager.CommitLogCheckpointMetadata(token, Encoding.UTF8.GetBytes((HybridLogRecoveryInfo.PastLapCheckpointVersion + 1) + metadata[firstLineEnd..]));
             }
 
             using (var store = CreateStore())
             {
                 var exception = Assert.ThrowsAsync<TsavoriteException>(async () => await store.RecoverAsync(token).ConfigureAwait(false));
-                Assert.That(exception.Message, Does.Contain($"checkpoint version {HybridLogRecoveryInfo.RolledOverCheckpointVersion + 1}"));
+                Assert.That(exception.Message, Does.Contain($"checkpoint version {HybridLogRecoveryInfo.PastLapCheckpointVersion + 1}"));
             }
         }
 
@@ -312,7 +312,7 @@ namespace Tsavorite.test.recovery
         public async Task RecoverIndexCheckpointOlderThanTruncation([Values] bool acrossLap)
         {
             // The log is truncated after an index checkpoint, past records that the checkpoint refers to but below the address at which it starts,
-            // so recovery loads it and replays the log from there. Recovery clears the entries below the recovered BeginAddress: decoded relative to
+            // so recovery loads it and replays the log from there. Recovery clears the entries below the recovered BeginAddress: expanded relative to
             // an index floor there, they would refer to addresses a lap above it. The keys written before the truncation point are in the lower half
             // of the buckets and the keys written after it are in the upper half, so replay does not replace the entries that refer below it.
             Guid indexToken, logToken;
@@ -366,7 +366,7 @@ namespace Tsavorite.test.recovery
         [Category("Compaction")]
         public async Task RecoveredAboveTheDeleteLimitCompactsThenAppends([Values(CompactionType.Lookup, CompactionType.Scan)] CompactionType compactionType)
         {
-            // Decision D8: a store written without the address limits, as a binary without address rollover writes it, is recovered with its tail
+            // Decision D8: a store written without the address limits, as a binary without stored-address expansion writes it, is recovered with its tail
             // already past them. The limits are scaled down to pages from the 120 TiB and 128 TiB that such a store can pass: the tail is above the
             // delete limit, so neither an append nor a tombstone fits, and below the allocation limit. Compaction copies may use the space up to the
             // allocation limit, so compaction drops the superseded records and moves BeginAddress, index cleanups raise the limits, and appends resume.

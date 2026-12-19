@@ -78,94 +78,94 @@ namespace Tsavorite.core
 
         /// <summary>
         /// The index floor: a logical address at or below every main-log address in the hash index, the revivification free lists, and
-        /// read-cache records' previous addresses. Each of those stored addresses is decoded in the <see cref="LogAddress.kAddressLap"/>
-        /// addresses starting here (<see cref="LogAddress.DecodeFromFloor"/>). Only a completed index cleanup raises it; it is never
+        /// read-cache records' previous addresses. Each of those stored addresses is expanded into the <see cref="LogAddress.kAddressLap"/>
+        /// addresses starting here (<see cref="LogAddress.ExpandFromFloor"/>). Only a completed index cleanup raises it; it is never
         /// persisted, and recovery sets it to the recovered BeginAddress.
         /// </summary>
         internal long indexFloor;
 
         /// <summary>
-        /// <see cref="indexFloor"/> as of one epoch earlier: every thread decodes with a floor at or above this value. Allocation limits are
-        /// derived from it, so the log cannot reach an address that a thread still decoding with an older floor would misread.
+        /// <see cref="indexFloor"/> as of one epoch earlier: every thread expands with a floor at or above this value. Allocation limits are
+        /// derived from it, so the log cannot reach an address that a thread still expanding with an older floor would misread.
         /// </summary>
         internal long safeIndexFloor;
 
         /// <summary>
-        /// The read cache's allocator, whose HeadAddress anchors the decoding of read-cache addresses in index entries
-        /// (<see cref="LogAddress.DecodeNear"/>); null when there is no read cache.
+        /// The read cache's allocator, whose HeadAddress is the base address for expanding read-cache addresses in index entries
+        /// (<see cref="LogAddress.ExpandNear"/>); null when there is no read cache.
         /// </summary>
-        internal AllocatorBase readCacheAllocatorForDecode;
+        internal AllocatorBase readCacheAllocatorForExpansion;
 
         /// <summary>The current index floor; see <see cref="indexFloor"/>.</summary>
         public long IndexFloor => Volatile.Read(ref indexFloor);
 
-        /// <summary>Read an index entry word and decode the logical address it holds.</summary>
+        /// <summary>Read an index entry word and expand the logical address it holds.</summary>
         /// <param name="entryWord">The entry in a hash bucket.</param>
         /// <param name="word">The word that was read.</param>
-        /// <remarks>The floor is read before the word, so every main-log address the word can hold lies in that floor's decode window.</remarks>
+        /// <remarks>The floor is read before the word, so every main-log address the word can hold lies in that floor's expansion window.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeIndexEntry(ref long entryWord, out long word)
+        internal long ExpandIndexEntry(ref long entryWord, out long word)
         {
             var floor = Volatile.Read(ref indexFloor);
             word = Volatile.Read(ref entryWord);
-            return DecodeIndexWord(word, floor);
+            return ExpandIndexWord(word, floor);
         }
 
-        /// <summary>Read an index entry word and decode the logical address it holds.</summary>
+        /// <summary>Read an index entry word and expand the logical address it holds.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeIndexEntry(ref long entryWord) => DecodeIndexEntry(ref entryWord, out _);
+        internal long ExpandIndexEntry(ref long entryWord) => ExpandIndexEntry(ref entryWord, out _);
 
-        /// <summary>Decode the logical address held in an index entry word, using a floor read before the word.</summary>
+        /// <summary>Expand the logical address held in an index entry word, using a floor read before the word.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeIndexWord(long word, long floor)
+        internal long ExpandIndexWord(long word, long floor)
         {
             var storedAddress = word & kAddressBitMask;
             if (IsStoredReadCache(storedAddress))
-                return DecodeReadCacheIndexAddress(storedAddress);
-            return storedAddress <= kTempInvalidAddress ? storedAddress : DecodeFromFloor(floor, storedAddress);
+                return ExpandReadCacheIndexAddress(storedAddress);
+            return storedAddress <= kTempInvalidAddress ? storedAddress : ExpandFromFloor(floor, storedAddress);
         }
 
-        /// <summary>Decode a stored main-log address that no main-log record holds: one from an index entry, a free-list entry, or a
+        /// <summary>Expand a stored main-log address that no main-log record holds: one from an index entry, a free-list entry, or a
         /// read-cache record's previous address.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeMainLogAddressFromFloor(long storedAddress, long floor)
+        internal long ExpandMainLogAddressFromFloor(long storedAddress, long floor)
         {
             storedAddress &= kAddressBitMask;
             Debug.Assert(!IsStoredReadCache(storedAddress), "Expected a stored main-log address");
-            return storedAddress <= kTempInvalidAddress ? storedAddress : DecodeFromFloor(floor, storedAddress);
+            return storedAddress <= kTempInvalidAddress ? storedAddress : ExpandFromFloor(floor, storedAddress);
         }
 
-        /// <summary>Decode a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
+        /// <summary>Expand a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeReadCacheIndexAddress(long storedAddress)
+        internal long ExpandReadCacheIndexAddress(long storedAddress)
         {
-            var readCache = readCacheAllocatorForDecode;
-            var anchor = readCache is null ? kInvalidAddress : readCache.HeadAddress;
-            return ToReadCacheAddress(DecodeNear(anchor, storedAddress));
+            var readCache = readCacheAllocatorForExpansion;
+            var baseAddress = readCache is null ? kInvalidAddress : readCache.HeadAddress;
+            return ToReadCacheAddress(ExpandNear(baseAddress, storedAddress));
         }
 
-        /// <summary>Decode a read-cache record's previous address, given the in-memory read-cache address of that record.</summary>
-        /// <remarks>A read-cache previous address is below the record (<see cref="LogAddress.DecodePreviousAddress"/>). A main-log previous address
-        /// is decoded from the index floor; an index cleanup raises the floor only while the read cache is empty and closed to insertions.</remarks>
+        /// <summary>Expand a read-cache record's previous address, given the in-memory read-cache address of that record.</summary>
+        /// <remarks>A read-cache previous address is below the record (<see cref="LogAddress.ExpandPreviousAddress"/>). A main-log previous address
+        /// is expanded from the index floor; an index cleanup raises the floor only while the read cache is empty and closed to insertions.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeReadCachePreviousAddress(long readCacheRecordAddress, long rawPreviousAddress)
+        internal long ExpandReadCachePreviousAddress(long readCacheRecordAddress, long rawPreviousAddress)
             => IsStoredReadCache(rawPreviousAddress)
-                ? DecodePreviousAddress(readCacheRecordAddress, rawPreviousAddress)
-                : DecodeMainLogAddressFromFloor(rawPreviousAddress, Volatile.Read(ref indexFloor));
+                ? ExpandPreviousAddress(readCacheRecordAddress, rawPreviousAddress)
+                : ExpandMainLogAddressFromFloor(rawPreviousAddress, Volatile.Read(ref indexFloor));
 
-        /// <summary>Decode the previous address of the record at <paramref name="recordAddress"/>, which may be in the main log or the read cache.</summary>
+        /// <summary>Expand the previous address of the record at <paramref name="recordAddress"/>, which may be in the main log or the read cache.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal long DecodeRecordPreviousAddress(long recordAddress, long rawPreviousAddress)
+        internal long ExpandRecordPreviousAddress(long recordAddress, long rawPreviousAddress)
             => IsReadCache(recordAddress)
-                ? DecodeReadCachePreviousAddress(recordAddress, rawPreviousAddress)
-                : DecodePreviousAddress(recordAddress, rawPreviousAddress);
+                ? ExpandReadCachePreviousAddress(recordAddress, rawPreviousAddress)
+                : ExpandPreviousAddress(recordAddress, rawPreviousAddress);
 
         /// <summary>
         /// Clear, by compare-and-swap, every index entry that holds a main-log address below <paramref name="targetFloor"/>. Tentative entries, the
         /// entries of tags being inserted (which hold <see cref="LogAddress.kTempInvalidAddress"/>) and read-cache entries are left alone.
         /// </summary>
         /// <remarks>Called by an index cleanup, while the index floor cannot change. Every entry written meanwhile holds an address at or above the
-        /// target, which the current floor also decodes.</remarks>
+        /// target, which the current floor also expands.</remarks>
         internal unsafe void ClearIndexEntriesBelow(long targetFloor, CancellationToken cancellationToken)
         {
             var floor = Volatile.Read(ref indexFloor);
@@ -186,7 +186,7 @@ namespace Tsavorite.core
                         HashBucketEntry entry = new() { word = Volatile.Read(ref entryWord) };
                         if (entry.word == Constants.kInvalidEntry || entry.Tentative || entry.IsReadCache || entry.StoredAddress == kTempInvalidAddress)
                             continue;
-                        if (DecodeIndexWord(entry.word, floor) < targetFloor)
+                        if (ExpandIndexWord(entry.word, floor) < targetFloor)
                             _ = Interlocked.CompareExchange(ref entryWord, Constants.kInvalidEntry, entry.word);
                     }
 
@@ -443,7 +443,7 @@ namespace Tsavorite.core
             hei.ClearEntry();
             hei.bucketIndex = masked_entry_word;
 
-            // Read the floor before any entry, so that it decodes every entry read below.
+            // Read the floor before any entry, so that it expands every entry read below.
             var floor = Volatile.Read(ref indexFloor);
 
             do
@@ -459,7 +459,7 @@ namespace Tsavorite.core
                     if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
                     {
                         hei.slot = index;
-                        hei.address = DecodeIndexWord(target_entry_word, floor);
+                        hei.address = ExpandIndexWord(target_entry_word, floor);
                         return true;
                     }
                 }
@@ -532,7 +532,7 @@ namespace Tsavorite.core
             var target_entry_word = default(long);
             var entry_slot_bucket = default(HashBucket*);
 
-            // Read the floor before any entry, so that it decodes every entry read below.
+            // Read the floor before any entry, so that it expands every entry read below.
             var floor = Volatile.Read(ref indexFloor);
 
             do
@@ -555,7 +555,7 @@ namespace Tsavorite.core
                     // If the entry points to a main-log address that has been truncated, it's free; try to reclaim it by setting its word to 0.
                     // A read-cache entry is not reclaimed here.
                     hei.entry.word = target_entry_word;
-                    var entryAddress = hei.entry.IsReadCache ? kInvalidAddress : DecodeMainLogAddressFromFloor(target_entry_word, floor);
+                    var entryAddress = hei.entry.IsReadCache ? kInvalidAddress : ExpandMainLogAddressFromFloor(target_entry_word, floor);
                     if (!hei.entry.IsReadCache && entryAddress < BeginAddress && entryAddress != kTempInvalidAddress)
                     {
                         if (hei.entry.word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
@@ -572,7 +572,7 @@ namespace Tsavorite.core
                     if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
                     {
                         hei.slot = index;
-                        hei.address = hei.entry.IsReadCache ? DecodeReadCacheIndexAddress(hei.entry.StoredAddress) : entryAddress;
+                        hei.address = hei.entry.IsReadCache ? ExpandReadCacheIndexAddress(hei.entry.StoredAddress) : entryAddress;
                         return true;
                     }
                 }

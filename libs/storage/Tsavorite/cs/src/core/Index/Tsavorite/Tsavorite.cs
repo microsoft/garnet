@@ -292,7 +292,7 @@ namespace Tsavorite.core
                     readcache = allocatorFactory(allocatorSettings, storeFunctions);
                     readcacheBase = readcache.GetBase<TAllocator>();
                     readcacheBase.Initialize();
-                    readCacheAllocatorForDecode = readcacheBase;
+                    readCacheAllocatorForExpansion = readcacheBase;
                     ReadCache = new(this, readcache);
                 }
 
@@ -926,7 +926,7 @@ namespace Tsavorite.core
 
             for (long bucket = 0; bucket < table_size_; bucket++)
             {
-                // Read the floor before the bucket, so that it decodes every entry in the bucket.
+                // Read the floor before the bucket, so that it expands every entry in the bucket.
                 var floor = Volatile.Read(ref indexFloor);
                 HashBucket b = *(ptable_ + bucket);
                 while (true)
@@ -949,7 +949,7 @@ namespace Tsavorite.core
             HashBucketEntry entry = new() { word = word };
             if (entry.word == Constants.kInvalidEntry || entry.Tentative)
                 return false;
-            var address = DecodeIndexWord(word, floor);
+            var address = ExpandIndexWord(word, floor);
             return entry.IsReadCache ? AbsoluteAddress(address) >= readcacheBase.HeadAddress : address >= beginAddress;
         }
 
@@ -977,7 +977,7 @@ namespace Tsavorite.core
                 int total_valid_records_in_this_bucket_cnt = 0;
                 int total_valid_entries_in_ofb_in_this_bucket_cnt = 0;
 
-                // Read the floor before the bucket, so that it decodes every entry in the bucket.
+                // Read the floor before the bucket, so that it expands every entry in the bucket.
                 var floor = Volatile.Read(ref indexFloor);
                 HashBucket b = *(ptable_ + bucket);
                 while (true)
@@ -992,7 +992,7 @@ namespace Tsavorite.core
                         if (x.Tentative)
                             ++total_entries_with_tentative_bit_set;
 
-                        var address = DecodeIndexWord(x.word, floor);
+                        var address = ExpandIndexWord(x.word, floor);
                         if (((!x.IsReadCache) && (address >= beginAddress)) || (x.IsReadCache && (AbsoluteAddress(address) >= readcacheBase.HeadAddress)))
                         {
                             if (tags.Contains(x.Tag) && !x.Tentative)
