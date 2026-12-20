@@ -66,13 +66,20 @@ namespace Garnet.server
                             elementsChanged++;
                         }
                     }
-                    else if (((options & GeoAddOptions.NX) == 0) && scoreStored != score)
+                    else if (scoreStored == score)
+                    {
+                        // Same position: like ZADD with an unchanged score, re-adding the member clears its expiration
+                        _ = TryRemoveExpiration(memberByteArray);
+                    }
+                    else if ((options & GeoAddOptions.NX) == 0)
                     {
                         sortedSetDict[memberByteArray] = score;
                         var success = sortedSet.Remove((scoreStored, memberByteArray));
                         Debug.Assert(success);
                         success = sortedSet.Add((score, memberByteArray));
                         Debug.Assert(success);
+                        // Like ZADD, updating the member clears its expiration
+                        _ = TryRemoveExpiration(memberByteArray);
                         elementsChanged++;
                     }
                 }

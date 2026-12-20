@@ -166,6 +166,39 @@ namespace Garnet.test
 
 
         [Test]
+        public void GeoAddClearsMemberExpirationLikeZAdd()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "geottl";
+            db.GeoAdd(key,
+            [
+                new GeoEntry(13.361389, 38.115556, "Palermo"),
+                new GeoEntry(15.087269, 37.502669, "Catania"),
+                new GeoEntry(12.496366, 41.902782, "Rome")
+            ]);
+            var expired = (RedisResult[])db.Execute("ZEXPIRE", key, "100", "MEMBERS", "3", "Palermo", "Catania", "Rome");
+            ClassicAssert.AreEqual(3, expired.Count(r => (long)r == 1));
+
+            // Moving a member clears its expiration, as ZADD does when it changes a score
+            var changed = db.Execute("GEOADD", key, "CH", "13.5", "38.2", "Palermo");
+            ClassicAssert.AreEqual(1, (long)changed);
+
+            // Re-adding a member at the same position clears it too, as ZADD with an unchanged score does
+            changed = db.Execute("GEOADD", key, "CH", "15.087269", "37.502669", "Catania");
+            ClassicAssert.AreEqual(0, (long)changed);
+
+            // NX doesn't update an existing member, so its expiration stays
+            changed = db.Execute("GEOADD", key, "NX", "CH", "12.6", "42.0", "Rome");
+            ClassicAssert.AreEqual(0, (long)changed);
+
+            var ttls = (RedisResult[])db.Execute("ZTTL", key, "MEMBERS", "3", "Palermo", "Catania", "Rome");
+            ClassicAssert.AreEqual(-1, (long)ttls[0]);
+            ClassicAssert.AreEqual(-1, (long)ttls[1]);
+            ClassicAssert.Greater((long)ttls[2], 0);
+        }
+
+        [Test]
         public void CanUseGeoAddWhenLTM()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
