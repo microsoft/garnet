@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics.CodeAnalysis;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Garnet.server;
 using NUnit.Framework;
@@ -656,6 +657,54 @@ namespace Garnet.test
             TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", client.SendCommand("MULTI"));
             TestUtils.AssertEqualUpToExpectedLength("+QUEUED\r\n", client.SendCommand($"EXISTS {key}"));
             TestUtils.AssertEqualUpToExpectedLength("*-1", client.SendCommand("EXEC"));
+        }
+
+        /// <summary>
+        /// WATCH while another client keeps updating the key in place: an update that starts after WATCH returned must abort the transaction.
+        /// </summary>
+        [Test]
+        public void WatchRacingWithInPlaceUpdatesSeesLaterUpdate()
+        {
+            const string key = "watched";
+            using var watcher = TestUtils.CreateRequest();
+            using var writer = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", writer.SendCommand($"SET {key} 0"));
+
+            var stop = false;
+            long completed = 0;
+            var writerTask = Task.Factory.StartNew(() =>
+            {
+                while (!Volatile.Read(ref stop))
+                {
+                    TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", writer.SendCommand($"SET {key} 1"));
+                    _ = Interlocked.Increment(ref completed);
+                }
+            }, TaskCreationOptions.LongRunning);
+
+            try
+            {
+                for (var i = 0; i < 5000; i++)
+                {
+                    TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand($"WATCH {key}"));
+
+                    // Of two updates that complete from here on, the second one started after WATCH returned.
+                    var target = Interlocked.Read(ref completed) + 2;
+                    while (Interlocked.Read(ref completed) < target)
+                    {
+                        ClassicAssert.IsFalse(writerTask.IsCompleted, "The writer stopped");
+                        _ = Thread.Yield();
+                    }
+
+                    TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("MULTI"));
+                    TestUtils.AssertEqualUpToExpectedLength("+QUEUED\r\n", watcher.SendCommand("PING"));
+                    TestUtils.AssertEqualUpToExpectedLength("*-1", watcher.SendCommand("EXEC"));
+                }
+            }
+            finally
+            {
+                Volatile.Write(ref stop, true);
+                writerTask.Wait();
+            }
         }
     }
 }
