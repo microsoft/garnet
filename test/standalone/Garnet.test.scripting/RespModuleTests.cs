@@ -2,8 +2,12 @@
 // Licensed under the MIT license.
 
 using System.IO;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Runtime.Loader;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using StackExchange.Redis;
@@ -506,6 +510,167 @@ namespace Garnet.test
 
             var retValue = db.Execute("NoOpModule.NOOPCMDREAD", key);
             ClassicAssert.AreEqual("OK", (string)retValue);
+        }
+
+        private string CreateTestModuleWithDependency(string targetDir, string moduleName, string dependencyName)
+        {
+            var runtimePath = RuntimeEnvironment.GetRuntimeDirectory();
+            Directory.CreateDirectory(targetDir);
+
+            var baseReferences = new[]
+            {
+                Path.Combine(runtimePath, "System.dll"),
+                Path.Combine(runtimePath, "System.Core.dll"),
+                Path.Combine(runtimePath, "System.Collections.dll"),
+                Path.Combine(runtimePath, "System.Private.CoreLib.dll"),
+                Path.Combine(runtimePath, "System.Runtime.dll"),
+                Path.Combine(binPath, "Garnet.server.dll"),
+                Path.Combine(binPath, "Garnet.common.dll"),
+                Path.Combine(binPath, "Tsavorite.core.dll"),
+            };
+
+            var depSource =
+                $$"""
+                namespace {{dependencyName}}Ns
+                {
+                    public static class DepHelper
+                    {
+                        public static string Value => "{{dependencyName}}";
+                    }
+                }
+                """;
+            var depDllPath = Path.Combine(targetDir, $"{dependencyName}.dll");
+            EmitTestAssembly(dependencyName, depSource, baseReferences, depDllPath);
+
+            var modSource =
+                $$"""
+                using Garnet.server;
+                namespace {{moduleName}}Ns
+                {
+                    public class {{moduleName}} : ModuleBase
+                    {
+                        public override void OnLoad(ModuleLoadContext context, string[] args)
+                        {
+                            context.Initialize({{dependencyName}}Ns.DepHelper.Value, 1);
+                        }
+                    }
+                }
+                """;
+            var modDllPath = Path.Combine(targetDir, $"{moduleName}.dll");
+            EmitTestAssembly(moduleName, modSource, [.. baseReferences, depDllPath], modDllPath);
+
+            return modDllPath;
+        }
+
+        private static void EmitTestAssembly(string assemblyName, string source, string[] referenceFiles, string outputPath)
+        {
+            var syntaxTree = CSharpSyntaxTree.ParseText(source);
+            var references = referenceFiles.Select(f => MetadataReference.CreateFromFile(f));
+            var compilation = CSharpCompilation.Create(
+                assemblyName,
+                [syntaxTree],
+                references,
+                new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary));
+            var emitResult = compilation.Emit(outputPath);
+            ClassicAssert.IsTrue(emitResult.Success, string.Join("\n", emitResult.Diagnostics));
+        }
+
+        private static bool IsAssemblyLoaded(string assemblyName) =>
+            AssemblyLoadContext.Default.Assemblies.Any(a => !a.IsDynamic && a.GetName().Name == assemblyName);
+
+        [Test]
+        public void TestNoAllowedPathsDoesNotLoadModuleDependencies()
+        {
+            const string depName = "UnauthorizedDepNullPaths";
+            var untrustedDir = Path.Combine(TestUtils.MethodTestDir, "untrustedNullPaths");
+            var modulePath = CreateTestModuleWithDependency(untrustedDir, "NullPathsModule", depName);
+            ClassicAssert.IsFalse(IsAssemblyLoaded(depName), "Dependency should not be loaded before MODULE LOADCS");
+
+            using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
+                disableObjects: true,
+                disablePubSub: true,
+                enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes,
+                extensionBinPaths: null,
+                extensionAllowUnsignedAssemblies: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "LOADCS", modulePath),
+                "Should fail since module path allowlist is undefined");
+
+            var err = "To enable client-side assembly loading, you must specify a list of allowed paths from which assemblies " +
+                      "can potentially be loaded using the ExtensionBinPath directive.";
+            ClassicAssert.AreEqual(err, ex.Message);
+            ClassicAssert.IsFalse(IsAssemblyLoaded(depName),
+                "Referenced dependency assembly must not be loaded when ExtensionBinPaths is null");
+        }
+
+        [Test]
+        public void TestDisallowedPathDoesNotLoadModuleDependencies()
+        {
+            const string depName = "UnauthorizedDepDisallowedPath";
+            var allowedDir = Path.Combine(TestUtils.MethodTestDir, "allowedOnly");
+            var disallowedDir = Path.Combine(TestUtils.MethodTestDir, "disallowedDir");
+            Directory.CreateDirectory(allowedDir);
+            var modulePath = CreateTestModuleWithDependency(disallowedDir, "DisallowedModule", depName);
+            ClassicAssert.IsFalse(IsAssemblyLoaded(depName), "Dependency should not be loaded before MODULE LOADCS");
+
+            using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
+                disableObjects: true,
+                disablePubSub: true,
+                enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes,
+                extensionBinPaths: [allowedDir],
+                extensionAllowUnsignedAssemblies: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "LOADCS", modulePath),
+                "Should fail since module path is outside ExtensionBinPaths");
+
+            ClassicAssert.AreEqual("ERR one or more binary file are not contained in allowed paths.", ex.Message);
+            ClassicAssert.IsFalse(IsAssemblyLoaded(depName),
+                "Referenced dependency assembly must not be loaded when module path is outside ExtensionBinPaths");
+
+            // A non-existent file inside an existing disallowed directory must fail with the allowlist error
+            // without probing the file via PEReader first.
+            var missingDisallowed = Path.Combine(disallowedDir, "DoesNotExist.dll");
+            var exMissing = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "LOADCS", missingDisallowed));
+            ClassicAssert.AreEqual("ERR one or more binary file are not contained in allowed paths.", exMissing.Message);
+
+            // A traversal path escaping the allowed directory must also be rejected without loading dependencies.
+            var traversalPath = Path.Combine(allowedDir, "..", "disallowedDir", "DisallowedModule.dll");
+            var exTraversal = Assert.Throws<RedisServerException>(() => db.Execute("MODULE", "LOADCS", traversalPath));
+            ClassicAssert.AreEqual("ERR one or more binary file are not contained in allowed paths.", exTraversal.Message);
+            ClassicAssert.IsFalse(IsAssemblyLoaded(depName),
+                "Referenced dependency assembly must not be loaded via parent-directory traversal");
+        }
+
+        [Test]
+        public void TestAllowedPathLoadsModuleDependencies()
+        {
+            const string depName = "AllowedDepValidPath";
+            var allowedDir = Path.Combine(TestUtils.MethodTestDir, "allowedWithDep");
+            var modulePath = CreateTestModuleWithDependency(allowedDir, "AllowedDepModule", depName);
+
+            using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
+                disableObjects: true,
+                disablePubSub: true,
+                enableModuleCommand: Garnet.server.Auth.Settings.ConnectionProtectionOption.Yes,
+                extensionBinPaths: [allowedDir],
+                extensionAllowUnsignedAssemblies: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var resp = db.Execute("MODULE", "LOADCS", modulePath);
+            ClassicAssert.AreEqual("OK", (string)resp);
+            ClassicAssert.IsTrue(IsAssemblyLoaded(depName),
+                "Referenced dependency assembly should be loaded when module path is within ExtensionBinPaths");
         }
     }
 }
