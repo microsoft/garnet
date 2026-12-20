@@ -192,6 +192,10 @@ namespace Garnet.test
             changed = db.Execute("GEOADD", key, "NX", "CH", "12.6", "42.0", "Rome");
             ClassicAssert.AreEqual(0, (long)changed);
 
+            // Nor at the same position
+            changed = db.Execute("GEOADD", key, "NX", "CH", "12.496366", "41.902782", "Rome");
+            ClassicAssert.AreEqual(0, (long)changed);
+
             var ttls = (RedisResult[])db.Execute("ZTTL", key, "MEMBERS", "3", "Palermo", "Catania", "Rome");
             ClassicAssert.AreEqual(-1, (long)ttls[0]);
             ClassicAssert.AreEqual(-1, (long)ttls[1]);

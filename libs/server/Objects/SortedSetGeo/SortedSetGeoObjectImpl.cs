@@ -68,8 +68,10 @@ namespace Garnet.server
                     }
                     else if (scoreStored == score)
                     {
-                        // Same position: like ZADD with an unchanged score, re-adding the member clears its expiration
-                        _ = TryRemoveExpiration(memberByteArray);
+                        // Same position: like ZADD with an unchanged score, re-adding the member clears its
+                        // expiration. NX leaves existing members alone.
+                        if ((options & GeoAddOptions.NX) == 0)
+                            _ = TryRemoveExpiration(memberByteArray);
                     }
                     else if ((options & GeoAddOptions.NX) == 0)
                     {
