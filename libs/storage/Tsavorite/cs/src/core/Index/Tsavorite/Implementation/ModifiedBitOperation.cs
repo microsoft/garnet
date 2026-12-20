@@ -37,8 +37,9 @@ namespace Tsavorite.core
             try
             {
                 // A newer record may have been added, or the entry elided and its slot reused, before we got the lock.
+                // An empty slot looks like tag 0, and a tentative entry may be removed again, so neither counts as our entry.
                 stackCtx.hei.SetToCurrent();
-                if (stackCtx.hei.entry.Tag != stackCtx.hei.tag)
+                if (stackCtx.hei.entry.word == 0 || stackCtx.hei.entry.Tentative || stackCtx.hei.entry.Tag != stackCtx.hei.tag)
                     return OperationStatus.RETRY_LATER;
                 return InternalModifiedBitOperation(key, ref stackCtx.hei, out _, reset: true);
             }
