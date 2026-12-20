@@ -73,6 +73,9 @@ namespace Garnet.cluster
         readonly PooledChunkList objectValueChunks = new();
         long objectValueLength;
 
+        // OverflowByteArray prepends a 2 * sizeof(int) OverflowHeader to the allocated byte[].
+        static readonly int MaxOverflowDataLength = Array.MaxLength - 2 * sizeof(int);
+
         // Staging for a 4-byte length prefix that may arrive split across chunks.
         readonly byte[] prefixBuffer = new byte[sizeof(int)];
         int prefixFilled;
@@ -113,6 +116,7 @@ namespace Garnet.cluster
                         // Wait for the full 4-byte length before allocating; TryReadLengthPrefix buffers a split prefix.
                         if (!TryReadLengthPrefix(ref data, out keyLength))
                             return;
+                        ValidateOverflowLength(keyLength, "key");
                         keyOverflow = OverflowByteArray.AllocateData(keyLength);
                         keyFilled = 0;
                         phase = Phase.KeyData;
@@ -124,6 +128,7 @@ namespace Garnet.cluster
                     case Phase.ValueLengthPrefix:
                         if (!TryReadLengthPrefix(ref data, out valueLength))
                             return;
+                        ValidateOverflowLength(valueLength, "value");
                         valueOverflow = OverflowByteArray.AllocateData(valueLength);
                         valueFilled = 0;
                         phase = Phase.ValueData;
@@ -209,6 +214,13 @@ namespace Garnet.cluster
             filled += take;
             data = data.Slice(take);
             return filled == fullLength;
+        }
+
+        static void ValidateOverflowLength(int length, string component)
+        {
+            // Overflow components are always non-empty (0-length keys/values are stored inline) and must leave room for OverflowHeader.
+            if (length <= 0 || length > MaxOverflowDataLength)
+                throw new GarnetException($"Invalid chunked record overflow {component} length: {length}");
         }
 
         // Read a 4-byte little-endian length prefix, buffering across chunks when it arrives split.
