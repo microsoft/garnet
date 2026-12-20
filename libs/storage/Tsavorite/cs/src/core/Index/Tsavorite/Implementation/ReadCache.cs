@@ -372,8 +372,8 @@ namespace Tsavorite.core
                 // We are evicting the record whose address is in the hash bucket; unlink 'la' by setting the hash bucket to point to (la).PreviousAddress.
                 if (hei.TryCAS(recordInfo.PreviousAddress))
                     recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
-                else
-                    hei.SetToCurrent();
+                else if (!hei.SetToCurrent())
+                    return;     // Our tag's entry is gone, and this chain's readcache records with it; the slot may belong to another tag now.
                 entry.word = hei.entry.word;
             }
         }
