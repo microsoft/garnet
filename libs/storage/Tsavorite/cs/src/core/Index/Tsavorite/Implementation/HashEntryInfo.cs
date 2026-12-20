@@ -69,8 +69,27 @@ namespace Tsavorite.core
         /// <summary>
         /// Set members to the current entry (which may have been updated (via CAS) in the bucket after FindTag, etc.)
         /// </summary>
+        /// <returns>
+        /// True if the slot still holds the entry for <see cref="tag"/>. False if that entry was removed after FindTag, etc.; the slot may then be
+        /// empty or already belong to another tag, and this tag may have been re-created in another slot, so the caller must look up the tag again
+        /// before using <see cref="entry"/>.
+        /// </returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal void SetToCurrent() => entry.word = bucket->bucket_entries[slot];
+        internal bool SetToCurrent()
+        {
+            entry.word = bucket->bucket_entries[slot];
+            return IsEntryForTag;
+        }
+
+        /// <summary>
+        /// Whether <see cref="entry"/> is a non-tentative entry for <see cref="tag"/>.
+        /// </summary>
+        internal readonly bool IsEntryForTag
+        {
+            // The shift keeps the Tentative bit above the tag, so a tentative entry does not match. An empty slot looks like tag 0.
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (ulong)entry.word >> HashBucketEntry.kTagShift == tag && entry.word != 0;
+        }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal bool TryCAS(long newLogicalAddress)

@@ -76,7 +76,16 @@ namespace Tsavorite.core
                 // RC prefix, and — since hei.IsReadCache implies UseReadCache — lets SkipReadCache's UseReadCache assert
                 // flag an RC-record-while-!UseReadCache anomaly instead of silently skipping it.
                 if (stackCtx.hei.IsReadCache)
+                {
                     SkipReadCache(ref stackCtx, out _); // Where this is called, we have no dependency on source addresses so we don't care if it Refreshed
+
+                    // If SkipReadCache reloaded the hash entry and our tag is no longer there (we may not hold the bucket lock), find the tag again.
+                    if (!stackCtx.hei.IsEntryForTag)
+                    {
+                        internalStatus = OperationStatus.RETRY_LATER;
+                        return needIO = false;
+                    }
+                }
 
                 // We don't have an operationState here, so pass the minAddress directly.
                 needIO = false;
