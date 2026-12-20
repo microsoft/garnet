@@ -13,7 +13,7 @@ using NUnit.Framework.Legacy;
 namespace Garnet.test
 {
     [TestFixture]
-    public class GarnetObjectDeserializationTests
+    public class GarnetObjectDeserializationTests : TestBase
     {
         [Test]
         public void DeserializeValidObjectsRoundTripsAcrossStreamTypes()
@@ -26,22 +26,22 @@ namespace Garnet.test
                 w.Write(2);
                 WriteBytes(w, "k1"u8);
                 WriteBytes(w, "v1"u8);
-                WriteBytes(w, ReadOnlySpan<byte>.Empty);
-                WriteBytes(w, ReadOnlySpan<byte>.Empty);
+                WriteBytes(w, []);
+                WriteBytes(w, []);
             }), obj => ClassicAssert.IsInstanceOf<HashObject>(obj));
 
             AssertRoundTrip(serializer, BuildSerializedObject(GarnetObjectType.Set, w =>
             {
                 w.Write(2);
                 WriteBytes(w, "m1"u8);
-                WriteBytes(w, ReadOnlySpan<byte>.Empty);
+                WriteBytes(w, []);
             }), obj => ClassicAssert.IsInstanceOf<SetObject>(obj));
 
             AssertRoundTrip(serializer, BuildSerializedObject(GarnetObjectType.List, w =>
             {
                 w.Write(2);
                 WriteBytes(w, "i1"u8);
-                WriteBytes(w, ReadOnlySpan<byte>.Empty);
+                WriteBytes(w, []);
             }), obj => ClassicAssert.IsInstanceOf<ListObject>(obj));
 
             AssertRoundTrip(serializer, BuildSerializedObject(GarnetObjectType.SortedSet, w =>
@@ -49,7 +49,7 @@ namespace Garnet.test
                 w.Write(2);
                 WriteBytes(w, "z1"u8);
                 w.Write(1.5d);
-                WriteBytes(w, ReadOnlySpan<byte>.Empty);
+                WriteBytes(w, []);
                 w.Write(2.5d);
             }), obj => ClassicAssert.IsInstanceOf<SortedSetObject>(obj));
 
