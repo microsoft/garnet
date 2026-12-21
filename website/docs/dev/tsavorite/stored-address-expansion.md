@@ -241,6 +241,12 @@ Running past 2^47 also needs two counters that are wider than an `int`:
 - **Device segment ids.** The device interface uses `int` segment ids, so a log on a storage device ends at its 2^31st segment: the allocation
   limit above.
 
+Segment ids also grow with BeginAddress, without bound once a log runs past 2^47, so a truncation removes only the segment files that
+exist below its end. A device's start segment is 0 when it is created or reset, as after a restart on Linux or a disk-based replica attach,
+and a truncation that tried to remove each segment id from there up would cost about a million file deletions at 1 PiB with 1 GiB
+segments. The local file devices list their segment files (`StorageDeviceBase.GetLowestSegmentToRemove`); other devices remove every
+segment in the range.
+
 ## Cost
 
 Expansion adds a mask and a subtraction where a stored field is read. On the hottest path, the hash-chain walk in `TraceBackForKeyMatch`, the

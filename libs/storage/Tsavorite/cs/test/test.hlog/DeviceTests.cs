@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.CompilerServices;
@@ -224,31 +225,43 @@ namespace Tsavorite.test
         /// Device kinds parametrized by the cross-device round-trip and parallel tests below.
         /// Native is Linux-only (the C++ shim links against libaio/liburing). RandomAccess and
         /// ManagedLocal work on both Linux (managed RandomAccess / FileStream over P/Invoke
-        /// O_DIRECT or page-cache) and Windows (IOCP-bound OVERLAPPED I/O).
+        /// O_DIRECT or page-cache) and Windows (IOCP-bound OVERLAPPED I/O). Local, the
+        /// default device on Windows, is Windows-only.
         /// </summary>
-        public enum DeviceKind { Native, RandomAccess, ManagedLocal }
+        public enum DeviceKind { Native, RandomAccess, ManagedLocal, Local }
 
         /// <summary>
         /// Construct + Initialize a fresh device of the requested kind backed by
         /// <paramref name="path"/>. Skips the test via <see cref="Assert.Ignore(string)"/> when
-        /// the kind is unsupported on the current OS (Native on Windows).
+        /// the kind is unsupported on the current OS (Local off Windows). A test that truncates
+        /// passes <paramref name="epoch"/>, which truncation uses.
         /// </summary>
-        static IDevice CreateDeviceForTest(DeviceKind kind, string path, long segmentSize, bool deleteOnClose = true)
+        static IDevice CreateDeviceForTest(DeviceKind kind, string path, long segmentSize, bool deleteOnClose = true, LightEpoch epoch = null)
         {
             switch (kind)
             {
                 case DeviceKind.Native:
                     var nd = new NativeStorageDevice(path, deleteOnClose: deleteOnClose);
-                    nd.Initialize(segmentSize);
+                    nd.Initialize(segmentSize, epoch);
                     return nd;
                 case DeviceKind.RandomAccess:
                     var ra = new RandomAccessLocalStorageDevice(path, preallocateFile: false, deleteOnClose: deleteOnClose);
-                    ra.Initialize(segmentSize);
+                    ra.Initialize(segmentSize, epoch);
                     return ra;
                 case DeviceKind.ManagedLocal:
                     var ml = new ManagedLocalStorageDevice(path, preallocateFile: false, deleteOnClose: deleteOnClose);
-                    ml.Initialize(segmentSize);
+                    ml.Initialize(segmentSize, epoch);
                     return ml;
+                case DeviceKind.Local:
+                    if (OperatingSystem.IsWindows())
+                    {
+                        var ld = Devices.CreateLogDevice(path, DeviceType.Native, deleteOnClose: deleteOnClose);
+                        ClassicAssert.IsInstanceOf<LocalStorageDevice>(ld);
+                        ld.Initialize(segmentSize, epoch);
+                        return ld;
+                    }
+                    Assert.Ignore("LocalStorageDevice is Windows-only.");
+                    return null;
                 default:
                     throw new ArgumentOutOfRangeException(nameof(kind));
             }
@@ -300,6 +313,61 @@ namespace Tsavorite.test
 
             AssertBufferContents(rptr, size, i => (byte)((i * 11) & 0xFF), $"{kind} cross-segment");
             GC.KeepAlive(wbuf); GC.KeepAlive(rbuf);
+        }
+
+        /// <summary>
+        /// A truncation removes only the segment files that exist below its end, from the lowest one up. A device's start segment is 0
+        /// when it is created or reset, so a truncation of a log whose files start far above it must not try to remove each segment id
+        /// in between.
+        /// </summary>
+        [Test]
+        [TestCase(DeviceKind.Native)]
+        [TestCase(DeviceKind.RandomAccess)]
+        [TestCase(DeviceKind.ManagedLocal)]
+        [TestCase(DeviceKind.Local)]
+        [Category("IDevice")]
+        public void IDevice_TruncationStartsAtTheLowestSegmentFile(DeviceKind kind)
+        {
+            // Removing each of the 2^24 segment ids below the files, as a truncation did, takes minutes
+            const int firstSegment = 1 << 24;
+            const long segmentSize = 4096;
+            const int size = 4096;
+            var path = Path.Join(TestUtils.MethodTestDir, "test.log");
+            var epoch = new LightEpoch();
+            try
+            {
+                using var device = CreateDeviceForTest(kind, path, segmentSize, epoch: epoch);
+
+                var (wbuf, wptr) = AllocateAlignedBuffer(size, i => (byte)i);
+                for (var segment = firstSegment; segment < firstSegment + 3; segment++)
+                {
+                    device.WriteAsync(wptr, segment, destinationAddress: 0, size, IOCallback, null);
+                    semaphore.Wait();
+                }
+                ClassicAssert.AreEqual(0, device.StartSegment);
+
+                var stopwatch = Stopwatch.StartNew();
+
+                // No file lies below the first truncation's end, so it removes none
+                device.TruncateUntilSegment(firstSegment);
+                ClassicAssert.AreEqual(firstSegment, device.StartSegment);
+                for (var segment = firstSegment; segment < firstSegment + 3; segment++)
+                    ClassicAssert.IsTrue(File.Exists($"{path}.{segment}"), $"{kind}: segment {segment} should remain");
+
+                // The second removes the two lowest files
+                device.TruncateUntilSegment(firstSegment + 2);
+                stopwatch.Stop();
+                ClassicAssert.AreEqual(firstSegment + 2, device.StartSegment);
+                ClassicAssert.IsFalse(File.Exists($"{path}.{firstSegment}"), $"{kind}: segment {firstSegment} should be removed");
+                ClassicAssert.IsFalse(File.Exists($"{path}.{firstSegment + 1}"), $"{kind}: segment {firstSegment + 1} should be removed");
+                ClassicAssert.IsTrue(File.Exists($"{path}.{firstSegment + 2}"), $"{kind}: segment {firstSegment + 2} should remain");
+                ClassicAssert.Less(stopwatch.Elapsed, TimeSpan.FromSeconds(10), $"{kind}: the truncations should not visit each segment id below the files");
+                GC.KeepAlive(wbuf);
+            }
+            finally
+            {
+                epoch.Dispose();
+            }
         }
 
         [Test]
