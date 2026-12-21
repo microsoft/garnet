@@ -128,7 +128,9 @@ namespace Tsavorite.test
             // An RMW waits on the IO for a key's record. Meanwhile BeginAddress passes that record, an index cleanup clears its index entry and raises
             // the floor, and the key is written again exactly 2^47 above the record, so its new index entry has the same bits as the entry that the
             // RMW read. The continued RMW expands the entry from the raised floor, sees a newer record, and updates it rather than the one it read.
-            CreateStore();
+            // The two records are 2^47 apart, 131,072 segments of 1 GiB. The Linux native device keeps open every segment file between the lowest
+            // and highest that it has used, which would exceed a process's open-file limit, so this test uses a device that opens only those it uses.
+            CreateStore(device: Devices.CreateLogDevice(Path.Join(MethodTestDir, "expansion.log"), DeviceType.RandomAccess, deleteOnClose: true));
             using var session = NewSession();
             const long key = 1;
             ClassicAssert.IsFalse(Upsert(session, key, 10).IsFaulted);
