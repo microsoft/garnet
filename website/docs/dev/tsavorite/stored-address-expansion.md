@@ -162,8 +162,10 @@ Compaction copies each live record of the range that it compacts to the tail, th
 decides whether a record is live by looking up its key in the hash index; **Scan compaction** builds a temporary store from the range and
 then scans the rest of the log for newer records of its keys. Near the limits, the copies must still fit below the allocation limit, so
 `TsavoriteKV.Compact` works in **chunks**. A chunk is one pass over the next part of the range: a scan from BeginAddress to the chunk's end,
-a copy to the tail of each live record that the scan returns, and a move of BeginAddress past the records scanned. The next chunk starts at
-the new BeginAddress. `GetCompactionChunkEnd` chooses each chunk's end.
+a copy to the tail of each live record that the scan returns, and a move of BeginAddress past the records scanned. BeginAddress moves to the
+end of the last record that starts below the chunk's end, whether the scan returned that record or skipped it as closed (sealed or
+invalid), so it always lands on a record boundary. The next chunk starts at the new BeginAddress. `GetCompactionChunkEnd` chooses each
+chunk's end.
 
 **The room for copies.** Appends by user operations stop at the write limit, and tombstones at the delete limit, so the space from the
 delete limit, or from the tail if that is higher, to the allocation limit is left for compaction copies. An append is refused only once the

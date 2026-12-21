@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
+using System.Collections.Generic;
 using System.IO;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -95,6 +97,87 @@ namespace Tsavorite.test
                     ClassicAssert.IsTrue(status.Found);
                     ClassicAssert.AreEqual(key, output);
                 }
+            }
+        }
+
+        /// <summary>Reads the first 8 bytes of a value of any length.</summary>
+        sealed class FirstLongFunctions : SessionFunctionsBase<long, long, Empty>
+        {
+            public override bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, ref long input, ref long output, ref ReadInfo readInfo)
+            {
+                output = BitConverter.ToInt64(srcLogRecord.ValueSpan);
+                return true;
+            }
+        }
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("Compaction")]
+        public void CompactToAddressInsideClosedRecordEndsAtRecordBoundary([Values] CompactionType compactionType)
+        {
+            const int numKeys = 100;
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, FirstLongFunctions>(new FirstLongFunctions());
+            var bContext = session.BasicContext;
+
+            var firstBatchStart = store.Log.TailAddress;
+            for (long key = 0; key < numKeys; key++)
+                ClassicAssert.IsFalse(bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref key)).IsFaulted);
+            var firstBatchEnd = store.Log.TailAddress;
+
+            // A larger value does not fit in place, so each Upsert copies its record to the tail and seals the original, which is still mutable.
+            var largeValue = GC.AllocateArray<byte>(64, pinned: true);
+            for (long key = 0; key < numKeys; key++)
+            {
+                _ = BitConverter.TryWriteBytes(largeValue, key);
+                ClassicAssert.IsFalse(bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), largeValue).IsFaulted);
+            }
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+
+            var firstBatchAddresses = new List<long>();
+            using (var iter = store.Log.Scan(firstBatchStart, firstBatchEnd, includeClosedRecords: true))
+            {
+                while (iter.GetNext())
+                {
+                    ClassicAssert.IsTrue(iter.Info.IsSealed, $"The first batch's record at {iter.CurrentAddress} should be sealed");
+                    firstBatchAddresses.Add(iter.CurrentAddress);
+                }
+            }
+            ClassicAssert.AreEqual(numKeys, firstBatchAddresses.Count);
+
+            // The scan returns no record below an address within the second record, because both records are sealed. Compaction still ends at
+            // the second record's end, which is the third record's address, rather than within the second record.
+            var compactedUntil = session.Compact(firstBatchAddresses[1] + 8, compactionType);
+            ClassicAssert.AreEqual(firstBatchAddresses[2], compactedUntil);
+            ClassicAssert.AreEqual(firstBatchAddresses[2], store.Log.BeginAddress);
+
+            // A scan from BeginAddress returns every record of the second batch.
+            var numScanned = 0;
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    ClassicAssert.AreEqual(largeValue.Length, iter.ValueSpan.Length, $"Record at {iter.CurrentAddress}");
+                    numScanned++;
+                }
+            }
+            ClassicAssert.AreEqual(numKeys, numScanned);
+
+            // A second compaction keeps every key.
+            _ = session.Compact(store.Log.SafeReadOnlyAddress, compactionType);
+            for (long key = 0; key < numKeys; key++)
+            {
+                var (status, output) = bContext.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+                if (status.IsPending)
+                {
+                    _ = bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true);
+                    using (completedOutputs)
+                    {
+                        ClassicAssert.IsTrue(completedOutputs.Next());
+                        (status, output) = (completedOutputs.Current.Status, completedOutputs.Current.Output);
+                    }
+                }
+                ClassicAssert.IsTrue(status.Found, $"Key {key} should be found");
+                ClassicAssert.AreEqual(key, output);
             }
         }
     }
