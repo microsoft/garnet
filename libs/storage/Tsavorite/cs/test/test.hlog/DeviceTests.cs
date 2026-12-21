@@ -328,7 +328,7 @@ namespace Tsavorite.test
         [Category("IDevice")]
         public void IDevice_TruncationStartsAtTheLowestSegmentFile(DeviceKind kind)
         {
-            // Removing each of the 2^24 segment ids below the files, as a truncation did, takes minutes
+            // Removing each of the 2^24 segment ids below the files by name would take minutes
             const int firstSegment = 1 << 24;
             const long segmentSize = 4096;
             const int size = 4096;

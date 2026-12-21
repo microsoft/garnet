@@ -223,8 +223,8 @@ namespace Tsavorite.core
                 isTombstone = true
             };
 
-            // If the source record is elidable we will detach it from the tag chain below, after the CAS, by carrying its
-            // PreviousAddress on the new tombstone. CanElide() excludes checkpoint-frozen records.
+            // If the source record is elidable we will detach it from the tag chain below, after the CAS: the new tombstone takes its place
+            // in the chain and ends the chain. CanElide() excludes checkpoint-frozen records.
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
 
@@ -271,8 +271,8 @@ namespace Tsavorite.core
                 // Success should always Seal the old record. This may be readcache or readonly, which is OK.
                 if (allocOptions.elideSourceRecord)
                 {
-                    // The CAS above replaced the source in the HashBucketEntry with a tombstone that carries the source's
-                    // PreviousAddress, so the source is now detached from the tag chain and can be freelisted.
+                    // The CAS above replaced the source in the HashBucketEntry with a tombstone that ends the chain, so the source
+                    // is now detached from the tag chain and can be freelisted.
                     // Fire the Deleted disposal first so triggers keyed on deletion (e.g. range-index file cleanup and
                     // Vector Set deletion) still run; that releases and un-accounts the value. The elide/freelist disposal
                     // below then releases the key, which eviction would otherwise have accounted for.

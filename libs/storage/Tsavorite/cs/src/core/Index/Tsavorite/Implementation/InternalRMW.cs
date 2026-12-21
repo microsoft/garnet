@@ -520,7 +520,7 @@ namespace Tsavorite.core
                 {
                     status = OperationStatusUtils.AdvancedOpCode(OperationStatus.SUCCESS, StatusCode.CopyUpdatedRecord);
 
-                    // Do not elide (restore newRecordInfo.PreviousAddress to its original WriteNewRecordInfo state) if requested to preserve the source record.
+                    // Do not elide (restore the new record's previous address to its WriteNewRecordInfo value) if requested to preserve the source record.
                     if (rmwInfo.PreserveCopyUpdaterSourceRecord)
                     {
                         allocOptions.elideSourceRecord = false;

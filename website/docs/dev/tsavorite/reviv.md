@@ -123,7 +123,7 @@ Each bin is a separate allocation, so the pool uses a size index which is a cach
 A `FreeRecord` contains a free log address and the epoch in which it was freed; its data is a 'long' containing:
 - the address (48 bits) and 
 - the size (16 bits) of the record at the address. If the size is > 2^16, then the record is "oversize" and its exact size is obtained from the hlog.
-    - The Address is stored similarly to `RecordInfo.PreviousAddress`, with the same number of bits
+    - The Address is stored like `RecordInfo.StoredPreviousAddress`, with the same number of bits; see [Stored-Address Expansion](stored-address-expansion.md)
     - The Size is shifted above the address, using the remaining bits. Thus it is limited to 16 bits; any free records over that size go into the oversize bin.
 
 Because this is only a long, we have atomic compare and exchange when setting and taking the address.
