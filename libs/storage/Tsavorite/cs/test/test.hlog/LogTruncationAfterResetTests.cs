@@ -117,6 +117,42 @@ namespace Tsavorite.test
                 ClassicAssert.IsTrue(File.Exists(SegmentPath(segment)), $"segment {segment} of the new log should remain");
         }
 
+        /// <summary>
+        /// Truncation runs on a task, which can still be running when the log is disposed. Disposal waits for it, because the
+        /// truncation uses the log's epoch and device, which disposal releases.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteLog")]
+        public void DisposeWaitsForARunningTruncation()
+        {
+            using var device = new GatedTruncationDevice(CreateFileDevice());
+            var log = CreateLog(device);
+            try
+            {
+                FillUntil(log, 3 * SegmentSize + 1);
+
+                // Hold a truncation at the device
+                device.Gate.Reset();
+                log.UnsafeShiftBeginAddress(2 * SegmentSize, truncateLog: true);
+                ClassicAssert.IsTrue(device.TruncationStarted.Wait(Timeout), "the truncation should start");
+
+                var dispose = Task.Run(log.Dispose);
+                ClassicAssert.IsFalse(dispose.Wait(TimeSpan.FromSeconds(1)), "disposal should wait for the running truncation");
+                device.Gate.Set();
+                ClassicAssert.IsTrue(dispose.Wait(Timeout), "disposal should finish once the truncation does");
+                log = null;
+
+                // The truncation finished before disposal did
+                foreach (var segment in new[] { 0, 1 })
+                    ClassicAssert.IsFalse(File.Exists(SegmentPath(segment)), $"segment {segment} should be truncated");
+            }
+            finally
+            {
+                device.Gate.Set();
+                log?.Dispose();
+            }
+        }
+
         /// <summary>A file device that keeps its segment files, so a test can check which remain</summary>
         IDevice CreateFileDevice() => new RandomAccessLocalStorageDevice(logPath, disableFileBuffering: false, osReadBuffering: true);
 
