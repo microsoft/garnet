@@ -595,7 +595,7 @@ namespace Tsavorite.core
         /// <summary>Asynchronous recovery driver</summary>
         private async ValueTask<long> InternalRecoverAsync(IndexCheckpointInfo recoveredICInfo, HybridLogCheckpointInfo recoveredHLCInfo, int numPagesToPreload, bool undoNextVersion, CancellationToken cancellationToken)
         {
-            UndoTestLogStartForRecovery();
+            UndoTestLogStartForRecovery(recoveredHLCInfo.info.beginAddress);
             hlogBase.VerifyRecoveryInfo(recoveredHLCInfo, false);
 
             if (hlogBase.GetTailAddress() > hlogBase.GetFirstValidLogicalAddressOnPage(0))

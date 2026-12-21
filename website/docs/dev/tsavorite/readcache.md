@@ -248,7 +248,7 @@ Eviction unlinks the records of a range before `ClosedUntilAddress` passes the r
 
 Growing the index splits each bucket of the old table into two buckets of the new table. `SplitChunk` copies each old entry into the half that the entry's head record hashes to, and starts the other half's chain at the first record in the chain that belongs to the other half. With a read-cache prefix, that first record can be inside the prefix, so the two new entries would share the rest of the prefix, and one new entry would reach read-cache records whose keys hash to the other half. Eviction finds a record only through the entry of the record's own key, so eviction would unlink a shared record through one entry, stamp the record, and free the record's page while the other entry still links the record.
 
-So a grow keeps the read cache empty. Before `PREPARE_GROW`, `SuspendReadCacheInsertionsAndEvict` sets a flag that `TryCopyToReadCache` checks immediately before its hash-entry CAS, waits for an epoch drain so that no promotion that missed the flag can still link a record, and evicts the read cache a page at a time. Promotions resume when the grow reaches `REST`, or if the grow aborts, and later reads refill the read cache.
+So a grow keeps the read cache empty. Before `PREPARE_INDEX_GROW`, `SuspendReadCacheInsertionsAndEvict` sets a flag that `TryCopyToReadCache` checks immediately before its hash-entry CAS, waits for an epoch drain so that no promotion that missed the flag can still link a record, and evicts the read cache a page at a time. Promotions resume when the grow reaches `REST`, or if the grow aborts, and later reads refill the read cache.
 
 ## Heap-size tracking parity
 

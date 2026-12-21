@@ -36,8 +36,8 @@ namespace Tsavorite.core
                             sessionFunctions.Ctx.SessionState = SystemState.Make(Phase.PREPARE, sessionFunctions.Ctx.txnVersion);
                         }
                         break;
-                    case Phase.PREPARE_GROW:
-                        // Session needs to wait in PREPARE_GROW phase unless it is in an active transaction.
+                    case Phase.PREPARE_INDEX_GROW:
+                        // Session needs to wait in PREPARE_INDEX_GROW phase unless it is in an active transaction.
                         // We cannot avoid spinning on hash table growth: operations (and transactions) in (v) have to drain
                         // out before we grow the hash table because the lock table is co-located with the hash table.
                         if (!sessionFunctions.Ctx.isAcquiredTransactional)

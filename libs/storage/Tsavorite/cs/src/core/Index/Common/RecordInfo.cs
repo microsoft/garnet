@@ -180,7 +180,7 @@ namespace Tsavorite.core
         /// <param name="expectedStoredPreviousAddress">The expected stored field, as <see cref="StoredPreviousAddress"/> returns it.</param>
         /// <param name="newStoredPreviousAddress">The new stored field.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryUpdateAddress(long expectedStoredPreviousAddress, long newStoredPreviousAddress)
+        public bool TryUpdatePreviousAddress(long expectedStoredPreviousAddress, long newStoredPreviousAddress)
         {
             Debug.Assert((expectedStoredPreviousAddress & ~kStoredAddressMask) == 0, "Expected a stored address field, as StoredPreviousAddress returns it");
             var expected_word = word;

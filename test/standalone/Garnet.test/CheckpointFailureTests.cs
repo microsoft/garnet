@@ -572,7 +572,7 @@ namespace Garnet.test
             public SystemState NextState(SystemState start)
             {
                 var next = SystemState.Copy(ref start);
-                next.Phase = start.Phase == Phase.REST ? Phase.PREPARE_GROW : Phase.REST;
+                next.Phase = start.Phase == Phase.REST ? Phase.PREPARE_INDEX_GROW : Phase.REST;
                 return next;
             }
 
@@ -580,7 +580,7 @@ namespace Garnet.test
             public void GlobalBeforeEnteringState(SystemState nextState, StateMachineDriver stateMachineDriver)
             {
                 // Blocks before the driver takes epoch protection, so parking here holds no epoch.
-                if (nextState.Phase == Phase.PREPARE_GROW)
+                if (nextState.Phase == Phase.PREPARE_INDEX_GROW)
                 {
                     Entered.Set();
                     release.Wait();

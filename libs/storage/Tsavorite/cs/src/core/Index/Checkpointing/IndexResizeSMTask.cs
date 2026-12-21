@@ -26,7 +26,7 @@ namespace Tsavorite.core
         {
             switch (next.Phase)
             {
-                case Phase.PREPARE_GROW:
+                case Phase.PREPARE_INDEX_GROW:
                     lastVersion = next.Version;
 
                     // A split can leave a read-cache record linked from two hash entries, or from an entry that the record's key no longer hashes to,
@@ -36,7 +36,7 @@ namespace Tsavorite.core
                         store.SuspendReadCacheInsertionsAndEvict();
                     break;
 
-                case Phase.IN_PROGRESS_GROW:
+                case Phase.IN_PROGRESS_INDEX_GROW:
                     // Verify full transaction barrier
                     Debug.Assert(stateMachineDriver.GetNumActiveTransactions(lastVersion) == 0);
                     Debug.Assert(stateMachineDriver.GetNumActiveTransactions(next.Version) == 0);
@@ -85,13 +85,13 @@ namespace Tsavorite.core
         {
             switch (next.Phase)
             {
-                case Phase.PREPARE_GROW:
+                case Phase.PREPARE_INDEX_GROW:
                     // State machine should wait for active transactions in the last version to complete (drain out).
-                    // Note that we DO NOT allow new transactions to start in PREPARE_GROW (i.e., this is a full barrier)
+                    // Note that we DO NOT allow new transactions to start in PREPARE_INDEX_GROW (i.e., this is a full barrier)
                     stateMachineDriver.TrackLastVersion(lastVersion);
                     break;
 
-                case Phase.IN_PROGRESS_GROW:
+                case Phase.IN_PROGRESS_INDEX_GROW:
                     store.SplitAllBuckets();
                     break;
             }

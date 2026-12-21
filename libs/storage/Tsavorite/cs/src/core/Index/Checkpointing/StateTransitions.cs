@@ -45,10 +45,10 @@ namespace Tsavorite.core
         PREPARE,
 
         /// <summary>Prepare to resize the index</summary>
-        PREPARE_GROW,
+        PREPARE_INDEX_GROW,
 
         /// <summary>Index resizing is in progress</summary>
-        IN_PROGRESS_GROW,
+        IN_PROGRESS_INDEX_GROW,
 
         /// <summary>Prepare to raise the index floor: empty the read cache, then clear the index entries and free-list entries below the target floor</summary>
         PREPARE_INDEX_CLEANUP,

@@ -343,6 +343,10 @@ namespace Tsavorite.core
                 var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(address));
                 ref var recordInfo = ref logRecord.InfoRef;
                 var storedPreviousAddress = recordInfo.StoredPreviousAddress;
+
+                // A read-cache record's previous address is a lower read-cache record, expanded below this record's address, or, for the last
+                // read-cache record of the chain, a main-log record, expanded from the index floor; ExpandReadCacheRecordPreviousAddress chooses
+                // by the stored read-cache flag. This applies to nextri below too, which is also a read-cache record.
                 var previousAddress = ExpandReadCacheRecordPreviousAddress(address, storedPreviousAddress);
 
 #if DEBUG
@@ -370,7 +374,7 @@ namespace Tsavorite.core
                 if (nextPhysicalAddress != kInvalidAddress)
                 {
                     ref var nextri = ref LogRecord.GetInfoRef(nextPhysicalAddress);
-                    if (nextri.TryUpdateAddress(ToStoredAddress(address), storedPreviousAddress))
+                    if (nextri.TryUpdatePreviousAddress(ToStoredAddress(address), storedPreviousAddress))
                     {
                         recordInfo.SetPreviousAddress(kTempInvalidAddress);     // The record is no longer in the chain
                         address = ExpandReadCacheRecordPreviousAddress(nextLogicalAddress, nextri.StoredPreviousAddress);

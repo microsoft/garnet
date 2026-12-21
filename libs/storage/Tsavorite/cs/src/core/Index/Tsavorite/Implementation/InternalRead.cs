@@ -64,7 +64,7 @@ namespace Tsavorite.core
             //   - logicalAddress defaults to 0 (== kInvalidAddress) for a fresh operationState; the in-memory match paths
             //     below overwrite it on success, and HandleRetryStatus resets it on retry, so the in-memory path needs no write here.
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))
@@ -281,7 +281,7 @@ namespace Tsavorite.core
             }
 
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(localKeyHash);
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))

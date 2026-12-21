@@ -239,13 +239,13 @@ namespace Garnet.test
                 "An empty store's overflow buckets commit exactly its floor, which the budget includes.");
         }
 
-        /// <summary>Runs an action as an index resize enters <see cref="Phase.IN_PROGRESS_GROW"/>: after the resize installs the
+        /// <summary>Runs an action as an index resize enters <see cref="Phase.IN_PROGRESS_INDEX_GROW"/>: after the resize installs the
         /// new generation and before its split frees the generation it replaces.</summary>
         sealed class IndexGrowCallback(Action onGrow) : IStateMachineCallback
         {
             public void BeforeEnteringState(SystemState next)
             {
-                if (next.Phase == Phase.IN_PROGRESS_GROW)
+                if (next.Phase == Phase.IN_PROGRESS_INDEX_GROW)
                     onGrow();
             }
         }
