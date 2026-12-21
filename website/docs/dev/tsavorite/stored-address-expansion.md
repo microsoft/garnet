@@ -125,7 +125,10 @@ The index cleanup runs in five steps, without changing the store's version:
 5. REST: allow read-cache insertions again.
 
 Tsavorite starts a cleanup in the background when BeginAddress enters a later 16 TiB period than the index floor, and when an append is
-refused at a limit and a cleanup would raise the limits. `TsavoriteKV.RunIndexCleanupAsync` runs one on demand.
+refused at a limit and a cleanup would raise the limits. `TsavoriteKV.RunIndexCleanupAsync` runs one on demand. A cleanup runs through the
+store's state machine driver, which runs one state machine at a time: a cleanup waits for a running checkpoint or index resize to end, and
+Garnet's checkpoints and `CONFIG SET index` likewise wait for a running cleanup rather than fail (see
+[State Machine Driver](state-machine.md#launching-a-state-machine)).
 
 ### Read-cache addresses in the index
 

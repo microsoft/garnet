@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
@@ -304,11 +305,27 @@ namespace Garnet.server
             // Try to grow the index size by doubling it until it reaches the new size
             for (; currIndexSize < adjNewIndexSize; currIndexSize *= 2)
             {
-                if (!AsyncUtils.BlockingWait(storeWrapper.store.GrowIndexAsync()))
+                if (!AsyncUtils.BlockingWait(GrowIndexAfterRunningStateMachineAsync()))
                 {
                     AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeGrowFailed, CmdStrings.Index);
                     return;
                 }
+            }
+        }
+
+        /// <summary>
+        /// Double the index. If the store's state machine driver is running another state machine, such as a checkpoint or an index cleanup,
+        /// wait for it to end and try again, rather than fail.
+        /// </summary>
+        /// <returns>False if the server shut down while waiting</returns>
+        private async Task<bool> GrowIndexAfterRunningStateMachineAsync()
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                if (await storeWrapper.store.GrowIndexAsync().ConfigureAwait(false))
+                    return true;
+                if (!await GarnetDatabase.WaitToRetryStateMachineAsync(attempt, storeWrapper.ctsCommit?.Token ?? CancellationToken.None).ConfigureAwait(false))
+                    return false;
             }
         }
 

@@ -100,6 +100,9 @@ Garnet runs an index cleanup in the background:
 
 Compaction also runs an index cleanup between its steps when it needs room for its copies.
 
+An index cleanup scans the whole hash index. A checkpoint (`SAVE`, `BGSAVE`, a scheduled checkpoint, or one for a replica's sync) or a
+`CONFIG SET index` that starts meanwhile waits for the cleanup to finish, and then runs.
+
 ## Checkpoint compatibility
 
 A checkpoint of a log below 2^47 is written with checkpoint version 7, which earlier Garnet versions can recover. A checkpoint of a log

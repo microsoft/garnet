@@ -110,7 +110,8 @@ return stateMachineDriver.Register(stateMachine, cancellationToken);
 
 `Register` uses `Interlocked.CompareExchange` to install the state machine only
 if no other state machine is active. If another checkpoint, index checkpoint,
-or index growth operation already owns the driver, `Register` returns `false`.
+index growth or index cleanup operation already owns the driver, `Register`
+returns `false`.
 On success it:
 
 1. Creates `stateMachineCompleted`, a
@@ -135,6 +136,15 @@ checkpoint consumers can use it as well; Garnet's `DatabaseManagerBase`, for
 example, constructs a checkpoint state machine and passes it to `RunAsync`.
 That direct path does not pass through `CompleteCheckpointAsync` and therefore
 does not receive its catch/reset behavior.
+
+A caller whose state machine the driver refuses decides whether to wait. Garnet's
+checkpoints (`DatabaseManagerBase.InitiateCheckpointAsync`, and the streaming
+checkpoint of a diskless replica sync in `GarnetDatabase`) and `CONFIG SET index`
+wait and try again, with a delay that doubles from 1 ms to 100 ms, until the
+driver accepts them or they are cancelled, so a background index growth or index
+cleanup does not make them fail. An index cleanup
+(`TsavoriteKV.RunIndexCleanupAsync`) waits in the same way for a running
+checkpoint.
 
 The cancellation token passed to `CompleteAsync` is also registered to cancel
 the shared completion source. Canceling a completion wait can therefore make
