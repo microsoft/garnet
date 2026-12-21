@@ -583,6 +583,23 @@ namespace Tsavorite.core
         /// <summary>Asynchronous recovery driver</summary>
         private async ValueTask<long> InternalRecoverAsync(IndexCheckpointInfo recoveredICInfo, HybridLogCheckpointInfo recoveredHLCInfo, int numPagesToPreload, bool undoNextVersion, CancellationToken cancellationToken)
         {
+            try
+            {
+                return await InternalRecoverCoreAsync(recoveredICInfo, recoveredHLCInfo, numPagesToPreload, undoNextVersion, cancellationToken).ConfigureAwait(false);
+            }
+            catch
+            {
+                // Recovery restores the index and reads pages before it sets the log's addresses (DoPostRecovery), so a failure part-way leaves the index
+                // pointing at records in a log that still looks empty: new records would be allocated over them and the next checkpoint would leave them
+                // out. Reset to an empty store so a caller that continues after the failure has a consistent one.
+                logger?.LogError("Recovery failed; resetting the store to empty");
+                Reset();
+                throw;
+            }
+        }
+
+        private async ValueTask<long> InternalRecoverCoreAsync(IndexCheckpointInfo recoveredICInfo, HybridLogCheckpointInfo recoveredHLCInfo, int numPagesToPreload, bool undoNextVersion, CancellationToken cancellationToken)
+        {
             hlogBase.VerifyRecoveryInfo(recoveredHLCInfo, false);
 
             if (hlogBase.GetTailAddress() > hlogBase.GetFirstValidLogicalAddressOnPage(0))
