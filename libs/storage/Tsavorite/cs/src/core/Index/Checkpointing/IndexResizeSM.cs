@@ -22,12 +22,12 @@ namespace Tsavorite.core
             switch (start.Phase)
             {
                 case Phase.REST:
-                    nextState.Phase = Phase.PREPARE_GROW;
+                    nextState.Phase = Phase.PREPARE_INDEX_GROW;
                     break;
-                case Phase.PREPARE_GROW:
-                    nextState.Phase = Phase.IN_PROGRESS_GROW;
+                case Phase.PREPARE_INDEX_GROW:
+                    nextState.Phase = Phase.IN_PROGRESS_INDEX_GROW;
                     break;
-                case Phase.IN_PROGRESS_GROW:
+                case Phase.IN_PROGRESS_INDEX_GROW:
                     nextState.Phase = Phase.REST;
                     break;
                 default:

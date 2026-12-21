@@ -179,9 +179,9 @@ Away from the limits, the tail is below the delete limit, so the guaranteed room
 **Why a chunk spans at most half the room.** A copy is the same size as its source record, but a record never spans pages. A copy that does
 not fit in the rest of the tail's page starts the next page, and that rest of the page stays empty. The empty space is smaller than the copy
 that follows it, or the copy would have fit, so each copy, with any empty space before it, takes less than twice its own size. The copies of
-a chunk therefore take less than twice the bytes of the records that the chunk compacts, and a chunk that spans at most half the room keeps
-its copies within the room. In practice the copies take little more than their own size; twice is the bound that holds for every record
-size.
+a chunk therefore take less than twice the bytes of the records that the chunk compacts. If those records all lie within the chunk's span,
+which the next paragraph ensures, a chunk that spans at most half the room keeps its copies within the room. In practice the copies take
+little more than their own size; twice is the bound that holds for every record size.
 
 **Why a chunk ends on a page boundary.** A chunk's scan returns, whole, every record that starts below the chunk's end, including a record
 that starts below it and ends above it, and the chunk then moves BeginAddress past that record. A chunk that ended within a page could
@@ -192,13 +192,15 @@ within a page. A record that starts below that address and ends above it still e
 bounds the chunk.
 
 **The chunk's end** is the highest page boundary that is at most half the room above BeginAddress, but at least the end of the page after
-BeginAddress's page, so that every chunk advances BeginAddress. A chunk with no live records needs no room, so compaction progresses
-even with none. If the room is less than four pages and BeginAddress is above the index floor, an index cleanup first raises the limits. An
-index cleanup raises the limits by as much as BeginAddress has advanced since the last one, so successive chunks can compact far more than
-the reserve.
+BeginAddress's page, so that every chunk advances BeginAddress. A chunk with no live records needs no room, so compaction progresses even
+when there is no room for copies. If the room is less than four pages and BeginAddress is above the index floor, an index cleanup first
+raises the index floor to BeginAddress, and every limit with it. Successive chunks, with index cleanups between them, can therefore
+compact far more than the reserve.
 
-If a copy would pass the allocation limit anyway, it throws `TsavoriteAddressSpaceFullException`, and the compaction ends with BeginAddress
-at the chunk's start. No record is lost: the copies already made are the live versions, and a later compaction passes over their originals.
+A copy can still reach the allocation limit when a chunk's copies need more than its room: with Scan compaction's larger room, described
+below, or when the room is below a chunk's two-page minimum. The copy then throws `TsavoriteAddressSpaceFullException`, and the compaction
+ends with BeginAddress at the chunk's start. No record is lost: the copies already made are the live versions, and a later compaction
+passes over their originals. Until then, the tail is near the allocation limit, so appends by user operations and tombstones are refused.
 
 **Lookup and Scan compaction size their chunks differently:**
 
@@ -212,8 +214,8 @@ at the chunk's start. No record is lost: the copies already made are the live ve
 
 **The reserve** (`KVSettings.CompactionReserve`, 8 TiB by default) must be a multiple of 2 pages, at least 4 pages, and at most an eighth of
 the span that the log may allocate. For a log on a storage device whose limit is lower, the reserve used is an eighth of the span from the
-index floor to that limit, rounded down to a multiple of 2 pages. The delete limit is therefore exactly halfway between the write limit and
-the allocation limit, on a page boundary, so tombstones and compaction copies each get half of the reserve.
+start of the index floor's page to that limit, rounded down to a multiple of 2 pages. The delete limit is therefore exactly halfway between
+the write limit and the allocation limit, on a page boundary, so tombstones and compaction copies each get half of the reserve.
 
 ## Checkpoints
 

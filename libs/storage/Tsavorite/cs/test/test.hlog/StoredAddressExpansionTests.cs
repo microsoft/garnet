@@ -451,10 +451,10 @@ namespace Tsavorite.test
             store.StartLogAtAddress(deviceLimit - 64 * PageSize);
             ClassicAssert.AreEqual(deviceLimit, store.AllocationLimitAddress);
 
-            // The reserve is then an eighth of the span from the index floor, which is 64 pages less the first record's 64-byte offset, rounded down
-            // to a multiple of 2 pages: 6 pages. The delete limit is halfway between the write limit and the allocation limit.
-            ClassicAssert.AreEqual(deviceLimit - 6 * PageSize, store.WriteLimitAddress);
-            ClassicAssert.AreEqual(deviceLimit - 3 * PageSize, store.DeleteLimitAddress);
+            // The reserve is then an eighth of the span from the start of the index floor's page, 64 pages: 8 pages. The delete limit is halfway
+            // between the write limit and the allocation limit.
+            ClassicAssert.AreEqual(deviceLimit - 8 * PageSize, store.WriteLimitAddress);
+            ClassicAssert.AreEqual(deviceLimit - 4 * PageSize, store.DeleteLimitAddress);
 
             using var session = NewSession();
             var numKeys = InsertUntilRefused(session, 0);

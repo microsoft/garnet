@@ -17,7 +17,7 @@ namespace Tsavorite.core
         {
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(storeFunctions.GetKeyHashCode64(key));
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (FindTag(ref stackCtx.hei))

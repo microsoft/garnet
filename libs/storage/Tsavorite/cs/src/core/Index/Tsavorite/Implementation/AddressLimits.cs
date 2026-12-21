@@ -131,8 +131,10 @@ namespace Tsavorite.core
             var allocationLimit = GetAllocationLimitForFloor(floor);
             hlogBase.SetAllocationLimitAddress(allocationLimit);
 
-            // A device whose segment ids end the log sooner gets a proportionally smaller reserve.
-            var reserve = Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8) & ~(2 * hlogBase.GetPageSize() - 1);
+            // A device whose segment ids end the log sooner gets a proportionally smaller reserve: an eighth of the span from the start of the index
+            // floor's page, so that the floor's offset within its page does not change it.
+            var span = Math.Max(0, allocationLimit - RoundDownToPage(floor));
+            var reserve = Math.Min(compactionReserve, span / 8) & ~(2 * hlogBase.GetPageSize() - 1);
             Volatile.Write(ref writeLimitAddress, allocationLimit - reserve);
             Volatile.Write(ref deleteLimitAddress, allocationLimit - reserve / 2);
         }
@@ -383,14 +385,16 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Test hook: before recovery, return a store whose log <see cref="ApplyTestLogStart"/> started, and that is still empty, to the state of a new
-        /// store, so that recovery treats it as it treats a new store. The device still treats its segments below the hook's start as truncated: a
-        /// truncation of the recovered log then does not visit each of them.
+        /// store, so that recovery treats it as it treats a new store. The device then treats its segments below the recovered BeginAddress's
+        /// segment as truncated, as a store that truncated its log to that address would: a checkpoint written at any address passes recovery's
+        /// check of the segments it needs, and a later truncation does not visit each segment below a high log.
         /// </summary>
-        private void UndoTestLogStartForRecovery()
+        private void UndoTestLogStartForRecovery(long recoveredBeginAddress)
         {
             if (!IsEmptyAtTestLogStart())
                 return;
             hlogBase.RecoveryReset(FirstValidAddress, FirstValidAddress, FirstValidAddress, FirstValidAddress);
+            hlogBase.SetDeviceSegmentsSkippedBelow(recoveredBeginAddress);
             SetIndexFloor(0);
             if (UseReadCache)
                 readcacheBase.RecoveryReset(FirstValidAddress, FirstValidAddress, FirstValidAddress, FirstValidAddress);

@@ -58,7 +58,7 @@ namespace Tsavorite.core
             // operationState.logicalAddress is NOT written here: it defaults to 0 (== kInvalidAddress) for a fresh operationState;
             //   the in-memory write paths below overwrite it on success, and HandleRetryStatus resets it on retry.
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindOrCreateTagAndTryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out OperationStatus status))

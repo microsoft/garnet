@@ -61,7 +61,7 @@ version-change graph is:
 REST(v) -> PREPARE(v) -> IN_PROGRESS(v + 1) -> REST(v + 1)
 ```
 
-Checkpoint and index-growth state machines extend or replace this graph:
+Checkpoint, index-growth and index-cleanup state machines extend or replace this graph:
 
 | State machine | Phase sequence |
 |---|---|
@@ -70,11 +70,14 @@ Checkpoint and index-growth state machines extend or replace this graph:
 | `FullCheckpointSM` | `REST -> PREPARE -> IN_PROGRESS -> WAIT_INDEX_CHECKPOINT -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST` |
 | `IndexCheckpointSM` | `REST -> PREPARE -> WAIT_INDEX_CHECKPOINT -> WAIT_FLUSH -> PERSISTENCE_CALLBACK -> REST` |
 | `StreamingSnapshotCheckpointSM` | `REST -> PREPARE -> IN_PROGRESS -> WAIT_FLUSH -> REST` |
-| `IndexResizeSM` | `REST -> PREPARE_GROW -> IN_PROGRESS_GROW -> REST` |
+| `IndexResizeSM` | `REST -> PREPARE_INDEX_GROW -> IN_PROGRESS_INDEX_GROW -> REST` |
+| `IndexCleanupSM` | `REST -> PREPARE_INDEX_CLEANUP -> IN_PROGRESS_INDEX_CLEANUP -> REST` |
 
 `VersionChangeSM` increments the version when it returns `IN_PROGRESS`.
 Derived checkpoint state machines retain that increment. Index-only
-checkpointing and index growth do not increment the `SystemState` version.
+checkpointing, index growth and index cleanup do not increment the `SystemState` version. The index cleanup,
+which raises the index floor that stored addresses are expanded from, is described in
+[Stored-Address Expansion](stored-address-expansion.md#index-entries-free-list-entries-and-read-cache-records-main-log-addresses).
 
 The static `Checkpoint` factory creates the state machine and its ordered task
 set:
@@ -262,7 +265,7 @@ The current after-transition work includes:
 - tracking transactions from the previous checkpoint version after entering
   `IN_PROGRESS`;
 - tracking transactions before index growth proceeds;
-- splitting all buckets after entering `IN_PROGRESS_GROW`.
+- splitting all buckets after entering `IN_PROGRESS_INDEX_GROW`.
 
 An exception cannot be thrown directly from this callback because it may be
 running on an unrelated epoch participant. `MakeTransitionWorker` stores it in
@@ -389,7 +392,7 @@ protection and calls `InternalRefresh`, which:
 
 For example, after the global state enters `IN_PROGRESS`, an active
 transaction whose version is still the previous version receives an effective
-local state of `PREPARE` at that older version. `PREPARE_GROW` prevents
+local state of `PREPARE` at that older version. `PREPARE_INDEX_GROW` prevents
 non-transactional sessions from proceeding until index growth reaches a phase
 they can enter.
 
@@ -422,7 +425,7 @@ creates `lastVersionTransactionsDone` and adds it to the waiting list.
 Therefore the driver does not proceed to `WAIT_FLUSH` until those transactions
 finish. New-version transactions can continue.
 
-Index growth uses the same mechanism but treats `PREPARE_GROW` as a full
+Index growth uses the same mechanism but treats `PREPARE_INDEX_GROW` as a full
 barrier that prevents new transactions from starting.
 
 ## Current checkpoint phase work
@@ -462,13 +465,13 @@ compaction copy above it cannot suppress an original still needed by phase 2.
 
 Index growth uses a shorter graph:
 
-1. Before entering `PREPARE_GROW`, capture the current version.
-2. After entering `PREPARE_GROW`, track existing transactions. New
+1. Before entering `PREPARE_INDEX_GROW`, capture the current version.
+2. After entering `PREPARE_INDEX_GROW`, track existing transactions. New
    transactions are prevented from starting in this phase.
-3. Before entering `IN_PROGRESS_GROW`, verify both transaction-version counts
+3. Before entering `IN_PROGRESS_INDEX_GROW`, verify both transaction-version counts
    are zero, allocate and publish the new hash-table version, and initialize
    split tracking.
-4. After entering `IN_PROGRESS_GROW`, split all buckets.
+4. After entering `IN_PROGRESS_INDEX_GROW`, split all buckets.
 5. Return to `REST`.
 
 ## Completion, cancellation, and failure
