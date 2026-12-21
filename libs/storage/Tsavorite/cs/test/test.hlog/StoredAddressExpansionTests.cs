@@ -714,8 +714,10 @@ namespace Tsavorite.test
                 holder.release.Set();
             }
 
-            // Once the driver is free, the cleanup runs, and appends resume.
-            WaitFor(() => store.IndexFloor == store.Log.BeginAddress, "the index cleanup");
+            // Once the driver is free, the cleanup runs, and appends resume. A cleanup raises the index floor before the limits, so wait for the
+            // write limit.
+            WaitFor(() => store.WriteHeadroom > 0, "the index cleanup to raise the write limit");
+            ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
             ClassicAssert.IsFalse(Upsert(session, numKeys, numKeys).IsFaulted);
             ClassicAssert.AreEqual(numKeys, Read(session, numKeys).value);
         }
@@ -734,9 +736,10 @@ namespace Tsavorite.test
                 ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
             ClassicAssert.Less(store.Log.TailAddress, writeLimit);
 
-            WaitFor(() => store.IndexFloor >= SmallCleanupPeriod, "an index cleanup started by eviction");
+            // A cleanup raises the index floor before the limits, so wait for the write limit.
+            WaitFor(() => store.WriteLimitAddress > writeLimit, "an index cleanup started by eviction to raise the write limit");
+            ClassicAssert.GreaterOrEqual(store.IndexFloor, SmallCleanupPeriod);
             ClassicAssert.LessOrEqual(store.IndexFloor, store.Log.BeginAddress);
-            ClassicAssert.Greater(store.WriteLimitAddress, writeLimit);
         }
 
         struct TombstoneFindingScanFunctions : IScanIteratorFunctions
@@ -811,10 +814,11 @@ namespace Tsavorite.test
             store.Log.ShiftBeginAddress(store.Log.BeginAddress + 8 * PageSize, snapToPageStart: true);
             ClassicAssert.Less(store.IndexFloor, store.Log.BeginAddress);
 
-            // The next refused append starts one, after which appends resume.
+            // The next refused append starts one, after which appends resume. A cleanup raises the index floor before the limits, so wait for the
+            // write limit.
             _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => Upsert(session, numKeys, numKeys));
-            WaitFor(() => store.IndexFloor == store.Log.BeginAddress, "the index cleanup");
-            ClassicAssert.Greater(store.WriteHeadroom, 0);
+            WaitFor(() => store.WriteHeadroom > 0, "the index cleanup to raise the write limit");
+            ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
             ClassicAssert.IsFalse(Upsert(session, numKeys, numKeys).IsFaulted);
             ClassicAssert.AreEqual(numKeys, Read(session, numKeys).value);
         }
@@ -831,8 +835,12 @@ namespace Tsavorite.test
             ClassicAssert.Greater(store.Log.TailAddress, store.IndexFloor + SmallCleanupPeriod);
 
             var floorBefore = store.IndexFloor;
+            var allocationLimitBefore = store.AllocationLimitAddress;
             store.Log.ShiftBeginAddress(store.IndexFloor + SmallCleanupPeriod, snapToPageStart: true);
-            WaitFor(() => store.IndexFloor == store.Log.BeginAddress, "the index cleanup");
+
+            // A cleanup raises the index floor before the limits, so wait for the allocation limit.
+            WaitFor(() => store.AllocationLimitAddress > allocationLimitBefore, "the index cleanup to raise the allocation limit");
+            ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
             ClassicAssert.Greater(store.IndexFloor, floorBefore);
             ClassicAssert.AreEqual(PageStart(store.IndexFloor + SmallLimitSpan), store.AllocationLimitAddress);
 
