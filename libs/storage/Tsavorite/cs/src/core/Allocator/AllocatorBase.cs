@@ -240,14 +240,15 @@ namespace Tsavorite.core
         protected readonly int sectorSize;
 
         /// <summary>
-        /// The number of times <see cref="Reset"/> has reset the device. A truncation records it when requested, and is skipped if
-        /// it has changed by the time the truncation runs: the reset device truncates from segment 0, so the truncation would remove
-        /// the new log's segments.
+        /// The number of times <see cref="Reset"/> has reset the device, plus one once <see cref="Dispose"/> begins. A truncation records it
+        /// when requested, and is skipped if it has changed by the time the truncation runs: the reset device truncates from segment 0, so
+        /// the truncation would remove the new log's segments, and a disposed allocator's epoch and device are gone.
         /// </summary>
         long resetCount;
 
-        /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation, and by
-        /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation</summary>
+        /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation and its OnTruncate, by
+        /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation, and
+        /// by <see cref="Dispose"/> to wait for a running truncation</summary>
         readonly object truncationLock = new();
         #endregion
 
@@ -566,7 +567,9 @@ namespace Tsavorite.core
         /// <see cref="IStoreFunctions.CallOnTruncate"/> is true.</summary>
         /// <param name="toAddress">The address to truncate the log below</param>
         /// <param name="requestResetCount">The value of <see cref="resetCount"/> when the truncation was requested. If a
-        /// <see cref="Reset"/> has happened since, the truncation and OnTruncate are skipped.</param>
+        /// <see cref="Reset"/> or <see cref="Dispose"/> has happened since, the truncation and OnTruncate are skipped.</param>
+        /// <remarks>OnTruncate runs under <see cref="truncationLock"/> too, so that once <see cref="Dispose"/> returns, no truncation of
+        /// this allocator, including its OnTruncate, is still running.</remarks>
         internal void TruncateUntilAddress(long toAddress, long requestResetCount) => _ = Task.Run(() =>
         {
             lock (truncationLock)
@@ -574,9 +577,9 @@ namespace Tsavorite.core
                 if (requestResetCount != Volatile.Read(ref resetCount))
                     return;
                 TruncateUntilAddressBlocking(toAddress);
+                if (storeFunctions.CallOnTruncate)
+                    storeFunctions.OnTruncate(toAddress);
             }
-            if (storeFunctions.CallOnTruncate)
-                storeFunctions.OnTruncate(toAddress);
         });
 
         /// <summary>Synchronously (blocking) wraps <see cref="IDevice.TruncateUntilAddress(long)"/>; overridden when an allocator potentially has to interact with multiple devices</summary>
@@ -634,11 +637,38 @@ namespace Tsavorite.core
             logSizeTracker?.Stop(wait: true);
         }
 
+        /// <summary>
+        /// Keep this allocator's truncations from running past its disposal: advancing <see cref="resetCount"/> makes a truncation that
+        /// has not begun skip, and taking <see cref="truncationLock"/> waits for one that has. A running truncation may wait for an epoch
+        /// drain, so the lock is taken with the epoch released, as in <see cref="Reset"/>.
+        /// </summary>
+        void StopTruncationsForDispose()
+        {
+            _ = Interlocked.Increment(ref resetCount);
+            var wasProtected = epoch.ThisInstanceProtected();
+            if (wasProtected)
+                epoch.Suspend();
+            try
+            {
+                lock (truncationLock)
+                {
+                }
+            }
+            finally
+            {
+                if (wasProtected)
+                    epoch.Resume();
+            }
+        }
+
         /// <summary>Dispose allocator</summary>
         public virtual void Dispose()
         {
             // Publishes disposal, releases flushEvent waiters, and drains the resizer, all before anything below is reclaimed.
             StopSizeTrackerForDispose();
+
+            // A truncation uses the epoch and buffer pool that are released below, and the device, which the owner disposes after this.
+            StopTruncationsForDispose();
 
             if (isEpochOwned)
                 epoch.Dispose();
