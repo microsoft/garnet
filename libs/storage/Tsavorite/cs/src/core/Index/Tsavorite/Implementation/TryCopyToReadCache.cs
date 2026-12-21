@@ -47,7 +47,7 @@ namespace Tsavorite.core
             where TSourceLogRecord : ISourceLogRecord
         {
             // New tags hold LogAddress.kTempInvalidAddress in HashBucketEntry.Address. Eviction skips cached records whose
-            // RecordInfo.PreviousAddress holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
+            // previous address holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
             // A fetched main-log source below hlogBase.BeginAddress may still be returned to the in-progress read, but must not be cached.
             // Check the source as well as the head: a colliding key can keep the head in range after the source is truncated.
             // Read-cache sources have a separate address space and must not be compared with hlogBase.BeginAddress.

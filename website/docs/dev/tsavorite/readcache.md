@@ -21,7 +21,8 @@ implementation sketch.
 ## Chain structure
 
 Every key hashes to a hash-table bucket entry, which points to the head of a chain
-of records linked by `RecordInfo.PreviousAddress`. When the read cache is enabled, a
+of records linked by each record's previous address (`RecordInfo.StoredPreviousAddress`, which
+holds it in stored form; see [Stored-Address Expansion](stored-address-expansion.md)). When the read cache is enabled, a
 key's chain has the form:
 
 ```
@@ -29,9 +30,12 @@ key's chain has the form:
    hashEntry  ->  rcN  ->  ...  ->  rc2  ->  rc1     ->  mM  ->  ...  ->  m1  ->  0
 ```
 
-- Read-cache addresses carry a high bit (`RecordInfo.kIsReadCacheBitMask`, the top
-  bit of the 48-bit address); `LogAddress.IsReadCache` / `AbsoluteAddress` test and
-  strip it.
+- A read-cache address carries a flag bit. In memory it is bit 62
+  (`LogAddress.kReadCacheBitMask`), which `LogAddress.IsReadCache` tests and
+  `LogAddress.AbsoluteAddress` strips. In a stored address (a hash-index entry or a
+  record's previous address) it is bit 47, just above the 47 stored address bits:
+  `LogAddress.ToStoredAddress` moves the flag there, and the expansion methods move it
+  back.
 - **The read-cache records form a contiguous prefix at the chain head**, above all
   main-log records. Many components rely on this invariant (`FindInReadCache`, the
   read path, and checkpoint's `SkipReadCacheBucket`).
@@ -95,7 +99,7 @@ current committed value.
 
 Promotion is skipped while an index grow keeps the read cache empty (see [Index growth](#index-growth)), when the hash entry's address is below the main log's `BeginAddress`, or when the main-log source has fallen below `BeginAddress`. The head and source checks run before allocation and again immediately before publication: a colliding key can keep the head in range even after the requested source is truncated. A read that has already fetched the value can still return the value, but must not cache that retired source for subsequent reads. Read-cache second-chance sources use a separate address space and are not compared with the main log's `BeginAddress`.
 
-The head check also rejects a newly created tag whose entry holds `LogAddress.kTempInvalidAddress` until the entry's creator links a record. `ReadCacheEvict` treats a read-cache record whose `RecordInfo.PreviousAddress` is that sentinel as one that is not linked, so eviction would never unlink a record promoted into such an entry.
+The head check also rejects a newly created tag whose entry holds `LogAddress.kTempInvalidAddress` until the entry's creator links a record. `ReadCacheEvict` treats a read-cache record whose previous address (`RecordInfo.StoredPreviousAddress`) is that sentinel as one that is not linked, so eviction would never unlink a record promoted into such an entry.
 
 These checks suppress new copies of already-retired main-log sources. Advancing the main log's `BeginAddress` does not itself invalidate records already in the read cache; invalidation of existing cached values after a direct logical truncation is a separate requirement.
 
@@ -379,7 +383,7 @@ ReinsertDetachedReadCacheBystanders(detachedHead, opKey, sessionFunctions, ref p
     while walk.IsReadCache and reinserted < maxReinsert:
         if AbsoluteAddress(walk) < readcacheBase.HeadAddress: break   // below eviction frontier; value no longer safely readable
         srcInfo = LogRecord.GetInfo(readcacheBase.GetPhysicalAddress(walk))
-        next = srcInfo.PreviousAddress
+        next = ExpandReadCacheRecordPreviousAddress(walk, srcInfo.StoredPreviousAddress)   // a sentinel stays a sentinel
         if next <= kTempInvalidAddress: break             // a concurrent eviction marked this orphaned record
         srcLogRecord = readcache.CreateLogRecord(walk)
         if !srcInfo.Invalid and !storeFunctions.KeysEqual(opKey, srcLogRecord):   // skip the updated key (newM is authoritative)
@@ -399,11 +403,11 @@ TryReinsertOneBystander(srcLogRecord, ...):
     newRec = WriteNewRecordInfo(srcLogRecord, readcacheBase, newLA, newPA, sizeInfo,
                                 previousAddress: stackCtx.hei.Address)   // hei.Address retains the read-cache bit
     newRec.TryCopyFrom(srcLogRecord)
-    if stackCtx.hei.TryCAS(newLA | kIsReadCacheBitMask):                 // single head-insert CAS validates "no concurrent insert"
+    if stackCtx.hei.TryCAS(ToReadCacheAddress(newLA)):                   // single head-insert CAS validates "no concurrent insert"
         readcacheBase.logSizeTracker?.UpdateSize(newRec, add: true); newRec.UnsealAndValidate(); ++reinserted
     else:
         // lost the CAS (a concurrent insert happened) -> our freshness check is stale; drop (best-effort)
-        SetNewRecordInvalid(newRec); OnDispose(newRec, InitialWriterCASFailed); newRec.PreviousAddress = kTempInvalidAddress
+        SetNewRecordInvalid(newRec); OnDispose(newRec, InitialWriterCASFailed); newRec.SetPreviousAddress(kTempInvalidAddress)
 ```
 
 ### Correctness obligations for the implementer

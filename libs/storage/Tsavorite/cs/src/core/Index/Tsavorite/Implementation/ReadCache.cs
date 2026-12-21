@@ -81,7 +81,7 @@ namespace Tsavorite.core
                 Debug.Assert(previousAddress > kTempInvalidAddress,
                     "readcache record's PreviousAddress was kInvalid/kTempInvalid; eviction must not be observable here under epoch");
 
-                // Update the leading LatestLogicalAddress to recordInfo.PreviousAddress, and if that is a main log record, break out.
+                // Update the leading LatestLogicalAddress to the record's previous address, and if that is a main log record, break out.
                 stackCtx.recSrc.LatestLogicalAddress = previousAddress;
                 if (!IsReadCache(stackCtx.recSrc.LatestLogicalAddress))
                     goto InMainLog;
