@@ -19,7 +19,7 @@ namespace Tsavorite.core
         /// </summary>
         /// <remarks>
         /// <para><paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
-        /// which is the returned address.</para>
+        /// whether that record is live or closed (sealed or invalid), which is the returned address.</para>
         /// <para>Compaction copies may use the space below <see cref="AllocationLimitAddress"/> that appends by user operations may not. To keep its
         /// copies within that space, compaction may run in chunks, shifting BeginAddress after each; see <see cref="GetCompactionChunkEnd"/>.</para>
         /// </remarks>
@@ -35,11 +35,15 @@ namespace Tsavorite.core
 
             while (true)
             {
+                var beginAddress = hlogBase.BeginAddress;
                 var chunkUntilAddress = GetCompactionChunkEnd(untilAddress, compactionType);
                 var compactedUntilAddress = compactionType == CompactionType.Scan
                     ? CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress)
                     : CompactLookup<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress);
-                if (chunkUntilAddress >= untilAddress || compactedUntilAddress >= untilAddress)
+
+                // A chunk ends where its scan stopped, which is above BeginAddress unless the scan stopped early, as it does when a Reset
+                // starts; then stop rather than scan the same chunk again.
+                if (chunkUntilAddress >= untilAddress || compactedUntilAddress >= untilAddress || compactedUntilAddress <= beginAddress)
                     return compactedUntilAddress;
             }
         }
@@ -175,13 +179,13 @@ namespace Tsavorite.core
                         else
                             VerifyCompactionCopyStatus(status);
                     }
-
-                    // Ensure address is at record boundary. The scan returns the last record that starts below untilAddress whole, even
-                    // if it ends above it, so this can advance untilAddress past what the caller asked for.
-                    untilAddress = iter1.NextAddress;
                 }
                 if (numPending > 0)
                     CompletePendingCompactionCopies(storeSession);
+
+                // End at a record boundary: the end of the last record that starts below untilAddress, whether the scan returned it or
+                // skipped it as closed (sealed or invalid). That record may end above the address the caller asked for.
+                untilAddress = iter1.NextAddress;
             }
 
             // Only reached when every record in the range was copied: a failed copy throws, leaving BeginAddress unchanged so no
