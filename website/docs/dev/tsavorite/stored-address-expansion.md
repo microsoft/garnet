@@ -153,7 +153,67 @@ cleanup raises the floor and every limit with it. `IsCompactionNeeded` becomes t
 `KVSettings.CompactTriggerSpan` (32 TiB by default); Tsavorite never compacts on its own.
 
 For a log on a storage device, the allocation limit is also at most the device's limit, `2^(31 + SegmentSizeBits)` bytes, below which
-segment ids fit in an `int` (2 EiB with 1 GiB segments). When that is lower, the reserve shrinks in proportion.
+segment ids fit in an `int` (2 EiB with 1 GiB segments). When that is lower, the reserve shrinks in proportion; see
+[Compaction near the limits](#compaction-near-the-limits).
+
+## Compaction near the limits
+
+Compaction copies each live record of the range that it compacts to the tail, then moves BeginAddress past the range. **Lookup compaction**
+decides whether a record is live by looking up its key in the hash index; **Scan compaction** builds a temporary store from the range and
+then scans the rest of the log for newer records of its keys. Near the limits, the copies must still fit below the allocation limit, so
+`TsavoriteKV.Compact` works in **chunks**. A chunk is one pass over the next part of the range: a scan from BeginAddress to the chunk's end,
+a copy to the tail of each live record that the scan returns, and a move of BeginAddress past the records scanned. The next chunk starts at
+the new BeginAddress. `GetCompactionChunkEnd` chooses each chunk's end.
+
+**The room for copies.** Appends by user operations stop at the write limit, and tombstones at the delete limit, so the space from the
+delete limit, or from the tail if that is higher, to the allocation limit is left for compaction copies. An append is refused only once the
+tail's page starts at or above its limit, so a tombstone can still move the tail onto the page that starts at the delete limit, and appends
+that passed the limit check before the tail moved can add a few records more. The **guaranteed room** leaves two pages for them:
+
+```text
+guaranteed room = AllocationLimitAddress - max(TailAddress, DeleteLimitAddress) - 2 pages
+```
+
+Away from the limits, the tail is below the delete limit, so the guaranteed room is half the reserve less two pages: just under 4 TiB.
+
+**Why a chunk spans at most half the room.** A copy is the same size as its source record, but a record never spans pages. A copy that does
+not fit in the rest of the tail's page starts the next page, and that rest of the page stays empty. The empty space is smaller than the copy
+that follows it, or the copy would have fit, so each copy, with any empty space before it, takes less than twice its own size. The copies of
+a chunk therefore take less than twice the bytes of the records that the chunk compacts, and a chunk that spans at most half the room keeps
+its copies within the room. In practice the copies take little more than their own size; twice is the bound that holds for every record
+size.
+
+**Why a chunk ends on a page boundary.** A chunk's scan returns, whole, every record that starts below the chunk's end, including a record
+that starts below it and ends above it, and the chunk then moves BeginAddress past that record. A chunk that ended within a page could
+therefore compact up to a record more than its span, and its copies could exceed the room by up to two pages. The allocator never places a
+record across a page boundary: a record that does not fit in the rest of the tail's page goes to the next page. So when a chunk ends on a
+page boundary, every record that it compacts lies below its end. The last chunk ends at the address that the caller asked for, which may be
+within a page. A record that starts below that address and ends above it still ends within that page, so at or below the page boundary that
+bounds the chunk.
+
+**The chunk's end** is the highest page boundary that is at most half the room above BeginAddress, but at least the end of the page after
+BeginAddress's page, so that every chunk advances BeginAddress. A chunk with no live records needs no room, so compaction progresses
+even with none. If the room is less than four pages and BeginAddress is above the index floor, an index cleanup first raises the limits. An
+index cleanup raises the limits by as much as BeginAddress has advanced since the last one, so successive chunks can compact far more than
+the reserve.
+
+If a copy would pass the allocation limit anyway, it throws `TsavoriteAddressSpaceFullException`, and the compaction ends with BeginAddress
+at the chunk's start. No record is lost: the copies already made are the live versions, and a later compaction passes over their originals.
+
+**Lookup and Scan compaction size their chunks differently:**
+
+- **Lookup compaction uses only the guaranteed room**, so its copies always fit below the allocation limit, however fast user operations
+  append. Away from the limits, a Lookup chunk spans about 2 TiB. Each chunk costs a session, a scan iterator and a move of BeginAddress,
+  which is negligible next to scanning 2 TiB.
+- **Scan compaction also uses the space below the write limit less the reserve**, `WriteLimitAddress - CompactionReserve - TailAddress`,
+  when that is larger. Each Scan chunk rescans the log above it, so each chunk costs about a scan of the rest of the log; the larger room
+  makes a compaction of the whole live span one chunk away from the limits. Its copies can then reach the allocation limit, but only if
+  appends by user operations during the chunk take more than twice the reserve (16 TiB by default).
+
+**The reserve** (`KVSettings.CompactionReserve`, 8 TiB by default) must be a multiple of 2 pages, at least 4 pages, and at most an eighth of
+the span that the log may allocate. For a log on a storage device whose limit is lower, the reserve used is an eighth of the span from the
+index floor to that limit, rounded down to a multiple of 2 pages. The delete limit is therefore exactly halfway between the write limit and
+the allocation limit, on a page boundary, so tombstones and compaction copies each get half of the reserve.
 
 ## Checkpoints
 
@@ -188,16 +248,25 @@ would otherwise move between cores with every allocation.
 
 - `LogAddressExpansionTests` (test.hlog): the stored form and each rule, at and around lap boundaries.
 - `StoredAddressExpansionTests` (test.hlog): stores that cross 2^47 for every operation, with and without the read cache and
-  revivification; the limits; index cleanups; and compaction. `StoredAddressExpansionAliasTests` holds the cases in which a stored value's
-  bits coincide with another address's.
+  revivification; the limits; index cleanups; and compaction, including where compaction chunks end. `StoredAddressExpansionAliasTests`
+  holds the cases in which a stored value's bits coincide with another address's.
 - `StoredAddressExpansionRecoveryTests` (test.recovery): checkpoints and recovery across 2^47, checkpoint versions, and stores recovered
   above the limits.
+- **Existing tests in high-address mode.** In this mode, every new store starts its log, and its read cache, four pages below 2^48, unless
+  its device cannot reach a lap above that start. Each address then differs from its stored form by 2^47, and stored addresses wrap to 0
+  after four pages of writes, so a test written for a log that starts at address 64 exercises expansion throughout. Seventeen existing
+  fixtures run again in this mode, as `<fixture>AtHighAddress` (`HighAddressFixtures.cs` in each test project). They were chosen to cover
+  basic and pending operations, locking, Lookup and Scan compaction, iteration, revivification free lists, hash chains that collide on disk,
+  copies to the tail, read-cache chains, reads at addresses that callers hold, the unsafe context, checkpoints and recovery, the object
+  store, and read-cache eviction. `StoredAddressExpansionTests.HighAddressModeStartsLogsBelowTwoLaps` checks that the mode takes effect.
 
 These test hooks place a store's log near or past 2^47 without writing 128 TiB:
 
 - `TsavoriteKV.StartLogAtAddress` starts an empty store's log, and optionally its read cache, at a given page.
 - `TsavoriteKV.AdvanceLogTail` moves the tail of a store whose records are all flushed and evicted up to a given page.
 - `KVSettings.AddressLimitSpan`, `CompactionReserve` and `IndexCleanupPeriod` shrink the limits, so that tests reach them in a few pages.
+- `TsavoriteBase.TestLogStartAddress`, which tests set through `HighAddressMode`, starts every new store's log four pages below an address:
+  high-address mode. A fixture enters the mode in its `OneTimeSetUp` and restores the previous setting in its `OneTimeTearDown`.
 
 ## Alternatives that were not chosen
 

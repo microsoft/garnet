@@ -263,6 +263,10 @@ namespace Tsavorite.core
         /// starts at that address; a later truncation then removes only segments from there on.</summary>
         internal void SkipSegmentsBelow(long address) => _ = Utility.MonotonicUpdate(ref startSegment, GetSegmentId((ulong)address), out _);
 
+        /// <summary>Test hook: treat exactly the segments below the one that holds <paramref name="address"/> as truncated, for a test that restarts
+        /// an empty log at a lower address.</summary>
+        internal void SetSegmentsSkippedBelow(long address) => Volatile.Write(ref startSegment, GetSegmentId((ulong)address));
+
         /// <summary>
         /// <see cref="IDevice.RemoveSegmentAsync(int, AsyncCallback, IAsyncResult)"/>
         /// </summary>

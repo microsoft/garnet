@@ -217,7 +217,8 @@ namespace Tsavorite.core
         /// <summary>Test hook: if nonzero, the span of addresses above the index floor that the log may allocate, instead of 2^47.</summary>
         internal long AddressLimitSpan;
 
-        /// <summary>Test hook: if nonzero, the reserve below the allocation limit that only compaction copies and tombstones may use, instead of 8 TiB.</summary>
+        /// <summary>Test hook: if nonzero, the reserve below the allocation limit that only compaction copies and tombstones may use, instead of 8 TiB;
+        /// a multiple of 2 log pages.</summary>
         internal long CompactionReserve;
 
         /// <summary>Test hook: if nonzero, the advance of BeginAddress after which a background index cleanup runs, instead of 16 TiB.</summary>

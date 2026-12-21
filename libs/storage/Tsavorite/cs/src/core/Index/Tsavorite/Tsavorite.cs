@@ -302,6 +302,7 @@ namespace Tsavorite.core
                 LockTable = new OverflowBucketLockTable<TStoreFunctions, TAllocator>(this);
                 RevivificationManager = new(this, kvSettings.RevivificationSettings, logSettings);
                 InitializeAddressLimits(kvSettings);
+                ApplyTestLogStart();
 
                 stateMachineDriver = kvSettings.StateMachineDriver ?? new(epoch, kvSettings.logger ?? kvSettings.loggerFactory?.CreateLogger($"StateMachineDriver"));
 

@@ -45,43 +45,61 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// The end of the next compaction chunk, which starts at BeginAddress.
+        /// The end of the next compaction chunk, which starts at BeginAddress: a page boundary, or <paramref name="untilAddress"/> if that is no higher.
         /// </summary>
         /// <remarks>
-        /// <para>Appends by user operations stop at the write limit and tombstones at the delete limit, so the space from the delete limit, or from the
-        /// tail if it is higher, to the allocation limit is left for compaction copies. A copy may take more space than its source record, because a
-        /// record never spans pages, so a chunk is at most half of that space. When that space is low and BeginAddress is above the index floor, an index
-        /// cleanup first raises the limits. A chunk is at least two pages, so compaction always progresses where a chunk holds no live record.</para>
-        /// <para>A Lookup compaction always runs in such chunks, each of which costs little more than its scan. A Scan compaction rescans the log above
-        /// each chunk, so it runs in one pass while all of its copies fit below the write limit less the reserve.</para>
+        /// <para>The copies of a chunk must fit in the room that <see cref="GetCompactionCopyRoom"/> returns. They take less than twice the bytes of the
+        /// records that the chunk compacts: copies are appended one after another, and a copy that does not fit in the rest of the tail's page starts
+        /// the next page, leaving that rest of the page empty, and the empty space is smaller than the copy. So a chunk spans at most half the room.</para>
+        /// <para>A chunk ends on a page boundary. Its scan returns, whole, each record that starts below the chunk's end, even one that ends above it;
+        /// but no record crosses a page boundary, so every record that the chunk compacts lies below its end. The last chunk ends at
+        /// <paramref name="untilAddress"/>, which may be within a page; a record that starts below that address and ends above it still ends within
+        /// that page, so at or below the page boundary that bounds the chunk.</para>
+        /// <para>When the room is less than four pages and BeginAddress is above the index floor, an index cleanup first raises the limits. A chunk
+        /// extends at least to the end of the page after BeginAddress's page, so every chunk advances BeginAddress.</para>
         /// </remarks>
-        private long GetCompactionChunkEnd(long untilAddress, CompactionType compactionType)
+        internal long GetCompactionChunkEnd(long untilAddress, CompactionType compactionType)
         {
             var beginAddress = hlogBase.BeginAddress;
-            var remaining = untilAddress - beginAddress;
-            if (remaining <= 0)
+            if (untilAddress <= beginAddress)
                 return untilAddress;
 
-            if (compactionType == CompactionType.Scan && hlogBase.GetTailAddress() + 2 * remaining <= WriteLimitAddress - compactionReserve)
-                return untilAddress;
-
-            var minimumChunk = 2 * hlogBase.GetPageSize();
-            var room = GetCompactionCopyRoom();
-            if (room < 2 * minimumChunk && beginAddress > IndexFloor && !epoch.ThisInstanceProtected())
+            var pageSize = hlogBase.GetPageSize();
+            var room = GetCompactionCopyRoom(compactionType);
+            if (room < 4 * pageSize && beginAddress > IndexFloor && !epoch.ThisInstanceProtected())
             {
                 _ = RunIndexCleanupAsync().GetAwaiter().GetResult();
                 beginAddress = hlogBase.BeginAddress;
-                remaining = untilAddress - beginAddress;
-                room = GetCompactionCopyRoom();
+                if (untilAddress <= beginAddress)
+                    return untilAddress;
+                room = GetCompactionCopyRoom(compactionType);
             }
 
-            var chunk = Math.Max(room / 2, minimumChunk);
-            return remaining <= chunk ? untilAddress : beginAddress + chunk;
+            var chunkEnd = Math.Max(RoundDownToPage(beginAddress + room / 2), RoundDownToPage(beginAddress) + 2 * pageSize);
+            return Math.Min(untilAddress, chunkEnd);
         }
 
-        /// <summary>The space below the allocation limit that neither appends by user operations nor tombstones can take from compaction copies.</summary>
-        private long GetCompactionCopyRoom()
-            => AllocationLimitAddress - Math.Max(hlogBase.GetTailAddress(), DeleteLimitAddress);
+        /// <summary>
+        /// The room for the copies of the next compaction chunk.
+        /// </summary>
+        /// <remarks>
+        /// <para>The guaranteed room is the space below the allocation limit that appends by user operations cannot take. Those appends stop at the
+        /// write limit, and tombstones at the delete limit, so the room starts at the delete limit, or at the tail if that is higher. An append is
+        /// refused only once the tail's page starts at or above its limit, so a tombstone can still move the tail onto the page that starts at the
+        /// delete limit, and appends that passed the limit check before the tail moved can add a few records more; the room leaves two pages for
+        /// them. A Lookup compaction uses only the guaranteed room, so its copies always fit below the allocation limit.</para>
+        /// <para>A Scan compaction rescans the log above each chunk, so it also uses the space below the write limit less the compaction reserve, if
+        /// that is larger. Its copies can then reach the allocation limit, which fails the compaction, but only if appends by user operations during
+        /// the chunk take more than twice the reserve.</para>
+        /// </remarks>
+        private long GetCompactionCopyRoom(CompactionType compactionType)
+        {
+            var tailAddress = hlogBase.GetTailAddress();
+            var guaranteedRoom = AllocationLimitAddress - Math.Max(tailAddress, DeleteLimitAddress) - 2 * hlogBase.GetPageSize();
+            return compactionType == CompactionType.Scan
+                ? Math.Max(guaranteedRoom, WriteLimitAddress - compactionReserve - tailAddress)
+                : guaranteedRoom;
+        }
 
         /// <summary>
         /// Verify that a copy to the tail succeeded. Compaction drops the source records by shifting BeginAddress past them, so a copy that

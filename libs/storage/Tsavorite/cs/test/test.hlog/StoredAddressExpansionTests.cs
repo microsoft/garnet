@@ -450,7 +450,11 @@ namespace Tsavorite.test
             const long deviceLimit = 1L << (MinKvLogPageSizeBits + 31);
             store.StartLogAtAddress(deviceLimit - 64 * PageSize);
             ClassicAssert.AreEqual(deviceLimit, store.AllocationLimitAddress);
-            ClassicAssert.Less(store.WriteLimitAddress, deviceLimit);
+
+            // The reserve is then an eighth of the span from the index floor, which is 64 pages less the first record's 64-byte offset, rounded down
+            // to a multiple of 2 pages: 6 pages. The delete limit is halfway between the write limit and the allocation limit.
+            ClassicAssert.AreEqual(deviceLimit - 6 * PageSize, store.WriteLimitAddress);
+            ClassicAssert.AreEqual(deviceLimit - 3 * PageSize, store.DeleteLimitAddress);
 
             using var session = NewSession();
             var numKeys = InsertUntilRefused(session, 0);
@@ -467,6 +471,46 @@ namespace Tsavorite.test
         {
             CreateStore(segmentSize: PageSize, device: new NullDevice());
             ClassicAssert.AreEqual(PageStart(store.IndexFloor + kAddressLap), store.AllocationLimitAddress);
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void CompactionReserveMustBeAMultipleOfTwoPages()
+        {
+            // The delete limit is halfway through the reserve, on a page boundary, so a reserve of an odd number of pages is refused.
+            var ex = Assert.Throws<TsavoriteException>(() => CreateStore(addressLimitSpan: SmallLimitSpan, compactionReserve: SmallReserve + PageSize));
+            StringAssert.Contains("multiple of 2 log pages", ex.Message);
+            ClassicAssert.IsNull(store);
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void HighAddressModeStartsLogsBelowTwoLaps()
+        {
+            // The fixtures that rerun existing tests in high-address mode rely on this: a new store's log and read cache start four of their pages
+            // below 2^48, unless the store's device cannot reach a lap above that start.
+            var previousLogStart = HighAddressMode.Enter();
+            try
+            {
+                CreateStore(useReadCache: true);
+                var start = HighAddressMode.LogStartTarget - 4 * PageSize + FirstValidAddress;
+                ClassicAssert.AreEqual(start, store.Log.TailAddress);
+                ClassicAssert.AreEqual(start, store.Log.BeginAddress);
+                ClassicAssert.AreEqual(start, store.IndexFloor);
+                ClassicAssert.AreEqual(start, store.ReadCache.TailAddress);
+                store.Dispose();
+                store = null;
+                log.Dispose();
+                log = null;
+
+                // With 4 KiB segments, the device's 2^31 segment ids end at 2^43, so the store keeps its usual start.
+                CreateStore(segmentSize: PageSize);
+                ClassicAssert.AreEqual(FirstValidAddress, store.Log.TailAddress);
+            }
+            finally
+            {
+                HighAddressMode.Exit(previousLogStart);
+            }
         }
 
         /// <summary>Insert new keys from <paramref name="firstKey"/> until an append is refused; returns the first key that was not inserted.</summary>
@@ -568,6 +612,53 @@ namespace Tsavorite.test
             for (var key = numKeys; key < numKeys + 64; key++)
                 ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
             VerifyKeys(session, key => key < numDeleted ? null : key, numKeys + 64);
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category("Compaction")]
+        public void CompactionChunksEndOnPageBoundaries()
+        {
+            CreateSmallLimitStore();
+            using var session = NewSession();
+            for (var key = FillerKeyBase; store.Log.TailAddress < 8 * PageSize; key++)
+                ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
+
+            // Move BeginAddress to a record within page 2, and the index floor with it, so that no index cleanup can raise the limits.
+            long beginAddress;
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress))
+            {
+                do
+                    ClassicAssert.IsTrue(iter.GetNext());
+                while (iter.CurrentAddress < 2 * PageSize + PageSize / 2);
+                beginAddress = iter.CurrentAddress;
+            }
+            store.Log.ShiftBeginAddress(beginAddress, false);
+            _ = store.RunIndexCleanupAsync().GetAwaiter().GetResult();
+            ClassicAssert.AreEqual(beginAddress, store.IndexFloor);
+            ClassicAssert.AreNotEqual(beginAddress, PageStart(beginAddress));
+
+            // Away from the limits, a Lookup chunk spans at most half the guaranteed room, which is the space from the delete limit to the allocation
+            // limit less two pages; a Scan chunk spans at most half the space below the write limit less the reserve, which is larger here. Each ends
+            // on a page boundary.
+            var farAddress = store.AllocationLimitAddress;
+            var lookupChunkEnd = PageStart(beginAddress + (store.AllocationLimitAddress - store.DeleteLimitAddress - 2 * PageSize) / 2);
+            var scanChunkEnd = PageStart(beginAddress + (store.WriteLimitAddress - SmallReserve - store.Log.TailAddress) / 2);
+            ClassicAssert.Greater(lookupChunkEnd, PageStart(beginAddress) + 2 * PageSize);
+            ClassicAssert.Greater(scanChunkEnd, lookupChunkEnd);
+            ClassicAssert.AreEqual(lookupChunkEnd, store.GetCompactionChunkEnd(farAddress, CompactionType.Lookup));
+            ClassicAssert.AreEqual(scanChunkEnd, store.GetCompactionChunkEnd(farAddress, CompactionType.Scan));
+
+            // The last chunk ends at the requested address, which may be within a page, if that address is at or below the page-aligned chunk end.
+            ClassicAssert.AreEqual(lookupChunkEnd - 8, store.GetCompactionChunkEnd(lookupChunkEnd - 8, CompactionType.Lookup));
+            ClassicAssert.AreEqual(lookupChunkEnd, store.GetCompactionChunkEnd(lookupChunkEnd + 8, CompactionType.Lookup));
+
+            // With the tail on the last page below the allocation limit there is no room for copies, but a chunk still extends to the end of the page
+            // after BeginAddress's page, so a compaction progresses where the chunk holds no live record.
+            store.Log.FlushAndEvict(wait: true);
+            store.AdvanceLogTail(store.AllocationLimitAddress - PageSize);
+            ClassicAssert.AreEqual(PageStart(beginAddress) + 2 * PageSize, store.GetCompactionChunkEnd(farAddress, CompactionType.Lookup));
+            ClassicAssert.AreEqual(PageStart(beginAddress) + 2 * PageSize, store.GetCompactionChunkEnd(farAddress, CompactionType.Scan));
         }
 
         static void WaitFor(Func<bool> condition, string what)

@@ -99,6 +99,12 @@ namespace Tsavorite.core
         /// <summary>The current index floor; see <see cref="indexFloor"/>.</summary>
         public long IndexFloor => Volatile.Read(ref indexFloor);
 
+        /// <summary>
+        /// Test hook: if nonzero, every new store starts its log, and its read cache, four pages below this address, so that a test written for a log
+        /// that starts at address 64 runs with addresses whose stored form wraps during the test. Only tests set it.
+        /// </summary>
+        internal static long TestLogStartAddress;
+
         /// <summary>Read an index entry word and expand the logical address it holds.</summary>
         /// <param name="entryWord">The entry in a hash bucket.</param>
         /// <param name="word">The word that was read.</param>

@@ -105,8 +105,9 @@ namespace Tsavorite.core
             var pageSize = hlogBase.GetPageSize();
             if (addressLimitSpan > kAddressLap)
                 throw new TsavoriteException($"{nameof(KVSettings.AddressLimitSpan)} {addressLimitSpan} must not exceed 2^{kStoredAbsAddressBits}");
-            if (compactionReserve < 4 * pageSize || compactionReserve > addressLimitSpan / 8)
-                throw new TsavoriteException($"The compaction reserve {compactionReserve} must be at least 4 log pages ({4 * pageSize}) and at most an eighth of the address limit span {addressLimitSpan}");
+            if (compactionReserve < 4 * pageSize || compactionReserve % (2 * pageSize) != 0 || compactionReserve > addressLimitSpan / 8)
+                throw new TsavoriteException($"The compaction reserve {compactionReserve} must be a multiple of 2 log pages ({2 * pageSize}), at least 4 log pages"
+                    + $" ({4 * pageSize}), and at most an eighth of the address limit span {addressLimitSpan}");
             if (compactTriggerSpan <= 0)
                 throw new TsavoriteException($"{nameof(KVSettings.CompactTriggerSpan)} must be positive");
 
@@ -120,8 +121,9 @@ namespace Tsavorite.core
 
         /// <summary>
         /// Set the address limits from the safe index floor. The allocation limit is the floor plus <see cref="addressLimitSpan"/>, or the device
-        /// limit if that is lower; the write limit is the compaction reserve below it, and the delete limit is halfway between them. Each limit is
-        /// page-aligned, because appends are refused, and the tail stops, at the start of a page.
+        /// limit if that is lower; the write limit is the compaction reserve below it, and the delete limit is halfway between them. The allocation
+        /// limit is page-aligned and the reserve is a multiple of 2 pages, so each limit is page-aligned, because appends are refused, and the tail
+        /// stops, at the start of a page.
         /// </summary>
         internal void UpdateAddressLimits()
         {
@@ -130,9 +132,9 @@ namespace Tsavorite.core
             hlogBase.SetAllocationLimitAddress(allocationLimit);
 
             // A device whose segment ids end the log sooner gets a proportionally smaller reserve.
-            var reserve = RoundDownToPage(Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8));
+            var reserve = Math.Min(compactionReserve, Math.Max(0, allocationLimit - floor) / 8) & ~(2 * hlogBase.GetPageSize() - 1);
             Volatile.Write(ref writeLimitAddress, allocationLimit - reserve);
-            Volatile.Write(ref deleteLimitAddress, allocationLimit - RoundDownToPage(reserve / 2));
+            Volatile.Write(ref deleteLimitAddress, allocationLimit - reserve / 2);
         }
 
         /// <summary>The allocation limit for an index floor at <paramref name="floor"/>.</summary>
@@ -312,15 +314,21 @@ namespace Tsavorite.core
         /// </summary>
         internal void StartLogAtAddress(long startAddress, long readCacheStartAddress = 0)
         {
-            if (hlogBase.GetTailAddress() != FirstValidAddress || hlogBase.BeginAddress != FirstValidAddress)
+            // A store that the test hook started is still empty, and a test may start it elsewhere, lower included.
+            var startedByTestHook = IsEmptyAtTestLogStart();
+            if (!startedByTestHook && (hlogBase.GetTailAddress() != FirstValidAddress || hlogBase.BeginAddress != FirstValidAddress))
                 throw new TsavoriteException("The log can be started at an address only while the store is empty");
             if (hlogBase.GetOffsetOnPage(startAddress) != 0 || startAddress < 0)
                 throw new TsavoriteException($"The log start address {startAddress} must be page-aligned");
 
             var address = startAddress + FirstValidAddress;
             hlogBase.RecoveryReset(address, address, address, address);
-            hlogBase.SkipDeviceSegmentsBelow(address);
+            if (startedByTestHook)
+                hlogBase.SetDeviceSegmentsSkippedBelow(address);
+            else
+                hlogBase.SkipDeviceSegmentsBelow(address);
             SetIndexFloor(address);
+            testLogStartAddress = 0;
 
             if (readCacheStartAddress != 0)
             {
@@ -345,6 +353,48 @@ namespace Tsavorite.core
 
             var address = pageStart + FirstValidAddress;
             hlogBase.RecoveryReset(address, address, hlogBase.BeginAddress, address);
+        }
+
+        /// <summary>The address at which <see cref="ApplyTestLogStart"/> started this store's log, until the log moves or a test restarts it; else 0.</summary>
+        long testLogStartAddress;
+
+        /// <summary>Whether <see cref="ApplyTestLogStart"/> started this store's log and the store is still empty.</summary>
+        private bool IsEmptyAtTestLogStart()
+            => testLogStartAddress != 0 && hlogBase.GetTailAddress() == testLogStartAddress && hlogBase.BeginAddress == testLogStartAddress;
+
+        /// <summary>
+        /// Test hook: if <see cref="TsavoriteBase.TestLogStartAddress"/> is set, start the log of this new store, and its read cache, four pages below
+        /// that address. A store whose device cannot reach a lap above that start, or has a fixed capacity, keeps its usual start.
+        /// </summary>
+        private void ApplyTestLogStart()
+        {
+            var target = Volatile.Read(ref TestLogStartAddress);
+            if (target <= 0)
+                return;
+
+            var start = RoundDownToPage(target) - 4 * hlogBase.GetPageSize();
+            if (start <= 0 || start + kAddressLap > hlogBase.deviceAddressLimit || hlogBase.HasBoundedDevice)
+                return;
+
+            var readCacheStart = UseReadCache ? Math.Max(0, target - readcacheBase.GetOffsetOnPage(target) - 4 * readcacheBase.GetPageSize()) : 0;
+            StartLogAtAddress(start, readCacheStart);
+            testLogStartAddress = start + FirstValidAddress;
+        }
+
+        /// <summary>
+        /// Test hook: before recovery, return a store whose log <see cref="ApplyTestLogStart"/> started, and that is still empty, to the state of a new
+        /// store, so that recovery treats it as it treats a new store. The device still treats its segments below the hook's start as truncated: a
+        /// truncation of the recovered log then does not visit each of them.
+        /// </summary>
+        private void UndoTestLogStartForRecovery()
+        {
+            if (!IsEmptyAtTestLogStart())
+                return;
+            hlogBase.RecoveryReset(FirstValidAddress, FirstValidAddress, FirstValidAddress, FirstValidAddress);
+            SetIndexFloor(0);
+            if (UseReadCache)
+                readcacheBase.RecoveryReset(FirstValidAddress, FirstValidAddress, FirstValidAddress, FirstValidAddress);
+            testLogStartAddress = 0;
         }
     }
 }
