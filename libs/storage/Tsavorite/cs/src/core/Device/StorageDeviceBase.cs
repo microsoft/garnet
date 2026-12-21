@@ -394,13 +394,52 @@ namespace Tsavorite.core
             var suspendEpochWhenDone = epoch.ResumeIfNotProtected();
             try
             {
-                epoch.BumpCurrentEpoch(() => RemoveSegmentsThroughAsync(oldStart, toSegment - 1, callback, result));
+                epoch.BumpCurrentEpoch(() => RemoveSegmentsThroughAsync(GetLowestSegmentToRemove(oldStart, toSegment), toSegment - 1, callback, result));
             }
             finally
             {
                 if (suspendEpochWhenDone)
                     epoch.Suspend();
             }
+        }
+
+        /// <summary>
+        /// The lowest segment, from <paramref name="fromSegment"/> up and below <paramref name="toSegment"/>, that a truncation to
+        /// <paramref name="toSegment"/> removes, or <paramref name="toSegment"/> if it removes none
+        /// </summary>
+        /// <remarks>
+        /// By default every segment in the range is removed. A device that can list its segments returns the lowest that exists, so
+        /// that a truncation's cost follows the segments it removes rather than how far its start segment lies below
+        /// <paramref name="toSegment"/>: a device's start segment is 0 when it is created or reset, which can be far below a log's
+        /// BeginAddress.
+        /// </remarks>
+        protected virtual int GetLowestSegmentToRemove(int fromSegment, int toSegment) => fromSegment;
+
+        /// <summary>
+        /// <see cref="GetLowestSegmentToRemove"/> for a device that stores segment n in the file named <see cref="FileName"/>.n: the
+        /// lowest such file in the range, or <paramref name="toSegment"/> if there is none. If the files cannot be listed, every
+        /// segment in the range is removed.
+        /// </summary>
+        protected int GetLowestSegmentFileToRemove(int fromSegment, int toSegment)
+        {
+            List<int> segments;
+            try
+            {
+                if (!TryListSegmentFiles(out segments))
+                    return fromSegment;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                return fromSegment;
+            }
+
+            var lowest = toSegment;
+            foreach (var segment in segments)
+            {
+                if (segment >= fromSegment && segment < lowest)
+                    lowest = segment;
+            }
+            return lowest;
         }
 
         /// <summary>
@@ -414,9 +453,17 @@ namespace Tsavorite.core
         /// <remarks>
         /// The default calls <see cref="RemoveSegmentAsync(int, AsyncCallback, IAsyncResult)"/> for each segment, lowest first,
         /// without waiting for one to finish before starting the next. A device can override this to remove the range in one operation.
+        /// The range is empty, and only <paramref name="callback"/> is called, when <paramref name="fromSegment"/> is above
+        /// <paramref name="throughSegment"/>.
         /// </remarks>
         protected virtual void RemoveSegmentsThroughAsync(int fromSegment, int throughSegment, AsyncCallback callback, IAsyncResult result)
         {
+            if (fromSegment > throughSegment)
+            {
+                callback(result);
+                return;
+            }
+
             // We will delete segments in parallel; create a countdown event that will signal when all are completed.
             CountdownEvent countdown = new(throughSegment - fromSegment + 1);
             for (int i = fromSegment; i <= throughSegment; i++)

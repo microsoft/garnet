@@ -360,6 +360,9 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         public override bool TryRemoveSegmentsAbove(int segment, out int removed) => TryRemoveSegmentFilesAbove(segment, out removed);
 
+        /// <inheritdoc/>
+        protected override int GetLowestSegmentToRemove(int fromSegment, int toSegment) => GetLowestSegmentFileToRemove(fromSegment, toSegment);
+
         /// <summary>
         /// <see cref="IDevice.RemoveSegmentAsync(int, AsyncCallback, IAsyncResult)"/>
         /// </summary>
