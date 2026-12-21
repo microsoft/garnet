@@ -242,9 +242,9 @@ namespace Garnet.test
         }
 
         [Test]
-        public void CheckpointBlockedByAnotherStateMachineFailsWithoutTruncatingAof()
+        public async Task CheckpointWaitsForAnotherStateMachineThenRuns()
         {
-            // The AOF is what makes the truncation this branch prevents observable.
+            // The AOF shows whether a checkpoint has truncated it.
             server.Dispose();
             server = CreateServer(tryRecover: false, enableAof: true);
             server.Start();
@@ -253,32 +253,35 @@ namespace Garnet.test
             var db = redis.GetDatabase(0);
             var redisServer = redis.GetServer(TestUtils.EndPoint);
 
+            // SAVE blocks its connection, so its effects are observed through another one.
+            using var observer = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var observerDb = observer.GetDatabase(0);
+            var observerServer = observer.GetServer(TestUtils.EndPoint);
+
             for (var i = 0; i < 64; i++)
                 db.StringSet($"{TestKey}{i}", TestValue);
 
             var beginAddressBeforeSave = GetPersistenceField(db, "BeginAddress:");
 
-            // Occupy the database's state machine driver, so the checkpoint's RunAsync returns false instead of
-            // throwing. No checkpoint is taken in that case, so the AOF must not be truncated and the save must not
-            // be reported as successful.
+            // Occupy the database's state machine driver, as an index resize or an index cleanup does, so that the driver refuses the
+            // checkpoint. SAVE then waits: no checkpoint runs, so the AOF is not truncated and the save is not reported.
             var driver = server.Provider.StoreWrapper.DefaultDatabase.StateMachineDriver;
             using var release = new ManualResetEventSlim(false);
             var blocking = new BlockingStateMachine(release);
             ClassicAssert.IsTrue(driver.Register(blocking), "Could not occupy the state machine driver");
 
+            Task<RedisResult> save;
             try
             {
                 ClassicAssert.IsTrue(blocking.Entered.Wait(CheckpointTimeout), "Blocking state machine never started");
 
-                var ex = Assert.Throws<RedisServerException>(() => db.Execute("SAVE"));
-                ClassicAssert.IsTrue(ex.Message.StartsWith("ERR checkpoint failed", StringComparison.Ordinal),
-                    $"SAVE should report the failure to the client, but replied: {ex.Message}");
+                save = db.ExecuteAsync("SAVE");
+                await Task.Delay(AbortBlockedGracePeriod);
+                ClassicAssert.IsFalse(save.IsCompleted, "SAVE should wait while another state machine runs");
 
-                ClassicAssert.AreEqual(EpochTicks, redisServer.LastSave().Ticks,
-                    "LASTSAVE advanced for a checkpoint that never ran");
-                ClassicAssert.AreEqual("err", GetLastSaveStatus(db));
-                ClassicAssert.AreEqual(beginAddressBeforeSave, GetPersistenceField(db, "BeginAddress:"),
-                    "The AOF was truncated for a checkpoint that never ran");
+                ClassicAssert.AreEqual(EpochTicks, observerServer.LastSave().Ticks, "LASTSAVE advanced for a checkpoint that has not run");
+                ClassicAssert.AreEqual(beginAddressBeforeSave, GetPersistenceField(observerDb, "BeginAddress:"),
+                    "The AOF was truncated for a checkpoint that has not run");
                 ClassicAssert.AreEqual(0, CountCheckpointFiles(dbId: 0));
             }
             finally
@@ -287,6 +290,87 @@ namespace Garnet.test
             }
 
             ClassicAssert.IsTrue(blocking.Completed.Wait(CheckpointTimeout), "Blocking state machine never finished");
+
+            // Once the driver is free, the checkpoint runs.
+            ClassicAssert.AreEqual("OK", (await save.WaitAsync(CheckpointTimeout)).ToString());
+            ClassicAssert.AreNotEqual(EpochTicks, redisServer.LastSave().Ticks, "LASTSAVE should advance once the checkpoint runs");
+            ClassicAssert.AreEqual("ok", GetLastSaveStatus(db));
+            ClassicAssert.Greater(CountCheckpointFiles(dbId: 0), 0);
+        }
+
+        [Test]
+        public async Task StreamingCheckpointWaitsForAnotherStateMachineUnlessCancelled()
+        {
+            var database = server.Provider.StoreWrapper.DefaultDatabase;
+            using var release = new ManualResetEventSlim(false);
+            var blocking = new BlockingStateMachine(release);
+            ClassicAssert.IsTrue(database.StateMachineDriver.Register(blocking), "Could not occupy the state machine driver");
+
+            try
+            {
+                ClassicAssert.IsTrue(blocking.Entered.Wait(CheckpointTimeout), "Blocking state machine never started");
+
+                // A wait that is cancelled gives up without starting the checkpoint.
+                using (var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(200)))
+                {
+                    try
+                    {
+                        var (cancelledSuccess, _) = await database.TakeStreamingCheckpointAsync(new NoOpStreamingSnapshotIterator(), cts.Token);
+                        ClassicAssert.IsFalse(cancelledSuccess, "A cancelled streaming checkpoint should not run");
+                    }
+                    catch (OperationCanceledException) when (cts.IsCancellationRequested)
+                    {
+                    }
+                }
+
+                // Otherwise the checkpoint waits for the driver, and runs once it is free.
+                var streaming = database.TakeStreamingCheckpointAsync(new NoOpStreamingSnapshotIterator(), CancellationToken.None).AsTask();
+                await Task.Delay(AbortBlockedGracePeriod);
+                ClassicAssert.IsFalse(streaming.IsCompleted, "The streaming checkpoint should wait while another state machine runs");
+
+                release.Set();
+                var (success, _) = await streaming.WaitAsync(CheckpointTimeout);
+                ClassicAssert.IsTrue(success, "The streaming checkpoint should run once the driver is free");
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            ClassicAssert.IsTrue(blocking.Completed.Wait(CheckpointTimeout), "Blocking state machine never finished");
+        }
+
+        [Test]
+        public async Task ConfigSetIndexWaitsForAnotherStateMachineThenGrows()
+        {
+            var storeWrapper = server.Provider.StoreWrapper;
+            var indexSizeBefore = storeWrapper.store.IndexSize;
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            using var release = new ManualResetEventSlim(false);
+            var blocking = new BlockingStateMachine(release);
+            ClassicAssert.IsTrue(storeWrapper.DefaultDatabase.StateMachineDriver.Register(blocking), "Could not occupy the state machine driver");
+
+            Task<RedisResult> configSet;
+            try
+            {
+                ClassicAssert.IsTrue(blocking.Entered.Wait(CheckpointTimeout), "Blocking state machine never started");
+
+                // The index size is given in bytes; IndexSize counts 64-byte buckets.
+                configSet = db.ExecuteAsync("CONFIG", "SET", "index", $"{indexSizeBefore * 2 * 64}");
+                await Task.Delay(AbortBlockedGracePeriod);
+                ClassicAssert.IsFalse(configSet.IsCompleted, "CONFIG SET index should wait while another state machine runs");
+                ClassicAssert.AreEqual(indexSizeBefore, storeWrapper.store.IndexSize);
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            ClassicAssert.AreEqual("OK", (await configSet.WaitAsync(CheckpointTimeout)).ToString());
+            ClassicAssert.AreEqual(indexSizeBefore * 2, storeWrapper.store.IndexSize);
         }
 
         [Test]
@@ -553,8 +637,8 @@ namespace Garnet.test
         }
 
         /// <summary>
-        /// Occupies a <see cref="StateMachineDriver"/> until released, so that a checkpoint issued meanwhile finds the
-        /// driver already running a state machine and does not run at all.
+        /// Occupies a <see cref="StateMachineDriver"/> until released, as an index resize or an index cleanup does, so that the driver
+        /// refuses a state machine started meanwhile.
         /// </summary>
         private sealed class BlockingStateMachine : IStateMachine
         {
@@ -593,6 +677,23 @@ namespace Garnet.test
 
             /// <inheritdoc/>
             public void GlobalAfterEnteringState(SystemState nextState, StateMachineDriver stateMachineDriver) { }
+        }
+
+        /// <summary>A streaming snapshot iterator that accepts every record and keeps nothing.</summary>
+        private sealed class NoOpStreamingSnapshotIterator : IStreamingSnapshotIteratorFunctions
+        {
+            /// <inheritdoc/>
+            public bool OnStart(Guid checkpointToken, long currentVersion, long nextVersion) => true;
+
+            /// <inheritdoc/>
+            public bool Reader<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, RecordMetadata recordMetadata, long numberOfRecords)
+                where TSourceLogRecord : ISourceLogRecord => true;
+
+            /// <inheritdoc/>
+            public void OnStop(bool completed, long numberOfRecords) { }
+
+            /// <inheritdoc/>
+            public void OnException(Exception exception, long numberOfRecords) { }
         }
 
         /// <summary>

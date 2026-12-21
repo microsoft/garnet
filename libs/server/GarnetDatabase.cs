@@ -227,6 +227,10 @@ namespace Garnet.server
         /// <summary>
         /// Take a streaming checkpoint while the caller retains the database flush lock until completion.
         /// </summary>
+        /// <remarks>
+        /// If the store's state machine driver is running another state machine, such as an index resize or an index cleanup, this waits for it to
+        /// end and then starts the checkpoint, unless <paramref name="cancellationToken"/> is cancelled first.
+        /// </remarks>
         /// <param name="iteratorFunctions">Streaming snapshot callbacks.</param>
         /// <param name="cancellationToken">Cancellation token for checkpoint execution.</param>
         /// <returns>The checkpoint outcome and token.</returns>
@@ -234,11 +238,41 @@ namespace Garnet.server
             IStreamingSnapshotIteratorFunctions iteratorFunctions, CancellationToken cancellationToken)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var success = Store.TryInitiateFullCheckpoint(out var checkpointToken,
-                CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken);
+            bool success;
+            Guid checkpointToken;
+            for (var attempt = 0; !(success = Store.TryInitiateFullCheckpoint(out checkpointToken,
+                CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken)); attempt++)
+            {
+                if (!await WaitToRetryStateMachineAsync(attempt, cancellationToken).ConfigureAwait(false))
+                    break;
+            }
             if (success)
                 await Store.CompleteCheckpointAsync().ConfigureAwait(false);
             return (success, checkpointToken);
+        }
+
+        /// <summary>The longest wait between attempts to start a state machine while another one runs.</summary>
+        const int MaxStateMachineRetryDelayMs = 100;
+
+        /// <summary>
+        /// Wait before another attempt to start a state machine, such as a checkpoint, that the store's state machine driver refused because
+        /// another state machine, such as an index resize or an index cleanup, is running. The driver runs one at a time and refuses another
+        /// at once, rather than queue it. The wait doubles with each attempt, from 1 ms to <see cref="MaxStateMachineRetryDelayMs"/>.
+        /// </summary>
+        /// <param name="attempt">The number of refused attempts before this one: 0 after the first refusal.</param>
+        /// <param name="cancellationToken">Ends the wait.</param>
+        /// <returns>False if <paramref name="cancellationToken"/> was cancelled, so the caller should stop trying.</returns>
+        internal static async Task<bool> WaitToRetryStateMachineAsync(int attempt, CancellationToken cancellationToken)
+        {
+            try
+            {
+                await Task.Delay(Math.Min(1 << Math.Min(attempt, 30), MaxStateMachineRetryDelayMs), cancellationToken).ConfigureAwait(false);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
         }
 
         /// <summary>

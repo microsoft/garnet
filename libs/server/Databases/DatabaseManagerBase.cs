@@ -266,7 +266,7 @@ namespace Garnet.server
                            lastSaveStoreTailAddress - db.LastSaveStoreTailAddress >= StoreWrapper.serverOptions.FullCheckpointLogInterval;
 
                 var checkpointType = StoreWrapper.serverOptions.UseFoldOverCheckpoints ? CheckpointType.FoldOver : CheckpointType.Snapshot;
-                if (!await InitiateCheckpointAsync(db, full, checkpointType, logger).ConfigureAwait(false))
+                if (!await InitiateCheckpointAsync(db, full, checkpointType, logger, token).ConfigureAwait(false))
                     return CheckpointResult.Failed;
 
                 return CheckpointResult.Succeeded(full ? lastSaveStoreTailAddress : null);
@@ -655,30 +655,20 @@ namespace Garnet.server
         /// <summary>
         /// Asynchronously initiate a single database checkpoint
         /// </summary>
+        /// <remarks>
+        /// If the store's state machine driver is running another state machine, such as an index resize or an index cleanup, the checkpoint
+        /// waits for it to end and then runs, unless <paramref name="cancellationToken"/> is cancelled or the server shuts down first.
+        /// </remarks>
         /// <param name="db">Database to checkpoint</param>
         /// <param name="full">True if full checkpoint should be initiated</param>
         /// <param name="checkpointType">Type of checkpoint</param>
         /// <param name="logger">Logger</param>
+        /// <param name="cancellationToken">Ends a wait for another state machine to end</param>
         /// <returns>True if the checkpoint ran to completion</returns>
         private async Task<bool> InitiateCheckpointAsync(GarnetDatabase db, bool full, CheckpointType checkpointType,
-            ILogger logger = null)
+            ILogger logger = null, CancellationToken cancellationToken = default)
         {
             logger?.LogInformation("Initiating checkpoint; full = {full}, type = {checkpointType}, dbId = {dbId}", full, checkpointType, db.Id);
-
-            var checkpointCoveredAofAddress = AofAddress.Create(StoreWrapper.serverOptions.AofPhysicalSublogCount, 0);
-            if (db.AppendOnlyFile != null)
-            {
-                if (StoreWrapper.serverOptions.EnableCluster)
-                    StoreWrapper.clusterProvider.OnCheckpointInitiated(ref checkpointCoveredAofAddress);
-                else
-                {
-                    checkpointCoveredAofAddress = db.AppendOnlyFile.Log.TailAddress;
-                    StoreWrapper.StoreCheckpointManager.SetCurrentSafeAofAddress(ref checkpointCoveredAofAddress);
-                }
-
-                if (checkpointCoveredAofAddress.AnyGreater(0))
-                    logger?.LogInformation("Will truncate AOF to {tailAddress} after checkpoint (files deleted after next commit), dbId = {dbId}", checkpointCoveredAofAddress, db.Id);
-            }
 
             (bool success, Guid token) checkpointResult = default;
 
@@ -692,15 +682,38 @@ namespace Garnet.server
                 sm = Checkpoint.HybridLogOnly(db.Store, checkpointType, out checkpointResult.token);
             }
 
-            checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false);
+            // The driver runs one state machine at a time and refuses another at once, so wait for a running one to end and try again. The AOF
+            // address that the checkpoint covers is captured again before each attempt, so that it always precedes the checkpoint's version shift.
+            var checkpointCoveredAofAddress = CaptureCheckpointCoveredAofAddress(db, logger);
+            CancellationTokenSource waitCts = null;
+            try
+            {
+                for (var attempt = 0; !(checkpointResult.success = await db.StateMachineDriver.RunAsync(sm).ConfigureAwait(false)); attempt++)
+                {
+                    if (waitCts == null)
+                    {
+                        (logger ?? Logger)?.LogInformation(
+                            "Checkpoint is waiting for another state machine operation to finish, DB ID: {id}", db.Id);
+                        waitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken,
+                            StoreWrapper.ctsCommit?.Token ?? CancellationToken.None);
+                    }
+                    if (!await GarnetDatabase.WaitToRetryStateMachineAsync(attempt, waitCts.Token).ConfigureAwait(false))
+                        break;
+                    checkpointCoveredAofAddress = CaptureCheckpointCoveredAofAddress(db, logger);
+                }
+            }
+            finally
+            {
+                waitCts?.Dispose();
+            }
 
             if (!checkpointResult.success)
             {
-                // Another state machine operation (such as an index resize) was already running, so the checkpoint
-                // never ran. Nothing was written, so the AOF must not be truncated and no checkpoint entry may be
-                // registered with the cluster - both would discard data this checkpoint does not cover.
+                // The wait for another state machine operation (such as an index resize) was cancelled, so the checkpoint never ran.
+                // Nothing was written, so the AOF must not be truncated and no checkpoint entry may be registered with the cluster -
+                // both would discard data this checkpoint does not cover.
                 (logger ?? Logger)?.LogWarning(
-                    "Checkpoint did not run because another state machine operation is in progress, DB ID: {id}", db.Id);
+                    "Checkpoint did not run: it was cancelled while another state machine operation was in progress, DB ID: {id}", db.Id);
                 return false;
             }
 
@@ -723,6 +736,31 @@ namespace Garnet.server
 
             logger?.LogInformation("Completed checkpoint for DB ID: {id}", db.Id);
             return true;
+        }
+
+        /// <summary>
+        /// Capture the AOF address that a checkpoint about to start covers, and record it for the checkpoint's metadata.
+        /// </summary>
+        /// <param name="db">Database to checkpoint</param>
+        /// <param name="logger">Logger</param>
+        /// <returns>The AOF address below which every write is in the checkpoint</returns>
+        private AofAddress CaptureCheckpointCoveredAofAddress(GarnetDatabase db, ILogger logger)
+        {
+            var checkpointCoveredAofAddress = AofAddress.Create(StoreWrapper.serverOptions.AofPhysicalSublogCount, 0);
+            if (db.AppendOnlyFile != null)
+            {
+                if (StoreWrapper.serverOptions.EnableCluster)
+                    StoreWrapper.clusterProvider.OnCheckpointInitiated(ref checkpointCoveredAofAddress);
+                else
+                {
+                    checkpointCoveredAofAddress = db.AppendOnlyFile.Log.TailAddress;
+                    StoreWrapper.StoreCheckpointManager.SetCurrentSafeAofAddress(ref checkpointCoveredAofAddress);
+                }
+
+                if (checkpointCoveredAofAddress.AnyGreater(0))
+                    logger?.LogInformation("Will truncate AOF to {tailAddress} after checkpoint (files deleted after next commit), dbId = {dbId}", checkpointCoveredAofAddress, db.Id);
+            }
+            return checkpointCoveredAofAddress;
         }
 
         internal static void RunPostCheckpointCleanup(Action cleanup, int dbId, ILogger logger)
