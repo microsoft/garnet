@@ -73,7 +73,8 @@ about 16 TiB.
 Garnet does not compact on its own initiative. Configure compaction (see [Compaction](compaction.md)) so that it keeps the live span well
 below the write limit:
 
-* Set `--compaction-type` to `Lookup`. `Shift` moves BeginAddress without copying live records, so it discards data.
+* Set `--compaction-type` to `Lookup`. Near the limits, Lookup compaction works in steps small enough that its copies always fit, even
+  while writes continue. `Shift` moves BeginAddress without copying live records, so it discards data.
 * Set `--compaction-max-segments`. Garnet compacts when the span from BeginAddress to the read-only part of the log exceeds that many
   segments, and compacts until it is one segment shorter. For example, with 1 GiB segments, 16384 segments keeps the live span near
   16 TiB, so `Log.CompactionNeeded` becomes 1 only if compaction falls behind.
@@ -97,7 +98,7 @@ Garnet runs an index cleanup in the background:
 * when BeginAddress enters a later 16 TiB period than the index floor, so the index floor stays within 16 TiB of BeginAddress; and
 * when a write is refused and a cleanup would raise the allocation limit, that is, when BeginAddress is at least a page above the index floor.
 
-Compaction also runs an index cleanup when it needs room for its copies.
+Compaction also runs an index cleanup between its steps when it needs room for its copies.
 
 ## Checkpoint compatibility
 

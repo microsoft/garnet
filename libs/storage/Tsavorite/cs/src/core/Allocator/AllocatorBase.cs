@@ -585,6 +585,12 @@ namespace Tsavorite.core
         /// <summary>Treat the device segments below <paramref name="address"/> as truncated, without removing them, for a log that starts there.</summary>
         internal void SkipDeviceSegmentsBelow(long address) => (device as StorageDeviceBase)?.SkipSegmentsBelow(address);
 
+        /// <summary>Test hook: treat exactly the device segments below <paramref name="address"/> as truncated, for a test that restarts an empty log lower.</summary>
+        internal void SetDeviceSegmentsSkippedBelow(long address) => (device as StorageDeviceBase)?.SetSegmentsSkippedBelow(address);
+
+        /// <summary>Whether the log device has a fixed capacity, which may not reach addresses far above its first segment.</summary>
+        internal bool HasBoundedDevice => device.Capacity != Devices.CAPACITY_UNSPECIFIED;
+
         internal virtual bool TryComplete() => device.TryComplete();
 
         /// <summary>Drain only the calling thread's affine device completion context (see <see cref="IDevice.TryCompleteMine"/>).</summary>
