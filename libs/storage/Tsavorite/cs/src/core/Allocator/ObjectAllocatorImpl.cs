@@ -859,8 +859,12 @@ namespace Tsavorite.core
                     // The earlier flush padded its write to the log device's sector size, as this one does, so read back one such sector;
                     // the allocator's sector size can be larger and would run past the end of what was written.
                     var readAddress = alignedMainLogFlushPageAddress + (ulong)alignedStartOffset;
+
+                    // The flushes below the start wrote nothing if they were skipped, because they ended at or below BeginAddress or were noFlush shifts.
+                    // Then the sector may never have been written, and its unwritten prefix also remains zero.
+                    var prefixMayBeUnwritten = asyncResult.fromAddress <= BeginAddress || asyncResult.fromAddress <= NoFlushUntilAddress;
                     if (!TryReadDevice(device, readAddress, (IntPtr)srcBuffer.aligned_pointer, device.SectorSize,
-                        "Partial-sector flush read-back", out var errorCode, out var numBytesRead, out var ioException))
+                        "Partial-sector flush read-back", out var errorCode, out var numBytesRead, out var ioException, unwrittenReadsAsZeros: prefixMayBeUnwritten))
                     {
                         callback(errorCode, numBytesRead, asyncResult, ioException);
                         return;
@@ -1192,8 +1196,22 @@ namespace Tsavorite.core
             _ = result.handle.Signal();
         }
 
+        /// <summary>
+        /// Reads from a device synchronously, and logs a failed read.
+        /// </summary>
+        /// <param name="readDevice">The device to read from.</param>
+        /// <param name="sourceAddress">The device offset to read from.</param>
+        /// <param name="destinationAddress">The buffer to read into; it must hold <paramref name="readLength"/> bytes.</param>
+        /// <param name="readLength">The number of bytes to read.</param>
+        /// <param name="operation">The name of the operation that reads, for the log and the exception.</param>
+        /// <param name="errorCode">The device's error code, or <see cref="uint.MaxValue"/> for a short read that the device reported as successful.</param>
+        /// <param name="numBytesRead">The number of bytes read.</param>
+        /// <param name="ioException">The device's exception for a failed read, if any.</param>
+        /// <param name="unwrittenReadsAsZeros">Whether a read of a range that nothing was written to succeeds, leaving the buffer as it is, which the caller
+        /// has zeroed: a read that starts at or past the end of the file, or in a segment that does not exist.</param>
+        /// <returns>Whether the read succeeded.</returns>
         private bool TryReadDevice(IDevice readDevice, ulong sourceAddress, IntPtr destinationAddress, uint readLength, string operation,
-            out uint errorCode, out uint numBytesRead, out Exception ioException)
+            out uint errorCode, out uint numBytesRead, out Exception ioException, bool unwrittenReadsAsZeros = false)
         {
             PageAsyncReadResult<Empty> result = new() { handle = new CountdownEvent(1) };
             try
@@ -1206,6 +1224,10 @@ namespace Tsavorite.core
                 ioException = result.ioException;
 
                 if (errorCode == 0 && numBytesRead == readLength)
+                    return true;
+
+                // Windows reports a read at or past the end of a file as an error, and other platforms as a read of zero bytes.
+                if (unwrittenReadsAsZeros && (errorCode == 0 ? numBytesRead == 0 : TsavoriteLogScanIterator.IsEndOfFile(errorCode)))
                     return true;
 
                 if (errorCode == 0)

@@ -237,6 +237,50 @@ namespace Tsavorite.test
         }
 
         /// <summary>
+        /// Moving BeginAddress past records that were never flushed, as Garnet's FLUSHALL does, skips their flush, so the sector that holds the
+        /// new BeginAddress may never be written. The next flush starts there and reads that sector back; finding nothing written, it must write
+        /// the sector with a zero prefix rather than fail, because a failed flush stalls the log.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(ObjectIdMapCategory)]
+        public void FlushFromBeginAddressInUnwrittenSector()
+        {
+            CreateStore(useLargeObjects: false, captureFlushFailures: true);
+
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions>(new TestObjectFunctions());
+            var context = session.BasicContext;
+
+            _ = context.Upsert(new TestObjectKey { key = 1 }, new TestObjectValue { value = 1 }, Empty.Default);
+            store.Log.ShiftBeginAddress(store.Log.TailAddress);
+            var beginAddress = store.Log.BeginAddress;
+            Assert.That(beginAddress % logDevice.SectorSize, Is.Not.Zero, "BeginAddress must be mid-sector so the next flush performs a sector read-back.");
+            Assert.That(logDevice.WriteCount, Is.Zero, "The flush below BeginAddress must be skipped.");
+
+            _ = context.Upsert(new TestObjectKey { key = 2 }, new TestObjectValue { value = 2 }, Empty.Default);
+            var flushEnd = store.Log.TailAddress;
+            Volatile.Write(ref flushTargetAddress, flushEnd);
+            store.Log.Flush(wait: false);
+
+            // A failed flush never advances FlushedUntilAddress, so wait for whichever of success or failure is reported.
+            var signaled = WaitHandle.WaitAny([flushedToTargetEvent.WaitHandle, flushFailureEvent.WaitHandle], TimeSpan.FromSeconds(10));
+            Assert.That(signaled, Is.Not.EqualTo(WaitHandle.WaitTimeout), "The flush neither completed nor failed.");
+            Assert.That(flushFailureEvent.IsSet, Is.False, $"The flush failed: {flushFailure.Exception?.Message ?? $"error {flushFailure.ErrorCode}"}");
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(flushEnd));
+            Assert.That(logDevice.LastReadAddress, Is.EqualTo((ulong)RoundDown(beginAddress, (int)logDevice.SectorSize)), "The flush must read back its first sector.");
+
+            // The record above BeginAddress reads back intact from the device.
+            store.Log.FlushAndEvict(wait: true);
+            var input = new TestObjectInput();
+            var output = new TestObjectOutput();
+            var status = context.Read(new TestObjectKey { key = 2 }, ref input, ref output, Empty.Default);
+            if (status.IsPending)
+                (status, output) = context.GetSinglePendingResult();
+            Assert.That(status.Found, Is.True, "key 2 not found");
+            Assert.That(output.value.value, Is.EqualTo(2));
+        }
+
+        /// <summary>
         /// Truncation reads the page header at the start of the page holding the new begin address, and that page may be on the
         /// device only in part. With checkpoint devices whose sector size is larger than the log device's, the read must still be
         /// one sector of the log device, to which the flushes padded the page.
