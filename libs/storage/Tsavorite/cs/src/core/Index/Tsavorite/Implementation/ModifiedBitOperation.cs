@@ -23,11 +23,16 @@ namespace Tsavorite.core
         {
             Debug.Assert(epoch.ThisInstanceProtected());
 
-            HashEntryInfo hei = new(storeFunctions.GetKeyHashCode64(key)); ;
+            OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(storeFunctions.GetKeyHashCode64(key));
 
             #region Trace back for record in in-memory HybridLog
-            _ = FindTag(ref hei);
-            var logicalAddress = hei.Address;
+            _ = FindTag(ref stackCtx.hei);
+            stackCtx.SetRecordSourceToHashEntry(hlogBase);
+
+            // A read-cache record is a copy of a record on disk and is never modified, so start at the chain's first main-log record.
+            if (stackCtx.hei.IsReadCache)
+                SkipReadCache(ref stackCtx, out _);
+            var logicalAddress = stackCtx.recSrc.LogicalAddress;
 
             if (logicalAddress >= hlogBase.HeadAddress)
             {
