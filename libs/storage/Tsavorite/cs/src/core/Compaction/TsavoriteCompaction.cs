@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
@@ -22,7 +22,10 @@ namespace Tsavorite.core
         /// whether that record is live or closed (sealed or invalid), which is the returned address.</para>
         /// <para>Compaction copies may use the space below <see cref="AllocationLimitAddress"/> that appends by user operations may not. To keep its
         /// copies within that space, compaction may run in chunks, shifting BeginAddress after each; see <see cref="GetCompactionChunkEnd"/>.</para>
+        /// <para>Compaction must not be called from an epoch-protected thread: each copy to the tail acquires the epoch, which is not reentrant, and
+        /// an index cleanup between chunks needs every thread's epoch to advance.</para>
         /// </remarks>
+        /// <exception cref="TsavoriteException">The calling thread holds the store's epoch.</exception>
         /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>).</param>
         /// <param name="untilAddress">Compact log until this address</param>
         /// <param name="compactionType">Compaction type (whether we lookup records or scan log for liveness checking)</param>
@@ -32,6 +35,8 @@ namespace Tsavorite.core
         {
             if (compactionType is not CompactionType.Scan and not CompactionType.Lookup)
                 throw new TsavoriteException("Invalid compaction type");
+            if (epoch.ThisInstanceProtected())
+                throw new TsavoriteException("Cannot compact from an epoch-protected thread");
 
             while (true)
             {
@@ -62,6 +67,9 @@ namespace Tsavorite.core
         /// <para>When the room is less than four pages and BeginAddress is above the index floor, an index cleanup first raises the limits. A chunk
         /// extends at least to the end of the page after BeginAddress's page, so every chunk advances BeginAddress.</para>
         /// </remarks>
+        /// <param name="untilAddress">The address to which the whole compaction runs.</param>
+        /// <param name="compactionType">The compaction's type, which sets the room for the chunk's copies (see <see cref="GetCompactionCopyRoom"/>).</param>
+        /// <returns>The address to which the next chunk compacts: <paramref name="untilAddress"/> if it is at or below BeginAddress.</returns>
         internal long GetCompactionChunkEnd(long untilAddress, CompactionType compactionType)
         {
             var beginAddress = hlogBase.BeginAddress;
@@ -70,7 +78,7 @@ namespace Tsavorite.core
 
             var pageSize = hlogBase.GetPageSize();
             var room = GetCompactionCopyRoom(compactionType);
-            if (room < 4 * pageSize && beginAddress > IndexFloor && !epoch.ThisInstanceProtected())
+            if (room < 4 * pageSize && beginAddress > IndexFloor)
             {
                 _ = RunIndexCleanupAsync().GetAwaiter().GetResult();
                 beginAddress = hlogBase.BeginAddress;
@@ -96,6 +104,7 @@ namespace Tsavorite.core
         /// that is larger. Its copies can then reach the allocation limit, which fails the compaction, but only if appends by user operations during
         /// the chunk take more than twice the reserve.</para>
         /// </remarks>
+        /// <param name="compactionType">The compaction's type: Lookup compaction uses only the guaranteed room, and Scan compaction may use more.</param>
         private long GetCompactionCopyRoom(CompactionType compactionType)
         {
             var tailAddress = hlogBase.GetTailAddress();
