@@ -753,6 +753,50 @@ namespace Tsavorite.test.spanbyte
         [Test]
         [Category(TsavoriteKVTestCategory)]
         [Category(IteratorCategory)]
+        [Category(SmokeTestCategory)]
+        public unsafe void SpanByteScanEndingAtOrBelowBeginAddressTest([Values] bool onDisk)
+        {
+            using var session = store.NewSession<TestSpanByteKey, PinnedSpanByte, SpanByteAndMemory, Empty, ScanFunctions>(new ScanFunctions());
+            var bContext = session.BasicContext;
+
+            void Upsert(int ordinal)
+            {
+                var key = ScanEndTestKey(ordinal);
+                fixed (byte* keyPtr = key)
+                    _ = bContext.Upsert(TestSpanByteKey.FromPointer(keyPtr, key.Length), CreateScanEndTestValue(ordinal));
+            }
+
+            // Make BeginAddress the address of a record within the first page, as a scan from address 0 starts below it.
+            Upsert(0);
+            store.Log.ShiftBeginAddress(store.Log.TailAddress);
+            var beginAddress = store.Log.BeginAddress;
+            for (var ii = 1; ii <= 10; ++ii)
+                Upsert(ii);
+            if (onDisk)
+                store.Log.FlushAndEvict(wait: true);
+
+            int CountScannedRecords(long endAddress)
+            {
+                var count = 0;
+                using var iter = store.Log.Scan(0, endAddress);
+                while (iter.GetNext())
+                    ++count;
+                return count;
+            }
+
+            ClassicAssert.AreEqual(0, CountScannedRecords(beginAddress), "A scan ending at BeginAddress returned a record");
+            ClassicAssert.AreEqual(0, CountScannedRecords(beginAddress - 8), "A scan ending below BeginAddress returned a record");
+            ClassicAssert.AreEqual(1, CountScannedRecords(beginAddress + 8), "A scan ending within the record at BeginAddress did not return that record");
+
+            IterationCollisionTestFunctions cursorFunctions = new();
+            long cursor = 0;
+            _ = session.ScanCursor(ref cursor, long.MaxValue, cursorFunctions, endAddress: beginAddress);
+            ClassicAssert.AreEqual(0, cursorFunctions.keys.Count, "A cursor scan ending at BeginAddress returned a record");
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(IteratorCategory)]
         [Category("Compaction")]
         public unsafe void SpanByteCompactionEndInsideRecordTest([Values] CompactionType compactionType)
         {

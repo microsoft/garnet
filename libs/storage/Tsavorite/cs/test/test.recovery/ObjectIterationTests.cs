@@ -233,6 +233,40 @@ namespace Tsavorite.test
         [Test]
         [Category(TsavoriteKVTestCategory)]
         [Category(SmokeTestCategory)]
+        public void ObjectScanEndingAtOrBelowBeginAddressTest([Values] bool onDisk)
+        {
+            InternalSetup(largeMemory: false);
+
+            void Upsert(int key) => _ = bContext.Upsert(new TestObjectKey { key = key }, new TestObjectValue { value = key });
+
+            // Make BeginAddress the address of a record within the first page, as a scan from address 0 starts below it. Flush the first record
+            // before moving BeginAddress past it, so that a later flush can read back the sector that the two share.
+            Upsert(0);
+            store.Log.Flush(wait: true);
+            store.Log.ShiftBeginAddress(store.Log.TailAddress);
+            var beginAddress = store.Log.BeginAddress;
+            for (var key = 1; key <= 10; ++key)
+                Upsert(key);
+            if (onDisk)
+                store.Log.FlushAndEvict(wait: true);
+
+            int CountScannedRecords(long endAddress)
+            {
+                var count = 0;
+                using var iter = store.Log.Scan(0, endAddress);
+                while (iter.GetNext())
+                    ++count;
+                return count;
+            }
+
+            ClassicAssert.AreEqual(0, CountScannedRecords(beginAddress), "A scan ending at BeginAddress returned a record");
+            ClassicAssert.AreEqual(0, CountScannedRecords(beginAddress - 8), "A scan ending below BeginAddress returned a record");
+            ClassicAssert.AreEqual(1, CountScannedRecords(beginAddress + 8), "A scan ending within the record at BeginAddress did not return that record");
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(SmokeTestCategory)]
         public void ObjectIterationPushLockTest([Values(1, 2, 4, 8)] int scanThreads, [Values(0, 1, 4)] int updateThreads, [Values] ScanMode scanMode, [Values] bool largeMemory)
         {
             InternalSetup(largeMemory);
