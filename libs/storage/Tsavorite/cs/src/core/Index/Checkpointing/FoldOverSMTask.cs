@@ -42,6 +42,12 @@ namespace Tsavorite.core
                             store._hybridLogCheckpoint.flushedTask = flushedTask;
                             stateMachineDriver.AddToWaitingList(store._hybridLogCheckpoint.flushedTask, StateMachineTaskType.FoldOverSMTaskHybridLogFlushed);
                         }
+                        else
+                        {
+                            // ReadOnlyAddress was already at the tail, so there is no flush task to fail; a failed flush below the tail
+                            // would leave the checkpoint's log incomplete
+                            store.hlogBase.ThrowIfFlushFailedBelow(tailAddress);
+                        }
 
                         // Update final logical address to the flushed tail - this may not be necessary
                         store._hybridLogCheckpoint.info.finalLogicalAddress = tailAddress;

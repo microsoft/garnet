@@ -1,0 +1,397 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT license.
+
+using System;
+using System.Collections.Concurrent;
+using System.IO;
+using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
+using NUnit.Framework;
+using Tsavorite.core;
+using static Tsavorite.test.TestUtils;
+
+namespace Tsavorite.test
+{
+    using FailedFlushAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparer, FailedFlushTests.RecordingTriggers>>;
+    using FailedFlushStoreFunctions = StoreFunctions<LongKeyComparer, FailedFlushTests.RecordingTriggers>;
+
+    /// <summary>
+    /// A failed write of a main-log page range stops FlushedUntilAddress at the start of the range for good, since nothing retries the write.
+    /// Every wait for the log to flush past that address, and every append that needs memory that only eviction past it would free, must then
+    /// throw <see cref="TsavoriteFlushFailedException"/> rather than wait forever, and the application is told of each failed write through
+    /// <see cref="IRecordTriggers.OnFlushFailed"/>.
+    /// </summary>
+    [TestFixture]
+    internal class FailedFlushTests : TestBase
+    {
+        const int PageSize = MinKvLogPageSize;
+
+        /// <summary>How long an operation may run before the test concludes that it waits for the failed flush forever.</summary>
+        static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
+        CallbackExceptionDevice device;
+        TsavoriteKV<FailedFlushStoreFunctions, FailedFlushAllocator> store;
+        LogSizeTracker<FailedFlushStoreFunctions, FailedFlushAllocator> tracker;
+
+        /// <summary>The failed writes the store has reported through <see cref="IRecordTriggers.OnFlushFailed"/>.</summary>
+        ConcurrentQueue<TsavoriteFlushFailedException> failures;
+
+        /// <summary>For each report through <see cref="IRecordTriggers.OnFlushFailed"/>, whether an operation could already fail because of a
+        /// failed write when the report was made.</summary>
+        ConcurrentQueue<bool> failureVisibleAtReport;
+
+        /// <summary>The next key <see cref="UpsertUntil"/> writes; the keys below it have been written.</summary>
+        long nextKey;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            failures = new();
+            failureVisibleAtReport = new();
+            nextKey = 0;
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            tracker?.Stop(wait: true);
+            tracker = null;
+            store?.Dispose();
+            store = null;
+            device?.Dispose();
+            device = null;
+            DeleteDirectory(MethodTestDir);
+            OnTearDown();
+        }
+
+        /// <summary>
+        /// A wait for the log to flush past a failed range throws, and so does an eviction, which waits for the flush, after evicting what
+        /// was flushed. Each failed write is reported once, a wait below the failed range succeeds, and every record stays readable.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void WaitsPastAFailedFlushThrow()
+        {
+            CreateStore(memoryPages: 16);
+            UpsertUntil(2L * PageSize);
+            store.Log.Flush(wait: true);
+            var flushedUntilAddress = store.Log.FlushedUntilAddress;
+
+            device.FailWrites = true;
+            UpsertUntil(store.Log.TailAddress + 2L * PageSize);
+            var tailAddress = store.Log.TailAddress;
+
+            var exception = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+            Assert.That(exception.FromAddress, Is.EqualTo(flushedUntilAddress));
+            Assert.That(exception.ErrorCode, Is.EqualTo(uint.MaxValue));
+            Assert.That(exception.InnerException, Is.SameAs(device.Injected));
+            Assert.That(store.Log.FlushedUntilAddress, Is.EqualTo(flushedUntilAddress));
+
+            // The failed writes cover the flushed range, each reported once
+            var reported = failures.OrderBy(failure => failure.FromAddress).ToArray();
+            Assert.That(reported, Is.Not.Empty);
+            Assert.That(reported[0].FromAddress, Is.EqualTo(flushedUntilAddress));
+            for (var i = 1; i < reported.Length; i++)
+                Assert.That(reported[i].FromAddress, Is.EqualTo(reported[i - 1].UntilAddress), $"failed write {i} must follow the one before it");
+            Assert.That(reported[^1].UntilAddress, Is.EqualTo(tailAddress));
+            Assert.That(reported.Select(failure => failure.InnerException), Has.All.SameAs(device.Injected));
+
+            _ = ExpectFlushFailure(() => store.Log.FlushAndEvict(wait: true), "FlushAndEvict");
+            Assert.That(store.Log.HeadAddress, Is.EqualTo(flushedUntilAddress), "the eviction must still evict what was flushed");
+
+            store.Log.ShiftReadOnlyAddress(flushedUntilAddress, wait: true);
+
+            Assert.That(failures, Has.Count.EqualTo(reported.Length), "a failed write must be reported only once");
+            VerifyKeys(nextKey);
+        }
+
+        /// <summary>
+        /// The store reports a failed write through <see cref="IRecordTriggers.OnFlushFailed"/> before any operation can fail because of it, so
+        /// an application that ends the process there does so before a caller sees the failure.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void AFailedWriteIsReportedBeforeAnOperationCanFail()
+        {
+            CreateStore(memoryPages: 16);
+            UpsertUntil(store.Log.TailAddress + PageSize / 2);
+
+            // A single write of part of a page fails, so a failure that an operation could see when it is reported can only be this one
+            device.FailWrites = true;
+            _ = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+
+            Assert.That(failures, Has.Count.EqualTo(1));
+            Assert.That(failureVisibleAtReport, Has.Count.EqualTo(1).And.All.False, "OnFlushFailed must run before an operation can fail because of the failed write");
+        }
+
+        /// <summary>
+        /// ShiftBeginAddress waits for the log to flush up to the new BeginAddress, so past a range whose write failed it throws, after moving
+        /// BeginAddress. (Records not yet flushed when BeginAddress passes them are never written, so they cannot fail.)
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void ShiftBeginAddressPastAFailedFlushThrows()
+        {
+            CreateStore(memoryPages: 16);
+            device.FailWrites = true;
+            UpsertUntil(2L * PageSize);
+            var tailAddress = store.Log.TailAddress;
+            var flushFailure = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+
+            var exception = ExpectFlushFailure(() => store.Log.ShiftBeginAddress(tailAddress), "ShiftBeginAddress");
+            Assert.That(exception.FromAddress, Is.EqualTo(flushFailure.FromAddress));
+            Assert.That(store.Log.BeginAddress, Is.EqualTo(tailAddress), "BeginAddress moves before the wait for the flush");
+        }
+
+        /// <summary>
+        /// An append that needs memory that only eviction past a failed flush would free throws. With 8 pages of memory, the page buffer holds
+        /// the next page only if it is evicted; with 5 it also holds it, but MaxAllocatedPageCount does not. The appends before it succeed,
+        /// a later append throws at once, and every record stays readable.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void AppendsThatNeedEvictionPastAFailedFlushThrow([Values(8, 5)] int memoryPages)
+        {
+            CreateStore(memoryPages);
+            device.FailWrites = true;
+
+            var exception = ExpectFlushFailure(() => UpsertUntil(4L * memoryPages * PageSize), "Upsert");
+            Assert.That(exception.FromAddress, Is.EqualTo(store.Log.FlushedUntilAddress));
+            Assert.That(nextKey, Is.GreaterThan(0));
+
+            var keysBeforeFailure = nextKey;
+            _ = ExpectFlushFailure(() => UpsertUntil(store.Log.TailAddress + PageSize), "a later Upsert");
+            Assert.That(nextKey, Is.EqualTo(keysBeforeFailure));
+
+            VerifyKeys(nextKey);
+        }
+
+        /// <summary>
+        /// With a size tracker, as Garnet runs, an append over the memory budget waits for the tracker to evict. Past a failed flush, the
+        /// tracker evicts what was flushed and the append throws, rather than both waiting forever.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void AppendsOverTheSizeTrackerBudgetPastAFailedFlushThrow()
+        {
+            const int memoryPages = 16;
+            CreateStore(memoryPages);
+            var targetSize = memoryPages * (long)PageSize;
+            tracker = new(store.Log, targetSize, targetSize / 10, targetSize / 50, logger: null);
+            store.Log.SetLogSizeTracker(tracker);
+            tracker.Start(CancellationToken.None);
+
+            UpsertUntil(4L * PageSize);
+            store.Log.Flush(wait: true);
+            var flushedUntilAddress = store.Log.FlushedUntilAddress;
+
+            device.FailWrites = true;
+            UpsertUntil(store.Log.TailAddress + 2L * PageSize);
+            _ = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+
+            // Memory outside the log, charged against its budget, makes the appends need the tracker to evict
+            tracker.ExternalMemorySizeProvider = () => 4 * targetSize;
+            _ = tracker.RefreshExternalMemorySize();
+
+            var exception = ExpectFlushFailure(() => UpsertUntil(4L * memoryPages * PageSize), "Upsert");
+            Assert.That(exception.FromAddress, Is.EqualTo(flushedUntilAddress));
+            Assert.That(store.Log.HeadAddress, Is.EqualTo(flushedUntilAddress), "the tracker must evict everything that was flushed");
+
+            VerifyKeys(nextKey);
+        }
+
+        /// <summary>
+        /// A fold-over checkpoint makes the log durable by flushing it to its tail, so past a failed flush it fails, whether its flush fails
+        /// or one before it did, and leaves the store at rest. A snapshot checkpoint writes the part of the log that is not flushed to its own
+        /// file, so it succeeds, and recovering from it, as a restart would, restores every record.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(CheckpointRestoreCategory)]
+        public async Task FoldOverCheckpointPastAFailedFlushFails([Values] bool readOnlyAtTail)
+        {
+            CreateStore(memoryPages: 16, deleteOnClose: false);
+            UpsertUntil(2L * PageSize);
+            store.Log.Flush(wait: true);
+
+            device.FailWrites = true;
+            UpsertUntil(store.Log.TailAddress + 2L * PageSize);
+            if (readOnlyAtTail)
+                _ = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+
+            // CompleteCheckpointAsync reports a failure only if it is already waiting when the checkpoint ends, so hold the checkpoint at its
+            // first phase until it is
+            var hold = new HoldFirstPhase();
+            store.stateMachineDriver.UnsafeRegisterCallback(hold);
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out _, CheckpointType.FoldOver), Is.True);
+            Assert.That(hold.Reached.Wait(Timeout), Is.True, "the fold-over checkpoint did not start");
+            var foldOver = store.CompleteCheckpointAsync().AsTask();
+            hold.Release.Set();
+            _ = ExpectFlushFailure(() => foldOver.GetAwaiter().GetResult(), "the fold-over checkpoint");
+
+            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.Snapshot), Is.True, "the failed checkpoint must leave the store at rest");
+            await store.CompleteCheckpointAsync().AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+
+            store.Dispose();
+            store = null;
+            device.Dispose();
+            device = null;
+
+            CreateStore(memoryPages: 16);
+            _ = await store.RecoverAsync(default, token).AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+            VerifyKeys(nextKey);
+        }
+
+        /// <summary>A reset discards the log and its failed flushes, so waits for the new log's addresses succeed.</summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void ResetForgetsAFailedFlush()
+        {
+            CreateStore(memoryPages: 16);
+            device.FailWrites = true;
+            UpsertUntil(2L * PageSize);
+            _ = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
+
+            store.Reset();
+            device.FailWrites = false;
+            nextKey = 0;
+            UpsertUntil(store.Log.TailAddress + 4L * PageSize);
+
+            var flush = Task.Run(() => store.Log.FlushAndEvict(wait: true));
+            Assert.That(flush.Wait(Timeout), Is.True, "FlushAndEvict did not finish");
+            Assert.That(store.Log.HeadAddress, Is.EqualTo(store.Log.TailAddress));
+            VerifyKeys(nextKey);
+        }
+
+        /// <summary>Creates the store, over a device whose writes fail while <see cref="CallbackExceptionDevice.FailWrites"/> is set.</summary>
+        /// <param name="memoryPages">The log's memory size, in pages.</param>
+        /// <param name="deleteOnClose">Whether disposing the device deletes the log file.</param>
+        void CreateStore(int memoryPages, bool deleteOnClose = true)
+        {
+            device = new CallbackExceptionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlush.log"), deleteOnClose: deleteOnClose));
+            store = new(new()
+            {
+                IndexSize = 1L << 16,
+                LogDevice = device,
+                PageSize = PageSize,
+                LogMemorySize = memoryPages * (long)PageSize,
+                CheckpointDir = Path.Join(MethodTestDir, "checkpoints"),
+            }, StoreFunctions.Create(LongKeyComparer.Instance, new RecordingTriggers(failures, () => failureVisibleAtReport.Enqueue(IsFlushFailureVisible())))
+             , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+        }
+
+        /// <summary>Whether an operation that waits for the log to flush would now fail because of a failed write.</summary>
+        bool IsFlushFailureVisible()
+        {
+            try
+            {
+                store.hlogBase.ThrowIfFlushFailedBelow(long.MaxValue);
+                return false;
+            }
+            catch (TsavoriteFlushFailedException)
+            {
+                return true;
+            }
+        }
+
+        /// <summary>Writes keys, from <see cref="nextKey"/> on and each with itself as its value, until the tail reaches <paramref name="tailAddress"/>.</summary>
+        /// <param name="tailAddress">The tail address at which to stop.</param>
+        void UpsertUntil(long tailAddress)
+        {
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+            var bContext = session.BasicContext;
+            while (store.Log.TailAddress < tailAddress)
+            {
+                var key = nextKey;
+                _ = bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref key));
+                nextKey++;
+            }
+        }
+
+        /// <summary>Verifies that each key below <paramref name="keyCount"/> is found with itself as its value.</summary>
+        /// <param name="keyCount">The number of keys written.</param>
+        void VerifyKeys(long keyCount)
+        {
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+            var bContext = session.BasicContext;
+            for (long key = 0; key < keyCount; key++)
+            {
+                long output = default;
+                var status = bContext.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), ref output);
+                if (status.IsPending)
+                {
+                    _ = bContext.CompletePendingWithOutputs(out var outputs, wait: true);
+                    using (outputs)
+                    {
+                        Assert.That(outputs.Next(), Is.True);
+                        status = outputs.Current.Status;
+                        output = outputs.Current.Output;
+                    }
+                }
+                Assert.That(status.Found, Is.True, $"key {key} must be found");
+                Assert.That(output, Is.EqualTo(key), $"key {key} must have its value");
+            }
+        }
+
+        /// <summary>
+        /// Runs <paramref name="action"/>, which waits forever if a failed flush is not reported, and returns the
+        /// <see cref="TsavoriteFlushFailedException"/> that it must throw.
+        /// </summary>
+        /// <param name="action">The operation to run.</param>
+        /// <param name="operation">The operation's name, for failure messages.</param>
+        static TsavoriteFlushFailedException ExpectFlushFailure(Action action, string operation)
+        {
+            var task = Task.Factory.StartNew(action, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Assert.That(Task.WhenAny(task, Task.Delay(Timeout)).GetAwaiter().GetResult(), Is.SameAs(task),
+                $"{operation} did not finish within {Timeout}, so it waits for the failed flush");
+            Assert.That(task.Exception?.InnerException, Is.TypeOf<TsavoriteFlushFailedException>(), $"{operation} must throw {nameof(TsavoriteFlushFailedException)}");
+            return (TsavoriteFlushFailedException)task.Exception.InnerException;
+        }
+
+        /// <summary>Holds a state machine on entry to its first phase until <see cref="Release"/> is set; later transitions pass.</summary>
+        sealed class HoldFirstPhase : IStateMachineCallback
+        {
+            /// <summary>Set when the state machine is about to enter its first phase.</summary>
+            internal readonly ManualResetEventSlim Reached = new(false);
+
+            /// <summary>Set by the test to let the state machine continue.</summary>
+            internal readonly ManualResetEventSlim Release = new(false);
+
+            int held;
+
+            /// <inheritdoc/>
+            public void BeforeEnteringState(SystemState next)
+            {
+                if (Interlocked.Exchange(ref held, 1) != 0)
+                    return;
+                Reached.Set();
+                _ = Release.Wait(Timeout);
+            }
+        }
+
+        /// <summary>Record triggers that record the failed writes the store reports.</summary>
+        internal readonly struct RecordingTriggers : IRecordTriggers
+        {
+            readonly ConcurrentQueue<TsavoriteFlushFailedException> failures;
+            readonly Action onReport;
+
+            /// <summary>Records each failed write in <paramref name="failures"/>.</summary>
+            /// <param name="failures">The queue to record the failed writes in.</param>
+            /// <param name="onReport">Called as each failed write is reported, before it is recorded.</param>
+            public RecordingTriggers(ConcurrentQueue<TsavoriteFlushFailedException> failures, Action onReport)
+            {
+                this.failures = failures;
+                this.onReport = onReport;
+            }
+
+            /// <inheritdoc/>
+            public void OnFlushFailed(TsavoriteFlushFailedException exception)
+            {
+                onReport();
+                failures.Enqueue(exception);
+            }
+        }
+    }
+}

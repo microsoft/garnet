@@ -130,6 +130,9 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly void OnTruncate(long newBeginAddress) => recordTriggers.OnTruncate(newBeginAddress);
+
+        /// <inheritdoc/>
+        public readonly void OnFlushFailed(TsavoriteFlushFailedException exception) => recordTriggers.OnFlushFailed(exception);
         #endregion Record Triggers
 
         #region Checkpoint Completion
