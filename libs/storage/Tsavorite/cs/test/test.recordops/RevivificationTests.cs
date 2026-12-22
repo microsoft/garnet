@@ -2740,4 +2740,117 @@ namespace Tsavorite.test.Revivification
             ClassicAssert.IsTrue(readStatus.NotFound, readStatus.ToString());
         }
     }
+
+    /// <summary>
+    /// With the free list enabled, the operations that act on a record only if its key has no newer record (compaction's copy to the
+    /// tail, and lookup scans) must still find a newer record of the key in memory.
+    /// </summary>
+    [TestFixture]
+    class RevivificationConditionalOperationTests : TestBase
+    {
+        const long Key = 1, OldValue = 100, NewValue = 200;
+
+        private TsavoriteKV<LongStoreFunctions, LongAllocator> store;
+        private IDevice log;
+        private ClientSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> session;
+        private BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator, BasicSessionLocker<LongStoreFunctions, LongAllocator>> bContext;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "test.log"), deleteOnClose: true);
+            store = new(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                PageSize = 1L << 12,
+                LogMemorySize = 1L << 20,
+                RevivificationSettings = RevivificationSettings.PowerOf2Bins
+            }, StoreFunctions.Create(LongKeyComparer.Instance, SpanByteRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+            bContext = session.BasicContext;
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            session?.Dispose();
+            session = null;
+            store?.Dispose();
+            store = null;
+            log?.Dispose();
+            log = null;
+
+            OnTearDown();
+        }
+
+        /// <summary>
+        /// Writes the key's old value, makes it read-only so that the new value is a new record, and writes the new value. Returns the tail
+        /// address after the old record.
+        /// </summary>
+        long WriteOldAndNewValues()
+        {
+            long key = Key, oldValue = OldValue, newValue = NewValue;
+            var status = bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref oldValue));
+            ClassicAssert.IsTrue(status.Record.Created, status.ToString());
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            var oldRecordEnd = store.Log.TailAddress;
+            status = bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref newValue));
+            ClassicAssert.IsTrue(status.Record.Created, status.ToString());
+            return oldRecordEnd;
+        }
+
+        /// <summary>Compaction must not copy the old record to the tail, where it would hide the new value.</summary>
+        [Test]
+        [Category(RevivificationCategory)]
+        [Category("Compaction")]
+        public void CompactionKeepsTheNewerRecordInMemory([Values] CompactionType compactionType)
+        {
+            var oldRecordEnd = WriteOldAndNewValues();
+
+            var compactedUntil = session.Compact(oldRecordEnd, compactionType);
+            ClassicAssert.AreEqual(compactedUntil, store.Log.BeginAddress);
+
+            long key = Key;
+            var (status, output) = bContext.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+            ClassicAssert.IsTrue(status.Found, status.ToString());
+            ClassicAssert.AreEqual(NewValue, output, "Compaction copied the old value over the new one");
+        }
+
+        /// <summary>A lookup scan must push only the key's newer record.</summary>
+        [Test]
+        [Category(RevivificationCategory)]
+        [Category(IteratorCategory)]
+        public void LookupScanPushesOnlyTheNewerRecordInMemory()
+        {
+            _ = WriteOldAndNewValues();
+
+            var scanFunctions = new KeyValueScanFunctions();
+            long cursor = 0;
+            _ = session.IterateLookup(ref scanFunctions, ref cursor);
+            CollectionAssert.AreEqual(new[] { (Key, NewValue) }, scanFunctions.records, "The scan pushed a record that a newer one replaced");
+        }
+
+        /// <summary>Records the key and value of each record pushed.</summary>
+        sealed class KeyValueScanFunctions : IScanIteratorFunctions
+        {
+            internal readonly List<(long key, long value)> records = [];
+
+            public bool OnStart(long beginAddress, long endAddress) => true;
+
+            public bool Reader<TSourceLogRecord>(in TSourceLogRecord logRecord, RecordMetadata recordMetadata, long numberOfRecords, out CursorRecordResult cursorRecordResult)
+                where TSourceLogRecord : ISourceLogRecord
+            {
+                cursorRecordResult = CursorRecordResult.Accept;
+                records.Add((MemoryMarshal.Cast<byte, long>(logRecord.Key)[0], MemoryMarshal.Cast<byte, long>(logRecord.ValueSpan)[0]));
+                return true;
+            }
+
+            public void OnStop(bool completed, long numberOfRecords) { }
+
+            public void OnException(Exception exception, long numberOfRecords) { }
+        }
+    }
 }

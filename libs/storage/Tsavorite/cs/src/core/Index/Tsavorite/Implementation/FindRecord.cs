@@ -66,6 +66,9 @@ namespace Tsavorite.core
                 // The EphemeralSLock here is necessary only for the tag chain to avoid record elision/revivification during traceback.
                 if (!TryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out internalStatus))
                     return needIO = false;
+
+                // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
+                stackCtx.UpdateRecordSourceToCurrentHashEntry(this, hlogBase);
             }
             else
                 stackCtx.SetRecordSourceToHashEntry(hlogBase);
