@@ -64,12 +64,12 @@ namespace Garnet.server
         public SetObject(BinaryReader reader)
             : base(reader, MemoryUtils.HashSetOverhead)
         {
-            var count = reader.ReadInt32();
+            var count = ReadValidatedElementCount(reader, minEntryBytes: sizeof(int), out var initialCapacity);
 
-            Set = new HashSet<byte[]>(count, ByteArrayComparer.Instance);
+            Set = new HashSet<byte[]>(initialCapacity, ByteArrayComparer.Instance);
             for (var i = 0; i < count; i++)
             {
-                var item = reader.ReadBytes(reader.ReadInt32());
+                var item = ReadExactBytes(reader, reader.ReadInt32());
                 Set.Add(item);
                 UpdateSize(item);
             }

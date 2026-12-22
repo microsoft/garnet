@@ -101,16 +101,16 @@ namespace Garnet.server
         public HashObject(BinaryReader reader)
             : base(reader, MemoryUtils.DictionaryOverhead)
         {
-            var count = reader.ReadInt32();
-            hash = new Dictionary<byte[], byte[]>(count, ByteArrayComparer.Instance);
+            var count = ReadValidatedElementCount(reader, minEntryBytes: 2 * sizeof(int), out var initialCapacity);
+            hash = new Dictionary<byte[], byte[]>(initialCapacity, ByteArrayComparer.Instance);
             hashSpanLookup = hash.GetAlternateLookup<ReadOnlySpan<byte>>();
             for (var i = 0; i < count; i++)
             {
                 var keyLength = reader.ReadInt32();
                 var hasExpiration = (keyLength & ExpirationBitMask) != 0;
                 keyLength &= ~ExpirationBitMask;
-                var item = reader.ReadBytes(keyLength);
-                var value = reader.ReadBytes(reader.ReadInt32());
+                var item = ReadExactBytes(reader, keyLength);
+                var value = ReadExactBytes(reader, reader.ReadInt32());
 
                 if (hasExpiration)
                 {
