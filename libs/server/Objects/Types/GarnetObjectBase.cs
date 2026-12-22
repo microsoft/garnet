@@ -85,29 +85,45 @@ namespace Garnet.server
 
         private static byte[] ReadExactBytesChunked(BinaryReader reader, int length)
         {
-            var rented = ArrayPool<byte>.Shared.Rent(MaxUnboundedReadChunkSize);
+            var chunks = new List<byte[]>();
+            byte[] rented = null;
             try
             {
-                using var ms = new MemoryStream(MaxUnboundedReadChunkSize);
                 var remaining = length;
                 while (remaining > 0)
                 {
-                    var toRead = Math.Min(remaining, rented.Length);
-                    var read = reader.Read(rented, 0, toRead);
-                    if (read == 0)
-                        throw new EndOfStreamException($"Unexpected end of stream: expected {length} bytes, got {length - remaining}.");
+                    var chunkLength = Math.Min(remaining, MaxUnboundedReadChunkSize);
+                    rented = ArrayPool<byte>.Shared.Rent(chunkLength);
+                    var filled = 0;
+                    while (filled < chunkLength)
+                    {
+                        var read = reader.Read(rented, filled, chunkLength - filled);
+                        if (read == 0)
+                            throw new EndOfStreamException($"Unexpected end of stream: expected {length} bytes, got {length - remaining + filled}.");
+                        filled += read;
+                    }
 
-                    ms.Write(rented, 0, read);
-                    remaining -= read;
+                    chunks.Add(rented);
+                    rented = null;
+                    remaining -= chunkLength;
                 }
 
-                return ms.Length == ms.Capacity && ms.TryGetBuffer(out var segment) && segment.Offset == 0 && segment.Count == length
-                    ? segment.Array
-                    : ms.ToArray();
+                var bytes = new byte[length];
+                var offset = 0;
+                foreach (var chunk in chunks)
+                {
+                    var chunkLength = Math.Min(length - offset, MaxUnboundedReadChunkSize);
+                    chunk.AsSpan(0, chunkLength).CopyTo(bytes.AsSpan(offset));
+                    offset += chunkLength;
+                }
+                return bytes;
             }
             finally
             {
-                ArrayPool<byte>.Shared.Return(rented);
+                if (rented != null)
+                    ArrayPool<byte>.Shared.Return(rented);
+                foreach (var chunk in chunks)
+                    ArrayPool<byte>.Shared.Return(chunk);
             }
         }
 
