@@ -945,6 +945,9 @@ namespace Tsavorite.core
 
         /// <summary>Whether an index entry word holds a record that may still be live: a main-log address at or above
         /// <paramref name="beginAddress"/>, or a read-cache address at or above the read cache's HeadAddress.</summary>
+        /// <param name="word">The index entry word.</param>
+        /// <param name="floor">The index floor, read before <paramref name="word"/>, from which a main-log address is expanded.</param>
+        /// <param name="beginAddress">The main log's BeginAddress.</param>
         private bool IsValidIndexEntry(long word, long floor, long beginAddress)
         {
             HashBucketEntry entry = new() { word = word };

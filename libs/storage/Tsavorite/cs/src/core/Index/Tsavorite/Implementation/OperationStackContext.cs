@@ -31,6 +31,8 @@ namespace Tsavorite.core
         /// Sets <see cref="recSrc"/> to the address in <see cref="hei"/>'s entry as it is now, which is the current address
         /// in the hash table. This is the same effect as calling <see cref="TsavoriteBase.FindTag(ref HashEntryInfo)"/>.
         /// </summary>
+        /// <param name="index">The store, whose index floor expands the entry's main-log address.</param>
+        /// <param name="hlog">The main log's allocator, which <see cref="SetRecordSourceToHashEntry"/> needs.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void UpdateRecordSourceToCurrentHashEntry(TsavoriteBase index, AllocatorBase<TStoreFunctions, TAllocator> hlog)
         {

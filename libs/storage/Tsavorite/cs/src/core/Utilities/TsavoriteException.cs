@@ -100,7 +100,7 @@ namespace Tsavorite.core
         /// <summary>
         /// Throw an address-space-full exception with message
         /// </summary>
-        /// <param name="message"></param>
+        /// <param name="message">The error message: the limit reached, the log's addresses, and what frees room.</param>
         public TsavoriteAddressSpaceFullException(string message) : base(message)
         {
         }

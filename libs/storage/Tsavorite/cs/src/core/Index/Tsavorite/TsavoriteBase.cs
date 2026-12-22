@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
@@ -118,10 +118,14 @@ namespace Tsavorite.core
         }
 
         /// <summary>Read an index entry word and expand the logical address it holds.</summary>
+        /// <param name="entryWord">The entry in a hash bucket.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandIndexEntry(ref long entryWord) => ExpandIndexEntry(ref entryWord, out _);
 
         /// <summary>Expand the logical address held in an index entry word, using a floor read before the word.</summary>
+        /// <param name="word">The index entry word: its tag and tentative bits, and its stored address.</param>
+        /// <param name="floor">The index floor, read before <paramref name="word"/>; main-log addresses are expanded from it.</param>
+        /// <returns>The logical address, with the in-memory read-cache flag for a read-cache address; a sentinel is returned unchanged.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandIndexWord(long word, long floor)
         {
@@ -133,6 +137,8 @@ namespace Tsavorite.core
 
         /// <summary>Expand a stored main-log address that no main-log record holds: one from an index entry, a free-list entry, or a
         /// read-cache record's previous address. A sentinel is returned unchanged.</summary>
+        /// <param name="storedAddress">The stored main-log address: the stored address field, without the read-cache flag.</param>
+        /// <param name="floor">The index floor that the address is expanded from.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandMainLogAddressFromFloor(long storedAddress, long floor)
         {
@@ -142,6 +148,7 @@ namespace Tsavorite.core
         }
 
         /// <summary>Expand a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
+        /// <param name="storedAddress">The stored address field of the index entry, with the stored read-cache flag set.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandReadCacheIndexAddress(long storedAddress)
         {
@@ -155,6 +162,8 @@ namespace Tsavorite.core
         /// <remarks>A read-cache previous address is below the record (<see cref="LogAddress.ExpandReadCachePreviousAddress"/>). A main-log previous
         /// address is expanded from the index floor; an index cleanup raises the floor only while the read cache is empty and closed to insertions.
         /// The stored read-cache flag tells the two apart.</remarks>
+        /// <param name="readCacheRecordAddress">The in-memory read-cache address of the record whose previous address this is.</param>
+        /// <param name="storedPreviousAddress">The record's stored previous address (<see cref="RecordInfo.StoredPreviousAddress"/>).</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandReadCacheRecordPreviousAddress(long readCacheRecordAddress, long storedPreviousAddress)
         {
@@ -165,6 +174,8 @@ namespace Tsavorite.core
         }
 
         /// <summary>Expand the previous address of the record at <paramref name="recordAddress"/>, which may be in the main log or the read cache.</summary>
+        /// <param name="recordAddress">The logical address of the record, with the in-memory read-cache flag if it is in the read cache.</param>
+        /// <param name="storedPreviousAddress">The record's stored previous address (<see cref="RecordInfo.StoredPreviousAddress"/>).</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long ExpandRecordPreviousAddress(long recordAddress, long storedPreviousAddress)
             => IsReadCache(recordAddress)
@@ -177,6 +188,8 @@ namespace Tsavorite.core
         /// </summary>
         /// <remarks>Called by an index cleanup, while the index floor cannot change. Every entry written meanwhile holds an address at or above the
         /// target, which the current floor also expands.</remarks>
+        /// <param name="targetFloor">The address to which the cleanup will raise the index floor.</param>
+        /// <param name="cancellationToken">Checked every 65,536 buckets; a cancelled scan throws <see cref="OperationCanceledException"/>.</param>
         internal unsafe void ClearIndexEntriesBelow(long targetFloor, CancellationToken cancellationToken)
         {
             var floor = Volatile.Read(ref indexFloor);

@@ -50,6 +50,7 @@ namespace Tsavorite.core
         }
 
         /// <summary>Set the stored address bits of this entry from an in-memory logical address or sentinel.</summary>
+        /// <param name="address">A logical address, with the in-memory read-cache flag if it is in the read cache, or a sentinel.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void SetAddress(long address) => word = (word & ~kStoredAddressMask) | ToStoredAddress(address);
 

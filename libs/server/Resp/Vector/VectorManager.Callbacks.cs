@@ -274,6 +274,7 @@ namespace Garnet.server
                 RethrowCallbackException();
         }
 
+        /// <summary>Rethrow, with its original stack trace, the exception that <see cref="KeepCallbackException"/> kept, and clear it.</summary>
         [MethodImpl(MethodImplOptions.NoInlining)]
         private static void RethrowCallbackException()
         {

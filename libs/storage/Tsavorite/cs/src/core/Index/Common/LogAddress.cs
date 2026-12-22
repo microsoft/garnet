@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 #pragma warning disable IDE1006 // Naming Styles: Must begin with uppercase letter
@@ -80,22 +80,26 @@ namespace Tsavorite.core
         public static long AbsoluteAddress(long address) => address & kAbsoluteAddressBitMask;
 
         /// <summary>Make the in-memory read-cache address of an absolute address in the read cache's log.</summary>
+        /// <param name="absoluteAddress">An address in the read cache's log, without the in-memory read-cache flag.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ToReadCacheAddress(long absoluteAddress) => absoluteAddress | kReadCacheBitMask;
 
         /// <summary>Store an in-memory logical address, or a sentinel, in the bits of a stored address field: its low
         /// <see cref="kStoredAbsAddressBits"/> bits, and the read-cache flag.</summary>
+        /// <param name="address">An in-memory logical address, with the in-memory read-cache flag if it is in the read cache, or a sentinel.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ToStoredAddress(long address)
             => (address & kStoredAbsAddressMask) | ((address >> (kReadCacheBitShift - kStoredReadCacheBitShift)) & kStoredReadCacheBitMask);
 
         /// <summary>Whether a stored address field holds a read-cache address.</summary>
+        /// <param name="storedAddress">A stored address field, or a word that holds one in its low <see cref="kStoredAddressBits"/> bits.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsStoredReadCache(long storedAddress) => (storedAddress & kStoredReadCacheBitMask) != 0;
 
         /// <summary>Whether a stored address field holds <see cref="kInvalidAddress"/> or <see cref="kTempInvalidAddress"/>.</summary>
         /// <remarks>No record address stores as either value, because every lap starts at a page boundary and every page starts with a
         /// <see cref="PageHeader"/>.</remarks>
+        /// <param name="storedAddress">A stored address field, or a word that holds one in its low <see cref="kStoredAddressBits"/> bits.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static bool IsStoredSentinel(long storedAddress) => (storedAddress & kStoredAddressMask) <= kTempInvalidAddress;
 
@@ -140,6 +144,8 @@ namespace Tsavorite.core
         /// <paramref name="storedAddress"/>. A true previous address is from 1 to <see cref="kAddressLap"/> - 1 bytes below its base address.</summary>
         /// <remarks>Only the low <see cref="kStoredAbsAddressBits"/> bits of the difference are used, so the stored read-cache flag does not matter,
         /// and a base address with the in-memory read-cache flag gives a result with that flag.</remarks>
+        /// <param name="baseAddress">The logical address of the record that holds the stored previous address.</param>
+        /// <param name="storedAddress">The stored previous address; not a sentinel.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static long ExpandBelow(long baseAddress, long storedAddress)
         {
@@ -151,6 +157,8 @@ namespace Tsavorite.core
         /// Rule 2: expand a stored main-log address that lies in the <see cref="kAddressLap"/> addresses starting at <paramref name="floor"/>.
         /// </summary>
         /// <remarks>The caller handles sentinels and read-cache addresses.</remarks>
+        /// <param name="floor">The index floor: at or below every main-log address that is expanded from it.</param>
+        /// <param name="storedAddress">The stored main-log address; neither a sentinel nor a read-cache address.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ExpandFromFloor(long floor, long storedAddress)
         {
@@ -166,6 +174,8 @@ namespace Tsavorite.core
         /// absolute address in the read cache's log, returning an absolute address.
         /// </summary>
         /// <remarks>The caller adds the in-memory read-cache flag. A stored address with the read-cache flag is never a sentinel.</remarks>
+        /// <param name="baseAddress">The read cache's HeadAddress, an absolute address in the read cache's log.</param>
+        /// <param name="storedAddress">The stored read-cache address, with its stored read-cache flag set.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ExpandNear(long baseAddress, long storedAddress)
         {
@@ -197,6 +207,7 @@ namespace Tsavorite.core
         }
 
         /// <summary>Pretty-print the bits of a stored address field</summary>
+        /// <param name="storedAddress">A stored address field; bits above the field are ignored.</param>
         public static string StoredAddressString(long storedAddress)
         {
             storedAddress &= kStoredAddressMask;
