@@ -11,6 +11,7 @@ namespace Tsavorite.core
         /// <summary>
         /// Constructs a new IndexCleanupSM
         /// </summary>
+        /// <param name="tasks">The cleanup's task, an <see cref="IndexCleanupSMTask{TStoreFunctions, TAllocator}"/>.</param>
         public IndexCleanupSM(params IStateMachineTask[] tasks) : base(tasks)
         {
         }

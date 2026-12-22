@@ -295,6 +295,7 @@ namespace Tsavorite.core
         public readonly long ExpandMainLogPreviousAddress(long containingRecordAddress) => LogAddress.ExpandMainLogPreviousAddress(containingRecordAddress, StoredPreviousAddress);
 
         /// <summary>Set the previous address from an in-memory logical address or sentinel.</summary>
+        /// <param name="address">The logical address of the previous record, or a sentinel; it is stored as <see cref="LogAddress.ToStoredAddress"/> gives it.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetPreviousAddress(long address) => StoredPreviousAddress = ToStoredAddress(address);
 

@@ -76,6 +76,8 @@ namespace Tsavorite.core
         }
 
         /// <summary>Set the entry to a word just read or written, with the logical address it holds.</summary>
+        /// <param name="word">The index entry word.</param>
+        /// <param name="logicalAddress">The logical address that <paramref name="word"/> holds, already expanded.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void SetEntry(long word, long logicalAddress)
         {

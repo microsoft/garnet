@@ -586,9 +586,11 @@ namespace Tsavorite.core
         protected virtual void TruncateUntilAddressBlocking(long toAddress) => device.TruncateUntilAddress(toAddress);
 
         /// <summary>Treat the device segments below <paramref name="address"/> as truncated, without removing them, for a log that starts there.</summary>
+        /// <param name="address">The logical address at which the log starts.</param>
         internal void SkipDeviceSegmentsBelow(long address) => (device as StorageDeviceBase)?.SkipSegmentsBelow(address);
 
         /// <summary>Test hook: treat exactly the device segments below <paramref name="address"/> as truncated, for a test that restarts an empty log lower.</summary>
+        /// <param name="address">The logical address at which the log restarts.</param>
         internal void SetDeviceSegmentsSkippedBelow(long address) => (device as StorageDeviceBase)?.SetSegmentsSkippedBelow(address);
 
         /// <summary>Whether the log device has a fixed capacity, which may not reach addresses far above its first segment.</summary>
@@ -1265,6 +1267,7 @@ namespace Tsavorite.core
 
         /// <summary>The full number of the page whose low 32 bits are <paramref name="page"/>, which must be within 2^31 pages of <see cref="tailPage"/>.</summary>
         /// <remarks>A <see cref="PageOffset"/> read at any time during the current or a recent page holds such a page.</remarks>
+        /// <param name="page">The 32-bit page number of a <see cref="PageOffset"/>, which wraps after 2^32 pages.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal long GetTailPage(int page)
         {
@@ -1278,6 +1281,7 @@ namespace Tsavorite.core
 
         /// <summary>Set the allocation limit, capped at <see cref="deviceAddressLimit"/>. The tail does not turn onto a page that would extend past
         /// it, so allocations stop at the last page that ends at or below it, with <see cref="TsavoriteAddressSpaceFullException"/>.</summary>
+        /// <param name="limitAddress">The page-aligned allocation limit: the safe index floor plus the address-limit span, rounded down to a page.</param>
         internal void SetAllocationLimitAddress(long limitAddress) => Volatile.Write(ref allocationLimitAddress, Math.Min(limitAddress, deviceAddressLimit));
 
         /// <summary>Resolves a tail page offset observed during page overflow.</summary>

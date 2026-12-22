@@ -90,6 +90,12 @@ namespace Tsavorite.core
             return alignedIndexSize;
         }
 
+        /// <summary>
+        /// Finish recovering the main hash index: close the index checkpoint's device, then delete the tentative entries and the entries below
+        /// <paramref name="recoveredBeginAddress"/>.
+        /// </summary>
+        /// <param name="info">The index checkpoint being recovered; its final logical address bounds every main-log address in its entries.</param>
+        /// <param name="recoveredBeginAddress">The BeginAddress of the hybrid-log checkpoint recovered with the index, to which recovery sets the index floor.</param>
         private void FinalizeMainIndexRecovery(IndexCheckpointInfo info, long recoveredBeginAddress)
         {
             // close index checkpoint files appropriately

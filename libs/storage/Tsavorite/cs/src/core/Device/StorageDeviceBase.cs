@@ -246,6 +246,7 @@ namespace Tsavorite.core
 
         /// <summary>The id of the segment that holds <paramref name="address"/>. Segment ids are 32-bit, so an address in a higher segment throws
         /// rather than reaching another segment's file.</summary>
+        /// <param name="address">An address on the device.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private int GetSegmentId(ulong address)
         {
@@ -255,16 +256,20 @@ namespace Tsavorite.core
             return (int)segment;
         }
 
+        /// <summary>Throw <see cref="TsavoriteAddressSpaceFullException"/> for an address whose segment id would not fit in an <see cref="int"/>.</summary>
+        /// <param name="address">The address whose segment is out of range.</param>
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void ThrowSegmentIdOutOfRange(ulong address)
             => throw new TsavoriteAddressSpaceFullException($"Address {address} is beyond the 2^31 segments of {segmentSize} bytes that device {FileName} can name");
 
         /// <summary>Treat the segments below the one that holds <paramref name="address"/> as truncated, without removing them, for a log that
         /// starts at that address; a later truncation then removes only segments from there on.</summary>
+        /// <param name="address">The logical address at which the log starts; a segment id at or below the current start segment changes nothing.</param>
         internal void SkipSegmentsBelow(long address) => _ = Utility.MonotonicUpdate(ref startSegment, GetSegmentId((ulong)address), out _);
 
         /// <summary>Test hook: treat exactly the segments below the one that holds <paramref name="address"/> as truncated, for a test that restarts
         /// an empty log at a lower address.</summary>
+        /// <param name="address">The logical address at which the log restarts; the start segment is set to its segment, even if that is lower.</param>
         internal void SetSegmentsSkippedBelow(long address) => Volatile.Write(ref startSegment, GetSegmentId((ulong)address));
 
         /// <summary>
@@ -413,6 +418,8 @@ namespace Tsavorite.core
         /// <paramref name="toSegment"/>: a device's start segment is 0 when it is created or reset, which can be far below a log's
         /// BeginAddress.
         /// </remarks>
+        /// <param name="fromSegment">The device's start segment: the lowest segment that the truncation may remove.</param>
+        /// <param name="toSegment">The segment that holds the truncation's end; segments below it are removed.</param>
         protected virtual int GetLowestSegmentToRemove(int fromSegment, int toSegment) => fromSegment;
 
         /// <summary>
@@ -420,6 +427,9 @@ namespace Tsavorite.core
         /// lowest such file in the range, or <paramref name="toSegment"/> if there is none. If the files cannot be listed, every
         /// segment in the range is removed.
         /// </summary>
+        /// <param name="fromSegment">The device's start segment: the lowest segment that the truncation may remove.</param>
+        /// <param name="toSegment">The segment that holds the truncation's end; segments below it are removed.</param>
+        /// <returns>The lowest segment to remove: <paramref name="fromSegment"/> if the files cannot be listed.</returns>
         protected int GetLowestSegmentFileToRemove(int fromSegment, int toSegment)
         {
             List<int> segments;

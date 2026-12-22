@@ -10,13 +10,13 @@ namespace Tsavorite.core
     /// <summary>
     /// Raises the index floor to BeginAddress, which raises the store's address limits. Every main-log address that is expanded from the index floor
     /// must be at or above it: those in index entries, in revivification free-list entries, and in read-cache records' previous addresses. So the
-    /// cleanup clears the index entries and free-list entries below the target, with the read cache empty, before it raises the floor.
+    /// cleanup clears the index entries below the target and empties the free lists, with the read cache empty, before it raises the floor.
     /// </summary>
     /// <remarks>
     /// <list type="number">
     ///     <item>PREPARE_INDEX_CLEANUP, before it is published: take BeginAddress as the target, and empty the read cache and keep it empty.</item>
     ///     <item>PREPARE_INDEX_CLEANUP, after every thread has refreshed its epoch, so every operation that read an older BeginAddress has
-    ///         finished its index compare-and-swap: clear the index entries and free-list entries below the target.</item>
+    ///         finished its index compare-and-swap: clear the index entries below the target, and empty the free lists.</item>
     ///     <item>IN_PROGRESS_INDEX_CLEANUP, before it is published: raise the index floor to the target.</item>
     ///     <item>IN_PROGRESS_INDEX_CLEANUP, after every thread has refreshed its epoch, so no thread expands with the older floor: raise the safe index
     ///         floor, and with it the address limits.</item>
@@ -28,10 +28,21 @@ namespace Tsavorite.core
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
     {
+        /// <summary>The store whose index floor this cleanup raises.</summary>
         readonly TsavoriteKV<TStoreFunctions, TAllocator> store;
+
+        /// <summary>Cancels the cleanup's scan of the hash index; a cancelled scan throws, which aborts the cleanup.</summary>
         readonly CancellationToken cancellationToken;
+
+        /// <summary>
+        /// The address to which this cleanup raises the index floor: BeginAddress when the cleanup starts (PREPARE_INDEX_CLEANUP). The scan clears every
+        /// index entry below it and empties the revivification free lists, and only then is the floor raised to it.
+        /// </summary>
         long targetFloor;
 
+        /// <summary>Create the task for one index cleanup.</summary>
+        /// <param name="store">The store whose index floor this cleanup raises.</param>
+        /// <param name="cancellationToken">Cancels the cleanup's scan of the hash index; a cancelled scan throws, which aborts the cleanup.</param>
         public IndexCleanupSMTask(TsavoriteKV<TStoreFunctions, TAllocator> store, CancellationToken cancellationToken)
         {
             this.store = store;

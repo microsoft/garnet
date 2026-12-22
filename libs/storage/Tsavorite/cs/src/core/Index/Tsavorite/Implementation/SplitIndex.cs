@@ -217,6 +217,9 @@ namespace Tsavorite.core
         /// Find the first record of the other half's chain, starting at <paramref name="logicalAddress"/>: the first in-memory record whose
         /// key belongs to that half, or the first address below HeadAddress.
         /// </summary>
+        /// <param name="logicalAddress">The address at which the search starts: the previous address of a record in this half's chain.</param>
+        /// <param name="bit">The value of the new hash bit that selects the other half.</param>
+        /// <param name="otherChainStart">The first record of the other half's chain, or the first address below HeadAddress.</param>
         /// <returns>False if there is no such record, or if the first address is below BeginAddress. A dead address is not linked: an index
         /// entry expands from the index floor, which may be above that address.</returns>
         private bool TryGetOtherChainStart(long logicalAddress, int bit, out long otherChainStart)
