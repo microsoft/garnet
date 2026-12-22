@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 using System.Linq;
-using System.Text;
 using Garnet.common;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -69,13 +68,14 @@ namespace Garnet.test
             store.addressLimitSpan = 64 * PageSize;
             store.UpdateAddressLimits();
 
+            // Execute keeps its own copy of each reply: the refusal ends the connection, and the client then releases its receive buffer.
             string response = null;
             var numAdded = 0;
             using (var client = TestUtils.CreateRequest())
             {
                 for (; numAdded < 10000; numAdded++)
                 {
-                    response = Encoding.ASCII.GetString(client.SendCommand($"VADD vs VALUES 4 {numAdded} {numAdded + 1} {numAdded + 2} {numAdded + 3} elem{numAdded}"));
+                    response = client.Execute($"VADD vs VALUES 4 {numAdded} {numAdded + 1} {numAdded + 2} {numAdded + 3} elem{numAdded}", 1);
                     if (!response.StartsWith(':'))
                         break;
                 }
@@ -103,7 +103,8 @@ namespace Garnet.test
             store.UpdateAddressLimits();
             ClassicAssert.AreEqual(56 * PageSize, store.WriteLimitAddress - store.IndexFloor);
 
-            // The refusal ends the connection, after its error.
+            // The refusal ends the connection, after its error. Execute keeps its own copy of each reply, because the client releases its receive
+            // buffer once the connection ends.
             var value = new string('x', 1000);
             string response = null;
             var numKeys = 0;
@@ -111,7 +112,7 @@ namespace Garnet.test
             {
                 for (; numKeys < 1000; numKeys++)
                 {
-                    response = Encoding.ASCII.GetString(client.SendCommand($"SET key{numKeys} {value}"));
+                    response = client.Execute($"SET key{numKeys} {value}", 1);
                     if (!response.StartsWith("+OK"))
                         break;
                 }
