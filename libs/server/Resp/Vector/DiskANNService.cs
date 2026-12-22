@@ -9,6 +9,13 @@ using Tsavorite.core;
 
 namespace Garnet.server
 {
+    /// <summary>
+    /// Calls into DiskANN's native library.
+    /// </summary>
+    /// <remarks>
+    /// Every native call is followed by <see cref="VectorManager.ThrowIfCallbackFailed"/>, which rethrows an exception that a callback caught
+    /// during the call, because an exception cannot pass through the native library's frames.
+    /// </remarks>
     internal sealed unsafe class DiskANNService
     {
         internal enum InsertResult
@@ -81,6 +88,7 @@ namespace Garnet.server
                 numLinks = Math.Min(numLinks, MaxEffectiveNumLinks);
 
                 var ret = NativeDiskANNMethods.create_index(context, dimensions, reduceDims, quantType, distanceMetric, buildExplorationFactor, numLinks, startPointId, (nint)readCallback, (nint)writeCallback, (nint)deleteCallback, (nint)readModifyWriteCallback, (nint)filterCallback, (nint)logCallback, out quantizationRequested);
+                VectorManager.ThrowIfCallbackFailed();
 
                 Debug.Assert(ret != 0, "create_index failed, returning a null pointer - this shouldn't be possible");
 
@@ -114,13 +122,16 @@ namespace Garnet.server
 #endif
 
             NativeDiskANNMethods.drop_index(context, index);
+            VectorManager.ThrowIfCallbackFailed();
         }
 
         public bool SetQuantState(ulong context, nint index, ReadOnlySpan<byte> state)
         {
             fixed (byte* stateData = state)
             {
-                return NativeDiskANNMethods.set_quant_state(context, index, (nint)stateData, (nuint)state.Length) == 1;
+                var ok = NativeDiskANNMethods.set_quant_state(context, index, (nint)stateData, (nuint)state.Length) == 1;
+                VectorManager.ThrowIfCallbackFailed();
+                return ok;
             }
         }
 
@@ -130,14 +141,20 @@ namespace Garnet.server
         /// <param name="context">Vector set context.</param>
         /// <param name="index">Native index handle.</param>
         public bool CanImport(ulong context, nint index)
-            => NativeDiskANNMethods.can_import(context, index) == 1;
+        {
+            var ok = NativeDiskANNMethods.can_import(context, index) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
+        }
 
         public bool ImportTerm(ulong context, nint index, uint termType, ReadOnlySpan<byte> id, ReadOnlySpan<byte> value)
         {
             fixed (byte* idData = id)
             fixed (byte* valueData = value)
             {
-                return NativeDiskANNMethods.import_term(context, index, termType, (nint)idData, (nuint)id.Length, (nint)valueData, (nuint)value.Length) == 1;
+                var ok = NativeDiskANNMethods.import_term(context, index, termType, (nint)idData, (nuint)id.Length, (nint)valueData, (nuint)value.Length) == 1;
+                VectorManager.ThrowIfCallbackFailed();
+                return ok;
             }
         }
 
@@ -151,7 +168,9 @@ namespace Garnet.server
         /// <returns>Success or failure</returns>
         public bool VerifyImport(ulong context, nint index, int taskIndex, int taskCount)
         {
-            return NativeDiskANNMethods.verify_import(context, index, (nuint)taskIndex, (nuint)taskCount) == 1;
+            var ok = NativeDiskANNMethods.verify_import(context, index, (nuint)taskIndex, (nuint)taskCount) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         /// <summary>
@@ -162,7 +181,9 @@ namespace Garnet.server
         /// <returns>Success or failure</returns>
         public bool FinishImport(ulong context, nint index)
         {
-            return NativeDiskANNMethods.finish_import(context, index) == 1;
+            var ok = NativeDiskANNMethods.finish_import(context, index) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public InsertResult Insert(ulong context, nint index, ReadOnlySpan<byte> id, ReadOnlySpan<byte> vector, int vectorElementCount, ReadOnlySpan<byte> attributes, out bool needsQuantization)
@@ -176,6 +197,7 @@ namespace Garnet.server
             var attributes_len = attributes.Length;
 
             var res = NativeDiskANNMethods.insert(context, index, (nint)id_data, (nuint)id_len, (nint)vector_data, (nuint)vectorElementCount, (nint)attributes_data, (nuint)attributes_len);
+            VectorManager.ThrowIfCallbackFailed();
             if (res == NativeDiskANNMethods.DiskANNInsertResult.Fail)
             {
                 needsQuantization = false;
@@ -202,18 +224,26 @@ namespace Garnet.server
 
         public bool BuildQuantizationTable(ulong context, nint index)
         {
-            return NativeDiskANNMethods.build_quant_table(context, index) == 1;
+            var ok = NativeDiskANNMethods.build_quant_table(context, index) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public bool BackfillQuantizedVectors(ulong context, nint index, int taskIndex, int taskCount)
-        => NativeDiskANNMethods.backfill_quant_vectors(context, index, (nuint)taskIndex, (nuint)taskCount) == 1;
+        {
+            var ok = NativeDiskANNMethods.backfill_quant_vectors(context, index, (nuint)taskIndex, (nuint)taskCount) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
+        }
 
         public bool Remove(ulong context, nint index, ReadOnlySpan<byte> id)
         {
             var id_data = Unsafe.AsPointer(ref MemoryMarshal.GetReference(id));
             var id_len = id.Length;
 
-            return NativeDiskANNMethods.remove(context, index, (nint)id_data, (nuint)id_len) == 1;
+            var ok = NativeDiskANNMethods.remove(context, index, (nint)id_data, (nuint)id_len) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public int SearchVector(
@@ -279,7 +309,7 @@ namespace Garnet.server
                 ref var continuationRef = ref continuation;
                 var continuationAddr = (nint)Unsafe.AsPointer(ref continuationRef);
 
-                return NativeDiskANNMethods.search_vector(
+                var found = NativeDiskANNMethods.search_vector(
                     context,
                     index,
                     (nint)vector_data,
@@ -296,6 +326,8 @@ namespace Garnet.server
                     (uint)beamWidth,
                     continuationAddr
                 );
+                VectorManager.ThrowIfCallbackFailed();
+                return found;
             }
             finally
             {
@@ -367,7 +399,7 @@ namespace Garnet.server
                 ref var continuationRef = ref continuation;
                 var continuationAddr = (nint)Unsafe.AsPointer(ref continuationRef);
 
-                return NativeDiskANNMethods.search_element(
+                var found = NativeDiskANNMethods.search_element(
                     context,
                     index,
                     (nint)id_data,
@@ -384,6 +416,8 @@ namespace Garnet.server
                     (uint)beamWidth,
                     continuationAddr
                 );
+                VectorManager.ThrowIfCallbackFailed();
+                return found;
             }
             finally
             {
@@ -447,7 +481,7 @@ namespace Garnet.server
                 ref var continuationRef = ref continuation;
                 var continuationAddr = (nint)Unsafe.AsPointer(ref continuationRef);
 
-                return NativeDiskANNMethods.search_neighbors(
+                var found = NativeDiskANNMethods.search_neighbors(
                     context,
                     index,
                     (nint)id_data,
@@ -458,6 +492,8 @@ namespace Garnet.server
                     (nuint)output_distances_len,
                     continuationAddr
                 );
+                VectorManager.ThrowIfCallbackFailed();
+                return found;
             }
             finally
             {
@@ -476,13 +512,15 @@ namespace Garnet.server
             var output_ids = Unsafe.AsPointer(ref MemoryMarshal.GetReference(outputIds));
             var output_ids_len = outputIds.Length;
 
-            return NativeDiskANNMethods.random_members(
+            var ok = NativeDiskANNMethods.random_members(
                 context,
                 index,
                 (uint)count,
                 (nint)output_ids,
                 (nuint)output_ids_len
             ) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public int ContinueSearch(ulong context, nint index, nint continuation, Span<byte> outputIds, Span<byte> outputDistances, out nint newContinuation)
@@ -496,7 +534,9 @@ namespace Garnet.server
             newContinuation = 0;
             var newContinuationPtr = (nint)Unsafe.AsPointer(ref newContinuation);
 
-            return NativeDiskANNMethods.overflow_results(context, index, continuation, output_ids_data, output_ids_len, output_distances_data, output_distances_len, newContinuationPtr);
+            var count = NativeDiskANNMethods.overflow_results(context, index, continuation, output_ids_data, output_ids_len, output_distances_data, output_distances_len, newContinuationPtr);
+            VectorManager.ThrowIfCallbackFailed();
+            return count;
         }
 
         public bool CheckInternalIdValid(ulong context, nint index, ReadOnlySpan<byte> internalId)
@@ -504,7 +544,9 @@ namespace Garnet.server
             var internal_id_data = Unsafe.AsPointer(ref MemoryMarshal.GetReference(internalId));
             var internal_id_len = internalId.Length;
 
-            return NativeDiskANNMethods.check_internal_id_valid(context, index, (nint)internal_id_data, (nuint)internal_id_len) == 1;
+            var ok = NativeDiskANNMethods.check_internal_id_valid(context, index, (nint)internal_id_data, (nuint)internal_id_len) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public bool CheckExternalIdValid(ulong context, nint index, ReadOnlySpan<byte> externalId)
@@ -512,7 +554,9 @@ namespace Garnet.server
             var external_id_data = Unsafe.AsPointer(ref MemoryMarshal.GetReference(externalId));
             var external_id_len = externalId.Length;
 
-            return NativeDiskANNMethods.check_external_id_valid(context, index, (nint)external_id_data, (nuint)external_id_len) == 1;
+            var ok = NativeDiskANNMethods.check_external_id_valid(context, index, (nint)external_id_data, (nuint)external_id_len) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
 
         public bool SetAttribute(ulong context, nint index, ReadOnlySpan<byte> externalId, ReadOnlySpan<byte> attribute)
@@ -523,7 +567,9 @@ namespace Garnet.server
             var attribute_data = Unsafe.AsPointer(ref MemoryMarshal.GetReference(attribute));
             var attribute_len = attribute.Length;
 
-            return NativeDiskANNMethods.set_attribute(context, index, (nint)external_id_data, (nuint)external_id_len, (nint)attribute_data, (nuint)attribute_len) == 1;
+            var ok = NativeDiskANNMethods.set_attribute(context, index, (nint)external_id_data, (nuint)external_id_len, (nint)attribute_data, (nuint)attribute_len) == 1;
+            VectorManager.ThrowIfCallbackFailed();
+            return ok;
         }
     }
 

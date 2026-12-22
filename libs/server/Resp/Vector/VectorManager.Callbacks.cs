@@ -6,6 +6,7 @@ using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using Garnet.common;
@@ -251,6 +252,37 @@ namespace Garnet.server
         internal static StorageSession ActiveThreadSession;
 
         /// <summary>
+        /// The first exception that a write, delete or read-modify-write callback caught on this thread during the current call into DiskANN.
+        /// </summary>
+        /// <remarks>
+        /// An exception must not leave a callback that DiskANN calls: it cannot unwind through DiskANN's native frames, and on Linux the runtime
+        /// ends the process. So each such callback keeps its exception here and returns failure, which DiskANN treats as a failed write, and
+        /// <see cref="DiskANNService"/> rethrows it through <see cref="ThrowIfCallbackFailed"/> when the native call returns.
+        /// </remarks>
+        [ThreadStatic]
+        private static ExceptionDispatchInfo callbackException;
+
+        /// <summary>Keep <paramref name="exception"/> for <see cref="ThrowIfCallbackFailed"/>, unless an earlier exception is already kept.</summary>
+        /// <param name="exception">The exception that a callback caught.</param>
+        private static void KeepCallbackException(Exception exception) => callbackException ??= ExceptionDispatchInfo.Capture(exception);
+
+        /// <summary>Rethrow, and clear, the exception that a callback kept during the call into DiskANN that just returned on this thread, if any.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal static void ThrowIfCallbackFailed()
+        {
+            if (callbackException is not null)
+                RethrowCallbackException();
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void RethrowCallbackException()
+        {
+            var kept = callbackException;
+            callbackException = null;
+            kept.Throw();
+        }
+
+        /// <summary>
         /// Destination for copying the small graph "stub" records (NeighborList adjacency, internal/external id
         /// maps, quantized vectors) back into memory when they are read from disk (see
         /// <see cref="VectorReadBatch.ReadCopyOptions"/>). Set from <see cref="GarnetServerOptions.EnableReadCache"/>
@@ -379,42 +411,52 @@ namespace Garnet.server
 
             var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
 
-            VectorInput input = new();
-            var valueSpan = SpanByte.FromPinnedPointer((byte*)writeData, (int)writeLength);
-            VectorOutput outputSpan = new();
-
-            Status status;
-            if (InTransaction)
+            try
             {
-                // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
-                ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
+                VectorInput input = new();
+                var valueSpan = SpanByte.FromPinnedPointer((byte*)writeData, (int)writeLength);
+                VectorOutput outputSpan = new();
 
-                status = ctx.Upsert(keyWithNamespace, ref input, valueSpan, ref outputSpan);
-                if (status.IsPending)
+                Status status;
+                if (InTransaction)
                 {
-                    CompletePending(ref status, ref outputSpan, ref ctx);
+                    // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
+                    ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
+
+                    status = ctx.Upsert(keyWithNamespace, ref input, valueSpan, ref outputSpan);
+                    if (status.IsPending)
+                    {
+                        CompletePending(ref status, ref outputSpan, ref ctx);
+                    }
+                }
+                else
+                {
+                    ref var ctx = ref ActiveThreadSession.vectorBasicContext;
+
+                    status = ctx.Upsert(keyWithNamespace, ref input, valueSpan, ref outputSpan);
+                    if (status.IsPending)
+                    {
+                        CompletePending(ref status, ref outputSpan, ref ctx);
+                    }
+                }
+
+                if (status.IsCompletedSuccessfully)
+                {
+                    return 1;
+                }
+                else
+                {
+                    return 0;
                 }
             }
-            else
+            catch (Exception exception)
             {
-                ref var ctx = ref ActiveThreadSession.vectorBasicContext;
-
-                status = ctx.Upsert(keyWithNamespace, ref input, valueSpan, ref outputSpan);
-                if (status.IsPending)
-                {
-                    CompletePending(ref status, ref outputSpan, ref ctx);
-                }
-            }
-
-            RestoreKeyLengthPrefix(keyData, keyLength);
-
-            if (status.IsCompletedSuccessfully)
-            {
-                return 1;
-            }
-            else
-            {
+                KeepCallbackException(exception);
                 return 0;
+            }
+            finally
+            {
+                RestoreKeyLengthPrefix(keyData, keyLength);
             }
         }
 
@@ -425,31 +467,41 @@ namespace Garnet.server
 
             var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
 
-            bool found;
-            Status status;
-            if (InTransaction)
+            try
             {
-                // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
-                ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
+                bool found;
+                Status status;
+                if (InTransaction)
+                {
+                    // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
+                    ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
 
-                (found, status) = DeleteWithContext(ref ctx, keyWithNamespace);
+                    (found, status) = DeleteWithContext(ref ctx, keyWithNamespace);
+                }
+                else
+                {
+                    ref var ctx = ref ActiveThreadSession.vectorBasicContext;
+
+                    (found, status) = DeleteWithContext(ref ctx, keyWithNamespace);
+                }
+
+                if (found && status.IsCompletedSuccessfully)
+                {
+                    return 1;
+                }
+                else
+                {
+                    return 0;
+                }
             }
-            else
+            catch (Exception exception)
             {
-                ref var ctx = ref ActiveThreadSession.vectorBasicContext;
-
-                (found, status) = DeleteWithContext(ref ctx, keyWithNamespace);
-            }
-
-            RestoreKeyLengthPrefix(keyData, keyLength);
-
-            if (found && status.IsCompletedSuccessfully)
-            {
-                return 1;
-            }
-            else
-            {
+                KeepCallbackException(exception);
                 return 0;
+            }
+            finally
+            {
+                RestoreKeyLengthPrefix(keyData, keyLength);
             }
 
             // Common delete code
@@ -485,47 +537,57 @@ namespace Garnet.server
 
             var keyWithNamespace = MakeVectorElementKey(context, keyData, keyLength);
 
-            VectorInput input = default;
-            input.Callback = dataCallback;
-            input.CallbackContext = dataCallbackContext;
-            input.WriteDesiredSize = (int)writeLength;
-
-            Status status;
-            if (InTransaction)
+            try
             {
-                // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
-                ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
+                VectorInput input = default;
+                input.Callback = dataCallback;
+                input.CallbackContext = dataCallbackContext;
+                input.WriteDesiredSize = (int)writeLength;
 
-                status = ctx.RMW(keyWithNamespace, ref input);
-                if (status.IsPending)
+                Status status;
+                if (InTransaction)
                 {
-                    VectorOutput ignored = new();
+                    // Locking in the transaction MUST have locked the Vector Set, so NO other thread can touch these namespaces
+                    ref var ctx = ref ActiveThreadSession.unsafeVectorNullLockingBasicContext;
 
-                    CompletePending(ref status, ref ignored, ref ctx);
+                    status = ctx.RMW(keyWithNamespace, ref input);
+                    if (status.IsPending)
+                    {
+                        VectorOutput ignored = new();
+
+                        CompletePending(ref status, ref ignored, ref ctx);
+                    }
+                }
+                else
+                {
+                    ref var ctx = ref ActiveThreadSession.vectorBasicContext;
+
+                    status = ctx.RMW(keyWithNamespace, ref input);
+                    if (status.IsPending)
+                    {
+                        VectorOutput ignored = new();
+
+                        CompletePending(ref status, ref ignored, ref ctx);
+                    }
+                }
+
+                if (status.IsCompletedSuccessfully)
+                {
+                    return 1;
+                }
+                else
+                {
+                    return 0;
                 }
             }
-            else
+            catch (Exception exception)
             {
-                ref var ctx = ref ActiveThreadSession.vectorBasicContext;
-
-                status = ctx.RMW(keyWithNamespace, ref input);
-                if (status.IsPending)
-                {
-                    VectorOutput ignored = new();
-
-                    CompletePending(ref status, ref ignored, ref ctx);
-                }
-            }
-
-            RestoreKeyLengthPrefix(keyData, keyLength);
-
-            if (status.IsCompletedSuccessfully)
-            {
-                return 1;
-            }
-            else
-            {
+                KeepCallbackException(exception);
                 return 0;
+            }
+            finally
+            {
+                RestoreKeyLengthPrefix(keyData, keyLength);
             }
         }
 

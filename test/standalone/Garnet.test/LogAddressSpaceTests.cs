@@ -61,6 +61,40 @@ namespace Garnet.test
         }
 
         [Test]
+        public void VectorSetWriteAtTheWriteLimitIsRefusedWithAnError()
+        {
+            // A vector-set update writes through callbacks that the native vector library calls. A refused write there must reach the client as
+            // the same error as any other write's; an exception that unwinds through the native frames ends the process on Linux.
+            var store = server.Provider.StoreWrapper.store;
+            store.addressLimitSpan = 64 * PageSize;
+            store.UpdateAddressLimits();
+
+            string response = null;
+            var numAdded = 0;
+            using (var client = TestUtils.CreateRequest())
+            {
+                for (; numAdded < 10000; numAdded++)
+                {
+                    response = Encoding.ASCII.GetString(client.SendCommand($"VADD vs VALUES 4 {numAdded} {numAdded + 1} {numAdded + 2} {numAdded + 3} elem{numAdded}"));
+                    if (!response.StartsWith(':'))
+                        break;
+                }
+            }
+            ClassicAssert.IsTrue(response.StartsWith("-ERR The log address space is full"), response);
+            ClassicAssert.Greater(numAdded, 0);
+
+            // The server still answers, and once the limits rise, vectors can be added again.
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            ClassicAssert.AreEqual(4, (int)db.Execute("VDIM", "vs"));
+
+            store.addressLimitSpan = LogAddress.kAddressLap;
+            store.UpdateAddressLimits();
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "vs", "VALUES", 4, -1, -2, -3, -4, "elemAfterRefusal"));
+            ClassicAssert.AreEqual(1, (int)db.Execute("VISMEMBER", "vs", "elemAfterRefusal"));
+        }
+
+        [Test]
         public void WriteAtTheWriteLimitIsRefusedWithAnError()
         {
             // Limit the log to 64 pages above the index floor; the write limit is then 56 pages above it.
