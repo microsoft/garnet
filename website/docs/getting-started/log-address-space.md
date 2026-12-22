@@ -12,18 +12,53 @@ when writes are refused.
 
 ## Why the limits exist
 
-The hash index, and the link from each record to the previous record of its hash chain, store only the low 47 bits of an address. Those
-bits identify an address exactly as long as every address that the index can refer to lies within 2^47 bytes. So the store keeps every
-address that the index refers to between the **index floor** and the index floor plus 2^47:
+Three kinds of fields store a log address in only 47 bits:
 
-* **Index floor**: the lowest address that the index may refer to. Garnet raises it to BeginAddress with an **index cleanup**, which
-  removes the index entries for records below BeginAddress. An index cleanup scans the whole hash index and empties the read cache, so
-  Garnet runs one only when BeginAddress has advanced far enough to matter (see [Index cleanup](#index-cleanup)).
+* each **hash index** entry, which refers to the newest record of a **hash chain** (the list of records whose keys share part of their hash);
+* each record's **link** to the previous record of its hash chain; and
+* the lists of deleted records whose space **revivification** may reuse.
+
+The read cache, an optional in-memory cache of records read from disk, also stores its addresses in hash index entries and in its records'
+links.
+
+Two addresses that differ by a multiple of 2^47 bytes (128 TiB, a **lap**) have the same low 47 bits, so the stored bits alone do not say
+which lap an address is in. When the store reads a stored address, it **expands** it: within a span of one lap that is known to hold the
+true address, it takes the one address whose low 47 bits are the stored bits. A **base address**, which the store already holds when it
+reads the field, fixes that span. Each kind of field has its own base address:
+
+| Stored address | Base address | Span that holds the true address | Why this base address |
+|---|---|---|---|
+| A record's link to the previous record of its chain | The address of the record that holds the link | The lap of addresses just below that record | A link always refers to an older record, at a lower address, and less than a lap lower. |
+| A main-log address in a hash index entry or a revivification list, or in the link from a read-cache record to the main log | The **index floor** | The lap of addresses that starts at the index floor | These fields are not inside a main-log record, so they have no main-log address of their own to count back from. The index floor is at or below every address that they hold. |
+| A read-cache address in a hash index entry | The read cache's lowest in-memory address (its HeadAddress) | Half a lap on each side of that address | The read cache's addresses are separate from the main log's. The read cache is held in memory, and its size is limited to less than half a lap, so all of its addresses are near its HeadAddress. |
+
+For example, in TiB, where a lap is 128 TiB: a record's link stores the address that it refers to modulo 128, and expanding the link
+subtracts the distance back from the record that holds it.
+
+* A record at 140 that links to a record at 130 stores 2. The distance back is (140 - 2) modulo 128 = 10, and 140 - 10 = 130.
+* A record at 140 that links to a record at 100 stores 100, although the low bits of 140 are 12. The distance back is (140 - 100) modulo
+  128 = 40, and 140 - 40 = 100.
+* A record at 31 that links to a record at 12 stores 12. The distance back is 19, and 31 - 19 = 12. Below 2^47, every stored address is
+  the address itself, as in earlier versions.
+
+**Why a record's link is not expanded from the index floor.** An [index cleanup](#index-cleanup) can remove old entries from the hash index
+and from revivification's lists, because both are in memory. It cannot rewrite the links held in records, which are in the log on disk as
+well as in memory. So a record can hold a link to a record that compaction removed long ago: an address below BeginAddress, possibly far
+below the index floor. Expanded from the index floor, that link would become an address a lap higher, which may hold a live record of
+another key. Expanded back from the record that holds it, the link becomes its true address, below BeginAddress, where a search of the
+chain stops. A record that revivification reuses gets a new link, to the newest record of the chain that it joins, and the store reuses a
+record only if its address is above that newest record; so the new link also points back by less than a lap. (When the reused record
+replaces the only record of its chain, its new link ends the chain instead.)
+
+So the store keeps every main-log address that these fields hold within one lap above the index floor:
+
+* **Index floor**: the lowest address that the hash index and revivification's lists may refer to. An **index cleanup** raises it to
+  BeginAddress; [Index cleanup](#index-cleanup) explains why a cleanup is needed and when Garnet runs one.
 * **Live span**: TailAddress minus BeginAddress, the span of addresses that hold the store's data.
 
 Moving BeginAddress forward is therefore what lets the log continue: compaction copies the live records from the oldest part of the log
 to the tail and then moves BeginAddress past them, and the next index cleanup raises the index floor, and with it every limit below.
-[Stored-Address Expansion](../dev/tsavorite/stored-address-expansion.md) describes how the store reads those 47-bit addresses back.
+[Stored-Address Expansion](../dev/tsavorite/stored-address-expansion.md) gives the exact rules, and why each one is exact.
 
 ## The limits
 
@@ -110,12 +145,38 @@ live span of 64 TiB.
 
 ### Index cleanup
 
-Garnet runs an index cleanup in the background:
+An index cleanup raises the index floor to BeginAddress, and so raises every limit.
 
-* when BeginAddress enters a later 16 TiB period than the index floor, so the index floor stays within 16 TiB of BeginAddress; and
+**Why it is needed.** Moving BeginAddress forward makes the records below it dead, but hash index entries that refer to those records
+remain until something removes them. BeginAddress cannot catch such an entry on its own. An entry's stored address is expanded from the
+index floor: while the entry's address is at or above the index floor, the entry expands to its true address, which is below BeginAddress,
+and a lookup treats the entry as absent. But if the index floor rose above the entry's address, the entry would expand to an address a lap
+higher, in the current lap: an address at or above BeginAddress, which may hold a record of another key. So the index floor may rise only
+once no entry below its new value remains. An index cleanup:
+
+1. empties the read cache, and keeps new records out of the read cache until step 4;
+2. scans the whole hash index, and removes every entry that refers below BeginAddress. The scan changes only hash index entries: it does not
+   follow the chains of records that the entries refer to;
+3. empties revivification's lists of reusable records, whose addresses are also expanded from the index floor; and
+4. raises the index floor to the BeginAddress that step 2 used, which raises the limits.
+
+**Why it empties the read cache.** The read cache's records link to one another, and the oldest read-cache record of a chain links to the
+newest main-log record of that chain. That last link is a main-log address that is expanded from the index floor, so it must not be below
+the new index floor either. Changing those links in place would race with the read cache's own updates, which add and remove read-cache
+records without locking the hash index. Emptying the read cache, and keeping new records out until the index floor has risen, removes every
+such link at once. Resizing the hash index empties the read cache in the same way. The read cache then refills as keys are read.
+
+**When Garnet runs one.** In the background:
+
+* when BeginAddress is 16 TiB or more above the index floor. A cleanup raises the index floor to BeginAddress, so the index floor stays less
+  than 16 TiB below BeginAddress, apart from any distance that BeginAddress advances while a cleanup runs; and
 * when a write is refused and a cleanup would raise the allocation limit, that is, when BeginAddress is at least a page above the index floor.
 
 Compaction also runs an index cleanup between its steps when it needs room for its copies.
+
+**Resizing the hash index** (with `CONFIG SET index`, or when Garnet grows the index on its own) is a separate operation, and does not clean
+up. It copies each index entry unchanged into the larger index, so every entry stays at or above the index floor. A resize and a cleanup
+never run at the same time: one that is requested while the other runs waits for it, or is tried again later.
 
 An index cleanup scans the whole hash index. A checkpoint (`SAVE`, `BGSAVE`, a scheduled checkpoint, or one for a replica's sync) or a
 `CONFIG SET index` that starts meanwhile waits for the cleanup to finish, and then runs.
