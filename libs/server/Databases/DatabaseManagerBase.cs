@@ -156,6 +156,11 @@ namespace Garnet.server
         /// </summary>
         protected bool Disposed;
 
+        /// <summary>
+        /// Whether <see cref="GetCompactionTypeToRun"/> has reported that it runs Lookup compaction in place of Scan compaction; nonzero once it has.
+        /// </summary>
+        int reportedLookupInPlaceOfScan;
+
         protected DatabaseManagerBase(StoreWrapper.DatabaseCreatorDelegate createDatabaseDelegate, StoreWrapper storeWrapper)
         {
             this.CreateDatabaseDelegate = createDatabaseDelegate;
@@ -542,7 +547,7 @@ namespace Garnet.server
                 if (isFromCheckpoint && StoreWrapper.serverOptions.CompactionFrequencySecs > 0) return;
 
                 await DoCompactionAsync(db, StoreWrapper.runtimeConfig.GetInt(ServerConfigType.COMPACTION_MAX_SEGMENTS), 1,
-                    StoreWrapper.runtimeConfig.GetEnum<LogCompactionType>(ServerConfigType.COMPACTION_TYPE),
+                    GetCompactionTypeToRun(StoreWrapper.runtimeConfig.GetEnum<LogCompactionType>(ServerConfigType.COMPACTION_TYPE)),
                     StoreWrapper.runtimeConfig.GetBool(ServerConfigType.COMPACTION_FORCE_DELETE));
             }
             catch (Exception ex)
@@ -552,6 +557,23 @@ namespace Garnet.server
                     db.AppendOnlyFile.Log.TailAddress, db.AppendOnlyFile.Log.CommittedUntilAddress, db.Id);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// The compaction type to run for the configured <paramref name="compactionType"/>: Lookup in place of Scan when range indexes are enabled.
+        /// Scan compaction copies each live record from a temporary copy that it holds outside the store, so it cannot hand PostCopyToTail the
+        /// source record from which a range index transfers its tree.
+        /// </summary>
+        /// <param name="compactionType">The configured compaction type.</param>
+        /// <returns>The compaction type to run.</returns>
+        LogCompactionType GetCompactionTypeToRun(LogCompactionType compactionType)
+        {
+            if (compactionType != LogCompactionType.Scan || !StoreWrapper.serverOptions.EnableRangeIndexPreview)
+                return compactionType;
+
+            if (Interlocked.Exchange(ref reportedLookupInPlaceOfScan, 1) == 0)
+                Logger?.LogWarning("Running Lookup compaction in place of the configured Scan compaction, because range indexes are enabled and Scan compaction cannot transfer a range index to the record it copies.");
+            return LogCompactionType.Lookup;
         }
 
         /// <summary>

@@ -150,7 +150,10 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="tempKv">The temporary store.</param>
         /// <param name="tempKvStartAddress">The temporary store's HeadAddress when it was created; it advances only when the store evicts.</param>
-        private void VerifyCompactionTempStoreKeptItsCopies(TsavoriteKV<TStoreFunctions, TAllocator> tempKv, long tempKvStartAddress)
+        private void VerifyCompactionTempStoreKeptItsCopies<TTempStoreFunctions, TTempAllocator>(TsavoriteKV<TTempStoreFunctions, TTempAllocator> tempKv,
+                long tempKvStartAddress)
+            where TTempStoreFunctions : IStoreFunctions
+            where TTempAllocator : IAllocator<TTempStoreFunctions>
         {
             if (tempKv.hlogBase.HeadAddress > tempKvStartAddress)
                 ThrowCompactionTempStoreEvicted(tempKv.hlogBase.GetTailAddress() - tempKvStartAddress);
@@ -160,6 +163,15 @@ namespace Tsavorite.core
         private void ThrowCompactionTempStoreEvicted(long copiedBytes)
             => throw new TsavoriteException($"Scan compaction stopped, leaving BeginAddress at {hlogBase.BeginAddress}: its temporary store evicted copies of "
                 + $"live records after {copiedBytes} bytes, which it keeps only in memory. Compact a smaller range, or use Lookup compaction.");
+
+        /// <summary>
+        /// Throw for a store whose allocator has no counterpart over <see cref="NoTriggerStoreFunctions{TStoreFunctions}"/>, which a temporary store
+        /// of copies, for Scan compaction or <see cref="Iterate{TInput, TOutput, TContext, TFunctions}(TFunctions, long)"/>, needs.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static void ThrowUnsupportedTemporaryStoreAllocator()
+            => throw new TsavoriteException($"A temporary store of copies supports an {nameof(ObjectAllocator<TStoreFunctions>)} or a "
+                + $"{nameof(SpanByteAllocator<TStoreFunctions>)}, not {typeof(TAllocator)}");
 
         /// <summary>Drain the pending copies to the tail, verifying that each one succeeded.</summary>
         /// <remarks>
@@ -236,8 +248,44 @@ namespace Tsavorite.core
             return untilAddress;
         }
 
+        /// <summary>
+        /// Scan compaction of the next chunk, up to <paramref name="untilAddress"/>. It first copies the live records of the chunk into a temporary
+        /// store in memory, which holds copies of this store's records and so runs none of this store's record triggers on them; see
+        /// <see cref="NoTriggerStoreFunctions{TStoreFunctions}"/>.
+        /// </summary>
+        /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>).</param>
+        /// <param name="untilAddress">Compact the log until this address.</param>
+        /// <returns>The address until which compaction was done.</returns>
         private long CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(TCompactionFunctions cf, long untilAddress)
             where TCompactionFunctions : ICompactionFunctions
+        {
+            // The temporary store's functions are a different type, so it needs an allocator over them of the same kind as this store's. For a
+            // struct TAllocator, the JIT resolves these type tests when it compiles this method.
+            var tempStoreFunctions = new NoTriggerStoreFunctions<TStoreFunctions>(storeFunctions);
+            if (typeof(TAllocator) == typeof(ObjectAllocator<TStoreFunctions>))
+                return CompactScanWithTemporaryStore<TInput, TOutput, TContext, TCompactionFunctions, NoTriggerStoreFunctions<TStoreFunctions>, ObjectAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(
+                    cf, untilAddress, tempStoreFunctions, static (settings, functions) => new(settings, functions));
+            if (typeof(TAllocator) == typeof(SpanByteAllocator<TStoreFunctions>))
+                return CompactScanWithTemporaryStore<TInput, TOutput, TContext, TCompactionFunctions, NoTriggerStoreFunctions<TStoreFunctions>, SpanByteAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(
+                    cf, untilAddress, tempStoreFunctions, static (settings, functions) => new(settings, functions));
+            ThrowUnsupportedTemporaryStoreAllocator();
+            return default;
+        }
+
+        /// <summary>
+        /// Scan compaction of the next chunk, up to <paramref name="untilAddress"/>, with a temporary store of the given types; see
+        /// <see cref="CompactScan{TInput, TOutput, TContext, TCompactionFunctions}"/>.
+        /// </summary>
+        /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>).</param>
+        /// <param name="untilAddress">Compact the log until this address.</param>
+        /// <param name="tempStoreFunctions">The temporary store's functions, which call no record trigger.</param>
+        /// <param name="tempAllocatorFactory">Creates the temporary store's allocator.</param>
+        /// <returns>The address until which compaction was done.</returns>
+        private long CompactScanWithTemporaryStore<TInput, TOutput, TContext, TCompactionFunctions, TTempStoreFunctions, TTempAllocator>(TCompactionFunctions cf,
+                long untilAddress, TTempStoreFunctions tempStoreFunctions, Func<AllocatorSettings, TTempStoreFunctions, TTempAllocator> tempAllocatorFactory)
+            where TCompactionFunctions : ICompactionFunctions
+            where TTempStoreFunctions : IStoreFunctions
+            where TTempAllocator : IAllocator<TTempStoreFunctions>
         {
             if (untilAddress > hlogBase.SafeReadOnlyAddress)
                 throw new TsavoriteException("Can compact only until Log.SafeReadOnlyAddress");
@@ -260,7 +308,7 @@ namespace Tsavorite.core
                 tempKVSettings.PageSize = scanCompactionTempPageSize;
             }
 
-            using (var tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, storeFunctions, allocatorFactory))
+            using (var tempKv = new TsavoriteKV<TTempStoreFunctions, TTempAllocator>(tempKVSettings, tempStoreFunctions, tempAllocatorFactory))
             using (var tempKvSession = tempKv.NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new()))
             {
                 var tempKvStartAddress = tempKv.hlogBase.HeadAddress;
@@ -306,8 +354,10 @@ namespace Tsavorite.core
 
                     // As long as there's no record of the same key whose address is >= untilAddress (scan boundary), we are safe to copy the old record
                     // to the tail. We don't know the actualAddress of the key in the main kv, but we it will not be below untilAddress.
+                    // The copy's address is in tempKv, not this store, so pass none: it would otherwise be taken for an address in this store, both by the
+                    // search for a newer record and by PostCopyToTail.
                     var iter3AsLogSource = iter3 as ISourceLogRecord;   // Can't use 'ref' on a 'using' variable
-                    var status = storebContext.CompactionCopyToTail(in iter3AsLogSource, iter3.CurrentAddress, untilAddress - 1);
+                    var status = storebContext.CompactionCopyToTail(in iter3AsLogSource, LogAddress.kInvalidAddress, untilAddress - 1);
                     if (status.IsPending)
                     {
                         if (++numPending > 256)
@@ -336,9 +386,18 @@ namespace Tsavorite.core
             return originalUntilAddress;
         }
 
-        private void ScanImmutableTailToRemoveFromTempKv<TInput, TOutput, TContext, TFunctions>(ref long untilAddress, long scanUntil,
-                BasicContext<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, BasicSessionLocker<TStoreFunctions, TAllocator>> tempbContext)
+        /// <summary>
+        /// Delete from the temporary store the keys of the records in [<paramref name="untilAddress"/>, <paramref name="scanUntil"/>) of this
+        /// store's log: a newer record of such a key lies outside the compacted range, so the copy of its older record must not be copied back.
+        /// </summary>
+        /// <param name="untilAddress">The address from which to scan; on return, the end of the last record scanned.</param>
+        /// <param name="scanUntil">The address to which to scan.</param>
+        /// <param name="tempbContext">The temporary store's context.</param>
+        private void ScanImmutableTailToRemoveFromTempKv<TInput, TOutput, TContext, TFunctions, TTempStoreFunctions, TTempAllocator>(ref long untilAddress, long scanUntil,
+                BasicContext<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TTempStoreFunctions, TTempAllocator, BasicSessionLocker<TTempStoreFunctions, TTempAllocator>> tempbContext)
             where TFunctions : ISessionFunctions<TInput, TOutput, TContext>
+            where TTempStoreFunctions : IStoreFunctions
+            where TTempAllocator : IAllocator<TTempStoreFunctions>
         {
             using var iter = Log.Scan(untilAddress, scanUntil);
             while (iter.GetNext())

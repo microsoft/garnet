@@ -23,7 +23,7 @@ The candidate segments for compaction are processed using some strategy, specifi
 `CompactionType` or `--compaction-type` switch. Available options are:
 * None: No compaction is performed.
 * Shift: The inactive segments are simply marked as ready for deletion.
-* Scan: The entire log is scanned to check which records in the candidate segments to be compacted are "live", and these live records are copied to the tail of the log (in memory).
+* Scan: The entire log is scanned to check which records in the candidate segments to be compacted are "live", and these live records are copied to the tail of the log (in memory). When range indexes are enabled, Garnet runs Lookup compaction in place of Scan, and logs a warning the first time it does: Scan compaction copies each record from a temporary copy, from which a range index cannot be transferred.
 * Lookup: For every record in the candidate segments to be compacted, we perform a random lookup to check if it is live. As before, the live records are copied to the tail of the log (in memory).
 
 Scan compaction copies the records of the range it compacts into a temporary store in memory. If they need more than that store's memory (about 16 GiB), the compaction stops with an error rather than lose records; use Lookup compaction for such a log. When compaction runs at a checkpoint (without `--compaction-freq`), that checkpoint fails too.

@@ -152,9 +152,10 @@ namespace Tsavorite.core
         /// <para>Only called when <see cref="CallPostCopyToTail"/> is true. Default implementation is a no-op.</para>
         /// </summary>
         /// <typeparam name="TSourceLogRecord">Source record type (in-memory log record or DiskLogRecord).</typeparam>
-        /// <param name="srcLogRecord">The source record that was copied from.</param>
+        /// <param name="srcLogRecord">The source record that was copied from. For <see cref="CompactionType.Scan"/> compaction this is a copy that the
+        /// compaction holds in its temporary store, so a change to it does not reach the source record.</param>
         /// <param name="srcLogicalAddress">Logical address of the source record (or
-        /// <see cref="LogAddress.kInvalidAddress"/> if not available, e.g. read-cache source).</param>
+        /// <see cref="LogAddress.kInvalidAddress"/> if not available, e.g. read-cache source, or <see cref="CompactionType.Scan"/> compaction).</param>
         /// <param name="dstLogRecord">The destination record at the tail (sealed).</param>
         /// <param name="dstLogicalAddress">Logical address of the destination record at the tail.</param>
         void PostCopyToTail<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long srcLogicalAddress,
