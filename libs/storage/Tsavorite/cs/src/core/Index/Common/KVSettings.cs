@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
@@ -212,6 +212,7 @@ namespace Tsavorite.core
         /// becomes true. Tsavorite does not compact the log on its own: the application compacts it to keep the live span well below the address
         /// limits (see <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.WriteLimitAddress"/>).
         /// </summary>
+        /// <remarks>Garnet currently has no option for this setting, so it uses the default.</remarks>
         public long CompactTriggerSpan = DefaultCompactTriggerSpan;
 
         /// <summary>Test hook: if nonzero, the span of addresses above the index floor that the log may allocate, instead of 2^47.</summary>
@@ -221,8 +222,8 @@ namespace Tsavorite.core
         /// a multiple of 2 log pages.</summary>
         internal long CompactionReserve;
 
-        /// <summary>Test hook: if nonzero, the advance of BeginAddress after which a background index cleanup runs, instead of 16 TiB.</summary>
-        internal long IndexCleanupPeriod;
+        /// <summary>Test hook: if nonzero, a background index cleanup runs when BeginAddress is this far or more above the index floor, instead of 16 TiB.</summary>
+        internal long IndexCleanupTriggerSpan;
 
         /// <summary>
         /// Default maximum size of a key stored inline in the in-memory portion of the main log; this is the maximum inline size for <see cref="RecordDataHeader.KeyLength"/>.
