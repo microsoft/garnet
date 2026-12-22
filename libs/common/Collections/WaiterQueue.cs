@@ -59,7 +59,7 @@ namespace Garnet.common
         public const int DefaultSpinCount = 10;
 
         /// <summary>
-        /// Default maximum number of ring-enqueue spin iterations.
+        /// Default maximum number of spin iterations that a request waits for a waiter slot while the waiter ring is full.
         /// </summary>
         public const int DefaultMaxEnqueueSpinCount = 10;
 
@@ -168,7 +168,7 @@ namespace Garnet.common
         /// <param name="ringPageSize">Number of waiter slots in each ring page. Must be a power of two.</param>
         /// <param name="ringPageCount">Number of pages in the waiter ring. Must be a power of two.</param>
         /// <param name="spinCount">Lock-free spin iterations before enqueueing and parking.</param>
-        /// <param name="maxEnqueueSpinCount">Maximum spin iterations while reserving a bounded FIFO slot.</param>
+        /// <param name="maxEnqueueSpinCount">Maximum spin iterations that a request waits for a waiter slot while the waiter ring is full.</param>
         public WaiterQueue(
             TThrottle throttle,
             int ringPageSize = DefaultRingPageSize,
@@ -251,7 +251,7 @@ namespace Garnet.common
         /// </summary>
         /// <param name="context">Resource request.</param>
         /// <param name="token">Token used to cancel the wait.</param>
-        /// <returns>A task whose result is false when bounded waiter-slot reservation fails; otherwise true after admission.</returns>
+        /// <returns>A task whose result is false when the waiter ring stays full for the enqueue spin limit; otherwise true after admission.</returns>
         public ValueTask<bool> AdmitAsync(in TContext context, CancellationToken token = default)
         {
             throttle.Validate(context);
@@ -274,7 +274,7 @@ namespace Garnet.common
         /// </summary>
         /// <param name="context">Resource request.</param>
         /// <param name="token">Token used to cancel the wait.</param>
-        /// <returns>False when bounded waiter-slot reservation fails; otherwise true after admission.</returns>
+        /// <returns>False when the waiter ring stays full for the enqueue spin limit; otherwise true after admission.</returns>
         public bool Admit(in TContext context, CancellationToken token = default)
         {
             throttle.Validate(context);

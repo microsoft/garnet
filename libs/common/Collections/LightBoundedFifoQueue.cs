@@ -55,7 +55,8 @@ namespace Garnet.common
         /// </summary>
         /// <param name="pageSize">Number of entries per page. Must be a power of two.</param>
         /// <param name="pageCount">Number of pages. Must be a power of two.</param>
-        /// <param name="maxSpinCount">Maximum spin iterations after the initial bounded-tail reservation attempt.</param>
+        /// <param name="maxSpinCount">Maximum number of spin iterations that <see cref="TryEnqueue"/> waits for the consumer to free an entry while
+        /// the queue is full; zero refuses an item as soon as the queue is full.</param>
         internal LightBoundedFifoQueue(
             int pageSize,
             int pageCount,
@@ -84,7 +85,11 @@ namespace Garnet.common
         /// Attempts to append an item.
         /// </summary>
         /// <param name="item">Item to append.</param>
-        /// <returns>False when bounded slot reservation does not succeed within the configured spin limit.</returns>
+        /// <returns>False when the queue stays full for the configured spin limit.</returns>
+        /// <remarks>
+        /// Only a full queue counts toward the spin limit. A reservation lost to another producer is retried at once: that producer took
+        /// an entry, so the producers as a whole make progress, and an item is refused only because the queue is full.
+        /// </remarks>
         internal bool TryEnqueue(T item)
         {
             ArgumentNullException.ThrowIfNull(item);
@@ -93,21 +98,25 @@ namespace Garnet.common
             try
             {
                 long address;
-                var spinner = new SpinWait();
+
+                // A refusal fails the caller's request, so wait for the consumer to free an entry of a full queue, with up to maxSpinCount
+                // progressive SpinWait steps.
+                var fullQueueWait = maxSpinCount > 0 ? ConfiguredSpinWait.BoundedProgressive(maxSpinCount) : default;
                 while (true)
                 {
                     var tail = Volatile.Read(ref tailAddress);
-                    if (tail - Volatile.Read(ref headAddress) < capacity &&
-                        Interlocked.CompareExchange(ref tailAddress, tail + 1, tail) == tail)
+                    if (tail - Volatile.Read(ref headAddress) < capacity)
                     {
-                        address = tail;
-                        break;
+                        if (Interlocked.CompareExchange(ref tailAddress, tail + 1, tail) == tail)
+                        {
+                            address = tail;
+                            break;
+                        }
+                        continue;
                     }
 
-                    if (spinner.Count >= maxSpinCount)
+                    if (maxSpinCount == 0 || !fullQueueWait.TryWait())
                         return false;
-
-                    spinner.SpinOnce();
                 }
 
                 ref var slot = ref buffer[address];
