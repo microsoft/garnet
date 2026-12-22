@@ -47,6 +47,8 @@ namespace Tsavorite.test.Revivification
     using ClassStoreFunctions = StoreFunctions<TestObjectKey.Comparer, DefaultRecordTriggers>;
 
     using LongAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparer, SpanByteRecordTriggers>>;
+    using LongModuloAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, SpanByteRecordTriggers>>;
+    using LongModuloStoreFunctions = StoreFunctions<LongKeyComparerModulo, SpanByteRecordTriggers>;
     using LongStoreFunctions = StoreFunctions<LongKeyComparer, SpanByteRecordTriggers>;
 
     using SpanByteStoreFunctions = StoreFunctions<RevivificationSpanByteComparer, SpanByteRecordTriggers>;
@@ -2555,6 +2557,187 @@ namespace Tsavorite.test.Revivification
                 tasks.Add(Task.Factory.StartNew(() => runUpdateThread(tid)));
             }
             Task.WaitAll([.. tasks]);
+        }
+    }
+
+    /// <summary>
+    /// Races an operation's allocation against the elision of the hash chain head that the operation read.
+    /// </summary>
+    [TestFixture]
+    class RevivificationChainHeadRaceTests : TestBase
+    {
+        // Keys k and k + HashModulo share a hash chain.
+        const long HashModulo = 100;
+        const long FillerKey = 2, KeyA = 1, KeyB = KeyA + HashModulo;
+        const long FillerValue = 2_000, ValueA = 1_000, ValueB = 101_000;
+        const int WaitTimeoutMs = 30_000;
+        const int MaxChainLength = 16;
+
+        /// <summary>
+        /// Holds the first Upsert of <paramref name="blockedKey"/> just before it allocates its new record, and records the address and
+        /// PreviousAddress of each record written for that key and the address of each record linked into its hash chain.
+        /// </summary>
+        internal sealed class BlockingUpsertFunctions(long blockedKey, ManualResetEventSlim allocationReached, ManualResetEventSlim allocationReleased)
+            : SimpleLongSimpleFunctions
+        {
+            int sizeQueryCount;
+
+            internal readonly List<(long address, long previousAddress)> writtenRecords = [];
+            internal readonly List<long> linkedAddresses = [];
+
+            // Upsert gets the new record's size immediately before it allocates the record.
+            public override RecordFieldInfo GetUpsertFieldInfo<TKey>(TKey key, ReadOnlySpan<byte> value, ref long input)
+            {
+                if (key.KeyBytes.AsRef<long>() == blockedKey && ++sizeQueryCount == 1)
+                {
+                    allocationReached.Set();
+                    _ = allocationReleased.Wait(WaitTimeoutMs);
+                }
+                return base.GetUpsertFieldInfo(key, value, ref input);
+            }
+
+            public override bool InitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input, ReadOnlySpan<byte> srcValue, ref long output, ref UpsertInfo upsertInfo)
+            {
+                if (dstLogRecord.Key.AsRef<long>() == blockedKey)
+                    writtenRecords.Add((upsertInfo.Address, dstLogRecord.Info.ExpandMainLogPreviousAddress(upsertInfo.Address)));
+                return base.InitialWriter(ref dstLogRecord, in sizeInfo, ref input, srcValue, ref output, ref upsertInfo);
+            }
+
+            public override void PostInitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input, ReadOnlySpan<byte> srcValue, ref long output, ref UpsertInfo upsertInfo)
+            {
+                if (dstLogRecord.Key.AsRef<long>() == blockedKey)
+                    linkedAddresses.Add(upsertInfo.Address);
+                base.PostInitialWriter(ref dstLogRecord, in sizeInfo, ref input, srcValue, ref output, ref upsertInfo);
+            }
+        }
+
+        private TsavoriteKV<LongModuloStoreFunctions, LongModuloAllocator> store;
+        private IDevice log;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "test.log"), deleteOnClose: true);
+            store = new(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                PageSize = 1L << 12,
+                LogMemorySize = 1L << 20,
+                RevivificationSettings = RevivificationSettings.PowerOf2Bins
+            }, StoreFunctions.Create(new LongKeyComparerModulo(HashModulo), SpanByteRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            store?.Dispose();
+            store = null;
+            log?.Dispose();
+            log = null;
+
+            OnTearDown();
+        }
+
+        /// <summary>
+        /// An Upsert of a key that is not in its hash chain raises its minimum revivification address to the chain head it read, and the
+        /// free list hands out an address equal to that minimum. If a Delete elides that head into the free list before the Upsert allocates,
+        /// the Upsert takes the head's own address and writes a record whose PreviousAddress is that same address. The hash entry no longer
+        /// holds the head, so the CAS that would link the record fails; the Upsert retries and links a well-formed record, and the
+        /// self-pointing record is never reachable.
+        /// </summary>
+        /// <remarks>
+        /// Normal contexts exclude this interleaving: Upsert, RMW and Delete hold the hash bucket's ephemeral exclusive lock from re-reading
+        /// the chain head through the CAS, and elision requires that lock. Both racing operations therefore use <c>UnsafeBasicNullLockingContext</c>,
+        /// which takes no locks and leaves exclusion to the caller; the test withholds that exclusion to force the interleaving.
+        /// </remarks>
+        [Test]
+        [Category(RevivificationCategory)]
+        public void FreeRecordAtTheChainHeadReadByTheOperationIsNeverLinked()
+        {
+            long fillerKeyNum = FillerKey, keyANum = KeyA, keyBNum = KeyB, fillerValue = FillerValue, valueA = ValueA;
+            var fillerKey = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref fillerKeyNum));
+            var keyA = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref keyANum));
+            var keyB = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref keyBNum));
+
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+            var bContext = session.BasicContext;
+
+            // The filler record, in another chain, puts A's record above the revivifiable boundary, so the chain head alone sets the Upsert's minimum.
+            var status = bContext.Upsert(fillerKey, SpanByte.FromPinnedVariable(ref fillerValue));
+            ClassicAssert.IsTrue(status.Record.Created, status.ToString());
+            status = bContext.Upsert(keyA, SpanByte.FromPinnedVariable(ref valueA));
+            ClassicAssert.IsTrue(status.Record.Created, status.ToString());
+
+            ClassicAssert.IsTrue(store.FindHashBucketEntryForKey(keyA, out var entry), "A has no hash entry");
+            var headAddress = entry.Address;
+            RevivificationTestUtils.AssertElidable(store, keyA);
+            ClassicAssert.Greater(headAddress, store.GetMinRevivifiableAddress(), "A's record is not above the revivifiable boundary");
+
+            using var allocationReached = new ManualResetEventSlim(false);
+            using var allocationReleased = new ManualResetEventSlim(false);
+            var functions = new BlockingUpsertFunctions(KeyB, allocationReached, allocationReleased);
+            using var raceSession = store.NewSession<TestSpanByteKey, long, long, Empty, BlockingUpsertFunctions>(functions);
+
+            // The Upsert of B reads A's record as its chain head, then waits just before it allocates.
+            var upsertTask = Task.Run(() =>
+            {
+                long keyNum = KeyB, valueNum = ValueB;
+                return raceSession.UnsafeBasicNullLockingContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref keyNum)), SpanByte.FromPinnedVariable(ref valueNum));
+            });
+
+            bool upsertReachedAllocation, headIsStillA;
+            Status deleteStatus;
+            int freeRecordCount;
+            try
+            {
+                upsertReachedAllocation = allocationReached.Wait(WaitTimeoutMs);
+
+                // A is the only record in its chain, so deleting it elides it and moves its address to the free list.
+                deleteStatus = session.UnsafeBasicNullLockingContext.Delete(keyA);
+                freeRecordCount = RevivificationTestUtils.GetFreeRecordCount(store);
+                headIsStillA = store.FindHashBucketEntryForKey(keyA, out entry) && entry.Address == headAddress;
+            }
+            finally
+            {
+                allocationReleased.Set();
+            }
+            ClassicAssert.IsTrue(upsertTask.Wait(WaitTimeoutMs), "The Upsert of B did not complete");
+            var upsertStatus = upsertTask.Result;
+
+            ClassicAssert.IsTrue(upsertReachedAllocation, "The Upsert of B did not reach record allocation");
+            ClassicAssert.IsTrue(deleteStatus.Found, deleteStatus.ToString());
+            ClassicAssert.AreEqual(1, freeRecordCount, "A's record was not moved to the free list");
+            ClassicAssert.IsFalse(headIsStillA, "A's record is still the head of its chain");
+
+            // The first attempt took A's address from the free list and wrote B's record there, pointing to itself.
+            ClassicAssert.GreaterOrEqual(functions.writtenRecords.Count, 2, "The Upsert of B did not retry");
+            ClassicAssert.AreEqual(headAddress, functions.writtenRecords[0].address, "The first attempt did not take A's address from the free list");
+            ClassicAssert.AreEqual(headAddress, functions.writtenRecords[0].previousAddress, "The first attempt's record does not point to itself");
+
+            // Only the retry's record is linked, and it heads B's chain.
+            ClassicAssert.IsTrue(upsertStatus.Record.Created, upsertStatus.ToString());
+            ClassicAssert.AreEqual(1, functions.linkedAddresses.Count, "Expected exactly one linked record");
+            ClassicAssert.IsTrue(store.FindHashBucketEntryForKey(keyB, out entry), "B has no hash entry");
+            ClassicAssert.AreEqual(functions.linkedAddresses[0], entry.Address, "The linked record does not head B's chain");
+
+            // B's chain ends without passing through a record that points to itself.
+            var address = entry.Address;
+            for (var length = 0; address >= store.Log.BeginAddress && address >= store.Log.HeadAddress; ++length)
+            {
+                ClassicAssert.Less(length, MaxChainLength, "B's hash chain does not end");
+                var previousAddress = LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(address)).ExpandMainLogPreviousAddress(address);
+                ClassicAssert.AreNotEqual(address, previousAddress, $"The record at {address} in B's hash chain points to itself");
+                address = previousAddress;
+            }
+
+            var (readStatus, output) = bContext.Read(keyB);
+            ClassicAssert.IsTrue(readStatus.Found, readStatus.ToString());
+            ClassicAssert.AreEqual(ValueB, output);
+            (readStatus, _) = bContext.Read(keyA);
+            ClassicAssert.IsTrue(readStatus.NotFound, readStatus.ToString());
         }
     }
 }
