@@ -188,6 +188,10 @@ namespace Tsavorite.test.epoch
                     workers[i].Start();
                 WaitForWaiters(contenderCount);
 
+                // Every contender is parked, and no holder releases a slot before go is set, so this thread has seen the table oversubscribed. Record
+                // that, because the sampler thread may not have run yet on a machine with few cores.
+                RecordMax(ref maxWaiters, epoch.TestHookWaiterCount);
+
                 go.Set();
 
                 foreach (var worker in workers)
