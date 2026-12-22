@@ -85,6 +85,21 @@ below the write limit:
 Compaction frees only the space held by records that a later write or a delete has replaced. If nearly all the data is live, compaction
 cannot move BeginAddress far: delete keys that are no longer needed, and then compact.
 
+### Open files on Linux
+
+On Linux, Garnet's default storage device keeps one file open for every segment of the log from the last truncation point to the tail:
+with the default 1 GiB segments, 1,024 files per TiB of live span. A store at the write limit can hold about 120 TiB, which is about
+123,000 segment files. If the process runs out of open files, a page write fails, and the store stalls: writes stop once its memory is
+full, and the server must be restarted. For a store with a large live span, either:
+
+* raise the process's hard open-file limit (`nofile`; for example `LimitNOFILE=` in a systemd unit, or `--ulimit nofile=` for Docker)
+  above the live span divided by the segment size, with room for connections and other files. .NET raises the soft limit to the hard
+  limit at startup, except in its Alpine Linux build, where the soft limit must be raised too; or
+* use larger segments (`--segment`), which divide the number of files.
+
+Systemd's default hard limit, 524,288, covers every live span that the limits allow with 1 GiB segments; a limit of 65,536 is reached at a
+live span of 64 TiB.
+
 ### When writes are refused
 
 1. Check `INFO STORE`: `Log.WriteHeadroom` is 0.
