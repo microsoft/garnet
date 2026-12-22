@@ -140,6 +140,11 @@ namespace Tsavorite.core
         /// <summary>The recovered BeginAddress. Replay installs no index entry below it, because recovery sets the index floor to it.</summary>
         internal readonly long beginAddress;
 
+        /// <summary>Create the options for recovering the log's records into the index.</summary>
+        /// <param name="fuzzyRegionStartAddress">The checkpoint's start address; a record at or above it may belong to the next version.</param>
+        /// <param name="undoNextVersion">Whether records of the next version at or above <paramref name="fuzzyRegionStartAddress"/> are undone:
+        /// invalidated, with their index entries restored to their previous addresses.</param>
+        /// <param name="beginAddress">The recovered BeginAddress; no index entry below it is installed.</param>
         internal RecoveryOptions(long fuzzyRegionStartAddress, bool undoNextVersion, long beginAddress)
         {
             this.fuzzyRegionStartAddress = fuzzyRegionStartAddress;
@@ -578,7 +583,7 @@ namespace Tsavorite.core
             // The rewound log reuses addresses, so free records of the old log must not be revivified, and the index floor starts over.
             RevivificationManager.ClearFreeRecordPool();
             SetIndexFloor(0);
-            RestartIndexCleanups();
+            ReenableIndexCleanups();
 
             // Reset system state
             stateMachineDriver.SetSystemState(SystemState.Make(Phase.REST, 1));

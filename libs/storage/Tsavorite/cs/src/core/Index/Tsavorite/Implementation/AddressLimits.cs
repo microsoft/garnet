@@ -21,8 +21,8 @@ namespace Tsavorite.core
         /// <summary>Default compaction reserve below the allocation limit: 8 TiB.</summary>
         internal const long DefaultCompactionReserve = 1L << 43;
 
-        /// <summary>Default advance of BeginAddress after which a background index cleanup runs: 16 TiB.</summary>
-        internal const long DefaultIndexCleanupPeriod = 1L << 44;
+        /// <summary>Default <see cref="indexCleanupTriggerSpan"/>: 16 TiB.</summary>
+        internal const long DefaultIndexCleanupTriggerSpan = 1L << 44;
 
         /// <summary>The longest wait between attempts to start an index cleanup while another state machine runs.</summary>
         const int MaxIndexCleanupRetryDelayMs = 100;
@@ -33,8 +33,8 @@ namespace Tsavorite.core
         /// <summary>The configured compaction reserve; <see cref="UpdateAddressLimits"/> uses less where a device ends the log sooner.</summary>
         internal long compactionReserve;
 
-        /// <summary>A background index cleanup runs when BeginAddress enters a later multiple of this than the index floor.</summary>
-        internal long indexCleanupPeriod;
+        /// <summary>A background index cleanup runs when BeginAddress is this far or more above the index floor.</summary>
+        internal long indexCleanupTriggerSpan;
 
         /// <summary>See <see cref="KVSettings.CompactTriggerSpan"/>.</summary>
         internal long compactTriggerSpan;
@@ -48,7 +48,7 @@ namespace Tsavorite.core
         /// <summary>Set while a background index cleanup is requested or running; see <see cref="RequestIndexCleanup"/>.</summary>
         int indexCleanupRequested;
 
-        /// <summary>Set when a refused append asks for an index cleanup although BeginAddress has not entered a later cleanup period.</summary>
+        /// <summary>Set when a refused append asks for an index cleanup, which then runs even if none is due (see <see cref="IsIndexCleanupDue"/>).</summary>
         int indexCleanupForced;
 
         /// <summary>The background task that runs requested index cleanups, if one has started.</summary>
@@ -95,11 +95,12 @@ namespace Tsavorite.core
         public bool IsCompactionNeeded => LiveSpan >= compactTriggerSpan;
 
         /// <summary>Validate the address-limit settings, and set the initial limits.</summary>
+        /// <param name="kvSettings">The store's settings: <see cref="KVSettings.CompactTriggerSpan"/>, and the test hooks that shrink the limits.</param>
         private void InitializeAddressLimits(KVSettings kvSettings)
         {
             addressLimitSpan = kvSettings.AddressLimitSpan > 0 ? kvSettings.AddressLimitSpan : kAddressLap;
             compactionReserve = kvSettings.CompactionReserve > 0 ? kvSettings.CompactionReserve : DefaultCompactionReserve;
-            indexCleanupPeriod = kvSettings.IndexCleanupPeriod > 0 ? kvSettings.IndexCleanupPeriod : DefaultIndexCleanupPeriod;
+            indexCleanupTriggerSpan = kvSettings.IndexCleanupTriggerSpan > 0 ? kvSettings.IndexCleanupTriggerSpan : DefaultIndexCleanupTriggerSpan;
             compactTriggerSpan = kvSettings.CompactTriggerSpan;
 
             var pageSize = hlogBase.GetPageSize();
@@ -140,15 +141,20 @@ namespace Tsavorite.core
         }
 
         /// <summary>The allocation limit for an index floor at <paramref name="floor"/>.</summary>
+        /// <param name="floor">The index floor that the limit is computed for.</param>
         private long GetAllocationLimitForFloor(long floor) => Math.Min(RoundDownToPage(floor + addressLimitSpan), hlogBase.deviceAddressLimit);
 
+        /// <summary>The start of the log page that holds <paramref name="address"/>.</summary>
+        /// <param name="address">A logical address in the main log.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private long RoundDownToPage(long address) => address - hlogBase.GetOffsetOnPage(address);
 
         /// <summary>Raise the index floor; an index cleanup calls this once no index entry or free-list entry below it remains.</summary>
+        /// <param name="floor">The new index floor; a value at or below the current floor leaves it unchanged.</param>
         internal void RaiseIndexFloor(long floor) => _ = Utility.MonotonicUpdate(ref indexFloor, floor, out _);
 
         /// <summary>Raise the safe index floor, and with it the address limits; an index cleanup calls this once every thread expands with a floor at or above it.</summary>
+        /// <param name="floor">The new safe index floor; a value at or below the current one leaves it, and the limits, unchanged.</param>
         internal void RaiseSafeIndexFloor(long floor)
         {
             if (Utility.MonotonicUpdate(ref safeIndexFloor, floor, out _))
@@ -156,6 +162,7 @@ namespace Tsavorite.core
         }
 
         /// <summary>Set both index floors and the address limits, for a store that is not running: after recovery, Reset, or the start of a log at an address.</summary>
+        /// <param name="floor">The index floor, which may be lower than the current one.</param>
         internal void SetIndexFloor(long floor)
         {
             Volatile.Write(ref indexFloor, floor);
@@ -163,7 +170,9 @@ namespace Tsavorite.core
             UpdateAddressLimits();
         }
 
-        /// <summary>An index cleanup's scan: clear the index entries and revivification free-list entries below <paramref name="targetFloor"/>.</summary>
+        /// <summary>An index cleanup's scan: clear the index entries below <paramref name="targetFloor"/>, and empty the revivification free lists.</summary>
+        /// <param name="targetFloor">The address to which the cleanup will raise the index floor.</param>
+        /// <param name="cancellationToken">Cancels the scan of the hash index; a cancelled scan throws <see cref="OperationCanceledException"/>.</param>
         internal void ClearAddressesBelowFloorTarget(long targetFloor, CancellationToken cancellationToken)
         {
             ClearIndexEntriesBelow(targetFloor, cancellationToken);
@@ -174,6 +183,10 @@ namespace Tsavorite.core
         /// Refuse an append at the write or delete limit. A read's copy to the tail is skipped with <see cref="OperationStatus.SUCCESS"/>; any other
         /// append throws <see cref="TsavoriteAddressSpaceFullException"/>.
         /// </summary>
+        /// <param name="isCopyToTail">Whether the append is a read's copy of its record to the tail, which is skipped rather than refused.</param>
+        /// <param name="isTombstone">Whether the append is a tombstone, which is refused at the delete limit rather than the write limit.</param>
+        /// <param name="status">The status of a skipped copy to the tail.</param>
+        /// <returns>False, for a skipped copy to the tail; any other append throws.</returns>
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool RefuseAppend(bool isCopyToTail, bool isTombstone, out OperationStatus status)
         {
@@ -195,25 +208,23 @@ namespace Tsavorite.core
                 + " advances; an index cleanup then raises the limits.");
         }
 
-        /// <summary>Start a background index cleanup if BeginAddress has entered a later index cleanup period than the index floor.</summary>
+        /// <summary>
+        /// Start a background index cleanup if one is due (see <see cref="IsIndexCleanupDue"/>). Called when BeginAddress advances: by
+        /// <see cref="LogAccessor{TStoreFunctions, TAllocator}.ShiftBeginAddress(long, bool, bool)"/>, and by page eviction in a store without a storage device.
+        /// </summary>
         internal void OnBeginAddressAdvanced()
         {
             if (IsIndexCleanupDue())
                 RequestIndexCleanup(force: false);
         }
 
-        /// <summary>Whether BeginAddress has entered a later multiple of <see cref="indexCleanupPeriod"/> than the index floor.</summary>
-        private bool IsIndexCleanupDue()
-        {
-            var floor = Volatile.Read(ref indexFloor);
-            var beginAddress = hlogBase.BeginAddress;
-            return beginAddress > floor && beginAddress / indexCleanupPeriod != floor / indexCleanupPeriod;
-        }
+        /// <summary>Whether BeginAddress is <see cref="indexCleanupTriggerSpan"/> or more above the index floor.</summary>
+        internal bool IsIndexCleanupDue() => hlogBase.BeginAddress - Volatile.Read(ref indexFloor) >= indexCleanupTriggerSpan;
 
         /// <summary>
-        /// Start a background task that runs index cleanups until the index floor is in BeginAddress's cleanup period, unless one is running. If
-        /// <paramref name="force"/> is set, it runs a cleanup even if BeginAddress is in the floor's cleanup period.
+        /// Start a background task that runs index cleanups until none is due (see <see cref="IsIndexCleanupDue"/>), unless one is running.
         /// </summary>
+        /// <param name="force">Run a cleanup even if none is due; a refused append sets this, because only a cleanup raises the limits.</param>
         internal void RequestIndexCleanup(bool force)
         {
             if (force)
@@ -223,6 +234,10 @@ namespace Tsavorite.core
             indexCleanupTask = Task.Run(RunRequestedIndexCleanupsAsync);
         }
 
+        /// <summary>
+        /// The background task that <see cref="RequestIndexCleanup"/> starts: run index cleanups while one is forced or due, until
+        /// <see cref="StopIndexCleanups"/> cancels them. A failed cleanup is logged and ends the task.
+        /// </summary>
         private async Task RunRequestedIndexCleanupsAsync()
         {
             var token = indexCleanupCts.Token;
@@ -256,12 +271,14 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Run an index cleanup: empty the read cache, clear the index entries and revivification free-list entries that refer below BeginAddress,
-        /// and raise the index floor to BeginAddress, which raises the address limits (see <see cref="WriteLimitAddress"/>). Tsavorite runs a cleanup
-        /// in the background when BeginAddress advances by 16 TiB and when an append is refused at a limit; this method is for operators and tests.
+        /// Run an index cleanup: empty the read cache, clear the index entries that refer below BeginAddress, empty the revivification free lists, and
+        /// raise the index floor to BeginAddress, which raises the address limits (see <see cref="WriteLimitAddress"/>). Tsavorite runs a cleanup in the
+        /// background when BeginAddress is 16 TiB or more above the index floor, and when an append is refused at a limit; this
+        /// method is for operators and tests.
         /// </summary>
         /// <remarks>A cleanup scans the whole hash index. It runs through the store's state machine driver, so if a checkpoint or another state
         /// machine is running, this waits for it to finish first.</remarks>
+        /// <param name="cancellationToken">Cancels the wait for the driver, or the cleanup's scan; a cancelled scan aborts the cleanup and throws.</param>
         /// <returns>False if the index floor is already at BeginAddress, so there is nothing to do; otherwise true once a cleanup has completed.</returns>
         public async Task<bool> RunIndexCleanupAsync(CancellationToken cancellationToken = default)
         {
@@ -300,8 +317,11 @@ namespace Tsavorite.core
             }
         }
 
-        /// <summary>Allow index cleanups again after <see cref="StopIndexCleanups"/>, for a store that continues after Reset.</summary>
-        private void RestartIndexCleanups()
+        /// <summary>
+        /// Allow index cleanups to be requested again after <see cref="StopIndexCleanups"/>, for a store that continues after Reset. This starts no
+        /// cleanup: the next advance of BeginAddress or refused append requests one if it is due (see <see cref="RequestIndexCleanup"/>).
+        /// </summary>
+        private void ReenableIndexCleanups()
         {
             indexCleanupCts = new();
             indexCleanupTask = null;
@@ -314,6 +334,8 @@ namespace Tsavorite.core
         /// truncated. The index floor starts there too, and the log device treats its segments below it as truncated. If
         /// <paramref name="readCacheStartAddress"/> is nonzero, the read cache's log starts there.
         /// </summary>
+        /// <param name="startAddress">The page-aligned address at which the log starts; its first record is at the page's first valid address.</param>
+        /// <param name="readCacheStartAddress">If nonzero, the page-aligned address at which the read cache's log starts.</param>
         internal void StartLogAtAddress(long startAddress, long readCacheStartAddress = 0)
         {
             // A store that the test hook started is still empty, and a test may start it elsewhere, lower included.
@@ -345,6 +367,7 @@ namespace Tsavorite.core
         /// Test hook: move the tail of a log whose records are all flushed and evicted up to <paramref name="pageStart"/>, a page-aligned address
         /// below the allocation limit, as if the addresses between had been written. BeginAddress, the index and the records on the device are kept.
         /// </summary>
+        /// <param name="pageStart">The page-aligned address to which the tail moves; the new tail is the page's first valid address.</param>
         internal void AdvanceLogTail(long pageStart)
         {
             var tailAddress = hlogBase.GetTailAddress();
@@ -389,6 +412,7 @@ namespace Tsavorite.core
         /// segment as truncated, as a store that truncated its log to that address would: a checkpoint written at any address passes recovery's
         /// check of the segments it needs, and a later truncation does not visit each segment below a high log.
         /// </summary>
+        /// <param name="recoveredBeginAddress">The BeginAddress of the checkpoint being recovered.</param>
         private void UndoTestLogStartForRecovery(long recoveredBeginAddress)
         {
             if (!IsEmptyAtTestLogStart())

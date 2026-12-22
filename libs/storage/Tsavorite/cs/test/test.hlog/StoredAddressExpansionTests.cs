@@ -38,7 +38,7 @@ namespace Tsavorite.test
         // The small limits: the log may use 128 pages above the index floor, of which the last 16 are the compaction reserve.
         const long SmallLimitSpan = 128 * PageSize;
         const long SmallReserve = 16 * PageSize;
-        const long SmallCleanupPeriod = 32 * PageSize;
+        const long SmallCleanupTriggerSpan = 32 * PageSize;
 
         TsavoriteKV<LongStoreFunctions, LongAllocator> store;
         IDevice log;
@@ -57,7 +57,7 @@ namespace Tsavorite.test
         }
 
         void CreateStore(bool useReadCache = false, long hashMod = HashMod, long indexSize = 1L << 16, long segmentSize = 1L << 30, long logMemorySize = 1L << 15,
-            RevivificationSettings revivificationSettings = null, long addressLimitSpan = 0, long compactionReserve = 0, long indexCleanupPeriod = 0,
+            RevivificationSettings revivificationSettings = null, long addressLimitSpan = 0, long compactionReserve = 0, long indexCleanupTriggerSpan = 0,
             long compactTriggerSpan = KVSettings.DefaultCompactTriggerSpan, IDevice device = null)
         {
             log = device ?? Devices.CreateLogDevice(Path.Join(MethodTestDir, "expansion.log"), deleteOnClose: true);
@@ -74,7 +74,7 @@ namespace Tsavorite.test
                 RevivificationSettings = revivificationSettings,
                 AddressLimitSpan = addressLimitSpan,
                 CompactionReserve = compactionReserve,
-                IndexCleanupPeriod = indexCleanupPeriod,
+                IndexCleanupTriggerSpan = indexCleanupTriggerSpan,
                 CompactTriggerSpan = compactTriggerSpan,
             }, StoreFunctions.Create(new LongKeyComparerModulo(hashMod), SpanByteRecordTriggers.Instance), (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
         }
@@ -82,7 +82,7 @@ namespace Tsavorite.test
         /// <summary>A store with the small limits, and an index large enough that the keys of a full store have short chains.</summary>
         void CreateSmallLimitStore()
             => CreateStore(hashMod: 0, indexSize: 1L << 20, logMemorySize: 1L << 16, addressLimitSpan: SmallLimitSpan, compactionReserve: SmallReserve,
-                indexCleanupPeriod: SmallCleanupPeriod);
+                indexCleanupTriggerSpan: SmallCleanupTriggerSpan);
 
         /// <summary>Start the empty store's log <paramref name="pages"/> pages below 2^47.</summary>
         void StartBelowLap(int pages, long readCacheStartAddress = 0)
@@ -316,8 +316,7 @@ namespace Tsavorite.test
             ClassicAssert.GreaterOrEqual(store.Log.BeginAddress, compactUntilAddress);
             VerifyKeys(session, ExpectedAfterChains);
 
-            // A cleanup raises the floor past the lap, and every entry still expands to its address. BeginAddress has entered a later cleanup period, so compaction
-            // has started one in the background, which this cleanup waits for.
+            // A cleanup raises the floor past the lap, and every entry still expands to its address.
             _ = store.RunIndexCleanupAsync().GetAwaiter().GetResult();
             ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
             ClassicAssert.Greater(store.IndexFloor, kAddressLap);
@@ -729,16 +728,16 @@ namespace Tsavorite.test
             // Without a storage device, eviction moves BeginAddress, so eviction starts index cleanups. The tail stays below the write limit, so no
             // refused append starts one.
             CreateStore(logMemorySize: 1L << 15, device: new NullDevice(), addressLimitSpan: SmallLimitSpan, compactionReserve: SmallReserve,
-                indexCleanupPeriod: SmallCleanupPeriod);
+                indexCleanupTriggerSpan: SmallCleanupTriggerSpan);
             var writeLimit = store.WriteLimitAddress;
             using var session = NewSession();
-            for (long key = 0; store.Log.BeginAddress < 2 * SmallCleanupPeriod; key++)
+            for (long key = 0; store.Log.BeginAddress < 2 * SmallCleanupTriggerSpan; key++)
                 ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
             ClassicAssert.Less(store.Log.TailAddress, writeLimit);
 
             // A cleanup raises the index floor before the limits, so wait for the write limit.
             WaitFor(() => store.WriteLimitAddress > writeLimit, "an index cleanup started by eviction to raise the write limit");
-            ClassicAssert.GreaterOrEqual(store.IndexFloor, SmallCleanupPeriod);
+            ClassicAssert.GreaterOrEqual(store.IndexFloor, SmallCleanupTriggerSpan);
             ClassicAssert.LessOrEqual(store.IndexFloor, store.Log.BeginAddress);
         }
 
@@ -810,7 +809,7 @@ namespace Tsavorite.test
             using var session = NewSession();
             var numKeys = InsertUntilRefused(session, 0);
 
-            // Truncating less than a cleanup period does not start a cleanup, so the limits stay where they were.
+            // Truncating by less than the cleanup trigger span does not start a cleanup, so the limits stay where they were.
             store.Log.ShiftBeginAddress(store.Log.BeginAddress + 8 * PageSize, snapToPageStart: true);
             ClassicAssert.Less(store.IndexFloor, store.Log.BeginAddress);
 
@@ -825,23 +824,34 @@ namespace Tsavorite.test
 
         [Test]
         [Category(TsavoriteKVTestCategory)]
-        public void BeginAddressCrossingCleanupPeriodStartsCleanup()
+        public void BeginAddressTriggerSpanAboveFloorStartsCleanup()
         {
             CreateSmallLimitStore();
             using var session = NewSession();
             const long numKeys = NumKeys * 4;
             for (long key = 0; key < numKeys; key++)
                 ClassicAssert.IsFalse(Upsert(session, key, key).IsFaulted);
-            ClassicAssert.Greater(store.Log.TailAddress, store.IndexFloor + SmallCleanupPeriod);
 
+            // Raise the index floor to an address that is not a multiple of the trigger span.
+            store.Log.ShiftBeginAddress(20 * PageSize, snapToPageStart: true);
+            ClassicAssert.IsFalse(store.IsIndexCleanupDue());
+            ClassicAssert.IsTrue(store.RunIndexCleanupAsync().GetAwaiter().GetResult());
             var floorBefore = store.IndexFloor;
-            var allocationLimitBefore = store.AllocationLimitAddress;
-            store.Log.ShiftBeginAddress(store.IndexFloor + SmallCleanupPeriod, snapToPageStart: true);
+            ClassicAssert.AreEqual(store.Log.BeginAddress, floorBefore);
+            ClassicAssert.Greater(store.Log.TailAddress, floorBefore + SmallCleanupTriggerSpan);
 
-            // A cleanup raises the index floor before the limits, so wait for the allocation limit.
+            // BeginAddress passes a multiple of the trigger span, but is less than the span above the floor, so no cleanup is due.
+            store.Log.ShiftBeginAddress(SmallCleanupTriggerSpan + PageSize, snapToPageStart: true);
+            ClassicAssert.Less(store.Log.BeginAddress - floorBefore, SmallCleanupTriggerSpan);
+            ClassicAssert.IsFalse(store.IsIndexCleanupDue());
+            ClassicAssert.AreEqual(floorBefore, store.IndexFloor);
+
+            // At the span above the floor a cleanup starts. It raises the index floor before the limits, so wait for the allocation limit.
+            var allocationLimitBefore = store.AllocationLimitAddress;
+            store.Log.ShiftBeginAddress(floorBefore + SmallCleanupTriggerSpan, snapToPageStart: true);
             WaitFor(() => store.AllocationLimitAddress > allocationLimitBefore, "the index cleanup to raise the allocation limit");
+            ClassicAssert.AreEqual(floorBefore + SmallCleanupTriggerSpan, store.Log.BeginAddress);
             ClassicAssert.AreEqual(store.Log.BeginAddress, store.IndexFloor);
-            ClassicAssert.Greater(store.IndexFloor, floorBefore);
             ClassicAssert.AreEqual(PageStart(store.IndexFloor + SmallLimitSpan), store.AllocationLimitAddress);
 
             // The keys whose records are below BeginAddress are gone, and the rest remain.
@@ -945,8 +955,8 @@ namespace Tsavorite.test
         public void CompactionAndCleanupRaceUpdates()
         {
             // Threads increment counters while compaction repeatedly moves BeginAddress, until it is past the lap, and cleanups raise the floor behind
-            // it, both from this thread and in the background each time BeginAddress enters a later cleanup period.
-            CreateStore(logMemorySize: 1L << 16, indexCleanupPeriod: 16 * PageSize);
+            // it, both from this thread and in the background each time BeginAddress is 16 pages above the index floor.
+            CreateStore(logMemorySize: 1L << 16, indexCleanupTriggerSpan: 16 * PageSize);
             StartBelowLap(16);
             const int numThreads = 4, numCounters = 512;
             using (var session = NewSession())
