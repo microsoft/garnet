@@ -1019,6 +1019,55 @@ namespace Garnet.test
             ClassicAssert.AreEqual(expectedBitmap, actualBitmap);
         }
 
+        // A source key that does not exist is a stream of zero bytes up to the length of the longest source.
+        [Test, Order(20)]
+        [Category("BITOP")]
+        public void BitOp_MissingSourceKey(
+            [Values(Bitwise.And, Bitwise.Or, Bitwise.Xor, Bitwise.Diff)] Bitwise op,
+            [Values(3, 512 + 32 + 3)] int length,
+            [Values(2, 3)] int srcKeyCount,
+            [Values(0, 1)] int missingIndex)
+        {
+            Func<byte, byte, byte> opFunc = op switch
+            {
+                Bitwise.And => static (a, b) => (byte)(a & b),
+                Bitwise.Or => static (a, b) => (byte)(a | b),
+                Bitwise.Xor => static (a, b) => (byte)(a ^ b),
+                Bitwise.Diff => static (a, b) => (byte)(a & ~b),
+
+                _ => throw new NotSupportedException()
+            };
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var srcKeys = new RedisKey[srcKeyCount];
+            var expectedBitmap = new byte[length];
+
+            for (var i = 0; i < srcKeyCount; i++)
+            {
+                srcKeys[i] = "src" + i;
+
+                var srcBitmap = new byte[length];
+                if (i != missingIndex)
+                {
+                    rng.NextBytes(srcBitmap);
+                    db.StringSet(srcKeys[i], srcBitmap);
+                }
+
+                if (i == 0)
+                    srcBitmap.AsSpan().CopyTo(expectedBitmap);
+                else
+                    ApplyBitop(ref expectedBitmap, srcBitmap, opFunc);
+            }
+
+            var size = db.StringBitOperation(op, "dst", srcKeys);
+            ClassicAssert.AreEqual(length, size);
+
+            byte[] actualBitmap = db.StringGet("dst");
+            ClassicAssert.AreEqual(expectedBitmap, actualBitmap);
+        }
+
         // Regression test for a use-after-fixed bug in the BITOP read callback:
         // for overflow values (byte[] > MaxInlineValueSize, default 4 KB) the callback used to
         // capture a pointer inside a `fixed` block and dereference it later from the BITOP
