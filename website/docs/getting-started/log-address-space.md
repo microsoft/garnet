@@ -109,9 +109,8 @@ Garnet does not compact on its own initiative. Configure compaction (see [Compac
 below the write limit:
 
 * Set `--compaction-type` to `Lookup`, especially for a store meant to run past 2^47. Near the limits, Lookup compaction works in steps
-  small enough that its copies always fit, even while writes continue. `Scan` compaction does not yet keep each copied record's ETag,
-  expiration or type. It copies the records of the range it compacts into a temporary store in memory, and stops with an error, rather than
-  lose records, when they need more than about 16 GiB. `Shift` moves
+  small enough that its copies always fit, even while writes continue. `Scan` compaction copies the records of the range it compacts into
+  a temporary store in memory, and stops with an error, rather than lose records, when they need more than about 16 GiB. `Shift` moves
   BeginAddress without copying live records, so it discards data.
 * Set `--compaction-max-segments`. Garnet compacts when the span from BeginAddress to the read-only part of the log exceeds that many
   segments, and compacts until it is one segment shorter. For example, with 1 GiB segments, 16384 segments keeps the live span near
