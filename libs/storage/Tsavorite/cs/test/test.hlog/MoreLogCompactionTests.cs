@@ -180,5 +180,39 @@ namespace Tsavorite.test
                 ClassicAssert.AreEqual(key, output);
             }
         }
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("Compaction")]
+        public void CompactionFromAnEpochProtectedThreadThrows([Values] CompactionType compactionType)
+        {
+            // Each copy to the tail acquires the epoch, which is not reentrant, so compaction refuses at once on a thread that holds it, before it
+            // copies anything or moves BeginAddress.
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+            var bContext = session.BasicContext;
+            for (long key = 0; key < 1000; key++)
+                _ = bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref key));
+            store.Log.FlushAndEvict(wait: true);
+
+            var beginAddress = store.Log.BeginAddress;
+            var tailAddress = store.Log.TailAddress;
+            var compactUntil = store.Log.SafeReadOnlyAddress;
+            store.epoch.Resume();
+            try
+            {
+                _ = Assert.Throws<TsavoriteException>(() => session.Compact(compactUntil, compactionType));
+            }
+            finally
+            {
+                store.epoch.Suspend();
+            }
+            ClassicAssert.AreEqual(beginAddress, store.Log.BeginAddress);
+            ClassicAssert.AreEqual(tailAddress, store.Log.TailAddress);
+
+            // From an unprotected thread the same compaction runs.
+            var compactedUntil = session.Compact(compactUntil, compactionType);
+            ClassicAssert.Greater(compactedUntil, beginAddress);
+            ClassicAssert.AreEqual(compactedUntil, store.Log.BeginAddress);
+        }
     }
 }
