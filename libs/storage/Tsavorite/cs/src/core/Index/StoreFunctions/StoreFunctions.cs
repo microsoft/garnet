@@ -32,6 +32,9 @@ namespace Tsavorite.core
 
         /// <summary>Optional checkpoint completion callback, set separately from ctor.</summary>
         Action checkpointCompletionCallback = () => { };
+
+        /// <summary>Whether no record trigger is called, as for a store that holds copies of another store's records; see <see cref="WithRecordTriggersDisabled"/>.</summary>
+        bool recordTriggersDisabled;
         #endregion Fields
 
         #region Key Comparer
@@ -75,64 +78,115 @@ namespace Tsavorite.core
 
         #region Record Triggers
         /// <inheritdoc/>
-        public readonly bool CallOnFlush => recordTriggers.CallOnFlush;
+        public readonly bool CallOnFlush => recordTriggers.CallOnFlush && !recordTriggersDisabled;
 
         /// <inheritdoc/>
-        public readonly bool CallOnEvict => recordTriggers.CallOnEvict;
+        public readonly bool CallOnEvict => recordTriggers.CallOnEvict && !recordTriggersDisabled;
 
         /// <inheritdoc/>
-        public readonly bool CallOnDiskRead => recordTriggers.CallOnDiskRead;
+        public readonly bool CallOnDiskRead => recordTriggers.CallOnDiskRead && !recordTriggersDisabled;
 
         /// <inheritdoc/>
-        public readonly bool CallPostCopyToTail => recordTriggers.CallPostCopyToTail;
+        public readonly bool CallPostCopyToTail => recordTriggers.CallPostCopyToTail && !recordTriggersDisabled;
 
         /// <inheritdoc/>
-        public readonly bool CallOnTruncate => recordTriggers.CallOnTruncate;
-
-        /// <inheritdoc/>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnDispose(ref LogRecord logRecord, DisposeReason reason) => recordTriggers.OnDispose(ref logRecord, reason);
+        public readonly bool CallOnTruncate => recordTriggers.CallOnTruncate && !recordTriggersDisabled;
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnDisposeDiskRecord(ref DiskLogRecord logRecord, DisposeReason reason) => recordTriggers.OnDisposeDiskRecord(ref logRecord, reason);
+        public readonly void OnDispose(ref LogRecord logRecord, DisposeReason reason)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnDispose(ref logRecord, reason);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnFlush(ref LogRecord logRecord, long logicalAddress) => recordTriggers.OnFlush(ref logRecord, logicalAddress);
+        public readonly void OnDisposeDiskRecord(ref DiskLogRecord logRecord, DisposeReason reason)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnDisposeDiskRecord(ref logRecord, reason);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnEvict(ref LogRecord logRecord, EvictionSource source) => recordTriggers.OnEvict(ref logRecord, source);
+        public readonly void OnFlush(ref LogRecord logRecord, long logicalAddress)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnFlush(ref logRecord, logicalAddress);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnDiskRead(ref LogRecord logRecord) => recordTriggers.OnDiskRead(ref logRecord);
+        public readonly void OnEvict(ref LogRecord logRecord, EvictionSource source)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnEvict(ref logRecord, source);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnRecovery(System.Guid checkpointToken) => recordTriggers.OnRecovery(checkpointToken);
+        public readonly void OnDiskRead(ref LogRecord logRecord)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnDiskRead(ref logRecord);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnRecoverySnapshotRead(ref LogRecord logRecord) => recordTriggers.OnRecoverySnapshotRead(ref logRecord);
+        public readonly void OnRecovery(System.Guid checkpointToken)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnRecovery(checkpointToken);
+        }
 
         /// <inheritdoc/>
-        public readonly void OnCheckpoint(CheckpointTrigger trigger, System.Guid checkpointToken) => recordTriggers.OnCheckpoint(trigger, checkpointToken);
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly void OnRecoverySnapshotRead(ref LogRecord logRecord)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnRecoverySnapshotRead(ref logRecord);
+        }
+
+        /// <inheritdoc/>
+        public readonly void OnCheckpoint(CheckpointTrigger trigger, System.Guid checkpointToken)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnCheckpoint(trigger, checkpointToken);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public readonly void PostCopyToTail<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long srcLogicalAddress,
                                                               ref LogRecord dstLogRecord, long dstLogicalAddress)
             where TSourceLogRecord : ISourceLogRecord, allows ref struct
-            => recordTriggers.PostCopyToTail(in srcLogRecord, srcLogicalAddress, ref dstLogRecord, dstLogicalAddress);
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.PostCopyToTail(in srcLogRecord, srcLogicalAddress, ref dstLogRecord, dstLogicalAddress);
+        }
 
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly void OnTruncate(long newBeginAddress) => recordTriggers.OnTruncate(newBeginAddress);
+        public readonly void OnTruncate(long newBeginAddress)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnTruncate(newBeginAddress);
+        }
 
         /// <inheritdoc/>
-        public readonly void OnFlushFailed(TsavoriteFlushFailedException exception) => recordTriggers.OnFlushFailed(exception);
+        public readonly void OnFlushFailed(TsavoriteFlushFailedException exception)
+        {
+            if (!recordTriggersDisabled)
+                recordTriggers.OnFlushFailed(exception);
+        }
+
+        /// <inheritdoc/>
+        public readonly IStoreFunctions WithRecordTriggersDisabled()
+        {
+            var storeFunctions = this;
+            storeFunctions.recordTriggersDisabled = true;
+            return storeFunctions;
+        }
         #endregion Record Triggers
 
         #region Checkpoint Completion

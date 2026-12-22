@@ -91,6 +91,14 @@ namespace Tsavorite.core
 
         /// <inheritdoc cref="IRecordTriggers.OnFlushFailed"/>
         void OnFlushFailed(TsavoriteFlushFailedException exception);
+
+        /// <summary>
+        /// Returns a copy of these store functions that calls none of the record triggers, for a store that holds copies of this store's
+        /// records, such as the temporary store of <see cref="CompactionType.Scan"/> compaction or of <c>ClientSession.Iterate</c>. The
+        /// application must not act on such a copy as on its own record: deleting the copy, for example, must not dispose of what the
+        /// original record still owns.
+        /// </summary>
+        IStoreFunctions WithRecordTriggersDisabled();
         #endregion Record Triggers
 
         #region Checkpoint Completion

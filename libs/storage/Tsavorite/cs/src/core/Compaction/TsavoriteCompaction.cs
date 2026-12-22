@@ -260,7 +260,9 @@ namespace Tsavorite.core
                 tempKVSettings.PageSize = scanCompactionTempPageSize;
             }
 
-            using (var tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, storeFunctions, allocatorFactory))
+            // The temporary store holds copies of this store's records, so it must not run this store's record triggers on them
+            var tempStoreFunctions = (TStoreFunctions)storeFunctions.WithRecordTriggersDisabled();
+            using (var tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, tempStoreFunctions, allocatorFactory))
             using (var tempKvSession = tempKv.NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new()))
             {
                 var tempKvStartAddress = tempKv.hlogBase.HeadAddress;
@@ -306,8 +308,10 @@ namespace Tsavorite.core
 
                     // As long as there's no record of the same key whose address is >= untilAddress (scan boundary), we are safe to copy the old record
                     // to the tail. We don't know the actualAddress of the key in the main kv, but we it will not be below untilAddress.
+                    // The copy's address is in tempKv, not this store, so pass none: it would otherwise be taken for an address in this store, both by the
+                    // search for a newer record and by PostCopyToTail.
                     var iter3AsLogSource = iter3 as ISourceLogRecord;   // Can't use 'ref' on a 'using' variable
-                    var status = storebContext.CompactionCopyToTail(in iter3AsLogSource, iter3.CurrentAddress, untilAddress - 1);
+                    var status = storebContext.CompactionCopyToTail(in iter3AsLogSource, LogAddress.kInvalidAddress, untilAddress - 1);
                     if (status.IsPending)
                     {
                         if (++numPending > 256)

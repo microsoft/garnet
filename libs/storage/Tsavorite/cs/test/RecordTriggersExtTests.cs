@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -36,7 +38,8 @@ namespace Tsavorite.test
         {
             public readonly ConcurrentBag<long> FlushAddresses = new();
             public readonly ConcurrentBag<long> TruncateAddresses = new();
-            public readonly ConcurrentBag<(long SrcAddr, long DstAddr)> PostCopyToTailEvents = new();
+            public readonly ConcurrentBag<(int Key, long SrcAddr, long DstAddr)> PostCopyToTailEvents = new();
+            public readonly ConcurrentBag<DisposeReason> Disposals = new();
 
             public bool CallOnFlushFlag;
             public bool CallOnTruncateFlag;
@@ -73,12 +76,13 @@ namespace Tsavorite.test
                                                                   ref LogRecord dstLogRecord, long dstLogicalAddress)
                 where TSourceLogRecord : ISourceLogRecord, allows ref struct
             {
-                events?.PostCopyToTailEvents.Add((srcLogicalAddress, dstLogicalAddress));
+                events?.PostCopyToTailEvents.Add((MemoryMarshal.Read<int>(dstLogRecord.Key), srcLogicalAddress, dstLogicalAddress));
             }
+
+            public readonly void OnDispose(ref LogRecord logRecord, DisposeReason reason) => events?.Disposals.Add(reason);
 
             // Explicit no-ops (rather than relying on the IRecordTriggers defaults) so calls through the
             // TRecordTriggers generic constraint resolve here instead of boxing to dispatch the DIMs.
-            public readonly void OnDispose(ref LogRecord logRecord, DisposeReason reason) { }
             public readonly void OnDisposeDiskRecord(ref DiskLogRecord logRecord, DisposeReason reason) { }
             public readonly void OnEvict(ref LogRecord logRecord, EvictionSource source) { }
             public readonly void OnDiskRead(ref LogRecord logRecord) { }
@@ -211,9 +215,9 @@ namespace Tsavorite.test
         // -- PostCopyToTail tests --
 
         /// <summary>
-        /// Verifies that <see cref="IRecordTriggers.PostCopyToTail"/> fires from compaction with
-        /// valid source and destination logical addresses (src in [oldBA, compactUntil],
-        /// dst at/above pre-compact tail).
+        /// Verifies that <see cref="IRecordTriggers.PostCopyToTail"/> fires from compaction once for each copied record, with the source record's
+        /// address for Lookup compaction and <see cref="LogAddress.kInvalidAddress"/> for Scan compaction, which copies from a copy in its temporary
+        /// store, and with the destination at or above the pre-compact tail.
         /// </summary>
         [Test, Category("TsavoriteKV"), Category("RecordTriggers"), Category("Compaction")]
         public void PostCopyToTailFiresFromCompaction([Values] CompactionType compactionType)
@@ -233,28 +237,56 @@ namespace Tsavorite.test
                 _ = bContext.Upsert(new TestObjectKey { key = i }, new TestObjectValue { value = i }, 0);
             }
 
+            // The address of each key's record in the range to be compacted
+            var sourceAddresses = new Dictionary<int, long>();
+            using (var iter = store.Log.Scan(store.Log.BeginAddress, compactUntil))
+            {
+                while (iter.GetNext())
+                    sourceAddresses.Add(MemoryMarshal.Read<int>(iter.Key), iter.CurrentAddress);
+            }
+
             // Snapshot pre-compact state.
-            var oldBA = store.Log.BeginAddress;
             var preCompactTail = store.Log.TailAddress;
             store.Log.FlushAndEvict(wait: true);
 
             session.Compact(compactUntil, compactionType);
 
-            ClassicAssert.Greater(events.PostCopyCount, 0,
-                $"PostCopyToTail should fire at least once for compacted records (got {events.PostCopyCount})");
-
-            // Every PostCopyToTail event should have:
-            //  - srcAddr in [oldBA, compactUntil]: source was below compactUntil at compaction time.
-            //  - dstAddr >= preCompactTail: record copied to the tail.
-            foreach (var (srcAddr, dstAddr) in events.PostCopyToTailEvents)
+            ClassicAssert.AreEqual(sourceAddresses.Count, events.PostCopyCount, "PostCopyToTail should fire once for each compacted record");
+            foreach (var (key, srcAddr, dstAddr) in events.PostCopyToTailEvents)
             {
-                ClassicAssert.GreaterOrEqual(srcAddr, oldBA,
-                    $"src addr {srcAddr} below pre-compact BeginAddress {oldBA}");
-                ClassicAssert.LessOrEqual(srcAddr, compactUntil,
-                    $"src addr {srcAddr} above compactUntil {compactUntil}");
+                var expectedSrcAddr = compactionType == CompactionType.Scan ? LogAddress.kInvalidAddress : sourceAddresses[key];
+                ClassicAssert.AreEqual(expectedSrcAddr, srcAddr, $"src addr of key {key}");
                 ClassicAssert.GreaterOrEqual(dstAddr, preCompactTail,
                     $"dst addr {dstAddr} should be at/after pre-compact tail {preCompactTail}");
             }
+        }
+
+        /// <summary>
+        /// Scan compaction copies the compacted range's records to a temporary store, and deletes the copy of a key whose tombstone it reaches.
+        /// Those are copies, so the store's record triggers must not see them: the application would take the deletion of a copy for the deletion
+        /// of its own record.
+        /// </summary>
+        [Test, Category("TsavoriteKV"), Category("RecordTriggers"), Category("Compaction")]
+        public void CompactionDoesNotRunTriggersOnTemporaryCopies([Values] CompactionType compactionType)
+        {
+            using var session = store.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, TestObjectFunctionsDelete>(new TestObjectFunctionsDelete());
+            var bContext = session.BasicContext;
+
+            const int N = 400;
+            for (var i = 0; i < N; i++)
+                _ = bContext.Upsert(new TestObjectKey { key = i }, new TestObjectValue { value = i }, 0);
+
+            // The records are on disk, so each delete appends a tombstone to the range to be compacted
+            store.Log.FlushAndEvict(wait: true);
+            for (var i = 0; i < N; i += 2)
+                _ = bContext.Delete(new TestObjectKey { key = i }, 0);
+            var compactUntil = store.Log.TailAddress;
+            store.Log.FlushAndEvict(wait: true);
+
+            events.Disposals.Clear();
+            _ = session.Compact(compactUntil, compactionType);
+
+            Assert.That(events.Disposals, Does.Not.Contain(DisposeReason.Deleted), "Compaction deleted no record of the store");
         }
 
         /// <summary>

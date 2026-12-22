@@ -98,7 +98,7 @@ namespace Tsavorite.core
             Debug.Assert(epoch.ThisInstanceProtected(), "This is called only from Compaction so the epoch should be protected");
             OperationState<TInput, TOutput, TContext> operationState = default;
             // Plumb the source logical address so PostCopyToTail can name per-flush snapshot files
-            // (used by RangeIndex's BfTree compaction path).
+            // (used by RangeIndex's BfTree compaction path). Scan compaction passes kInvalidAddress: its source is a copy in its temporary store.
             operationState.originalAddress = currentAddress;
 
             var keyHash = storeFunctions.GetKeyHashCode64(srcLogRecord);

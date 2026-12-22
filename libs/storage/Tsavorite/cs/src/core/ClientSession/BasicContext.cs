@@ -467,8 +467,9 @@ namespace Tsavorite.core
         /// <summary>
         /// Copy key and value to tail, succeed only if key is known to not exist in between expectedLogicalAddress and tail.
         /// </summary>
-        /// <param name="srcLogRecord"></param>
-        /// <param name="currentAddress">LogicalAddress of the record to be copied</param>
+        /// <param name="srcLogRecord">The record to copy.</param>
+        /// <param name="currentAddress">LogicalAddress of the record to be copied, or <see cref="LogAddress.kInvalidAddress"/> if it is a copy held outside
+        ///     this store, as in <see cref="CompactionType.Scan"/> compaction; passed to <see cref="IRecordTriggers.PostCopyToTail"/> as the source address</param>
         /// <param name="untilAddress">Lower-bound address (addresses are searched from tail (high) to head (low); do not search for "future records" earlier than this)</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal Status CompactionCopyToTail<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long currentAddress, long untilAddress)

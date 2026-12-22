@@ -87,7 +87,8 @@ namespace Tsavorite.core
                 loggerFactory = loggerFactory
             };
 
-            tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, store.storeFunctions, store.allocatorFactory);
+            // The temporary store holds copies of the store's records, so it must not run the store's record triggers on them
+            tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, (TStoreFunctions)store.storeFunctions.WithRecordTriggersDisabled(), store.allocatorFactory);
             tempKvSession = tempKv.NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions>(functions);
             tempbContext = tempKvSession.BasicContext;
             mainKvIter = store.Log.Scan(store.Log.BeginAddress, untilAddress);
