@@ -172,6 +172,21 @@ namespace Tsavorite.core
         /// <param name="newBeginAddress">The new BeginAddress. Application state tied to addresses
         /// strictly less than this value may be reclaimed.</param>
         void OnTruncate(long newBeginAddress) { }
+
+        /// <summary>
+        /// Called once for each failed write of a main-log page range to the device, before any operation can fail because of it. The log cannot
+        /// flush, and so cannot evict, past a failed range, and nothing retries the write: from then until the store is
+        /// restarted, every wait for the log to flush past the range, and every append that needs memory that only eviction past it would
+        /// free, throws <paramref name="exception"/>'s type, <see cref="TsavoriteFlushFailedException"/>. An application that would rather end
+        /// the process, for example so that a supervisor or cluster coordinator acts on its exit, can do so here.
+        /// <para>Called on the thread that completed the write, which may be an IO completion thread or a thread inside an operation on the
+        /// store: it must not block or call into the store. An exception that it throws is logged and otherwise ignored.</para>
+        /// <para>Not called for a log whose owner handles failed flushes itself, as <see cref="TsavoriteLog"/> does. Default implementation
+        /// is a no-op.</para>
+        /// </summary>
+        /// <param name="exception">Describes the failed range and the device's error; its <see cref="Exception.InnerException"/> is the
+        /// device's exception, if any.</param>
+        void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 
     /// <summary>
@@ -245,6 +260,9 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void OnTruncate(long newBeginAddress) { }
+
+        /// <inheritdoc/>
+        public void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 
     /// <summary>
@@ -317,5 +335,8 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void OnTruncate(long newBeginAddress) { }
+
+        /// <inheritdoc/>
+        public void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 }

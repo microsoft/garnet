@@ -31,6 +31,9 @@ namespace Tsavorite.core
 
             // logicalAddress less than 0 (RETRY_NOW) should already have been handled. We expect flushEvent to be signaled.
             Debug.Assert(logicalAddress == 0, "Expected RETRY_LATER");
+
+            // The allocation waits for a flush to free memory, which never happens once FlushedUntilAddress has stopped at a failed flush
+            allocator.ThrowIfFlushStoppedAtFailure();
             internalStatus = OperationStatus.ALLOCATE_FAILED;
             return false;
         }

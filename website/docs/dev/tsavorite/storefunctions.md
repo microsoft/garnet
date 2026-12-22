@@ -25,6 +25,7 @@ Because `IStoreFunctions` is intended to provide maximum inlining, Tsavorite doe
 - Serializers for Value objects. Due to limitations on type arguments, these must be passed as `Func<>` which creates the implementation instance, and because serialization is an expensive operation, we stay with the `IObjectSerializer` interfaces rather than clutter the `IStoreFunctions` interface with the Key and Value Serializer type args.
 - Record disposal (previously on `ISessionFunctions` as multiple methods, and now only a single method with a "reason" parameter).
 - Checkpoint completion callback (previously on `ISessionFunctions`).
+- Notification of a failed write of a main-log page range (`IRecordTriggers.OnFlushFailed`). The log cannot flush or evict past a failed range, and nothing retries the write, so from then until the store is restarted every wait for the log to flush past the range, and every append that needs memory that only eviction past it would free, throws `TsavoriteFlushFailedException`.
 
 Of course, because `TsavoriteKV` has the `TStoreFunctions` type parameter, this can be any type implemented by the caller, including a class instance (which would be slower).
 

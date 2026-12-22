@@ -88,6 +88,9 @@ namespace Tsavorite.core
 
         /// <inheritdoc cref="IRecordTriggers.OnTruncate"/>
         void OnTruncate(long newBeginAddress);
+
+        /// <inheritdoc cref="IRecordTriggers.OnFlushFailed"/>
+        void OnFlushFailed(TsavoriteFlushFailedException exception);
         #endregion Record Triggers
 
         #region Checkpoint Completion
