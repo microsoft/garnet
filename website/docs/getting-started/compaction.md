@@ -26,6 +26,8 @@ The candidate segments for compaction are processed using some strategy, specifi
 * Scan: The entire log is scanned to check which records in the candidate segments to be compacted are "live", and these live records are copied to the tail of the log (in memory).
 * Lookup: For every record in the candidate segments to be compacted, we perform a random lookup to check if it is live. As before, the live records are copied to the tail of the log (in memory).
 
+Scan compaction copies the records of the range it compacts into a temporary store in memory. If they need more than that store's memory (about 16 GiB), the compaction stops with an error rather than lose records; use Lookup compaction for such a log. When compaction runs at a checkpoint (without `--compaction-freq`), that checkpoint fails too.
+
 ## Segment Deletion
 
 After the compaction strategy is applied on the candidate segments, they are inactive and eligible for deletion. However, the inactive segments are not 

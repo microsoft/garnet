@@ -132,6 +132,35 @@ namespace Tsavorite.core
         private static void ThrowPendingCompactionCopyFailed(long count)
             => throw new TsavoriteException($"Compaction had {count} pending copy(s) to the tail end without completing successfully");
 
+        /// <summary>
+        /// The in-memory log size of Scan compaction's temporary store, if nonzero; otherwise the default of <see cref="KVSettings.LogMemorySize"/>.
+        /// Tests make it small so that the temporary store evicts.
+        /// </summary>
+        internal long scanCompactionTempLogMemorySize;
+
+        /// <summary>
+        /// The page size of Scan compaction's temporary store, used with <see cref="scanCompactionTempLogMemorySize"/> when that is nonzero.
+        /// </summary>
+        internal long scanCompactionTempPageSize;
+
+        /// <summary>
+        /// Fail a Scan compaction chunk whose temporary store has started to evict. The temporary store keeps its copies only in memory, over a
+        /// <see cref="NullDevice"/>, so an evicted copy is lost: the copy loop would not see it, and shifting BeginAddress past its original would
+        /// lose the record. The chunks before this one have already shifted BeginAddress; this one leaves it where it is.
+        /// </summary>
+        /// <param name="tempKv">The temporary store.</param>
+        /// <param name="tempKvStartAddress">The temporary store's HeadAddress when it was created; it advances only when the store evicts.</param>
+        private void VerifyCompactionTempStoreKeptItsCopies(TsavoriteKV<TStoreFunctions, TAllocator> tempKv, long tempKvStartAddress)
+        {
+            if (tempKv.hlogBase.HeadAddress > tempKvStartAddress)
+                ThrowCompactionTempStoreEvicted(tempKv.hlogBase.GetTailAddress() - tempKvStartAddress);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ThrowCompactionTempStoreEvicted(long copiedBytes)
+            => throw new TsavoriteException($"Scan compaction stopped, leaving BeginAddress at {hlogBase.BeginAddress}: its temporary store evicted copies of "
+                + $"live records after {copiedBytes} bytes, which it keeps only in memory. Compact a smaller range, or use Lookup compaction.");
+
         /// <summary>Drain the pending copies to the tail, verifying that each one succeeded.</summary>
         /// <remarks>
         /// Two checks are needed because a pending op that ends faulted leaves no trace in the outputs: the drain transfers to
@@ -225,10 +254,16 @@ namespace Tsavorite.core
                 LogDevice = new NullDevice(),
                 ObjectLogDevice = new NullDevice()
             };
+            if (scanCompactionTempLogMemorySize > 0)
+            {
+                tempKVSettings.LogMemorySize = scanCompactionTempLogMemorySize;
+                tempKVSettings.PageSize = scanCompactionTempPageSize;
+            }
 
             using (var tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, storeFunctions, allocatorFactory))
             using (var tempKvSession = tempKv.NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new()))
             {
+                var tempKvStartAddress = tempKv.hlogBase.HeadAddress;
                 var tempbContext = tempKvSession.BasicContext;
                 using (var iter1 = Log.Scan(hlogBase.BeginAddress, untilAddress))
                 {
@@ -251,6 +286,7 @@ namespace Tsavorite.core
                 var scanUntil = hlogBase.SafeReadOnlyAddress;
                 if (untilAddress < scanUntil)
                     ScanImmutableTailToRemoveFromTempKv(ref untilAddress, scanUntil, tempbContext);
+                VerifyCompactionTempStoreKeptItsCopies(tempKv, tempKvStartAddress);
 
                 var numPending = 0;
                 using var iter3 = tempKv.Log.Scan(tempKv.Log.BeginAddress, tempKv.Log.TailAddress);
@@ -285,6 +321,9 @@ namespace Tsavorite.core
                 }
                 if (numPending > 0)
                     CompletePendingCompactionCopies(storeSession);
+
+                // The copy loop's scans of the immutable tail add deletions to the temporary store, which can make it evict copies the loop has not reached.
+                VerifyCompactionTempStoreKeptItsCopies(tempKv, tempKvStartAddress);
             }
 
             // Only reached when every record in the range was copied: a failed copy throws, leaving BeginAddress unchanged so no
