@@ -231,19 +231,26 @@ namespace Garnet.test
             using var queue = new WaiterQueue<ResourceThrottle, ResourceRequest>(throttle, ringPageCount: 8, spinCount: 0);
             var request = new ResourceRequest(1);
             var waiters = new Task[waiterCount];
+            var refused = 0;
 
             for (var i = 0; i < waiters.Length; i++)
             {
                 waiters[i] = Task.Run(async () =>
                 {
-                    await queue.AdmitAsync(request).ConfigureAwait(false);
+                    if (!await queue.AdmitAsync(request).ConfigureAwait(false))
+                    {
+                        _ = Interlocked.Increment(ref refused);
+                        return;
+                    }
                     queue.Release(request);
                 });
             }
 
+            // The ring holds 256 waiters, so no request may be refused.
             ClassicAssert.IsTrue(
-                SpinWait.SpinUntil(() => queue.WaiterCount == waiterCount, TimeSpan.FromSeconds(5)),
-                "Not all requests entered the waiter queue.");
+                SpinWait.SpinUntil(() => queue.WaiterCount + Volatile.Read(ref refused) == waiterCount, TimeSpan.FromSeconds(5)),
+                $"Not all requests entered the waiter queue: queued={queue.WaiterCount}, refused={Volatile.Read(ref refused)}.");
+            ClassicAssert.AreEqual(0, Volatile.Read(ref refused), "Requests were refused although the waiter ring had room.");
 
             throttle.Blocked = false;
             Parallel.For(0, 16, _ => queue.Drain());

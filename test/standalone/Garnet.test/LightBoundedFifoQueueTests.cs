@@ -101,6 +101,42 @@ namespace Garnet.test
         }
 
         [Test]
+        public void ContendedEnqueueWithRoomIsNotRefused()
+        {
+            // With a spin limit of zero, only a full queue may refuse an item; a reservation lost to another producer is retried.
+            const int rounds = 20;
+            using var queue = new LightBoundedFifoQueue<string>(pageSize: 64, pageCount: 16, maxSpinCount: 0);
+            var producerCount = Math.Max(4, Environment.ProcessorCount);
+            var itemsPerProducer = queue.Capacity / producerCount;
+
+            for (var round = 0; round < rounds; round++)
+            {
+                var refused = 0;
+                using var start = new Barrier(producerCount);
+                var producers = new Task[producerCount];
+                for (var p = 0; p < producerCount; p++)
+                {
+                    producers[p] = Task.Factory.StartNew(() =>
+                    {
+                        start.SignalAndWait();
+                        for (var i = 0; i < itemsPerProducer; i++)
+                        {
+                            if (!queue.TryEnqueue("item"))
+                                _ = Interlocked.Increment(ref refused);
+                        }
+                    }, TaskCreationOptions.LongRunning);
+                }
+                Task.WaitAll(producers);
+
+                ClassicAssert.AreEqual(0, refused, $"Round {round}: items were refused while the queue had room");
+                ClassicAssert.AreEqual(producerCount * itemsPerProducer, queue.Count);
+                while (queue.TryDequeue(out _))
+                {
+                }
+            }
+        }
+
+        [Test]
         public void CompleteAddingRetainsPublishedItems()
         {
             using var queue = new LightBoundedFifoQueue<string>(pageSize: 1, pageCount: 2, maxSpinCount: 10);
