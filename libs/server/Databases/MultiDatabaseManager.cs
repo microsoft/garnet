@@ -736,8 +736,8 @@ namespace Garnet.server
 
                 var databaseMapSnapshot = databases.Map;
                 var enableAof = StoreWrapper.serverOptions.EnableAOF;
-                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true);
-                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true);
+                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true) { ItemBroker = db2.ItemBroker };
+                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true) { ItemBroker = db1.ItemBroker };
 
                 onlySession?.TrySwapDatabaseSessions(dbId1, dbId2);
             }

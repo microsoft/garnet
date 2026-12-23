@@ -621,9 +621,9 @@ namespace Garnet.server
                     return true;
                 }
 
-                if (session.storeWrapper?.itemBroker is not null)
+                if (session.storageSession?.itemBroker is not null)
                 {
-                    var isBlocked = session.storeWrapper.itemBroker.TryGetObserver(session.ObjectStoreSessionID, out var observer);
+                    var isBlocked = session.storageSession.itemBroker.TryGetObserver(session.ObjectStoreSessionID, out var observer);
 
                     if (!isBlocked)
                     {
