@@ -51,7 +51,8 @@ namespace Garnet.server
         public GarnetAppendOnlyFile AppendOnlyFile { get; }
 
         /// <summary>
-        /// Version map
+        /// Version map of the watched keys. All copies of a database share it, as they share the store, so that WATCH
+        /// notices the changes made through any of them.
         /// </summary>
         public WatchVersionMap VersionMap { get; }
 
@@ -142,6 +143,7 @@ namespace Garnet.server
             StoreIndexMaxedOut = storeIndexMaxedOut;
             VectorManager = vectorManager;
             RangeIndexManager = rangeIndexManager;
+            VersionMap = new WatchVersionMap(DefaultVersionMapSize);
         }
 
         public GarnetDatabase(int id, GarnetDatabase srcDb, bool enableAof, bool copyLastSaveData = false) : this()
@@ -156,6 +158,7 @@ namespace Garnet.server
             StoreIndexMaxedOut = srcDb.StoreIndexMaxedOut;
             VectorManager = srcDb.VectorManager;
             RangeIndexManager = srcDb.RangeIndexManager;
+            VersionMap = srcDb.VersionMap;
             FlushLock = srcDb.FlushLock;
 
             if (copyLastSaveData)
@@ -168,7 +171,6 @@ namespace Garnet.server
 
         public GarnetDatabase()
         {
-            VersionMap = new WatchVersionMap(DefaultVersionMapSize);
             LastSaveStoreTailAddress = 0;
             LastSaveTime = DateTimeOffset.FromUnixTimeSeconds(0);
 
