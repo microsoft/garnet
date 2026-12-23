@@ -430,6 +430,11 @@ namespace Garnet.server
 
                         // Delete the old key
                         _ = DELETE(oldKey, ref context);
+
+                        // A client may be blocked on the new key, waiting for the list or sorted set it now holds
+                        if (logRecord.DataHeader.ValueIsObject)
+                            itemBroker?.HandleCollectionUpdate(newKey.ToArray());
+
                         return GarnetStatus.OK;
                     }
 
