@@ -2472,8 +2472,9 @@ namespace Garnet.test
 
         [Test, Order(31)]
         [Category("BITFIELD")]
-        public void BitmapGrowKeepsExpirationTest([Values("SETBIT", "BITFIELD")] string cmd, [Values(1, 8192)] int length, [Values] bool roomInRecord)
+        public void BitmapGrowKeepsExpirationTest([Values("SETBIT", "BITFIELD")] string cmd, [Values(1, 2 << 20)] int length, [Values] bool roomInRecord)
         {
+            // The longer value exceeds the default inline limit of 1 MiB, so it is stored outside the record
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase(0);
 
