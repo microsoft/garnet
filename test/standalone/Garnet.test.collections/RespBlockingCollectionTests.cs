@@ -1915,6 +1915,26 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// A client blocked in database 0 is served by a client that connects after the first use of another database.
+        /// </summary>
+        [Test]
+        public async Task BlockedClientIsServedAfterFirstUseOfAnotherDatabase()
+        {
+            const string key = "waited-key";
+
+            await using var redis0 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var waiter = redis0.GetDatabase(0).ExecuteAsync("BLPOP", key, "30");
+            await Task.Delay(300);
+
+            await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            _ = await redis1.GetDatabase(1).KeyExistsAsync(key);
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            _ = await redis.GetDatabase(0).ListRightPushAsync(key, "item");
+            CollectionAssert.AreEqual(new[] { key, "item" }, (string[])await waiter.WaitAsync(NonBlockingReplyTimeout));
+        }
+
+        /// <summary>
         /// CLIENT UNBLOCK ends the wait of the client it names, not that of a client of another database.
         /// </summary>
         [Test]

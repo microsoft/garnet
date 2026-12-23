@@ -1012,7 +1012,8 @@ namespace Garnet.server
             switch (src)
             {
                 case SingleDatabaseManager sdbm:
-                    var defaultDbCopy = new GarnetDatabase(0, sdbm.DefaultDatabase, enableAof);
+                    // The copy takes the place of a database in use, whose clients may be blocked
+                    var defaultDbCopy = new GarnetDatabase(0, sdbm.DefaultDatabase, enableAof) { ItemBroker = sdbm.DefaultDatabase.ItemBroker };
                     sizeTrackersStarted = sdbm.SizeTracker?.IsStarted ?? false;
                     TryAddDatabase(0, defaultDbCopy);
                     return;
