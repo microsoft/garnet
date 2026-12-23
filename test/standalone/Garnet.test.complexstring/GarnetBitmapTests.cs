@@ -2470,6 +2470,36 @@ namespace Garnet.test
             }
         }
 
+        [Test, Order(31)]
+        [Category("BITFIELD")]
+        public void BitmapGrowKeepsExpirationTest([Values("SETBIT", "BITFIELD")] string cmd, [Values(1, 8192)] int length, [Values] bool roomInRecord)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            const string key = "bitmap";
+            var newLength = length + 8;
+            var expireTime = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds();
+
+            var expectedBitmap = new byte[newLength];
+            rng.NextBytes(expectedBitmap.AsSpan(0, length));
+
+            // Overwriting a longer value leaves unused space in the record
+            if (roomInRecord)
+                ClassicAssert.IsTrue(db.StringSet(key, new byte[length + 64]));
+            ClassicAssert.IsTrue(db.StringSet(key, expectedBitmap[..length]));
+            ClassicAssert.IsTrue((bool)db.Execute("PEXPIREAT", key, expireTime));
+
+            // Set the last bit of the longer value
+            _ = cmd == "SETBIT"
+                ? db.Execute(cmd, key, (newLength * 8) - 1, 1)
+                : db.Execute(cmd, key, "SET", "u8", $"#{newLength - 1}", 1);
+            expectedBitmap[^1] = 1;
+
+            ClassicAssert.AreEqual(expireTime, (long)db.Execute("PEXPIRETIME", key));
+            ClassicAssert.AreEqual(expectedBitmap, (byte[])db.StringGet(key));
+        }
+
         [Test, Order(32)]
         [Category("BITMAPPROC")]
         public void BitmapCmdsProcedureTest()
