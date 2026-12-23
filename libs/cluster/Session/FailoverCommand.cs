@@ -14,6 +14,7 @@ namespace Garnet.cluster
         {
             var replicaAddress = string.Empty;
             var replicaPort = 0;
+            var hasTarget = false;
             var timeout = -1;
             var abort = false;
             var force = false;
@@ -35,6 +36,8 @@ namespace Garnet.cluster
                 switch (failoverOption)
                 {
                     case FailoverOption.TO:
+                        hasTarget = true;
+
                         // 1. Address
                         replicaAddress = parseState.GetString(currTokenIdx++);
 
@@ -82,7 +85,7 @@ namespace Garnet.cluster
             }
 
             // Validate failing over node config
-            if (replicaPort != 0 || replicaAddress != string.Empty)
+            if (hasTarget)
             {
                 var replicaNodeId = clusterProvider.clusterManager.CurrentConfig.GetWorkerNodeIdFromAddress(replicaAddress, replicaPort) ??
                     clusterProvider.clusterManager.CurrentConfig.GetWorkerNodeIdFromAddressOrHostname(replicaAddress, replicaPort);

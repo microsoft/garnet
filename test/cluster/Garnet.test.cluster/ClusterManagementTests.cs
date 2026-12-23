@@ -1003,6 +1003,12 @@ namespace Garnet.test.cluster
                 ClassicAssert.AreEqual("ERR Unknown endpoint", errorMsg);
             }
 
+            // Empty target rejected, not taken as a missing target
+            {
+                var errorMsg = (string)context.clusterTestUtils.Execute(endpoint, "FAILOVER", ["TO", "", "0"]);
+                ClassicAssert.AreEqual("ERR Unknown endpoint", errorMsg);
+            }
+
             // No target and no replica to choose from
             {
                 var errorMsg = (string)context.clusterTestUtils.Execute(endpoint, "FAILOVER", []);
