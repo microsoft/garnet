@@ -82,7 +82,7 @@ namespace Garnet.cluster
             }
 
             // Validate failing over node config
-            if (replicaPort != -1 && replicaAddress != string.Empty)
+            if (replicaPort != 0 || replicaAddress != string.Empty)
             {
                 var replicaNodeId = clusterProvider.clusterManager.CurrentConfig.GetWorkerNodeIdFromAddress(replicaAddress, replicaPort) ??
                     clusterProvider.clusterManager.CurrentConfig.GetWorkerNodeIdFromAddressOrHostname(replicaAddress, replicaPort);
@@ -110,6 +110,12 @@ namespace Garnet.cluster
 
                 replicaAddress = worker.PeerAddress;
                 replicaPort = worker.PeerPort;
+            }
+            else if (clusterProvider.clusterManager.CurrentConfig.GetLocalNodeReplicaIds().Count == 0)
+            {
+                while (!RespWriteUtils.TryWriteError("ERR FAILOVER requires connected replicas."u8, ref dcurr, dend))
+                    SendAndReset();
+                return true;
             }
 
             var timeoutTimeSpan = timeout <= 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromMilliseconds(timeout);

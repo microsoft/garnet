@@ -996,6 +996,18 @@ namespace Garnet.test.cluster
                 var errorMsg = (string)context.clusterTestUtils.Execute(endpoint, "FAILOVER", ["128", "localhost", "6379"]);
                 ClassicAssert.AreEqual("ERR syntax error", errorMsg);
             }
+
+            // Invalid target port rejected
+            {
+                var errorMsg = (string)context.clusterTestUtils.Execute(endpoint, "FAILOVER", ["TO", "127.0.0.1", "-1"]);
+                ClassicAssert.AreEqual("ERR Unknown endpoint", errorMsg);
+            }
+
+            // No target and no replica to choose from
+            {
+                var errorMsg = (string)context.clusterTestUtils.Execute(endpoint, "FAILOVER", []);
+                ClassicAssert.AreEqual("ERR FAILOVER requires connected replicas.", errorMsg);
+            }
         }
 
         [Test, Order(9)]
