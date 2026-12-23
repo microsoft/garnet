@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using StackExchange.Redis;
@@ -90,6 +91,40 @@ namespace Garnet.test.cluster
             ClassicAssert.IsTrue(abortedExec.IsNull, "EXEC should have aborted: the watched key was modified");
             ClassicAssert.AreEqual("v", db.StringGet(Queued).ToString(),
                 "aborted transaction must not have applied");
+        }
+
+        /// <summary>
+        /// A watch taken on a replica must abort the transaction when replication modifies the watched key.
+        /// </summary>
+        [Test]
+        [Category("CLUSTER")]
+        public async Task WatchOnReplicaNoticesReplicatedChange()
+        {
+            context.CreateInstances(2, disableObjects: false, enableAOF: true);
+            context.CreateConnection();
+            _ = context.clusterTestUtils.SimpleSetupCluster(1, 1, logger: context.logger);
+
+            const string Watched = "watched-key";
+            SetOnPrimary("before");
+
+            using var replica = context.clusterTestUtils.CreateGarnetClientSession(1);
+            replica.Connect();
+            ClassicAssert.AreEqual("OK", await replica.ExecuteAsync("READONLY"));
+            ClassicAssert.AreEqual("OK", await replica.ExecuteAsync("WATCH", Watched));
+
+            SetOnPrimary("after");
+
+            ClassicAssert.AreEqual("OK", await replica.ExecuteAsync("MULTI"));
+            ClassicAssert.AreEqual("QUEUED", await replica.ExecuteAsync("GET", Watched));
+            ClassicAssert.IsNull(await replica.ExecuteForArrayAsync("EXEC"), "EXEC should have aborted: the watched key was modified");
+            ClassicAssert.AreEqual("after", await replica.ExecuteAsync("GET", Watched));
+
+            void SetOnPrimary(string value)
+            {
+                var primary = context.clusterTestUtils.GetEndPoint(0);
+                ClassicAssert.AreEqual("OK", (string)context.clusterTestUtils.Execute(primary, "SET", [Watched, value]));
+                context.clusterTestUtils.WaitForReplicaAofSync(0, 1, context.logger, context.cts.Token);
+            }
         }
     }
 }
