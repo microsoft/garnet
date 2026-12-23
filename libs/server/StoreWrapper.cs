@@ -152,7 +152,6 @@ namespace Garnet.server
         private IDatabaseManager databaseManager;
         SingleWriterMultiReaderLock databaseManagerLock;
 
-        internal readonly CollectionItemBroker itemBroker;
         internal readonly CustomCommandManager customCommandManager;
         internal readonly GarnetServerMonitor monitor;
         internal readonly IClusterProvider clusterProvider;
@@ -231,9 +230,6 @@ namespace Garnet.server
             // The slow log threshold is runtime-adjustable, so the container is always allocated: a session
             // may start recording after a CONFIG SET even when the startup threshold disabled the slow log.
             this.slowLogContainer = new SlowLogContainer(serverOptions.SlowLogMaxEntries);
-
-            if (!serverOptions.DisableObjects)
-                this.itemBroker = new CollectionItemBroker();
 
             // Initialize store scripting cache
             if (serverOptions.EnableLua)
@@ -818,7 +814,6 @@ namespace Garnet.server
             disposed = true;
 
             clusterProvider?.Dispose();
-            itemBroker?.Dispose();
             monitor?.Dispose();
             luaTimeoutManager?.Dispose();
             ctsCommit?.Cancel();

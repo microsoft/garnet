@@ -736,8 +736,8 @@ namespace Garnet.server
 
                 var databaseMapSnapshot = databases.Map;
                 var enableAof = StoreWrapper.serverOptions.EnableAOF;
-                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true);
-                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true);
+                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true) { ItemBroker = db2.ItemBroker };
+                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true) { ItemBroker = db1.ItemBroker };
 
                 onlySession?.TrySwapDatabaseSessions(dbId1, dbId2);
             }
@@ -1012,7 +1012,8 @@ namespace Garnet.server
             switch (src)
             {
                 case SingleDatabaseManager sdbm:
-                    var defaultDbCopy = new GarnetDatabase(0, sdbm.DefaultDatabase, enableAof);
+                    // The copy takes the place of a database in use, whose clients may be blocked
+                    var defaultDbCopy = new GarnetDatabase(0, sdbm.DefaultDatabase, enableAof) { ItemBroker = sdbm.DefaultDatabase.ItemBroker };
                     sizeTrackersStarted = sdbm.SizeTracker?.IsStarted ?? false;
                     TryAddDatabase(0, defaultDbCopy);
                     return;

@@ -1884,6 +1884,108 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// Clients blocked on the same key name in different databases are served independently of each other.
+        /// </summary>
+        [Test]
+        public async Task BlockedClientIsServedFromItsOwnDatabase()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            await using var redis0 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+
+            const string key = "waited-key";
+
+            var waiter0 = redis0.GetDatabase(0).ExecuteAsync("BLPOP", key, "30");
+            await Task.Delay(300);
+            var waiter1 = redis1.GetDatabase(1).ExecuteAsync("BLPOP", key, "30");
+            await Task.Delay(300);
+
+            // The client in database 0 came first, but the item is in database 1
+            _ = await redis.GetDatabase(1).ListRightPushAsync(key, "first");
+            CollectionAssert.AreEqual(new[] { key, "first" }, (string[])await waiter1.WaitAsync(NonBlockingReplyTimeout));
+
+            // A key that holds an item is served at once, although a client waits for its name in database 0
+            _ = await redis.GetDatabase(1).ListRightPushAsync(key, "second");
+            waiter1 = redis1.GetDatabase(1).ExecuteAsync("BLPOP", key, "30");
+            CollectionAssert.AreEqual(new[] { key, "second" }, (string[])await waiter1.WaitAsync(NonBlockingReplyTimeout));
+
+            ClassicAssert.IsFalse(waiter0.IsCompleted);
+            _ = await redis.GetDatabase(0).ListRightPushAsync(key, "third");
+            CollectionAssert.AreEqual(new[] { key, "third" }, (string[])await waiter0.WaitAsync(NonBlockingReplyTimeout));
+        }
+
+        /// <summary>
+        /// A client blocked in database 0 is served by a client that connects after the first use of another database.
+        /// </summary>
+        [Test]
+        public async Task BlockedClientIsServedAfterFirstUseOfAnotherDatabase()
+        {
+            const string key = "waited-key";
+
+            await using var redis0 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var waiter = redis0.GetDatabase(0).ExecuteAsync("BLPOP", key, "30");
+            await Task.Delay(300);
+
+            await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            _ = await redis1.GetDatabase(1).KeyExistsAsync(key);
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            _ = await redis.GetDatabase(0).ListRightPushAsync(key, "item");
+            CollectionAssert.AreEqual(new[] { key, "item" }, (string[])await waiter.WaitAsync(NonBlockingReplyTimeout));
+        }
+
+        /// <summary>
+        /// CLIENT UNBLOCK ends the wait of the client it names, not that of a client of another database.
+        /// </summary>
+        [Test]
+        public async Task ClientUnblockFindsClientInItsOwnDatabase()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+            await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+            await using var redis2 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true));
+
+            const string key = "waited-key";
+
+            // Every store numbers its sessions from the same start, so the first sessions of two databases share an ID
+            var waiter1 = redis1.GetDatabase(1).ExecuteAsync("BLPOP", key, "30");
+            var clientId2 = (string)await redis2.GetDatabase(2).ExecuteAsync("CLIENT", "ID");
+            var waiter2 = redis2.GetDatabase(2).ExecuteAsync("BLPOP", key, "30");
+            await Task.Delay(300);
+
+            ClassicAssert.AreEqual(1, (int)await redis.GetDatabase(0).ExecuteAsync("CLIENT", "UNBLOCK", clientId2));
+            ClassicAssert.IsTrue((await waiter2.WaitAsync(NonBlockingReplyTimeout)).IsNull);
+
+            ClassicAssert.IsFalse(waiter1.IsCompleted);
+            _ = await redis.GetDatabase(1).ListRightPushAsync(key, "item");
+            CollectionAssert.AreEqual(new[] { key, "item" }, (string[])await waiter1.WaitAsync(NonBlockingReplyTimeout));
+        }
+
+        /// <summary>
+        /// A client stays blocked when a client of another database disconnects.
+        /// </summary>
+        [Test]
+        public async Task BlockedClientIgnoresDisconnectInOtherDatabase()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            await using var redis2 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+
+            const string key = "waited-key";
+
+            // Every store numbers its sessions from the same start, so the first sessions of two databases share an ID
+            var waiter = redis1.GetDatabase(1).ExecuteAsync("BLPOP", key, "30");
+            _ = await redis2.GetDatabase(2).KeyExistsAsync(key);
+            await Task.Delay(300);
+
+            await redis2.CloseAsync();
+            await Task.Delay(300);
+
+            ClassicAssert.IsFalse(waiter.IsCompleted);
+            _ = await redis.GetDatabase(1).ListRightPushAsync(key, "item");
+            CollectionAssert.AreEqual(new[] { key, "item" }, (string[])await waiter.WaitAsync(NonBlockingReplyTimeout));
+        }
+
+        /// <summary>
         /// A blocking command called from a script behaves as if its timeout had already expired, whether or not the
         /// script runs as a transaction: a script must run to completion without waiting on other clients.
         /// </summary>
