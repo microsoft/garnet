@@ -847,7 +847,8 @@ namespace Garnet.server
                         if (logRecord.DataHeader.ValueIsInline)
                         {
                             var (valueAddress, valueLength) = logRecord.PinnedValueAddressAndLength;
-                            if (!logRecord.TrySetPinnedValueLength(totalLength, valueAddress, ref valueLength))
+                            // Zero-fill the gap when the offset is past the end of the value, as the record may still hold bytes of a longer value there.
+                            if (!logRecord.TrySetPinnedValueLength(totalLength, valueAddress, ref valueLength, zeroInit: true))
                                 return IPUResult.Failed;
                         }
                         else
