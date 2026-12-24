@@ -37,16 +37,15 @@ namespace Tsavorite.core
                     {
                         store.epoch.Resume();
                         _ = store.hlogBase.ShiftReadOnlyToTail(out var tailAddress, out var flushedTask);
+
+                        // If ReadOnlyAddress was already at the tail, a shift that did not wait moved it there, and its flush may still be in
+                        // progress, so wait for the log to flush up to the tail. Either task faults if a failed flush keeps the log from
+                        // flushing that far, since the checkpoint's log would be incomplete.
+                        flushedTask ??= store.hlogBase.NotifyWhenFlushedUntil(tailAddress);
                         if (flushedTask != null)
                         {
                             store._hybridLogCheckpoint.flushedTask = flushedTask;
                             stateMachineDriver.AddToWaitingList(store._hybridLogCheckpoint.flushedTask, StateMachineTaskType.FoldOverSMTaskHybridLogFlushed);
-                        }
-                        else
-                        {
-                            // ReadOnlyAddress was already at the tail, so there is no flush task to fail; a failed flush below the tail
-                            // would leave the checkpoint's log incomplete
-                            store.hlogBase.ThrowIfFlushFailedBelow(tailAddress);
                         }
 
                         // Update final logical address to the flushed tail - this may not be necessary
