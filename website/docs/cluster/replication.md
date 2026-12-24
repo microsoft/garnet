@@ -292,6 +292,11 @@ After a primary restarts or a stream is lost, the coordinator must explicitly re
 Set a positive value to enable automatic reattachment, with that value specifying the minimum interval between attempts in seconds.
 This setting does not enable automatic failover or leader election.
 
+A node whose main log cannot be written to its device ends its process at once, for example when its disk is full or the process has run out of open files.
+A node that stayed up would keep its slots although it could no longer complete the writes they need, and would give a coordinator nothing to act on; its exit does.
+For a primary, the coordinator can then promote one of its replicas, for example with [`CLUSTER FAILOVER FORCE`](../commands/cluster.md#cluster-failover), which does not need the old primary.
+A standalone server keeps running instead: it serves reads, and fails the operations that need the log written past the failed write (see [Log Address Space](../getting-started/log-address-space.md)).
+
 # Diskless Replication
 
 When AOF gets truncated, full synchronization requires taking a checkpoint and sending that checkpoint over to the attaching replica.

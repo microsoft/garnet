@@ -182,8 +182,8 @@ namespace Tsavorite.core
         /// the process, for example so that a supervisor or cluster coordinator acts on its exit, can do so here.
         /// <para>Called on the thread that completed the write, which may be an IO completion thread or a thread inside an operation on the
         /// store: it must not block or call into the store. An exception that it throws is logged and otherwise ignored.</para>
-        /// <para>Not called for a log whose owner handles failed flushes itself, as <see cref="TsavoriteLog"/> does. Default implementation
-        /// is a no-op.</para>
+        /// <para>Not called for a log whose owner handles failed flushes itself, as <see cref="TsavoriteLog"/> does, nor for a write that
+        /// fails once the store's disposal has begun, such as one that disposing the device aborts. Default implementation is a no-op.</para>
         /// </summary>
         /// <param name="exception">Describes the failed range and the device's error; its <see cref="Exception.InnerException"/> is the
         /// device's exception, if any.</param>

@@ -126,8 +126,9 @@ On Linux, Garnet's default storage device keeps one file open for every segment 
 with the default 1 GiB segments, 1,024 files per TiB of live span. A store at the write limit can hold about 120 TiB, which is about
 123,000 segment files. If the process runs out of open files, a page write fails. Until the server is restarted, the log can then neither
 be written nor evicted past that write: once the store's memory is full, writes fail with an error that starts with `ERR Writing log
-range`, and the server closes the connection; FLUSHALL and FLUSHDB fail the same way at once. Reads continue. For a store with a large
-live span, either:
+range`, and the server closes the connection; FLUSHALL and FLUSHDB fail the same way at once. Reads continue. A server in cluster mode
+instead ends its process as soon as the write fails, so that a coordinator can act on its exit, for example by promoting a replica. For a
+store with a large live span, either:
 
 * raise the process's hard open-file limit (`nofile`; for example `LimitNOFILE=` in a systemd unit, or `--ulimit nofile=` for Docker)
   above the live span divided by the segment size, with room for connections and other files. .NET raises the soft limit to the hard

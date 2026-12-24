@@ -8,6 +8,8 @@
 
   <PropertyGroup>
     <NoWarn>1701;1702;1591</NoWarn>
+    <!-- ChildProcessProgram is the entry point, so that tests can run this assembly as a child process -->
+    <GenerateProgramFile>false</GenerateProgramFile>
   </PropertyGroup>
 
   <ItemGroup>

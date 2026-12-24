@@ -506,7 +506,7 @@ namespace Garnet
             var store = new TsavoriteKV<StoreFunctions, StoreAllocator>(kvSettings
                 , Tsavorite.core.StoreFunctions.Create(new GarnetKeyComparer(),
                     () => new GarnetObjectSerializer(customCommandManager),
-                    new GarnetRecordTriggers(cacheSizeTracker, rangeIndexManager, vectorManager))
+                    new GarnetRecordTriggers(cacheSizeTracker, rangeIndexManager, vectorManager, endProcessOnFlushFailure: opts.EnableCluster))
                 , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
 
             // The budget includes the store's overflow-bucket floor, which depends on the sector size of the store's devices.

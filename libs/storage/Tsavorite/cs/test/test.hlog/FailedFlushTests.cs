@@ -134,6 +134,30 @@ namespace Tsavorite.test
         }
 
         /// <summary>
+        /// A write that fails once the store's disposal has begun, such as one that disposing the device aborts, is not reported through
+        /// <see cref="IRecordTriggers.OnFlushFailed"/>, so that an application that ends its process on a report does not turn a shutdown into
+        /// a crash.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void AWriteThatFailsDuringDisposalIsNotReported()
+        {
+            CreateStore(memoryPages: 16);
+            UpsertUntil(store.Log.TailAddress + PageSize / 2);
+
+            gate.Gate = true;
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: false);
+            gate.WaitForPending(1, Timeout);
+
+            // The release runs the write's callback on this thread, with the store still referenced, so a report would be recorded
+            store.Dispose();
+            gate.Release(0, errorCode: uint.MaxValue);
+            store = null;
+
+            Assert.That(failures, Is.Empty, "a write that failed after the store's disposal began must not be reported");
+        }
+
+        /// <summary>
         /// ShiftBeginAddress waits for the log to flush up to the new BeginAddress, so past a range whose write failed it throws, after moving
         /// BeginAddress. (Records not yet flushed when BeginAddress passes them are never written, so they cannot fail.)
         /// </summary>
