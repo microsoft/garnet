@@ -478,6 +478,10 @@ namespace Garnet.server
                 try
                 {
                     using var session = (RespServerSession)self.getTempSession();
+                    if (session.activeDbId != self.dbId && !session.TrySwitchActiveDatabaseSession(self.dbId))
+                    {
+                        throw new GarnetException($"Could not switch VectorManager cleanup session to {self.dbId}, initialization failed");
+                    }
 
                     // Just need a Vector Set command, which one doesn't matter
                     StringInput input = new(RespCommand.VINFO);

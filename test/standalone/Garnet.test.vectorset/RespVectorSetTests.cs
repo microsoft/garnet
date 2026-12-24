@@ -2485,6 +2485,28 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// The check that follows a compaction reads each compacted index record's key in the Vector Set's own database. A Vector Set in a database
+        /// other than 0 must survive a compaction of its index record.
+        /// </summary>
+        [Test]
+        public void CompactionKeepsVectorSetInOtherDatabase([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            _ = StartCompactingServer(compactionType);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(1);
+
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "kept", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+            FillFlushAndEvict(db);
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            ClassicAssert.IsTrue(server.Provider.StoreWrapper.TryGetOrAddDatabase(1, out var database, out _));
+            database.VectorManager.WaitForQuiescence();
+
+            CollectionAssert.AreEqual(new[] { 1f, 2f, 3f }, ((string[])db.Execute("VEMB", "kept", "member")).Select(float.Parse).ToArray());
+        }
+
+        /// <summary>
         /// Run <paramref name="createAndRelease"/>, which creates the Vector Set "released" and returns its context, leaving its index record in the log
         /// and its context released. Then check that a later Vector Set that is issued the same context survives a compaction of that record.
         /// </summary>
@@ -2547,13 +2569,15 @@ namespace Garnet.test
         }
 
         /// <summary>
-        /// Write more than the one segment that compaction keeps, and put every record on disk, below ReadOnlyAddress.
+        /// Write more than the one segment that compaction keeps to <paramref name="db"/>, and put every record of its log on disk, below
+        /// ReadOnlyAddress.
         /// </summary>
         private void FillFlushAndEvict(IDatabase db)
         {
             var filler = new byte[1024];
             ClassicAssert.IsTrue(db.StringSet([.. Enumerable.Range(0, 1600).Select(i => new KeyValuePair<RedisKey, RedisValue>($"filler:{i}", filler))]));
-            server.Provider.StoreWrapper.store.Log.FlushAndEvict(wait: true);
+            ClassicAssert.IsTrue(server.Provider.StoreWrapper.TryGetOrAddDatabase(db.Database, out var database, out _));
+            database.Store.Log.FlushAndEvict(wait: true);
         }
 
         [Test]
