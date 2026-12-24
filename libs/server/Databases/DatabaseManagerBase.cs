@@ -633,7 +633,7 @@ namespace Garnet.server
                         break;
 
                     case LogCompactionType.Scan:
-                        storeLog.Compact<PinnedSpanByte, Empty, Empty, GarnetRecordTriggers>(db.Store.StoreFunctions.recordTriggers, untilAddress, CompactionType.Scan);
+                        storeLog.Compact<PinnedSpanByte, Empty, Empty, GarnetRecordTriggers>(GetCompactionFunctions(db), untilAddress, CompactionType.Scan);
                         if (compactionForceDelete)
                         {
                             await CompactionCommitAofAsync(db).ConfigureAwait(false);
@@ -642,7 +642,7 @@ namespace Garnet.server
                         break;
 
                     case LogCompactionType.Lookup:
-                        storeLog.Compact<PinnedSpanByte, Empty, Empty, GarnetRecordTriggers>(db.Store.StoreFunctions.recordTriggers, untilAddress, CompactionType.Lookup);
+                        storeLog.Compact<PinnedSpanByte, Empty, Empty, GarnetRecordTriggers>(GetCompactionFunctions(db), untilAddress, CompactionType.Lookup);
                         if (compactionForceDelete)
                         {
                             await CompactionCommitAofAsync(db).ConfigureAwait(false);
@@ -656,6 +656,16 @@ namespace Garnet.server
                     untilAddress, storeLog.BeginAddress, readOnlyAddress, storeLog.TailAddress);
             }
         }
+
+        /// <summary>
+        /// The compaction functions for <paramref name="db"/>'s store: its record triggers, which drop records whose expiration has passed, or on a
+        /// replica their copy that keeps most of those records (see <see cref="GarnetRecordTriggers.ForReplicaCompaction"/>).
+        /// </summary>
+        /// <param name="db">The database to compact.</param>
+        GarnetRecordTriggers GetCompactionFunctions(GarnetDatabase db)
+            => StoreWrapper.serverOptions.EnableCluster && StoreWrapper.clusterProvider.IsReplica()
+                ? db.Store.StoreFunctions.recordTriggers.ForReplicaCompaction()
+                : db.Store.StoreFunctions.recordTriggers;
 
         private ValueTask CompactionCommitAofAsync(GarnetDatabase db)
         {

@@ -2409,6 +2409,78 @@ namespace Garnet.test
 #endif
         }
 
+        /// <summary>
+        /// Compaction drops an expired Vector Set's index record, and the checkpoint that follows releases its context. That context may then be issued
+        /// to a later Vector Set, so a later compaction and checkpoint must not release it again: that would delete the later Vector Set's elements.
+        /// </summary>
+        [Test]
+        public void CompactionDropsExpiredVectorSet([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            TearDown();
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+
+            // One segment of 1 MB: SAVE compacts once the log exceeds it, and then compacts all of it below ReadOnlyAddress
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableVectorSetPreview: true, compactionType: compactionType,
+                compactionMaxSegments: 1, segmentSize: "1m", pageSize: "64k", memorySize: "16m");
+            server.Start();
+
+            var storeWrapper = server.Provider.StoreWrapper;
+            var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
+            vectorManager.AllocateTestContexts(preAllocatedContexts);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            var shortTtl = TimeSpan.FromMilliseconds(200);
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "expiring", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+            var expiringContext = GetContext("expiring");
+            ClassicAssert.IsTrue(db.KeyExpire("expiring", shortTtl));
+            var expiresAt = DateTime.UtcNow + shortTtl;
+
+            FillFlushAndEvict();
+            var untilExpired = expiresAt + TimeSpan.FromMilliseconds(100) - DateTime.UtcNow;
+            if (untilExpired > TimeSpan.Zero)
+                Thread.Sleep(untilExpired);
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            vectorManager.WaitForQuiescence();
+
+            vectorManager.GetContextState(expiringContext, out var inUse, out var cleaningUp, out _);
+            ClassicAssert.IsFalse(inUse || cleaningUp, "The expired Vector Set's context was not released");
+
+            FillFlushAndEvict();
+
+            // The released context is the lowest free one, so it is issued to the next Vector Set, which is above ReadOnlyAddress and so is not
+            // compacted with the rest of the log
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "later", "VALUES", 3, 4, 5, 6, "member", "NOQUANT"));
+            ClassicAssert.AreEqual(expiringContext, GetContext("later"));
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            vectorManager.WaitForQuiescence();
+
+            vectorManager.GetContextState(expiringContext, out inUse, out cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The later Vector Set's context was released");
+            CollectionAssert.AreEqual(new[] { 4f, 5f, 6f }, ((string[])db.Execute("VEMB", "later", "member")).Select(float.Parse).ToArray());
+            ClassicAssert.IsFalse(db.KeyExists("expiring"));
+
+            ulong GetContext(string key)
+            {
+                var keyBytes = Encoding.ASCII.GetBytes(key);
+                unsafe
+                {
+                    fixed (byte* keyPtr = keyBytes)
+                        return vectorManager.GetNamespacesForKeys(storeWrapper, [PinnedSpanByte.FromPinnedPointer(keyPtr, keyBytes.Length)], []).Min();
+                }
+            }
+
+            // Write more than the one segment that compaction keeps, and put every record on disk, below ReadOnlyAddress
+            void FillFlushAndEvict()
+            {
+                var filler = new byte[1024];
+                ClassicAssert.IsTrue(db.StringSet([.. Enumerable.Range(0, 1600).Select(i => new KeyValuePair<RedisKey, RedisValue>($"filler:{i}", filler))]));
+                storeWrapper.store.Log.FlushAndEvict(wait: true);
+            }
+        }
+
         [Test]
         public void InterruptedVectorSetDelete_BeforeMark()
         => InterruptedVectorSetDelete(ExceptionInjectionType.VectorSet_Interrupt_Delete_0);

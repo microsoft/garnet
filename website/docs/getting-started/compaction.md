@@ -16,6 +16,8 @@ You can configure `CompactionFrequencySecs` or `--compaction-freq`, which create
 of segments on disk exceeds `CompactionMaxSegments` or `--compaction-max-segments`, compaction runs using the specified strategy so that we end up with
 at most `CompactionMaxSegments` active segments. The oldest segments are our chosen candidates for compaction.
 
+Without `CompactionFrequencySecs`, the same compaction runs at the start of each checkpoint instead (`SAVE`, `BGSAVE`, or a scheduled checkpoint).
+
 
 ## Compaction Strategy
 
@@ -27,6 +29,18 @@ The candidate segments for compaction are processed using some strategy, specifi
 * Lookup: For every record in the candidate segments to be compacted, we perform a random lookup to check if it is live. As before, the live records are copied to the tail of the log (in memory).
 
 Scan compaction copies the records of the range it compacts into a temporary store in memory. If they need more than that store's memory (about 16 GiB), the compaction stops with an error rather than lose records; use Lookup compaction for such a log. When compaction runs at a checkpoint (without `--compaction-freq`), that checkpoint fails too.
+
+## Expired Keys
+
+Scan and Lookup compaction treat a key whose expiration has passed as deleted: they drop it rather than copy it to the tail. Compaction checks
+each key's expiration against the server's clock when it reaches the key. There are two exceptions:
+* A replica copies expired keys other than vector sets. A replica expires a key only as its primary's log directs, because a write that the primary
+  made before the key expired may still be on its way to the replica. A replica does drop an expired vector set: the checkpoint that follows the
+  compaction removes that vector set's elements by the replica's own clock in any case.
+* A range index is copied even when it has expired, because dropping it would not release its tree and files. They are released when the key is
+  deleted, or when it expires while in memory (for example, through the background expired key deletion scan, `--expired-key-deletion-scan-freq`).
+
+Compaction does not check the expirations of individual hash fields or sorted set members: it copies such a key with them.
 
 ## Segment Deletion
 
