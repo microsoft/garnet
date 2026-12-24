@@ -182,13 +182,37 @@ namespace Tsavorite.core
                 waitingList.Add((waiter, type));
         }
 
+        /// <summary>
+        /// Registers <paramref name="stateMachine"/> to run on the thread pool, unless another state machine is running.
+        /// </summary>
+        /// <param name="stateMachine">The state machine to run.</param>
+        /// <param name="token">Cancels the state machine.</param>
+        /// <returns>Whether the state machine was registered.</returns>
         public bool Register(IStateMachine stateMachine, CancellationToken token = default)
+            => Register(stateMachine, out _, token);
+
+        /// <summary>
+        /// Registers <paramref name="stateMachine"/> to run on the thread pool, unless another state machine is running, and hands back the task
+        /// that completes with its outcome.
+        /// </summary>
+        /// <param name="stateMachine">The state machine to run.</param>
+        /// <param name="completion">If the state machine was registered, a task that completes when it ends, and faults, or is canceled, if it
+        /// fails; otherwise null. Unlike <see cref="CompleteAsync"/>, which waits for whatever state machine is running when it is called,
+        /// this reports this state machine's own outcome, even after it has ended.</param>
+        /// <param name="token">Cancels the state machine.</param>
+        /// <returns>Whether the state machine was registered.</returns>
+        public bool Register(IStateMachine stateMachine, out Task completion, CancellationToken token = default)
         {
+            completion = null;
             if (Interlocked.CompareExchange(ref this.stateMachine, stateMachine, null) != null)
             {
                 return false;
             }
-            stateMachineCompleted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            // Published before the state machine starts, since the state machine completes it when it ends
+            var completionSource = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            stateMachineCompleted = completionSource;
+            completion = completionSource.Task;
             _ = Task.Run(async () => await RunStateMachine(token).ConfigureAwait(false));
             return true;
         }
