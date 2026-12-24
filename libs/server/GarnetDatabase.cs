@@ -240,14 +240,17 @@ namespace Garnet.server
             cancellationToken.ThrowIfCancellationRequested();
             bool success;
             Guid checkpointToken;
-            for (var attempt = 0; !(success = Store.TryInitiateFullCheckpoint(out checkpointToken,
+            Task checkpointCompletion;
+            for (var attempt = 0; !(success = Store.TryInitiateFullCheckpoint(out checkpointToken, out checkpointCompletion,
                 CheckpointType.StreamingSnapshot, iteratorFunctions, cancellationToken)); attempt++)
             {
                 if (!await WaitToRetryStateMachineAsync(attempt, cancellationToken).ConfigureAwait(false))
                     break;
             }
+
+            // Waits for this checkpoint's own outcome, which it reports even if the checkpoint ended before the wait began
             if (success)
-                await Store.CompleteCheckpointAsync().ConfigureAwait(false);
+                await Store.CompleteCheckpointAsync(checkpointCompletion).ConfigureAwait(false);
             return (success, checkpointToken);
         }
 

@@ -228,18 +228,12 @@ namespace Tsavorite.test
             if (readOnlyAtTail)
                 _ = ExpectFlushFailure(() => store.Log.Flush(wait: true), "Flush");
 
-            // CompleteCheckpointAsync reports a failure only if it is already waiting when the checkpoint ends, so hold the checkpoint at its
-            // first phase until it is
-            var hold = new HoldFirstPhase();
-            store.stateMachineDriver.UnsafeRegisterCallback(hold);
-            Assert.That(store.TryInitiateHybridLogCheckpoint(out _, CheckpointType.FoldOver), Is.True);
-            Assert.That(hold.Reached.Wait(Timeout), Is.True, "the fold-over checkpoint did not start");
-            var foldOver = store.CompleteCheckpointAsync().AsTask();
-            hold.Release.Set();
-            _ = ExpectFlushFailure(() => foldOver.GetAwaiter().GetResult(), "the fold-over checkpoint");
+            // The helper waits for its own checkpoint, so it reports the failure even if the checkpoint fails before the wait begins
+            _ = ExpectFlushFailure(() => store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).AsTask().GetAwaiter().GetResult(),
+                "the fold-over checkpoint");
 
-            Assert.That(store.TryInitiateHybridLogCheckpoint(out var token, CheckpointType.Snapshot), Is.True, "the failed checkpoint must leave the store at rest");
-            await store.CompleteCheckpointAsync().AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+            var (success, token) = await store.TakeHybridLogCheckpointAsync(CheckpointType.Snapshot).AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+            Assert.That(success, Is.True, "the failed checkpoint must leave the store at rest");
 
             store.Dispose();
             store = null;
@@ -402,27 +396,6 @@ namespace Tsavorite.test
                 $"{operation} did not finish within {Timeout}, so it waits for the failed flush");
             Assert.That(task.Exception?.InnerException, Is.TypeOf<TsavoriteFlushFailedException>(), $"{operation} must throw {nameof(TsavoriteFlushFailedException)}");
             return (TsavoriteFlushFailedException)task.Exception.InnerException;
-        }
-
-        /// <summary>Holds a state machine on entry to its first phase until <see cref="Release"/> is set; later transitions pass.</summary>
-        sealed class HoldFirstPhase : IStateMachineCallback
-        {
-            /// <summary>Set when the state machine is about to enter its first phase.</summary>
-            internal readonly ManualResetEventSlim Reached = new(false);
-
-            /// <summary>Set by the test to let the state machine continue.</summary>
-            internal readonly ManualResetEventSlim Release = new(false);
-
-            int held;
-
-            /// <inheritdoc/>
-            public void BeforeEnteringState(SystemState next)
-            {
-                if (Interlocked.Exchange(ref held, 1) != 0)
-                    return;
-                Reached.Set();
-                _ = Release.Wait(Timeout);
-            }
         }
 
         /// <summary>Record triggers that record the failed writes the store reports.</summary>

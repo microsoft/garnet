@@ -357,6 +357,24 @@ namespace Tsavorite.core
         /// operation such as growing the index). Use CompleteCheckpointAsync to wait completion.
         /// </returns>
         public bool TryInitiateFullCheckpoint(out Guid token, CheckpointType checkpointType, IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions = null, CancellationToken cancellationToken = default)
+            => TryInitiateFullCheckpoint(out token, out _, checkpointType, streamingSnapshotIteratorFunctions, cancellationToken);
+
+        /// <summary>
+        /// Initiate full checkpoint, and hand back the task that completes with its outcome
+        /// </summary>
+        /// <param name="token">Checkpoint token</param>
+        /// <param name="checkpointCompletion">If the checkpoint was initiated, the task that completes with its outcome, for
+        /// <see cref="CompleteCheckpointAsync(Task, CancellationToken)"/>; otherwise null</param>
+        /// <param name="checkpointType">Checkpoint type</param>
+        /// <param name="streamingSnapshotIteratorFunctions">Iterator for streaming snapshot records</param>
+        /// <param name="cancellationToken">Caller's cancellation token</param>
+        /// <returns>
+        /// Whether we successfully initiated the checkpoint (initiation may
+        /// fail if we are already taking a checkpoint or performing some other
+        /// operation such as growing the index).
+        /// </returns>
+        public bool TryInitiateFullCheckpoint(out Guid token, out Task checkpointCompletion, CheckpointType checkpointType,
+            IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions = null, CancellationToken cancellationToken = default)
         {
             IStateMachine stateMachine;
 
@@ -371,7 +389,7 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.Full(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out checkpointCompletion, cancellationToken);
         }
 
         /// <summary>
@@ -391,10 +409,10 @@ namespace Tsavorite.core
         public async ValueTask<(bool success, Guid token)> TakeFullCheckpointAsync(CheckpointType checkpointType,
             CancellationToken cancellationToken = default, IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions = null)
         {
-            var success = TryInitiateFullCheckpoint(out Guid token, checkpointType, streamingSnapshotIteratorFunctions, cancellationToken);
+            var success = TryInitiateFullCheckpoint(out Guid token, out var checkpointCompletion, checkpointType, streamingSnapshotIteratorFunctions, cancellationToken);
 
             if (success)
-                await CompleteCheckpointAsync(cancellationToken).ConfigureAwait(false);
+                await CompleteCheckpointAsync(checkpointCompletion, cancellationToken).ConfigureAwait(false);
 
             return (success, token);
         }
@@ -406,9 +424,20 @@ namespace Tsavorite.core
         /// <param name="cancellationToken">Caller's cancellation token</param>
         /// <returns>Whether we could initiate the checkpoint. Use CompleteCheckpointAsync to wait completion.</returns>
         public bool TryInitiateIndexCheckpoint(out Guid token, CancellationToken cancellationToken = default)
+            => TryInitiateIndexCheckpoint(out token, out _, cancellationToken);
+
+        /// <summary>
+        /// Initiate index-only checkpoint, and hand back the task that completes with its outcome
+        /// </summary>
+        /// <param name="token">Checkpoint token</param>
+        /// <param name="checkpointCompletion">If the checkpoint was initiated, the task that completes with its outcome, for
+        /// <see cref="CompleteCheckpointAsync(Task, CancellationToken)"/>; otherwise null</param>
+        /// <param name="cancellationToken">Caller's cancellation token</param>
+        /// <returns>Whether we could initiate the checkpoint.</returns>
+        public bool TryInitiateIndexCheckpoint(out Guid token, out Task checkpointCompletion, CancellationToken cancellationToken = default)
         {
             var stateMachine = Checkpoint.IndexOnly(this, out token);
-            return stateMachineDriver.Register(stateMachine, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out checkpointCompletion, cancellationToken);
         }
 
         /// <summary>
@@ -425,10 +454,10 @@ namespace Tsavorite.core
         /// </returns>
         public async ValueTask<(bool success, Guid token)> TakeIndexCheckpointAsync(CancellationToken cancellationToken = default)
         {
-            var success = TryInitiateIndexCheckpoint(out Guid token, cancellationToken);
+            var success = TryInitiateIndexCheckpoint(out Guid token, out var checkpointCompletion, cancellationToken);
 
             if (success)
-                await CompleteCheckpointAsync(cancellationToken).ConfigureAwait(false);
+                await CompleteCheckpointAsync(checkpointCompletion, cancellationToken).ConfigureAwait(false);
 
             return (success, token);
         }
@@ -442,6 +471,20 @@ namespace Tsavorite.core
         /// <param name="cancellationToken">Caller's cancellation token</param>
         /// <returns>Whether we could initiate the checkpoint. Use CompleteCheckpointAsync to wait completion.</returns>
         public bool TryInitiateHybridLogCheckpoint(out Guid token, CheckpointType checkpointType,
+            IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions = null, CancellationToken cancellationToken = default)
+            => TryInitiateHybridLogCheckpoint(out token, out _, checkpointType, streamingSnapshotIteratorFunctions, cancellationToken);
+
+        /// <summary>
+        /// Initiate log-only checkpoint, and hand back the task that completes with its outcome
+        /// </summary>
+        /// <param name="token">Checkpoint token</param>
+        /// <param name="checkpointCompletion">If the checkpoint was initiated, the task that completes with its outcome, for
+        /// <see cref="CompleteCheckpointAsync(Task, CancellationToken)"/>; otherwise null</param>
+        /// <param name="checkpointType">Checkpoint type</param>
+        /// <param name="streamingSnapshotIteratorFunctions">Iterator functions</param>
+        /// <param name="cancellationToken">Caller's cancellation token</param>
+        /// <returns>Whether we could initiate the checkpoint.</returns>
+        public bool TryInitiateHybridLogCheckpoint(out Guid token, out Task checkpointCompletion, CheckpointType checkpointType,
             IStreamingSnapshotIteratorFunctions streamingSnapshotIteratorFunctions = null, CancellationToken cancellationToken = default)
         {
             IStateMachine stateMachine;
@@ -457,7 +500,7 @@ namespace Tsavorite.core
             {
                 stateMachine = Checkpoint.HybridLogOnly(this, checkpointType, out token);
             }
-            return stateMachineDriver.Register(stateMachine, cancellationToken);
+            return stateMachineDriver.Register(stateMachine, out checkpointCompletion, cancellationToken);
         }
 
         /// <summary>
@@ -476,10 +519,10 @@ namespace Tsavorite.core
         public async ValueTask<(bool success, Guid token)> TakeHybridLogCheckpointAsync(CheckpointType checkpointType,
             CancellationToken cancellationToken = default)
         {
-            var success = TryInitiateHybridLogCheckpoint(out Guid token, checkpointType, cancellationToken: cancellationToken);
+            var success = TryInitiateHybridLogCheckpoint(out Guid token, out var checkpointCompletion, checkpointType, cancellationToken: cancellationToken);
 
             if (success)
-                await CompleteCheckpointAsync(cancellationToken).ConfigureAwait(false);
+                await CompleteCheckpointAsync(checkpointCompletion, cancellationToken).ConfigureAwait(false);
 
             return (success, token);
         }
@@ -561,6 +604,33 @@ namespace Tsavorite.core
                 throw;
             }
             return;
+        }
+
+        /// <summary>
+        /// For tests: called by <see cref="CompleteCheckpointAsync(Task, CancellationToken)"/> before it waits, with the task that it waits
+        /// on, so that a test can hold a caller between starting a checkpoint and waiting for it.
+        /// </summary>
+        internal Action<Task> beforeCheckpointCompletionWait;
+
+        /// <summary>
+        /// Wait for the checkpoint whose completion task a <c>TryInitiate…Checkpoint</c> overload handed back, and report its outcome: this
+        /// throws if that checkpoint failed, even if it ended before this call. <see cref="CompleteCheckpointAsync(CancellationToken)"/> instead
+        /// waits for whatever state machine is running when it is called, and returns at once if none is.
+        /// </summary>
+        /// <param name="checkpointCompletion">The completion task that the <c>TryInitiate…Checkpoint</c> overload handed back.</param>
+        /// <param name="token">Cancels the wait.</param>
+        public async ValueTask CompleteCheckpointAsync(Task checkpointCompletion, CancellationToken token = default)
+        {
+            ArgumentNullException.ThrowIfNull(checkpointCompletion);
+            if (epoch.ThisInstanceProtected())
+                throw new TsavoriteException("Cannot use CompleteCheckpointAsync when using non-async sessions");
+
+            beforeCheckpointCompletionWait?.Invoke(checkpointCompletion);
+            token.ThrowIfCancellationRequested();
+
+            // A failed checkpoint's state machine releases what the checkpoint holds when it aborts (IStateMachineTask.OnAbort), so this
+            // resets nothing: the store may already be taking another checkpoint.
+            await checkpointCompletion.WaitAsync(token).ConfigureAwait(false);
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
