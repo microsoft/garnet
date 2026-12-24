@@ -1984,6 +1984,31 @@ namespace Tsavorite.core
             return readOnlyAddress;
         }
 
+        /// <summary>
+        /// A task that completes when the log has flushed up to <paramref name="untilAddress"/>, for a caller that needs a flush that it did not
+        /// start, such as a fold-over checkpoint whose ReadOnlyAddress a shift that did not wait had already moved to the tail.
+        /// </summary>
+        /// <param name="untilAddress">The address up to which the caller needs the log flushed.</param>
+        /// <returns>Null if the log has already flushed that far; otherwise a task that completes when it has, and faults with
+        /// <see cref="TsavoriteFlushFailedException"/> if a failed flush keeps it from doing so.</returns>
+        internal Task NotifyWhenFlushedUntil(long untilAddress)
+        {
+            if (FlushedUntilAddress >= untilAddress)
+                return null;
+
+            // This uses the notification that ShiftReadOnlyToTail sets up; both serve checkpoints, which run one at a time. The exchange orders
+            // the publication before the reads below, as ShiftFlushedUntilAddress's update orders FlushedUntilAddress before its read of the
+            // notification, so a flush that completes meanwhile either completes the notification itself or is seen below.
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            notifyFlushedUntilAddress = untilAddress;
+            _ = Interlocked.Exchange(ref notifyFlushedUntilAddressTcs, tcs);
+
+            if (FlushedUntilAddress >= untilAddress)
+                _ = tcs.TrySetResult(true);
+            FailFlushNotificationIfBlocked();
+            return tcs.Task;
+        }
+
         /// <summary>Used by applications to make the current state of the database immutable quickly</summary>
         /// <param name="tailAddress">The tail address, to which ReadOnlyAddress is shifted.</param>
         /// <param name="notifyDone">If this call shifted ReadOnlyAddress, a task that completes when the log has flushed up to
@@ -3343,7 +3368,8 @@ namespace Tsavorite.core
         }
 
         /// <summary>
-        /// Fault the task returned by <see cref="ShiftReadOnlyToTail"/> if a failed flush keeps the log from flushing up to its address.
+        /// Fault the flush notification, which <see cref="ShiftReadOnlyToTail"/> or <see cref="NotifyWhenFlushedUntil"/> set up, if a failed flush
+        /// keeps the log from flushing up to its address.
         /// </summary>
         private void FailFlushNotificationIfBlocked()
         {

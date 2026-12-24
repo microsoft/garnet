@@ -30,7 +30,13 @@ namespace Tsavorite.test
         /// <summary>How long an operation may run before the test concludes that it waits for the failed flush forever.</summary>
         static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
 
+        /// <summary>How long a test waits before concluding that an operation does not complete while a flush is held.</summary>
+        static readonly TimeSpan HoldTime = TimeSpan.FromSeconds(1);
+
         CallbackExceptionDevice device;
+
+        /// <summary>The device under <see cref="device"/>, which holds the writes it captures while its gate is set.</summary>
+        GatedCompletionDevice gate;
         TsavoriteKV<FailedFlushStoreFunctions, FailedFlushAllocator> store;
         LogSizeTracker<FailedFlushStoreFunctions, FailedFlushAllocator> tracker;
 
@@ -62,6 +68,7 @@ namespace Tsavorite.test
             store = null;
             device?.Dispose();
             device = null;
+            gate = null;
             DeleteDirectory(MethodTestDir);
             OnTearDown();
         }
@@ -244,6 +251,51 @@ namespace Tsavorite.test
             VerifyKeys(nextKey);
         }
 
+        /// <summary>
+        /// A fold-over checkpoint whose ReadOnlyAddress a shift that did not wait has already moved to the tail waits for that shift's flush,
+        /// which is still in progress, so its log is on the device when it completes; if the flush fails, the checkpoint fails.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(CheckpointRestoreCategory)]
+        public async Task FoldOverCheckpointWaitsForAFlushInProgress([Values] bool flushFails)
+        {
+            CreateStore(memoryPages: 16, deleteOnClose: false);
+
+            // Records on the first page only, so that the shift's flush is a single write
+            UpsertUntil(store.Log.TailAddress + PageSize / 2);
+            var tailAddress = store.Log.TailAddress;
+
+            gate.Gate = true;
+            store.Log.ShiftReadOnlyAddress(tailAddress, wait: false);
+            gate.WaitForPending(1, Timeout);
+
+            var checkpoint = store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver).AsTask();
+            Assert.That(await Task.WhenAny(checkpoint, Task.Delay(HoldTime)).ConfigureAwait(false), Is.Not.SameAs(checkpoint),
+                "the fold-over checkpoint completed while its log was still being written");
+
+            gate.Gate = false;
+            gate.Release(0, errorCode: flushFails ? uint.MaxValue : 0);
+            if (flushFails)
+            {
+                _ = ExpectFlushFailure(() => checkpoint.GetAwaiter().GetResult(), "the fold-over checkpoint");
+                return;
+            }
+
+            var (success, token) = await checkpoint.WaitAsync(Timeout).ConfigureAwait(false);
+            Assert.That(success, Is.True);
+            Assert.That(store.Log.FlushedUntilAddress, Is.GreaterThanOrEqualTo(tailAddress), "the checkpoint completed before its log was flushed");
+
+            store.Dispose();
+            store = null;
+            device.Dispose();
+            device = null;
+
+            CreateStore(memoryPages: 16);
+            _ = await store.RecoverAsync(default, token).AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+            VerifyKeys(nextKey);
+        }
+
         /// <summary>A reset discards the log and its failed flushes, so waits for the new log's addresses succeed.</summary>
         [Test]
         [Category(TsavoriteKVTestCategory)]
@@ -265,12 +317,14 @@ namespace Tsavorite.test
             VerifyKeys(nextKey);
         }
 
-        /// <summary>Creates the store, over a device whose writes fail while <see cref="CallbackExceptionDevice.FailWrites"/> is set.</summary>
+        /// <summary>Creates the store, over a device whose writes fail while <see cref="CallbackExceptionDevice.FailWrites"/> is set, and are
+        /// held while <see cref="GatedCompletionDevice.Gate"/> is set on <see cref="gate"/>.</summary>
         /// <param name="memoryPages">The log's memory size, in pages.</param>
         /// <param name="deleteOnClose">Whether disposing the device deletes the log file.</param>
         void CreateStore(int memoryPages, bool deleteOnClose = true)
         {
-            device = new CallbackExceptionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlush.log"), deleteOnClose: deleteOnClose));
+            gate = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlush.log"), deleteOnClose: deleteOnClose));
+            device = new CallbackExceptionDevice(gate);
             store = new(new()
             {
                 IndexSize = 1L << 16,
