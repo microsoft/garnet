@@ -651,6 +651,10 @@ namespace Garnet.server
                                     // Insertion failed, drop index
                                     Service.DropIndex(indexContext, newlyAllocatedIndex);
                                 }
+                                else if (!needsRecreate)
+                                {
+                                    RecordContextOwner(indexContext, key);
+                                }
                             }
                             catch
                             {

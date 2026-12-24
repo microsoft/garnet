@@ -2415,6 +2415,112 @@ namespace Garnet.test
         /// </summary>
         [Test]
         public void CompactionDropsExpiredVectorSet([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+            => CompactionKeepsReissuedContext(compactionType, db =>
+            {
+                var shortTtl = TimeSpan.FromMilliseconds(200);
+                ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "released", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+                var context = GetVectorSetContext("released");
+                ClassicAssert.IsTrue(db.KeyExpire("released", shortTtl));
+                var expiresAt = DateTime.UtcNow + shortTtl;
+
+                FillFlushAndEvict(db);
+                var untilExpired = expiresAt + TimeSpan.FromMilliseconds(100) - DateTime.UtcNow;
+                if (untilExpired > TimeSpan.Zero)
+                    Thread.Sleep(untilExpired);
+                ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+                return context;
+            });
+
+        /// <summary>
+        /// Deleting a Vector Set whose index record is in memory below ReadOnlyAddress releases its context at once, and seals the record only in
+        /// memory: its copy on disk, flushed before the delete, stays unsealed. That context may then be issued to a later Vector Set, so a compaction
+        /// that reads the deleted Vector Set's record from disk must not release the context again: that would delete the later Vector Set's elements.
+        /// </summary>
+        [Test]
+        public void CompactionKeepsContextReissuedAfterVectorSetDelete([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+            => CompactionKeepsReissuedContext(compactionType, db =>
+            {
+                ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "released", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+                var context = GetVectorSetContext("released");
+
+                // Flush the index record, with enough after it that no later flush rewrites its sector, but keep it in memory
+                var spacer = new byte[1024];
+                ClassicAssert.IsTrue(db.StringSet([.. Enumerable.Range(0, 16).Select(i => new KeyValuePair<RedisKey, RedisValue>($"spacer:{i}", spacer))]));
+                var log = server.Provider.StoreWrapper.store.Log;
+                log.ShiftReadOnlyAddress(log.TailAddress, wait: true);
+
+                _ = db.KeyDelete("released");
+                ClassicAssert.IsFalse(db.KeyExists("released"));
+                return context;
+            });
+
+        /// <summary>
+        /// Renaming a Vector Set whose index record is on disk sets the flag that suppresses cleanup on a copy of that record at the tail, and leaves
+        /// the record on disk unflagged. A compaction that finds that record under the old key must not release the context, which the Vector Set
+        /// keeps under its new key: that would delete its elements.
+        /// </summary>
+        [Test]
+        public void CompactionKeepsRenamedVectorSet([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            var vectorManager = StartCompactingServer(compactionType);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "before", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+            var context = GetVectorSetContext("before");
+            FillFlushAndEvict(db);
+
+            // The rename writes the Vector Set's index record above ReadOnlyAddress, so it is not compacted with the rest of the log
+            ClassicAssert.IsTrue(db.KeyRename("before", "after"));
+            ClassicAssert.AreEqual(context, GetVectorSetContext("after"));
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            vectorManager.WaitForQuiescence();
+
+            vectorManager.GetContextState(context, out var inUse, out var cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The renamed Vector Set's context was released");
+            CollectionAssert.AreEqual(new[] { 1f, 2f, 3f }, ((string[])db.Execute("VEMB", "after", "member")).Select(float.Parse).ToArray());
+            ClassicAssert.IsFalse(db.KeyExists("before"));
+        }
+
+        /// <summary>
+        /// Run <paramref name="createAndRelease"/>, which creates the Vector Set "released" and returns its context, leaving its index record in the log
+        /// and its context released. Then check that a later Vector Set that is issued the same context survives a compaction of that record.
+        /// </summary>
+        private void CompactionKeepsReissuedContext(LogCompactionType compactionType, Func<IDatabase, ulong> createAndRelease)
+        {
+            var vectorManager = StartCompactingServer(compactionType);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            var releasedContext = createAndRelease(db);
+            vectorManager.WaitForQuiescence();
+
+            vectorManager.GetContextState(releasedContext, out var inUse, out var cleaningUp, out _);
+            ClassicAssert.IsFalse(inUse || cleaningUp, "The first Vector Set's context was not released");
+
+            FillFlushAndEvict(db);
+
+            // The released context is the lowest free one, so it is issued to the next Vector Set, which is above ReadOnlyAddress and so is not
+            // compacted with the rest of the log
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "later", "VALUES", 3, 4, 5, 6, "member", "NOQUANT"));
+            ClassicAssert.AreEqual(releasedContext, GetVectorSetContext("later"));
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            vectorManager.WaitForQuiescence();
+
+            vectorManager.GetContextState(releasedContext, out inUse, out cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The later Vector Set's context was released");
+            CollectionAssert.AreEqual(new[] { 4f, 5f, 6f }, ((string[])db.Execute("VEMB", "later", "member")).Select(float.Parse).ToArray());
+            ClassicAssert.IsFalse(db.KeyExists("released"));
+        }
+
+        /// <summary>
+        /// Restart the server with compaction at checkpoints, and return its <see cref="VectorManager"/>.
+        /// </summary>
+        private VectorManager StartCompactingServer(LogCompactionType compactionType)
         {
             TearDown();
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
@@ -2424,61 +2530,30 @@ namespace Garnet.test
                 compactionMaxSegments: 1, segmentSize: "1m", pageSize: "64k", memorySize: "16m");
             server.Start();
 
-            var storeWrapper = server.Provider.StoreWrapper;
-            var vectorManager = storeWrapper.DefaultDatabase.VectorManager;
+            var vectorManager = server.Provider.StoreWrapper.DefaultDatabase.VectorManager;
             vectorManager.AllocateTestContexts(preAllocatedContexts);
+            return vectorManager;
+        }
 
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
-            var db = redis.GetDatabase(0);
+        /// <summary>
+        /// The first context of the Vector Set at <paramref name="key"/>.
+        /// </summary>
+        private unsafe ulong GetVectorSetContext(string key)
+        {
+            var storeWrapper = server.Provider.StoreWrapper;
+            var keyBytes = Encoding.ASCII.GetBytes(key);
+            fixed (byte* keyPtr = keyBytes)
+                return storeWrapper.DefaultDatabase.VectorManager.GetNamespacesForKeys(storeWrapper, [PinnedSpanByte.FromPinnedPointer(keyPtr, keyBytes.Length)], []).Min();
+        }
 
-            var shortTtl = TimeSpan.FromMilliseconds(200);
-            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "expiring", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
-            var expiringContext = GetContext("expiring");
-            ClassicAssert.IsTrue(db.KeyExpire("expiring", shortTtl));
-            var expiresAt = DateTime.UtcNow + shortTtl;
-
-            FillFlushAndEvict();
-            var untilExpired = expiresAt + TimeSpan.FromMilliseconds(100) - DateTime.UtcNow;
-            if (untilExpired > TimeSpan.Zero)
-                Thread.Sleep(untilExpired);
-            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
-            vectorManager.WaitForQuiescence();
-
-            vectorManager.GetContextState(expiringContext, out var inUse, out var cleaningUp, out _);
-            ClassicAssert.IsFalse(inUse || cleaningUp, "The expired Vector Set's context was not released");
-
-            FillFlushAndEvict();
-
-            // The released context is the lowest free one, so it is issued to the next Vector Set, which is above ReadOnlyAddress and so is not
-            // compacted with the rest of the log
-            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "later", "VALUES", 3, 4, 5, 6, "member", "NOQUANT"));
-            ClassicAssert.AreEqual(expiringContext, GetContext("later"));
-
-            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
-            vectorManager.WaitForQuiescence();
-
-            vectorManager.GetContextState(expiringContext, out inUse, out cleaningUp, out _);
-            ClassicAssert.IsTrue(inUse && !cleaningUp, "The later Vector Set's context was released");
-            CollectionAssert.AreEqual(new[] { 4f, 5f, 6f }, ((string[])db.Execute("VEMB", "later", "member")).Select(float.Parse).ToArray());
-            ClassicAssert.IsFalse(db.KeyExists("expiring"));
-
-            ulong GetContext(string key)
-            {
-                var keyBytes = Encoding.ASCII.GetBytes(key);
-                unsafe
-                {
-                    fixed (byte* keyPtr = keyBytes)
-                        return vectorManager.GetNamespacesForKeys(storeWrapper, [PinnedSpanByte.FromPinnedPointer(keyPtr, keyBytes.Length)], []).Min();
-                }
-            }
-
-            // Write more than the one segment that compaction keeps, and put every record on disk, below ReadOnlyAddress
-            void FillFlushAndEvict()
-            {
-                var filler = new byte[1024];
-                ClassicAssert.IsTrue(db.StringSet([.. Enumerable.Range(0, 1600).Select(i => new KeyValuePair<RedisKey, RedisValue>($"filler:{i}", filler))]));
-                storeWrapper.store.Log.FlushAndEvict(wait: true);
-            }
+        /// <summary>
+        /// Write more than the one segment that compaction keeps, and put every record on disk, below ReadOnlyAddress.
+        /// </summary>
+        private void FillFlushAndEvict(IDatabase db)
+        {
+            var filler = new byte[1024];
+            ClassicAssert.IsTrue(db.StringSet([.. Enumerable.Range(0, 1600).Select(i => new KeyValuePair<RedisKey, RedisValue>($"filler:{i}", filler))]));
+            server.Provider.StoreWrapper.store.Log.FlushAndEvict(wait: true);
         }
 
         [Test]

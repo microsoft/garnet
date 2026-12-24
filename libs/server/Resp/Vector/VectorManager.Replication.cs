@@ -933,6 +933,13 @@ namespace Garnet.server
                     Debug.Assert(!completedOutputs.Next());
                     completedOutputs.Dispose();
                 }
+
+                // The Vector Set keeps its context under its new key
+                if (logRecord.ValueSpan.Length == Index.Size)
+                {
+                    ReadIndex(logRecord.ValueSpan, out var context, out _, out _, out _, out _, out _, out _, out _, out _);
+                    RecordContextOwner(context, newVectorSet);
+                }
             }
 
             output.Dispose();

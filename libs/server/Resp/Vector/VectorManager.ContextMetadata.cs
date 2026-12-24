@@ -439,6 +439,7 @@ namespace Garnet.server
 
                 // Clear out all context data
                 manager.contextMetadatas = new ContextMetadata[1];
+                manager.contextOwners.Clear();
 
                 // Indices queued against the old array would index out of range, and would re-persist
                 // metadata for contexts the flush just removed
@@ -485,6 +486,9 @@ namespace Garnet.server
 
                             var offset = ContextMetadata.OffsetForContextMetadata(i);
                             var contextToRet = nextFreeInBlock.Value + offset;
+
+                            // The context has no owner until an index record holds it
+                            _ = contextOwners.TryRemove(contextToRet, out _);
 
                             _ = dirtyContextMetadatas.Add(i);
 
@@ -759,7 +763,19 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Given an old and new key and the value for the new key, update the associated hash slot in context metadata.
+        /// Record <paramref name="key"/> as the owner of <paramref name="context"/>, once the index record at <paramref name="key"/> holds it.
+        /// </summary>
+        private void RecordContextOwner(ulong context, ReadOnlySpan<byte> key)
+        {
+            lock (this)
+            {
+                contextOwners[context] = key.ToArray();
+            }
+        }
+
+        /// <summary>
+        /// Given an old and new key and the value for the new key, record the new key as the owner of the Vector Set's context, and update the
+        /// associated hash slot in context metadata.
         /// 
         /// Assumes that old and new key are locked to prevent concurrent modification.
         /// </summary>
@@ -772,21 +788,24 @@ namespace Garnet.server
                 return;
             }
 
+            ReadIndex(value, out var context, out _, out _, out _, out _, out _, out _, out _, out _);
+
             var oldHashSlot = HashSlotUtils.HashSlot(oldKey);
             var newHashSlot = HashSlotUtils.HashSlot(newKey);
-
-            if (oldHashSlot == newHashSlot)
-            {
-                // Nothing to do
-                return;
-            }
-
-            ReadIndex(value, out var context, out _, out _, out _, out _, out _, out _, out _, out _);
 
             var (contextIndex, contextValue) = ContextMetadata.DecomposeContext(context);
 
             lock (this)
             {
+                // The Vector Set keeps its context under its new key
+                contextOwners[context] = newKey.ToArray();
+
+                if (oldHashSlot == newHashSlot)
+                {
+                    // Nothing else to do
+                    return;
+                }
+
                 contextMetadatas[contextIndex].UpdateHashSlot(contextIndex != 0, contextValue, newHashSlot);
 
                 _ = dirtyContextMetadatas.Add(contextIndex);

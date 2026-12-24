@@ -224,7 +224,10 @@ namespace Garnet.server
                         while (requestCleanupTaskChannel.TryRead(out var context))
                         {
                             var (contextIndex, contextValue) = ContextMetadata.DecomposeContext(context);
-                            if (!contextMetadatas[contextIndex].IsCleaningUp(contextIndex != 0, contextValue))
+
+                            // A context that is no longer in use was already cleaned up when it was released
+                            if (contextMetadatas[contextIndex].IsInUse(contextIndex != 0, contextValue)
+                                && !contextMetadatas[contextIndex].IsCleaningUp(contextIndex != 0, contextValue))
                             {
                                 contextMetadatas[contextIndex].MarkCleaningUp(contextIndex != 0, contextValue);
 
@@ -336,6 +339,7 @@ namespace Garnet.server
                         {
                             var (contextIndex, contextValue) = ContextMetadata.DecomposeContext(cleanedUp);
                             contextMetadatas[contextIndex].FinishedCleaningUp(contextIndex != 0, contextValue);
+                            _ = contextOwners.TryRemove(cleanedUp, out _);
 
                             _ = dirtyContextMetadatas.Add(contextIndex);
                         }
@@ -489,43 +493,7 @@ namespace Garnet.server
                         {
                             if (self.potentiallyDeleted.TryRemove(context, out _))
                             {
-                                bool needsDelete;
-
-                                fixed (byte* keyPtr = key)
-                                {
-                                    ReadOnlySpan<byte> keySpan = new(keyPtr, key.Length);
-                                    input.parseState.SetArgument(0, PinnedSpanByte.FromPinnedSpan(keySpan));
-
-                                    var status = session.storageSession.Read_MainStore(key, ref input, ref output, ref session.storageSession.stringBasicContext);
-
-                                    if (status != GarnetStatus.OK || !output.SpanByteAndMemory.IsSpanByte || output.SpanByteAndMemory.Length != Index.Size)
-                                    {
-                                        // WRONGTYPE or missing means the index is not longer live, and a wrong-sized value means we're corrupted somehow
-                                        needsDelete = true;
-                                    }
-                                    else
-                                    {
-                                        // If the _context_ on this record has changed, that also means the old Vector Set is dead
-                                        ReadIndex(output.SpanByteAndMemory.Span, out var liveContext, out _, out _, out _, out _, out _, out _, out _, out _);
-                                        needsDelete = liveContext != context;
-                                    }
-                                }
-
-                                if (needsDelete)
-                                {
-                                    // No need to wait for marking, since the record is already "deleted"
-                                    if (!self.requestCleanupTaskChannel.TryPublish(context))
-                                    {
-                                        self.logger?.LogCritical("Could not request delete of abandoned Vector Set {key}", SpanByte.ToShortString(key));
-                                        Debug.Assert(false, "VectorManager request cleanup channel should never drop a request");
-                                    }
-                                }
-
-                                if (!output.SpanByteAndMemory.IsSpanByte || output.SpanByteAndMemory.Length != Index.Size)
-                                {
-                                    output.SpanByteAndMemory.Dispose();
-                                    output = new(indexMem);
-                                }
+                                RequestCleanupIfAbandoned(self, session, context, key, ref input, ref output, indexMem);
                             }
                         }
                     }
@@ -534,6 +502,95 @@ namespace Garnet.server
                 {
                     _ = Interlocked.Decrement(ref self.postCheckpointTasksRunning);
                 }
+            }
+
+            // Whether the Vector Set at key holds context
+            static bool HoldsContext(RespServerSession session, byte[] key, ulong context, ref StringInput input, ref StringOutput output, SpanByteAndMemory indexMem)
+            {
+                bool holds;
+
+                fixed (byte* keyPtr = key)
+                {
+                    ReadOnlySpan<byte> keySpan = new(keyPtr, key.Length);
+                    input.parseState.SetArgument(0, PinnedSpanByte.FromPinnedSpan(keySpan));
+
+                    var status = session.storageSession.Read_MainStore(key, ref input, ref output, ref session.storageSession.stringBasicContext);
+
+                    // WRONGTYPE or missing means the index is no longer live, and a wrong-sized value means we're corrupted somehow
+                    holds = status == GarnetStatus.OK && output.SpanByteAndMemory.IsSpanByte && output.SpanByteAndMemory.Length == Index.Size;
+                    if (holds)
+                    {
+                        ReadIndex(output.SpanByteAndMemory.Span, out var liveContext, out _, out _, out _, out _, out _, out _, out _, out _);
+                        holds = liveContext == context;
+                    }
+                }
+
+                if (!output.SpanByteAndMemory.IsSpanByte || output.SpanByteAndMemory.Length != Index.Size)
+                {
+                    output.SpanByteAndMemory.Dispose();
+                    output = new(indexMem);
+                }
+
+                return holds;
+            }
+
+            // Requests cleanup of context if key, which a compacted index record names, is the context's recorded owner and no longer holds it. A stale
+            // index record can name a context that has since been released and issued to another Vector Set, or that a rename has moved to another key;
+            // such a context is left to its owner's deletion, or to a compaction of the owner's own index record.
+            static void RequestCleanupIfAbandoned(VectorManager self, RespServerSession session, ulong context, byte[] key, ref StringInput input, ref StringOutput output, SpanByteAndMemory indexMem)
+            {
+                byte[] owner;
+
+                lock (self)
+                {
+                    if (!TryGetReleasableOwner(self, context, out owner) || !owner.AsSpan().SequenceEqual(key))
+                    {
+                        return;
+                    }
+                }
+
+                if (HoldsContext(session, key, context, ref input, ref output, indexMem))
+                {
+                    return;
+                }
+
+                lock (self)
+                {
+                    // Issuing the context to another Vector Set, or moving its Vector Set to another key, replaces the owner entry
+                    if (!TryGetReleasableOwner(self, context, out var currentOwner) || !ReferenceEquals(owner, currentOwner))
+                    {
+                        return;
+                    }
+
+                    // No need to wait for marking, since the record is already "deleted"
+                    if (!self.requestCleanupTaskChannel.TryPublish(context))
+                    {
+                        self.logger?.LogCritical("Could not request delete of abandoned Vector Set {key}", SpanByte.ToShortString(key));
+                        Debug.Assert(false, "VectorManager request cleanup channel should never drop a request");
+                    }
+                }
+            }
+
+            // The owner of context, if context is in use and neither being cleaned up nor reserved for a migration. Call under the lock on self.
+            static bool TryGetReleasableOwner(VectorManager self, ulong context, out byte[] owner)
+            {
+                owner = null;
+
+                var (contextIndex, contextValue) = ContextMetadata.DecomposeContext(context);
+                if (contextIndex >= self.contextMetadatas.Length)
+                {
+                    return false;
+                }
+
+                ref readonly var metadata = ref self.contextMetadatas[contextIndex];
+                if (!metadata.IsInUse(contextIndex != 0, contextValue)
+                    || metadata.IsCleaningUp(contextIndex != 0, contextValue)
+                    || metadata.IsMigrating(contextIndex != 0, contextValue))
+                {
+                    return false;
+                }
+
+                return self.contextOwners.TryGetValue(context, out owner);
             }
         }
     }

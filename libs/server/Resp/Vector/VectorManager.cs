@@ -207,6 +207,19 @@ namespace Garnet.server
         /// </summary>
         private ConcurrentDictionary<int, ContextMetadata> recoveredMetadata;
 
+        /// <summary>
+        /// The key of each in-use context's Vector Set, recorded once that key's index record holds the context: when a new Vector Set's index record
+        /// is written, when a migrated Vector Set's index key arrives, and when a rename, or its replay on a replica, moves the Vector Set to another
+        /// key. <see cref="ReconcileRecoveredState"/> rebuilds it from the live index records, and issuing or releasing the context clears it. Updated
+        /// under the lock on this manager, each time with a new array, so a changed entry is detectable by reference.
+        /// </summary>
+        /// <remarks>
+        /// A stale index record can name a context that has since been released and issued to another Vector Set, or moved with its Vector Set to
+        /// another key. After a compaction finds such a record (see <see cref="VectorSetPotentiallyDeleted"/>), the context is released only if the
+        /// record's key is its owner here.
+        /// </remarks>
+        private readonly ConcurrentDictionary<ulong, byte[]> contextOwners = new();
+
         public VectorManager(int dbId, GarnetServerOptions serverOptions, Func<IMessageConsumer> getTempSession, ILoggerFactory loggerFactory)
         {
             this.dbId = dbId;
@@ -397,6 +410,13 @@ namespace Garnet.server
 
                 recoveredMetadata.Clear();
 
+                // The live index records name the current owner of each context they hold
+                contextOwners.Clear();
+                foreach (var (context, owner) in indexScan.Owners)
+                {
+                    contextOwners[context] = owner;
+                }
+
                 // Rebuilding contextMetadatas invalidates any migration remapping built against the old array.
                 // An interrupted migration is treated as failed below - its context is marked for cleanup - so
                 // a surviving entry would steer the retried migration into a context being torn down.
@@ -499,11 +519,16 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Collects every live Vector Set index record in the store into <see cref="recoveredIndexes"/>.
+        /// Collects every live Vector Set index record in the store into <see cref="recoveredIndexes"/>, and its key into <see cref="Owners"/>.
         /// </summary>
         private sealed class RecoveredIndexScanFunctions : IScanIteratorFunctions
         {
             private readonly VectorManager manager;
+
+            /// <summary>
+            /// The key of the live index record that holds each context.
+            /// </summary>
+            internal Dictionary<ulong, byte[]> Owners { get; } = [];
 
             internal RecoveredIndexScanFunctions(VectorManager manager)
             {
@@ -527,6 +552,7 @@ namespace Garnet.server
 
                 ReadIndex(logRecord.ValueSpan, out var context, out _, out _, out _, out _, out _, out _, out _, out _);
                 manager.recoveredIndexes[context] = HashSlotUtils.HashSlot(logRecord.Key);
+                Owners[context] = logRecord.Key.ToArray();
 
                 cursorRecordResult = CursorRecordResult.Accept;
                 return true;

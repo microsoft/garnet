@@ -285,6 +285,7 @@ namespace Garnet.server
                     lock (this)
                     {
                         contextMetadatas[contextIndex].MarkMigrationComplete(contextIndex != 0, contextValue, hashSlot);
+                        contextOwners[context] = key.ToArray();
 
                         _ = dirtyContextMetadatas.Add(contextIndex);
                     }
