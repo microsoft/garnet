@@ -3254,8 +3254,10 @@ namespace Tsavorite.core
                         // Surface the device's underlying exception (plumbed through the completion callback) so an opaque numeric code carries the real fault for diagnosis.
                         var failure = new CommitInfo { FromAddress = result.fromAddress, UntilAddress = result.untilAddress, ErrorCode = errorCode, Exception = ioException };
 
-                        // Report the failure before recording it, so that the application learns of it before any operation can fail because of it
-                        if (failWaitsOnFlushFailure)
+                        // Report the failure before recording it, so that the application learns of it before any operation can fail because of it.
+                        // A write that fails once disposal has begun, such as one that disposing the device aborts, is not reported: the store is
+                        // going away, and an application that ends its process on a report would turn a shutdown into a crash.
+                        if (failWaitsOnFlushFailure && !disposed)
                             ReportFlushFailure(failure);
                         errorList.Add(failure);
                     }
