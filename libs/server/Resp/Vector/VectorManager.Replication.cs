@@ -935,7 +935,7 @@ namespace Garnet.server
                 }
             }
 
-            output.Dispose();
+            storageSession.DisposeRenameOutput(ref output);
         }
     }
 }
