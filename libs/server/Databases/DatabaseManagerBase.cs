@@ -407,6 +407,9 @@ namespace Garnet.server
             {
                 db.Store.Log.ShiftBeginAddress(db.Store.Log.TailAddress, truncateLog: unsafeTruncateLog);
             }
+
+            // Bump after the shift, so a WATCH taken before the flush fails validation
+            db.VersionMap.IncrementAllVersions();
         }
 
         /// <summary>
