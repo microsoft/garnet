@@ -1107,6 +1107,84 @@ namespace Garnet.test
             }
         }
 
+        // BITOP holds the epoch while it uses pointers into the log. A source that has to be read from disk must not
+        // leave the epoch acquired after BITOP returns: pages could then never be evicted, so writes from every
+        // client would hang once the log is full.
+        [Test, Order(22)]
+        [Category("BITOP")]
+        public void BitOp_SourcesOnDisk(
+            [Values(Bitwise.And, Bitwise.Or, Bitwise.Xor, Bitwise.Diff, Bitwise.Not)] Bitwise op,
+            [Values] bool inTransaction)
+        {
+            server.Dispose();
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            const int length = 64;
+            const string dstKey = "dst";
+            var srcKeys = op == Bitwise.Not ? new RedisKey[] { "src0" } : ["src0", "src1", "src2"];
+            var expectedBitmap = new byte[length];
+
+            for (var i = 0; i < srcKeys.Length; i++)
+            {
+                var srcBitmap = new byte[length];
+                rng.NextBytes(srcBitmap);
+                db.StringSet(srcKeys[i], srcBitmap);
+
+                if (i == 0)
+                    srcBitmap.AsSpan().CopyTo(expectedBitmap);
+                else
+                    ApplyBitop(ref expectedBitmap, srcBitmap, op switch
+                    {
+                        Bitwise.And => static (a, b) => (byte)(a & b),
+                        Bitwise.Or => static (a, b) => (byte)(a | b),
+                        Bitwise.Xor => static (a, b) => (byte)(a ^ b),
+                        Bitwise.Diff => static (a, b) => (byte)(a & ~b),
+                        _ => throw new NotSupportedException()
+                    });
+            }
+
+            if (op == Bitwise.Not)
+            {
+                for (var i = 0; i < length; i++)
+                    expectedBitmap[i] = (byte)~expectedBitmap[i];
+            }
+
+            // Push the sources out of memory. This also has to keep working after each BITOP.
+            var filler = new byte[512];
+            void FillLog()
+            {
+                for (var i = 0; i < 256; i++)
+                    db.StringSet("filler" + i, filler);
+            }
+
+            FillLog();
+
+            for (var iter = 0; iter < 5; iter++)
+            {
+                long size;
+                if (inTransaction)
+                {
+                    var txn = db.CreateTransaction();
+                    var sizeTask = txn.StringBitOperationAsync(op, dstKey, srcKeys);
+                    ClassicAssert.IsTrue(txn.Execute());
+                    size = sizeTask.GetAwaiter().GetResult();
+                }
+                else
+                {
+                    size = db.StringBitOperation(op, dstKey, srcKeys);
+                }
+
+                ClassicAssert.AreEqual(length, size, $"Iteration {iter}: BITOP returned wrong size");
+                ClassicAssert.AreEqual(expectedBitmap, (byte[])db.StringGet(dstKey), $"Iteration {iter}: BITOP {op} produced incorrect bytes");
+
+                FillLog();
+            }
+        }
+
         [Order(42)]
         [Test]
         [Category("BITFIELD")]
