@@ -447,11 +447,26 @@ namespace Garnet.server
                     txnManager.Commit(true);
                 }
 
-                oldOutput.Dispose();
-                newOutput.Dispose();
+                DisposeRenameOutput(ref oldOutput);
+                DisposeRenameOutput(ref newOutput);
             }
 
             return GarnetStatus.NOTFOUND;
+        }
+
+        /// <summary>
+        /// Dispose the output of a <see cref="RespCommand.RENAME"/> read. It holds a copy of the record, which owns its Ids in the
+        /// transient object map; they have to be freed, or the map keeps the objects alive.
+        /// </summary>
+        internal unsafe void DisposeRenameOutput(ref UnifiedOutput output)
+        {
+            if (!output.SpanByteAndMemory.IsSpanByte && output.SpanByteAndMemory.Memory is not null)
+            {
+                fixed (byte* recordPtr = output.SpanByteAndMemory.ReadOnlySpan)
+                    new LogRecord(recordPtr, functionsState.transientObjectIdMap).Dispose();
+            }
+
+            output.Dispose();
         }
     }
 }
