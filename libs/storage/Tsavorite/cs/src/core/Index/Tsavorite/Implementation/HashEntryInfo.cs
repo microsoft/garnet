@@ -72,8 +72,13 @@ namespace Tsavorite.core
             // An unchanged word still holds the address expanded when it was read: an index cleanup clears an entry before it raises the floor
             // past the entry's address.
             if (Volatile.Read(ref bucket->bucket_entries[slot]) != entry.word)
-                address = index.ExpandIndexEntry(ref bucket->bucket_entries[slot], out entry.word);
+                SetToChangedEntry(index);
         }
+
+        /// <summary>Re-read an entry that changed after it was found, and expand its address. Not inlined: an entry rarely changes in that time.</summary>
+        /// <param name="index">The index that holds the entry; its floor expands the entry.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void SetToChangedEntry(TsavoriteBase index) => address = index.ExpandIndexEntry(ref bucket->bucket_entries[slot], out entry.word);
 
         /// <summary>Set the entry to a word just read or written, with the logical address it holds.</summary>
         /// <param name="word">The index entry word.</param>

@@ -148,8 +148,10 @@ namespace Tsavorite.core
         // The two loops below keep the current address in a local, so it stays in a register, and write the out parameters only on exit.
         // The first address is tested before the loop and each previous address at the bottom, so each record visited pays one sentinel test,
         // inside ExpandMainLogPreviousAddress, and one comparison with minAddress.
+        // They are not inlined: a walk runs only when the newest record of the tag's chain is for another key, and out of line it does not
+        // enlarge the lookups that inline the check of that newest record.
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TraceBackForKeyMatch<TKey>(TKey key, long fromLogicalAddress, long minAddress, out long foundLogicalAddress, out long foundPhysicalAddress)
             where TKey : IKey, allows ref struct
         {
@@ -179,7 +181,7 @@ namespace Tsavorite.core
         }
 
         // Overload with maxAddress to avoid the extra if condition - TODO: check that this duplication saves on IL/perf
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TraceBackForKeyMatch<TKey>(TKey key, long fromLogicalAddress, long minAddress, long maxAddress, out long foundLogicalAddress, out long foundPhysicalAddress)
             where TKey : IKey, allows ref struct
         {
