@@ -200,17 +200,17 @@ namespace Tsavorite.core
         {
             // If the logSizeTracker is not active, then all pages are used once allocated so there's nothing to add to the overflow pool.
             if (logSizeTracker is not null)
-                ReturnPage((int)(page % BufferSize));
+                ReturnPage(GetPageIndexForPage(page));
             else
             {
-                objectPages[page % BufferSize].Clear();
+                objectPages[GetPageIndexForPage(page)].Clear();
                 ClearPage(page, 0);
             }
         }
 
         internal override void ClearPage(long page, int offset = 0)
         {
-            var index = page % BufferSize;
+            var index = GetPageIndexForPage(page);
             base.ClearPage(index, offset);
 
             // Offset is nonzero only to zero out the page past offset while keeping the part of the page below it: for RecoveryReset (offset is tailAddress),
@@ -741,7 +741,7 @@ namespace Tsavorite.core
             }
 
             var pageStart = GetLogicalAddressOfStartOfPage(asyncResult.page);
-            var logPagePointer = (byte*)pagePointers[flushPage % BufferSize];
+            var logPagePointer = (byte*)pagePointers[GetPageIndexForPage(flushPage)];
 
             // asyncResult.fromAddress is either start of page or start of a record past the page header
             Debug.Assert(asyncResult.fromAddress - pageStart is >= PageHeader.Size or 0, $"fromAddress ({asyncResult.fromAddress}, offset {asyncResult.fromAddress - pageStart}) must be 0 or after the PageHeader");
@@ -760,7 +760,7 @@ namespace Tsavorite.core
             // objectIdMap is empty) has nothing to serialize to the object log, so take the cheaper WriteInlinePageAsync path and skip renting
             // an object-log write buffer. This is restricted to ReadOnly flushes: a Recovery flush does not populate objectIdMap (it reuses
             // the on-disk lengths/positions), and a Snapshot flush may still need to invalidate v+1 records in the disk-image copy.
-            var objectIdMap = objectPages[flushPage % BufferSize].objectIdMap;
+            var objectIdMap = objectPages[GetPageIndexForPage(flushPage)].objectIdMap;
             var pageHasNoObjectsToFlush = asyncResult.flushRequestState == FlushRequestState.ReadOnly && objectIdMap.Count == 0;
 
             // Short circuit if we are not using flushBuffers and not in recovery (e.g. using ObjectAllocator for string-only purposes), or if a
@@ -769,7 +769,7 @@ namespace Tsavorite.core
             {
                 if (asyncResult.flushRequestState != FlushRequestState.Recovery)
                 {
-                    WriteInlinePageAsync((nint)pagePointers[flushPage % BufferSize], (ulong)(AlignedPageSizeBytes * flushPage), (uint)AlignedPageSizeBytes, callback, asyncResult, device);
+                    WriteInlinePageAsync((nint)pagePointers[GetPageIndexForPage(flushPage)], (ulong)(AlignedPageSizeBytes * flushPage), (uint)AlignedPageSizeBytes, callback, asyncResult, device);
                     return;
                 }
                 // A recovery flush may be front-partial (starting mid-page at the first record past the PageHeader) but always
@@ -1323,7 +1323,7 @@ namespace Tsavorite.core
             if (result.recoveryPhase != RecoveryPhase.Pass1)
             {
                 var recovering = result.recoveryPhase != RecoveryPhase.None;
-                var objectIdMapToUse = recovering ? objectPages[result.page % BufferSize].objectIdMap : result.objectFrame?.objectIdMap ?? transientObjectIdMap;
+                var objectIdMapToUse = recovering ? objectPages[GetPageIndexForPage(result.page)].objectIdMap : result.objectFrame?.objectIdMap ?? transientObjectIdMap;
                 DeserializeObjectsOnPage((long)result.destinationPtr, PageHeader.Size, result.maxAddressOffsetOnPage, objectIdMapToUse, result.readBuffers,
                     trackHeapSize: recovering, result.objectFrame);
             }
@@ -1529,7 +1529,7 @@ namespace Tsavorite.core
             var pagePhysicalAddress = GetPhysicalAddress(pageLogicalAddress);
             var minOffset = address - pageLogicalAddress;
             var maxOffset = endAddress - pageLogicalAddress;
-            var objectIdMapToUse = objectPages[page % BufferSize].objectIdMap;
+            var objectIdMapToUse = objectPages[GetPageIndexForPage(page)].objectIdMap;
 
             // Records below snapshotOffset reference the main object log, and the rest the snapshot object log.
             var snapshotOffset = Math.Clamp(snapshotFromAddress - pageLogicalAddress, minOffset, maxOffset);

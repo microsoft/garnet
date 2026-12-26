@@ -84,7 +84,7 @@ namespace Tsavorite.core
 
             // If the logSizeTracker is not active, then all pages are used once allocated so there's nothing to add to the overflow pool.
             if (logSizeTracker is not null)
-                ReturnPage((int)(page % BufferSize));
+                ReturnPage(GetPageIndexForPage(page));
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -217,7 +217,7 @@ namespace Tsavorite.core
         }
 
         protected override void WriteAsync<TContext>(long flushPage, DeviceIOCompletionCallback callback, PageAsyncFlushResult<TContext> asyncResult)
-            => WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize], (ulong)(AlignedPageSizeBytes * flushPage),
+            => WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)], (ulong)(AlignedPageSizeBytes * flushPage),
                     (uint)AlignedPageSizeBytes, callback, asyncResult, device);
 
         protected override void WriteAsyncToDeviceForSnapshot<TContext>(long startPage, long flushPage, int pageSize, DeviceIOCompletionCallback callback,
@@ -240,7 +240,7 @@ namespace Tsavorite.core
                         asyncResult.flushRequestState = FlushRequestState.WriteNotIssued;
                         return;
                     }
-                    WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize], (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
+                    WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)], (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
                                 (uint)AlignedPageSizeBytes, callback, asyncResult, device);
                     // Main device write submitted: its completion callback owns releasing this page's snapshot-IO
                     // unit and buffers. (If WriteInlinePageAsync threw, the flag stays false and the issuer releases.)
@@ -253,7 +253,7 @@ namespace Tsavorite.core
                 }
                 return;
             }
-            WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize], (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
+            WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)], (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
                         (uint)AlignedPageSizeBytes, callback, asyncResult, device);
             asyncResult.snapshotDeviceWriteIssued = true;
         }
