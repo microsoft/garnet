@@ -854,6 +854,8 @@ namespace Tsavorite.core
             }
             BufferSize = (int)NextPowerOf2(MaxAllocatedPageCount);
 
+            // GetPageIndexForPage and GetPageIndexForAddress mask a page number with this, which requires BufferSize to be a power of two.
+            Debug.Assert(IsPowerOfTwo(BufferSize), $"BufferSize {BufferSize} is not a power of two");
             BufferSizeMask = BufferSize - 1;
 
             logMutableFraction = logSettings.MutableFraction;
@@ -938,7 +940,7 @@ namespace Tsavorite.core
 
         internal virtual void ClearPage(long page, int offset = 0)
         {
-            var idx = page % BufferSize;
+            var idx = GetPageIndexForPage(page);
             var pageArray = pageArrays[idx];
             if (pageArray is not null)
             {
@@ -1330,12 +1332,16 @@ namespace Tsavorite.core
         public long GetPage(long logicalAddress) => _wrapper.GetPageOfAddress(logicalAddress, LogPageSizeBits);
 
         /// <summary>Get page index for page</summary>
+        /// <remarks><see cref="BufferSize"/> is a power of two and a page number is never negative, so the mask gives the page's slot in the
+        /// circular buffer without a division.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetPageIndexForPage(long page) => (int)(page % BufferSize);
+        public int GetPageIndexForPage(long page) => (int)(page & BufferSizeMask);
 
         /// <summary>Get page index for address</summary>
+        /// <remarks>The in-memory read-cache flag lies above every page bit that <see cref="BufferSizeMask"/> keeps, so the address needs no
+        /// <see cref="LogAddress.AbsoluteAddress"/> first.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetPageIndexForAddress(long logicalAddress) => GetPageIndexForPage(_wrapper.GetPageOfAddress(logicalAddress, LogPageSizeBits));
+        public int GetPageIndexForAddress(long logicalAddress) => (int)((logicalAddress >> LogPageSizeBits) & BufferSizeMask);
 
         /// <summary>Get page size</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1403,12 +1409,12 @@ namespace Tsavorite.core
         void AllocateCurrentAndNextPage(long page)
         {
             // Allocate the current page, if needed.
-            var pageIndex = (int)(page % BufferSize);
+            var pageIndex = GetPageIndexForPage(page);
             if (!IsAllocated(pageIndex))
                 _wrapper.AllocatePage(pageIndex);
 
             // Allocate the next page in advance (an invariant in the allocator), if needed.
-            var nextPageIndex = (pageIndex + 1) % BufferSize;
+            var nextPageIndex = (pageIndex + 1) & BufferSizeMask;
             if (!IsAllocated(nextPageIndex))
                 _wrapper.AllocatePage(nextPageIndex);
         }
@@ -2267,13 +2273,13 @@ namespace Tsavorite.core
             var page = GetPage(currentFlushedUntilAddress);
 
             var update = false;
-            var pageLastFlushedAddress = PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress;
+            var pageLastFlushedAddress = PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress;
             while (pageLastFlushedAddress >= currentFlushedUntilAddress && currentFlushedUntilAddress >= GetLogicalAddressOfStartOfPage(page))
             {
                 currentFlushedUntilAddress = pageLastFlushedAddress;
                 update = true;
                 page++;
-                pageLastFlushedAddress = PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress;
+                pageLastFlushedAddress = PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress;
             }
 
             if (update)
@@ -2451,7 +2457,7 @@ namespace Tsavorite.core
             var pageReadOffset = firstPageReadOffset;
             for (long readPage = readPageStart; readPage < (readPageStart + numPages); readPage++, pageReadOffset = 0)
             {
-                var pageIndex = (int)(readPage % BufferSize);
+                var pageIndex = GetPageIndexForPage(readPage);
                 if (!IsAllocated(pageIndex))
                     _wrapper.AllocatePage(pageIndex);
                 else
@@ -2591,7 +2597,7 @@ namespace Tsavorite.core
             if (asyncResult.untilAddress <= BeginAddress)
             {
                 // Short circuit as no flush needed; just advance the flushed until address to BeginAddress.
-                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, BeginAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(flushPage)].LastFlushedUntilAddress, BeginAddress, out _);
                 ShiftFlushedUntilAddress();
                 skip = true;
             }
@@ -2599,7 +2605,7 @@ namespace Tsavorite.core
             if (IsNullDevice || noFlush)
             {
                 // Short circuit as no flush needed; just advance the flushed until address to untilAddress.
-                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, asyncResult.untilAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(flushPage)].LastFlushedUntilAddress, asyncResult.untilAddress, out _);
                 ShiftFlushedUntilAddress();
                 skip = true;
             }
@@ -3164,7 +3170,7 @@ namespace Tsavorite.core
                     else
                     {
                         // There is no failure so update the page's last flushed until address.
-                        _ = MonotonicUpdate(ref PageStatusIndicator[result.page % BufferSize].LastFlushedUntilAddress, result.untilAddress, out _);
+                        _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(result.page)].LastFlushedUntilAddress, result.untilAddress, out _);
                     }
 
                     ShiftFlushedUntilAddress();
@@ -3172,7 +3178,7 @@ namespace Tsavorite.core
 
                 // Continue the chained flushes, popping the next request from the queue if it is adjacent.
                 var _flush = FlushedUntilAddress;
-                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPage(_flush) % BufferSize].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
+                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPageIndexForAddress(_flush)].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
                 {
                     request.flushBuffers = result.flushBuffers;  // Reuse the flush buffers from the completed flush to continue the flush chain
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class
@@ -3187,10 +3193,10 @@ namespace Tsavorite.core
             {
                 errorList.TruncateUntil(info.UntilAddress);
                 var page = GetPage(info.FromAddress);
-                _ = MonotonicUpdate(ref PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress, info.UntilAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress, info.UntilAddress, out _);
                 ShiftFlushedUntilAddress();
                 var _flush = FlushedUntilAddress;
-                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPage(_flush) % BufferSize].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
+                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPageIndexForAddress(_flush)].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
                 {
                     // Reuse the flush buffers from the completed flush to continue the flush chain
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class

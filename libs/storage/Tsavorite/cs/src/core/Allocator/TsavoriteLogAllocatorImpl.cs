@@ -88,7 +88,7 @@ namespace Tsavorite.core
 
             // If the logSizeTracker is not active, then all pages are used once allocated so there's nothing to add to the overflow pool.
             if (logSizeTracker is not null)
-                ReturnPage((int)(page % BufferSize));
+                ReturnPage(GetPageIndexForPage(page));
         }
 
         /// <summary>
@@ -108,7 +108,7 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         protected override void WriteAsync<TContext>(long flushPage, DeviceIOCompletionCallback callback, PageAsyncFlushResult<TContext> asyncResult)
         {
-            WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize],
+            WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)],
                     (ulong)(AlignedPageSizeBytes * flushPage),
                     (uint)AlignedPageSizeBytes,
                     callback,
@@ -136,7 +136,7 @@ namespace Tsavorite.core
                         asyncResult.flushRequestState = FlushRequestState.WriteNotIssued;
                         return;
                     }
-                    WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize],
+                    WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)],
                                 (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
                                 (uint)alignedPageSize, callback, asyncResult, device);
                     // Main device write submitted: its completion callback owns releasing this page's snapshot-IO
@@ -151,7 +151,7 @@ namespace Tsavorite.core
                 return;
             }
 
-            WriteInlinePageAsync((IntPtr)pagePointers[flushPage % BufferSize],
+            WriteInlinePageAsync((IntPtr)pagePointers[GetPageIndexForPage(flushPage)],
                         (ulong)(AlignedPageSizeBytes * (flushPage - startPage)),
                         (uint)alignedPageSize, callback, asyncResult,
                         device);
