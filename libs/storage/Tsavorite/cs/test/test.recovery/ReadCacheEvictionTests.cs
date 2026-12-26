@@ -219,7 +219,7 @@ namespace Tsavorite.test.recovery
                             }
                         }
 
-                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask;
+                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask;
                         if (overflowAddress == 0)
                             break;
                         bucket = (HashBucket*)store.overflowBucketsAllocator.GetPhysicalAddress(overflowAddress);

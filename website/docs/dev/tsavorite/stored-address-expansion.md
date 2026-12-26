@@ -23,8 +23,8 @@ described in [Log Address Space](../../getting-started/log-address-space.md).
 
 - **Lap**: 2^47 bytes (`LogAddress.kAddressLap`), the range of a stored address. Two addresses that differ by a multiple of a lap store the
   same bits. An address's lap number is its top 17 bits.
-- **Stored address**: the 48-bit value that a field holds (`kStoredAddressBits`, `kStoredAddressMask`): the low 47 bits of the address
-  (`kStoredAbsAddressBits`, `kStoredAbsAddressMask`) and, at bit 47, the read-cache flag (`kStoredReadCacheBitMask`). In `LogAddress`, a name
+- **Stored address**: the 48-bit value that a field holds (`kStoredAddressBits`, `kStoredAddressBitMask`): the low 47 bits of the address
+  (`kStoredAbsAddressBits`, `kStoredAbsAddressBitMask`) and, at bit 47, the read-cache flag (`kStoredReadCacheBitMask`). In `LogAddress`, a name
   with "Stored" describes this stored form, and a name without it the full 64-bit address (`kReadCacheBitMask`, `kAbsoluteAddressBitMask`);
   `kInvalidAddress`, `kTempInvalidAddress` and `kAddressLap` are the same in both.
 - **Base address**: an address that the reader holds, from which it expands a stored address. Each kind of field has its own base address,
@@ -55,7 +55,7 @@ Each rule picks the one address in its window whose low 47 bits match the stored
 | A main-log address in a hash-index entry, a free-list entry, or a read-cache record's previous address | The index floor `F` | `F` to `F + 2^47 - 1` | `F + ((s - F) & Mask47)` |
 | A read-cache address in a hash-index entry | The read cache's HeadAddress `H` | `H - 2^46` to `H + 2^46 - 1` | `H` plus `s - H` read as a signed 47-bit number |
 
-`Mask47` is `kStoredAbsAddressMask`, so `& Mask47` is "modulo 2^47". Each expansion is a subtraction, a mask and an addition or subtraction;
+`Mask47` is `kStoredAbsAddressBitMask`, so `& Mask47` is "modulo 2^47". Each expansion is a subtraction, a mask and an addition or subtraction;
 none needs to know which lap an address is in.
 
 **Examples of the first rule**, in TiB, where 2^47 bytes is 128 TiB:

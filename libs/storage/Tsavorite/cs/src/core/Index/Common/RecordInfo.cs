@@ -182,7 +182,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryUpdatePreviousAddress(long expectedStoredPreviousAddress, long newStoredPreviousAddress)
         {
-            Debug.Assert((expectedStoredPreviousAddress & ~kStoredAddressMask) == 0, "Expected a stored address field, as StoredPreviousAddress returns it");
+            Debug.Assert((expectedStoredPreviousAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field, as StoredPreviousAddress returns it");
             var expected_word = word;
             RecordInfo newRI = new(expected_word);
             if (newRI.StoredPreviousAddress != expectedStoredPreviousAddress)
@@ -281,10 +281,10 @@ namespace Tsavorite.core
         public long StoredPreviousAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get { return word & kStoredAddressMask; }
+            readonly get { return word & kStoredAddressBitMask; }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { word = (word & ~kStoredAddressMask) | (value & kStoredAddressMask); }
+            set { word = (word & ~kStoredAddressBitMask) | (value & kStoredAddressBitMask); }
         }
 
         /// <summary>
