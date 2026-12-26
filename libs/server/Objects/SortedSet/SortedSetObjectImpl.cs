@@ -306,23 +306,8 @@ namespace Garnet.server
                 return;
             }
 
-            // get the elements within the score range and write the result
-            var count = 0;
-            if (sortedSet.Count > 0 && minValue <= sortedSet.Max.Score)
-            {
-                foreach (var item in sortedSet.GetViewBetween((minValue, null), sortedSet.Max))
-                {
-                    if (IsExpired(item.Element))
-                        continue;
-                    if (item.Score > maxValue || (maxExclusive && item.Score == maxValue))
-                        break;
-                    if (minExclusive && item.Score == minValue)
-                        continue;
-                    count++;
-                }
-            }
-
-            writer.WriteInt32(count);
+            var (first, last) = GetScoreRange(minValue, maxValue, minExclusive, maxExclusive);
+            writer.WriteInt32(CountItems(first, last));
         }
 
         private void SortedSetIncrement(ref ObjectInput input, ref ObjectOutput output, byte respProtocolVersion)
@@ -525,14 +510,7 @@ namespace Garnet.server
 
                             // calculate number of elements
                             var n = maxIndex - minIndex + 1;
-                            var iterator = options.Reverse ? sortedSet.Reverse() : sortedSet;
-
-                            if (expirationTimes is not null)
-                            {
-                                iterator = iterator.Where(x => !IsExpired(x.Element));
-                            }
-
-                            iterator = iterator.Skip(minIndex).Take(n);
+                            var iterator = GetItems(0, sortedSet.Count, options.Reverse, minIndex, n);
 
                             WriteSortedSetResult(options.WithScores, n, respProtocolVersion, iterator, ref writer);
                         }
@@ -632,7 +610,7 @@ namespace Garnet.server
             var elementCount = stop - start + 1;
 
             // Using to list to avoid modified enumerator exception
-            foreach (var item in sortedSet.Skip(start).Take(elementCount).ToList())
+            foreach (var item in sortedSet.GetRange(start, elementCount).ToList())
             {
                 if (sortedSetDict.Remove(item.Element, out var key))
                 {
@@ -764,18 +742,7 @@ namespace Garnet.server
             }
             else
             {
-                var rank = 0;
-                foreach (var item in sortedSet)
-                {
-                    if (IsExpired(item.Element))
-                    {
-                        continue;
-                    }
-
-                    if (item.Element.SequenceEqual(member))
-                        break;
-                    rank++;
-                }
+                var rank = CountItems(0, sortedSet.CountBefore(score, member));
 
                 if (!ascending)
                     rank = Count() - rank - 1;
@@ -1021,18 +988,20 @@ namespace Garnet.server
                 return elementsInLex;
             }
 
-            try
+            var minScore = sortedSet.Min.Score;
+            if (minScore == sortedSet.Max.Score)
             {
-                var iterator = sortedSet.GetViewBetween((sortedSet.Min.Score, minValueChars.ToArray()), sortedSet.Max);
-
-                // using ToList method so we avoid the Invalid operation ex. when removing
-                foreach (var item in iterator.ToList())
+                // All members have the same score, so the range is a run of positions
+                var first = minValueInfinity == SpecialRanges.InfiniteMin ? 0
+                    : sortedSet.CountBefore(minScore, minValueChars, inclusive: minValueExclusive);
+                var last = maxValueInfinity == SpecialRanges.InfiniteMax ? sortedSet.Count
+                    : sortedSet.CountBefore(minScore, maxValueChars, inclusive: !maxValueExclusive);
+                elementsInLex.AddRange(GetItems(first, Math.Max(first, last), doReverse, limit.offset, validLimit ? limit.count : -1));
+            }
+            else
+            {
+                foreach (var item in GetItems(sortedSet.CountBefore(minScore, minValueChars), sortedSet.Count))
                 {
-                    if (IsExpired(item.Element))
-                    {
-                        continue;
-                    }
-
                     if (minValueInfinity != SpecialRanges.InfiniteMin)
                     {
                         var inRange = new ReadOnlySpan<byte>(item.Element).SequenceCompareTo(minValueChars);
@@ -1047,16 +1016,6 @@ namespace Garnet.server
                             break;
                     }
 
-                    if (rem)
-                    {
-                        if (sortedSetDict.Remove(item.Element, out var _key))
-                        {
-                            sortedSet.Remove((_key, item.Element));
-                            TryRemoveExpiration(item.Element);
-
-                            UpdateSize(item.Element, false);
-                        }
-                    }
                     elementsInLex.Add(item);
                 }
 
@@ -1069,16 +1028,33 @@ namespace Garnet.server
                                         .Take(limit.count >= 0 ? limit.count : elementsInLex.Count)];
                 }
             }
-            catch (ArgumentException)
+
+            if (rem)
             {
-                // this exception is thrown when the SortedSet is empty or
-                // when the supplied minimum is larger than the sortedset maximum.
-                Debug.Assert(sortedSet.Count == 0 ||
-                             new ReadOnlySpan<byte>(sortedSet.Max.Element).SequenceCompareTo(minValueChars) < 0);
+                foreach (var (_, element) in elementsInLex)
+                {
+                    if (sortedSetDict.Remove(element, out var score))
+                    {
+                        sortedSet.Remove((score, element));
+                        TryRemoveExpiration(element);
+
+                        UpdateSize(element, false);
+                    }
+                }
             }
 
             errorCode = 0;
             return elementsInLex;
+        }
+
+        /// <summary>
+        /// Gets the positions [first, last) of the members with a score within the given bounds
+        /// </summary>
+        private (int first, int last) GetScoreRange(double minValue, double maxValue, bool minExclusive, bool maxExclusive)
+        {
+            var first = sortedSet.CountBelow(minValue, inclusive: minExclusive);
+            var last = sortedSet.CountBelow(maxValue, inclusive: !maxExclusive);
+            return (first, Math.Max(first, last));
         }
 
         /// <summary>
@@ -1104,26 +1080,13 @@ namespace Garnet.server
             }
 
             List<(double, byte[])> scoredElements = new();
-            if ((validLimit && (limit.offset < 0 || limit.count == 0)) ||
-                (sortedSet.Max.Score < minValue))
+            if (validLimit && (limit.offset < 0 || limit.count == 0))
             {
                 return scoredElements;
             }
 
-            foreach (var item in sortedSet.GetViewBetween((minValue, null), sortedSet.Max))
-            {
-                if (IsExpired(item.Element)) continue;
-                if (item.Score > maxValue || (maxExclusive && item.Score == maxValue)) break;
-                if (minExclusive && item.Score == minValue) continue;
-                scoredElements.Add(item);
-            }
-            if (doReverse) scoredElements.Reverse();
-            if (validLimit)
-            {
-                scoredElements = [.. scoredElements
-                                 .Skip(limit.offset > 0 ? limit.offset : 0)
-                                 .Take(limit.count >= 0 ? limit.count : scoredElements.Count)];
-            }
+            var (first, last) = GetScoreRange(minValue, maxValue, minExclusive, maxExclusive);
+            scoredElements.AddRange(GetItems(first, last, doReverse, limit.offset, validLimit ? limit.count : -1));
 
             if (rem)
             {
