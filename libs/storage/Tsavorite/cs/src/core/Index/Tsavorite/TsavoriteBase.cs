@@ -148,8 +148,9 @@ namespace Tsavorite.core
         }
 
         /// <summary>Expand a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
+        /// <remarks>Not inlined: the index lookups are inlined into every operation, and meet a read-cache entry only in a store with a read cache.</remarks>
         /// <param name="storedAddress">The stored address field of the index entry, with the stored read-cache flag set.</param>
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         internal long ExpandReadCacheIndexAddress(long storedAddress)
         {
             var readCache = readCacheAllocatorForExpansion;
@@ -507,15 +508,24 @@ namespace Tsavorite.core
             var version = resizeInfo.version;
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.bucketIndex = masked_entry_word;
+            hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
+            hei.slot = Constants.kInvalidEntrySlot;
 
+            if (!FindTagOrFreeInternal(ref hei, BeginAddress))
+                CreateTag(ref hei, BeginAddress, version, masked_entry_word);
+        }
+
+        /// <summary>
+        /// Install the tag of <paramref name="hei"/> in the free slot that <see cref="FindTagOrFreeInternal"/> returned, searching again if another
+        /// session takes that slot or installs the same tag first.
+        /// </summary>
+        /// <remarks>Not inlined: only an operation on a key that has no entry in the index runs it, and <see cref="FindOrCreateTag"/> is inlined
+        /// into every update.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CreateTag(ref HashEntryInfo hei, long BeginAddress, int version, long masked_entry_word)
+        {
             while (true)
             {
-                hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
-                hei.slot = Constants.kInvalidEntrySlot;
-
-                if (FindTagOrFreeInternal(ref hei, BeginAddress))
-                    return;
-
                 // Install tentative tag in free slot
                 hei.entry = default;
                 hei.entry.Tag = hei.tag;
@@ -523,10 +533,10 @@ namespace Tsavorite.core
                 hei.entry.Tentative = true;
                 hei.address = kTempInvalidAddress;
 
-                // Insert the tag into this slot. Failure means another session inserted a key into that slot, so continue the loop to find another free slot.
+                // Insert the tag into this slot. Failure means another session inserted a key into that slot, so search again for another free slot.
                 if (0 == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[hei.slot], hei.entry.word, 0))
                 {
-                    // Make sure this tag isn't in a different slot already; if it is, make this slot 'available' and continue the search loop.
+                    // Make sure this tag isn't in a different slot already; if it is, make this slot 'available' and search again.
                     var orig_bucket = state[version].tableAligned + masked_entry_word;  // TODO local var not used; use or change to byval param
                     var orig_slot = Constants.kInvalidEntrySlot;                        // TODO local var not used; use or change to byval param
 
@@ -543,6 +553,11 @@ namespace Tsavorite.core
                         return;
                     }
                 }
+
+                hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
+                hei.slot = Constants.kInvalidEntrySlot;
+                if (FindTagOrFreeInternal(ref hei, BeginAddress))
+                    return;
             }
         }
 
@@ -576,13 +591,25 @@ namespace Tsavorite.core
                         continue;
                     }
 
-                    // If the entry points to a main-log address that has been truncated, it's free; try to reclaim it by setting its word to 0.
-                    // A read-cache entry is not reclaimed here.
-                    hei.entry.word = target_entry_word;
-                    var entryAddress = hei.entry.IsReadCache ? kInvalidAddress : ExpandMainLogAddressFromFloor(hei.entry.StoredAddress, floor);
-                    if (!hei.entry.IsReadCache && entryAddress < BeginAddress && entryAddress != kTempInvalidAddress)
+                    // A read-cache entry is not reclaimed here, and its address is expanded only if its tag matches.
+                    HashBucketEntry entry = new() { word = target_entry_word };
+                    if (entry.IsReadCache)
                     {
-                        if (hei.entry.word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
+                        if (hei.tag == entry.Tag && !entry.Tentative)
+                        {
+                            hei.slot = index;
+                            hei.entry = entry;
+                            hei.address = ExpandReadCacheIndexAddress(entry.StoredAddress);
+                            return true;
+                        }
+                        continue;
+                    }
+
+                    // If the entry points to a main-log address that has been truncated, it's free; try to reclaim it by setting its word to 0.
+                    var entryAddress = ExpandMainLogAddressFromFloor(entry.StoredAddress, floor);
+                    if (entryAddress < BeginAddress && entryAddress != kTempInvalidAddress)
+                    {
+                        if (target_entry_word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
                         {
                             if (hei.slot == Constants.kInvalidEntrySlot)
                             {
@@ -593,10 +620,11 @@ namespace Tsavorite.core
                             continue;
                         }
                     }
-                    if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
+                    if (hei.tag == entry.Tag && !entry.Tentative)
                     {
                         hei.slot = index;
-                        hei.address = hei.entry.IsReadCache ? ExpandReadCacheIndexAddress(hei.entry.StoredAddress) : entryAddress;
+                        hei.entry = entry;
+                        hei.address = entryAddress;
                         return true;
                     }
                 }
@@ -608,31 +636,10 @@ namespace Tsavorite.core
                     // There is no next bucket. If slot is Constants.kInvalidEntrySlot then we did not find an empty slot, so must allocate a new bucket.
                     if (hei.slot == Constants.kInvalidEntrySlot)
                     {
-                        // Allocate new bucket
-                        var logicalBucketAddress = overflowBucketsAllocator.Allocate();
-                        var physicalBucketAddress = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(logicalBucketAddress);
-                        long compare_word = target_entry_word;
-                        target_entry_word = logicalBucketAddress;
-                        target_entry_word |= compare_word & ~kStoredAddressMask;
-
-                        long result_word = Interlocked.CompareExchange(
-                            ref hei.bucket->bucket_entries[Constants.kOverflowBucketIndex],
-                            target_entry_word,
-                            compare_word);
-
-                        if (compare_word != result_word)
-                        {
-                            // Install of new bucket failed; free the allocation and and continue the search using the winner's entry
-                            overflowBucketsAllocator.Free(logicalBucketAddress);
-                            target_entry_word = result_word;
-                            continue;
-                        }
-
-                        // Install of new overflow bucket succeeded; the tag was not found, so return the first slot of the new bucket
-                        hei.bucket = physicalBucketAddress;
-                        hei.slot = 0;
-                        hei.ClearEntry();
-                        return false;   // tag was not found
+                        // The tag was not found; if the new bucket is installed, return its first slot, else continue with the winner's bucket.
+                        if (TryAddOverflowBucket(ref hei, ref target_entry_word))
+                            return false;
+                        continue;
                     }
 
                     // Tag was not found and an empty slot was found, so return the empty slot
@@ -644,6 +651,37 @@ namespace Tsavorite.core
                 // The next bucket was there or was allocated. Move to it.
                 hei.bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word & kStoredAddressMask);
             } while (true);
+        }
+
+        /// <summary>
+        /// Allocate an overflow bucket and install it as the next bucket of <paramref name="hei"/>'s bucket, whose overflow word is
+        /// <paramref name="overflowWord"/>, with no next bucket.
+        /// </summary>
+        /// <returns>True if the new bucket was installed: <paramref name="hei"/> then holds its first slot and an empty entry. False if another
+        /// session installed a bucket first: the allocation is freed, and <paramref name="overflowWord"/> holds the winner's word.</returns>
+        /// <remarks>Not inlined: a bucket chain rarely fills, and the index lookups are inlined into every update.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryAddOverflowBucket(ref HashEntryInfo hei, ref long overflowWord)
+        {
+            var logicalBucketAddress = overflowBucketsAllocator.Allocate();
+            var physicalBucketAddress = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(logicalBucketAddress);
+            var compare_word = overflowWord;
+            var new_word = logicalBucketAddress | (compare_word & ~kStoredAddressMask);
+
+            var result_word = Interlocked.CompareExchange(ref hei.bucket->bucket_entries[Constants.kOverflowBucketIndex], new_word, compare_word);
+            if (compare_word != result_word)
+            {
+                // Install of new bucket failed; free the allocation, and the caller continues the search using the winner's entry
+                overflowBucketsAllocator.Free(logicalBucketAddress);
+                overflowWord = result_word;
+                return false;
+            }
+
+            // Install of new overflow bucket succeeded; the tag was not found, so the caller returns the first slot of the new bucket
+            hei.bucket = physicalBucketAddress;
+            hei.slot = 0;
+            hei.ClearEntry();
+            return true;
         }
 
 
