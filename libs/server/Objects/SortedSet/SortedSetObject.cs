@@ -141,7 +141,7 @@ namespace Garnet.server
     /// </summary>
     public partial class SortedSetObject : GarnetObjectBase
     {
-        private readonly SortedSet<(double Score, byte[] Element)> sortedSet;
+        private readonly SortedSetTree sortedSet;
         private readonly Dictionary<byte[], double> sortedSetDict;
 
         // Expiration state for members with a TTL. Both structures are null until the first TTL is set, are allocated
@@ -169,7 +169,7 @@ namespace Garnet.server
         public SortedSetObject()
             : base(MemoryUtils.SortedSetOverhead + MemoryUtils.DictionaryOverhead)
         {
-            sortedSet = new(SortedSetComparer.Instance);
+            sortedSet = new();
             sortedSetDict = new Dictionary<byte[], double>(ByteArrayComparer.Instance);
         }
 
@@ -179,7 +179,7 @@ namespace Garnet.server
         public SortedSetObject(BinaryReader reader)
             : base(reader, MemoryUtils.SortedSetOverhead + MemoryUtils.DictionaryOverhead)
         {
-            sortedSet = new(SortedSetComparer.Instance);
+            sortedSet = new();
             sortedSetDict = new Dictionary<byte[], double>(ByteArrayComparer.Instance);
 
             var count = reader.ReadInt32();
@@ -610,7 +610,7 @@ namespace Garnet.server
         /// <returns>The count of elements in the sorted set.</returns>
         public int Count()
         {
-            if (!HasExpirableItems())
+            if (!MayContainExpiredItems())
                 return sortedSetDict.Count;
 
             var expiredKeysCount = 0;
@@ -638,6 +638,41 @@ namespace Garnet.server
         public bool HasExpirableItems() => expirationTimes is not null;
 
         #endregion
+
+        /// <summary>
+        /// Whether a member that expired may still be stored. Such a member has to be skipped, but takes up a position in
+        /// <see cref="sortedSet"/>, so positions there and in replies can differ.
+        /// </summary>
+        private bool MayContainExpiredItems()
+            => HasExpirableItems() && expirationQueue.TryPeek(out _, out var expiration) && expiration < DateTimeOffset.UtcNow.Ticks;
+
+        /// <summary>
+        /// Counts the members at positions [first, last) of <see cref="sortedSet"/> that have not expired.
+        /// </summary>
+        private int CountItems(int first, int last)
+            => MayContainExpiredItems() ? sortedSet.GetRange(first, last - first).Count(x => !IsExpired(x.Element)) : last - first;
+
+        /// <summary>
+        /// Gets the members at positions [first, last) of <see cref="sortedSet"/> that have not expired.
+        /// </summary>
+        /// <param name="first">Position of the first member</param>
+        /// <param name="last">Position after the last member</param>
+        /// <param name="reverse">Whether to go from the last of these members to the first</param>
+        /// <param name="offset">Number of members to skip</param>
+        /// <param name="count">Largest number of members to return after that, or negative to return all</param>
+        private IEnumerable<(double Score, byte[] Element)> GetItems(int first, int last, bool reverse = false, int offset = 0, int count = -1)
+        {
+            if (count < 0)
+                count = int.MaxValue;
+
+            if (MayContainExpiredItems())
+                return sortedSet.GetRange(first, last - first, reverse).Where(x => !IsExpired(x.Element)).Skip(offset).Take(count);
+
+            offset = Math.Min(offset, last - first);
+            count = Math.Min(count, last - first - offset);
+            return sortedSet.GetRange(reverse ? last - offset - count : first + offset, count, reverse);
+        }
+
         private void InitializeExpirationStructures()
         {
             if (expirationTimes is null)

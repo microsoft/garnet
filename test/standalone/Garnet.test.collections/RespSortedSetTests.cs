@@ -3700,6 +3700,150 @@ namespace Garnet.test
             CollectionAssert.AreEquivalent(new[] { "b", "c", "d", "e" }, unionStoreResult.Select(x => x.Element.ToString()));
         }
 
+        /// <summary>
+        /// Compares rank, page, count and score range replies with a sorted list, for members with ties and infinite
+        /// scores, and with members that have expired but are still stored.
+        /// </summary>
+        [Test]
+        public void RankAndRangeCommandsMatchSortedList([Values] bool withExpiredMembers)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var random = new Random(1);
+
+            var members = Enumerable.Range(0, 500).Select(i => (Name: $"m{i}", Score: (double)random.Next(-20, 20))).ToList();
+            members.Add(("low", double.NegativeInfinity));
+            members.Add(("high", double.PositiveInfinity));
+            _ = db.SortedSetAdd("key1", [.. members.Select(m => new SortedSetEntry(m.Name, m.Score))]);
+
+            if (withExpiredMembers)
+            {
+                var expiring = members.Where((_, i) => i % 3 == 0).ToArray();
+                _ = db.Execute("ZPEXPIRE", ["key1", "50", "MEMBERS", expiring.Length, .. expiring.Select(m => m.Name)]);
+
+                // Reads skip expired members, only writes remove them
+                while (((int[])db.Execute("ZPTTL", ["key1", "MEMBERS", expiring.Length, .. expiring.Select(m => m.Name)])).Any(ttl => ttl != -2))
+                    Thread.Sleep(10);
+
+                foreach (var member in expiring)
+                {
+                    ClassicAssert.IsNull(db.SortedSetRank("key1", member.Name));
+                    _ = members.Remove(member);
+                }
+            }
+
+            // Bytes decide the order of equal scores
+            members = [.. members.OrderBy(m => m.Score).ThenBy(m => m.Name, StringComparer.Ordinal)];
+            var names = members.Select(m => m.Name).ToList();
+            ClassicAssert.AreEqual(names.Count, db.SortedSetLength("key1"));
+
+            for (var i = 0; i < names.Count; i++)
+            {
+                ClassicAssert.AreEqual(i, db.SortedSetRank("key1", names[i]));
+                ClassicAssert.AreEqual(names.Count - 1 - i, db.SortedSetRank("key1", names[i], Order.Descending));
+            }
+
+            for (var i = 0; i < 500; i++)
+            {
+                int start = random.Next(names.Count), stop = random.Next(start, names.Count + 10);
+                AssertReply(Page(names, start, stop - start + 1), "ZRANGE", "key1", start, stop);
+                AssertReply(Page(Reversed(names), start, stop - start + 1), "ZREVRANGE", "key1", start, stop);
+
+                double min = random.Next(-22, 22), max = random.Next(-22, 22);
+                bool minExclusive = random.Next(2) == 0, maxExclusive = random.Next(2) == 0;
+                if (random.Next(5) == 0) min = double.NegativeInfinity;
+                if (random.Next(5) == 0) max = double.PositiveInfinity;
+                string minArg = Bound(min, minExclusive), maxArg = Bound(max, maxExclusive);
+
+                var inRange = members.Where(m => (minExclusive ? m.Score > min : m.Score >= min) && (maxExclusive ? m.Score < max : m.Score <= max))
+                    .Select(m => m.Name).ToList();
+                ClassicAssert.AreEqual(inRange.Count, (int)db.Execute("ZCOUNT", "key1", minArg, maxArg));
+                AssertReply(inRange, "ZRANGEBYSCORE", "key1", minArg, maxArg);
+                AssertReply(Reversed(inRange), "ZREVRANGEBYSCORE", "key1", maxArg, minArg);
+
+                // A negative count returns everything after the offset
+                int offset = random.Next(20), count = random.Next(-1, 20);
+                AssertReply(Page(inRange, offset, count), "ZRANGEBYSCORE", "key1", minArg, maxArg, "LIMIT", offset, count);
+                AssertReply(Page(Reversed(inRange), offset, count), "ZREVRANGEBYSCORE", "key1", maxArg, minArg, "LIMIT", offset, count);
+            }
+
+            void AssertReply(List<string> expected, string command, params object[] args)
+                => CollectionAssert.AreEqual(expected, (string[])db.Execute(command, args), $"{command} {string.Join(' ', args)}");
+
+            static string Bound(double score, bool exclusive)
+                => (exclusive ? "(" : "") + (double.IsInfinity(score) ? (score > 0 ? "+inf" : "-inf") : score.ToString(CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>
+        /// Compares lexicographical range replies with a sorted list, for members with the same score.
+        /// </summary>
+        [Test]
+        public void LexRangeCommandsMatchSortedList()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var random = new Random(1);
+
+            // The empty member comes before all others
+            var names = Enumerable.Range(0, 200).Select(i => $"m{i}").Append("").Order(StringComparer.Ordinal).ToList();
+            _ = db.SortedSetAdd("key1", [.. names.Select(name => new SortedSetEntry(name, 7))]);
+
+            for (var i = 0; i < 500; i++)
+            {
+                string min = $"m{random.Next(220)}", max = $"m{random.Next(220)}";
+                bool minExclusive = random.Next(2) == 0, maxExclusive = random.Next(2) == 0;
+                bool noMin = random.Next(5) == 0, noMax = random.Next(5) == 0;
+                var minArg = noMin ? "-" : (minExclusive ? "(" : "[") + min;
+                var maxArg = noMax ? "+" : (maxExclusive ? "(" : "[") + max;
+
+                var inRange = names.Where(name => (noMin || string.CompareOrdinal(name, min) >= (minExclusive ? 1 : 0)) &&
+                    (noMax || string.CompareOrdinal(name, max) <= (maxExclusive ? -1 : 0))).ToList();
+                ClassicAssert.AreEqual(inRange.Count, (int)db.Execute("ZLEXCOUNT", "key1", minArg, maxArg));
+                CollectionAssert.AreEqual(inRange, (string[])db.Execute("ZRANGEBYLEX", "key1", minArg, maxArg));
+
+                int offset = random.Next(20), count = random.Next(-1, 20);
+                CollectionAssert.AreEqual(Page(inRange, offset, count),
+                    (string[])db.Execute("ZRANGEBYLEX", "key1", minArg, maxArg, "LIMIT", offset, count));
+                CollectionAssert.AreEqual(Page(Reversed(inRange), offset, count),
+                    (string[])db.Execute("ZREVRANGEBYLEX", "key1", maxArg, minArg, "LIMIT", offset, count));
+            }
+        }
+
+        private static List<string> Reversed(List<string> names) => [.. Enumerable.Reverse(names)];
+
+        private static List<string> Page(List<string> names, int offset, int count) => [.. names.Skip(offset).Take(count < 0 ? int.MaxValue : count)];
+
+        /// <summary>
+        /// Removing a range removes exactly its members, and gives back the memory that is accounted for them.
+        /// </summary>
+        [Test]
+        [TestCase("ZREMRANGEBYRANK", "100", "299", 200)]
+        [TestCase("ZREMRANGEBYLEX", "[m100", "(m300", 200)]
+        [TestCase("ZREMRANGEBYSCORE", "1", "2", 200)]
+        [TestCase("ZREMRANGEBYSCORE", "(1", "(2", 0)]
+        [TestCase("ZREMRANGEBYSCORE", "-inf", "+inf", 1000)]
+        public void RemoveRangeKeepsOtherMembersAndMemoryUsage(string command, string min, string max, int removed)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // ZREMRANGEBYLEX needs equal scores
+            var entries = Enumerable.Range(0, 1000).Select(i => new SortedSetEntry($"m{i:000}", command == "ZREMRANGEBYLEX" ? 0 : i / 100)).ToArray();
+            _ = db.SortedSetAdd("key1", entries);
+            ClassicAssert.AreEqual(removed, (int)db.Execute(command, "key1", min, max));
+
+            SortedSetEntry[] remaining = [.. entries.Take(100), .. entries.Skip(100 + removed)];
+            if (removed == entries.Length)
+            {
+                ClassicAssert.IsFalse(db.KeyExists("key1"));
+                return;
+            }
+
+            CollectionAssert.AreEqual(remaining, db.SortedSetRangeByRankWithScores("key1"));
+            _ = db.SortedSetAdd("key2", remaining);
+            ClassicAssert.AreEqual((long)db.Execute("MEMORY", "USAGE", "key2"), (long)db.Execute("MEMORY", "USAGE", "key1"));
+        }
+
         [Test]
         public void ZInterWithFirstKeyNotExisting()
         {
