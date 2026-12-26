@@ -34,7 +34,7 @@ namespace Tsavorite.core
         public const int kStoredAbsAddressBits = 47;
 
         /// <summary>Mask of the <see cref="kStoredAbsAddressBits"/> low-order bits of a logical address.</summary>
-        public const long kStoredAbsAddressMask = (1L << kStoredAbsAddressBits) - 1;
+        public const long kStoredAbsAddressBitMask = (1L << kStoredAbsAddressBits) - 1;
 
         /// <summary>The number of bytes after which a stored address repeats: addresses that differ by a multiple of this store the same bits.</summary>
         public const long kAddressLap = 1L << kStoredAbsAddressBits;
@@ -49,7 +49,7 @@ namespace Tsavorite.core
         public const int kStoredAddressBits = kStoredAbsAddressBits + 1;
 
         /// <summary>Mask of a stored address field, including its read-cache flag. Overflow-bucket pointers in the hash index use the same field width.</summary>
-        public const long kStoredAddressMask = (1L << kStoredAddressBits) - 1;
+        public const long kStoredAddressBitMask = (1L << kStoredAddressBits) - 1;
 
         /// <summary>Bit position of the read-cache flag in an in-memory logical address; it never reaches a stored field.</summary>
         internal const int kReadCacheBitShift = 62;
@@ -89,7 +89,7 @@ namespace Tsavorite.core
         /// <param name="address">An in-memory logical address, with the in-memory read-cache flag if it is in the read cache, or a sentinel.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal static long ToStoredAddress(long address)
-            => (address & kStoredAbsAddressMask) | ((address >> (kReadCacheBitShift - kStoredReadCacheBitShift)) & kStoredReadCacheBitMask);
+            => (address & kStoredAbsAddressBitMask) | ((address >> (kReadCacheBitShift - kStoredReadCacheBitShift)) & kStoredReadCacheBitMask);
 
         /// <summary>Whether a stored address field holds a read-cache address.</summary>
         /// <param name="storedAddress">A stored address field, or a word that holds one in its low <see cref="kStoredAddressBits"/> bits.</param>
@@ -101,7 +101,7 @@ namespace Tsavorite.core
         /// <see cref="PageHeader"/>.</remarks>
         /// <param name="storedAddress">A stored address field, or a word that holds one in its low <see cref="kStoredAddressBits"/> bits.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal static bool IsStoredSentinel(long storedAddress) => (storedAddress & kStoredAddressMask) <= kTempInvalidAddress;
+        internal static bool IsStoredSentinel(long storedAddress) => (storedAddress & kStoredAddressBitMask) <= kTempInvalidAddress;
 
         /// <summary>
         /// Expand the stored previous address of a main-log record into a logical address, given the logical address of the record that holds it.
@@ -118,7 +118,7 @@ namespace Tsavorite.core
         public static long ExpandMainLogPreviousAddress(long containingRecordAddress, long storedPreviousAddress)
         {
             Debug.Assert(!IsReadCache(containingRecordAddress), "Expected a main-log record");
-            Debug.Assert((storedPreviousAddress & ~kStoredAddressMask) == 0, "Expected a stored address field, as RecordInfo.StoredPreviousAddress returns it");
+            Debug.Assert((storedPreviousAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field, as RecordInfo.StoredPreviousAddress returns it");
             Debug.Assert(!IsStoredReadCache(storedPreviousAddress), "A main-log record refers only to the main log");
             return storedPreviousAddress <= kTempInvalidAddress ? storedPreviousAddress : ExpandBelow(containingRecordAddress, storedPreviousAddress);
         }
@@ -135,7 +135,7 @@ namespace Tsavorite.core
         internal static long ExpandReadCachePreviousAddress(long containingRecordAddress, long storedPreviousAddress)
         {
             Debug.Assert(IsReadCache(containingRecordAddress), "Expected a read-cache record");
-            Debug.Assert((storedPreviousAddress & ~kStoredAddressMask) == 0, "Expected a stored address field, as RecordInfo.StoredPreviousAddress returns it");
+            Debug.Assert((storedPreviousAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field, as RecordInfo.StoredPreviousAddress returns it");
             Debug.Assert(IsStoredReadCache(storedPreviousAddress), "Expected a read-cache previous address; a main-log one is expanded from the index floor");
             return ExpandBelow(containingRecordAddress, storedPreviousAddress);
         }
@@ -150,7 +150,7 @@ namespace Tsavorite.core
         static long ExpandBelow(long baseAddress, long storedAddress)
         {
             Debug.Assert(!IsStoredSentinel(storedAddress), "The caller handles sentinels");
-            return baseAddress - ((baseAddress - storedAddress) & kStoredAbsAddressMask);
+            return baseAddress - ((baseAddress - storedAddress) & kStoredAbsAddressBitMask);
         }
 
         /// <summary>
@@ -163,10 +163,10 @@ namespace Tsavorite.core
         internal static long ExpandFromFloor(long floor, long storedAddress)
         {
             Debug.Assert(!IsReadCache(floor), "The index floor is a main-log address");
-            Debug.Assert((storedAddress & ~kStoredAddressMask) == 0, "Expected a stored address field");
+            Debug.Assert((storedAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field");
             Debug.Assert(!IsStoredSentinel(storedAddress), "The caller handles sentinels");
             Debug.Assert(!IsStoredReadCache(storedAddress), "The caller handles read-cache addresses");
-            return floor + ((storedAddress - floor) & kStoredAbsAddressMask);
+            return floor + ((storedAddress - floor) & kStoredAbsAddressBitMask);
         }
 
         /// <summary>
@@ -180,7 +180,7 @@ namespace Tsavorite.core
         internal static long ExpandNear(long baseAddress, long storedAddress)
         {
             Debug.Assert(!IsReadCache(baseAddress), "Expected an absolute address in the read cache's log");
-            Debug.Assert((storedAddress & ~kStoredAddressMask) == 0, "Expected a stored address field");
+            Debug.Assert((storedAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field");
             Debug.Assert(IsStoredReadCache(storedAddress), "Expected a stored read-cache address");
             return baseAddress + (((storedAddress - baseAddress) << (64 - kStoredAbsAddressBits)) >> (64 - kStoredAbsAddressBits));
         }
@@ -210,9 +210,9 @@ namespace Tsavorite.core
         /// <param name="storedAddress">A stored address field; bits above the field are ignored.</param>
         public static string StoredAddressString(long storedAddress)
         {
-            storedAddress &= kStoredAddressMask;
+            storedAddress &= kStoredAddressBitMask;
             if (IsStoredReadCache(storedAddress))
-                return $"rc-stored:{storedAddress & kStoredAbsAddressMask}";
+                return $"rc-stored:{storedAddress & kStoredAbsAddressBitMask}";
             if (storedAddress == kInvalidAddress)
                 return "kInvalid";
             if (storedAddress == kTempInvalidAddress)

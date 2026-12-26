@@ -38,13 +38,13 @@ namespace Tsavorite.core
         /// <see cref="LogAddress.ExpandFromFloor"/>); a free record is always a main-log record in the mutable region.</summary>
         /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public readonly long GetAddress(long indexFloor) => ExpandFromFloor(indexFloor, word & kStoredAddressMask);
+        public readonly long GetAddress(long indexFloor) => ExpandFromFloor(indexFloor, word & kStoredAddressBitMask);
 
         /// <summary>Inline size of the recordPtr. May contain overflow allocations.</summary>
         public readonly int Size => (int)((word & kSizeMaskInWord) >> kSizeShiftInWord);
 
         /// <inheritdoc/>
-        public override readonly string ToString() => $"address {StoredAddressString(word & kStoredAddressMask)}, size {Size}";
+        public override readonly string ToString() => $"address {StoredAddressString(word & kStoredAddressBitMask)}, size {Size}";
 
         internal readonly bool IsSet => word != EmptyWord;
 

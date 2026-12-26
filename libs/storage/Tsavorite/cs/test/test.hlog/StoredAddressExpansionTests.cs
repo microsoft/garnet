@@ -142,7 +142,22 @@ namespace Tsavorite.test
             }
         }
 
-        /// <summary>Insert every key below the lap, pad to just below it, then copy-update every key past it and delete every seventh key.</summary>
+        /// <summary>
+        /// Write hash chains whose records lie on both sides of the lap. Every caller first starts the log 32 pages (128 KB) below 2^47
+        /// (<see cref="StartBelowLap"/>), and the records are written in this order:
+        /// <list type="number">
+        ///     <item>Below the lap: an upsert of each key 0 to 2,047 (<see cref="NumKeys"/>), with value = key.</item>
+        ///     <item>Below the lap: an upsert of filler keys from <see cref="FillerKeyBase"/> up, until the tail is within one page (4 KB) below 2^47.</item>
+        ///     <item>If <paramref name="evictOriginals"/>, flush and evict the log, so that each copy-update below reads its source record from disk.</item>
+        ///     <item>Across the lap: an RMW of each key 0 to 2,047, adding <see cref="ValueAdd"/>, each of which appends a copy-update; the first ones
+        ///         are below 2^47 and the rest above it.</item>
+        ///     <item>Above the lap: a delete of every seventh key (0, 7, ..., 2,044: 293 keys). A key whose copy-update is no longer in the mutable region
+        ///         gets a tombstone appended; one whose copy-update still is has that record marked deleted in place.</item>
+        /// </list>
+        /// The tail ends more than a page above 2^47, and BeginAddress stays below it; <see cref="ExpectedAfterChains"/> gives each key's final value.
+        /// </summary>
+        /// <param name="session">The session that writes the records.</param>
+        /// <param name="evictOriginals">Whether to flush and evict the log before the copy-updates.</param>
         void WriteChainsAcrossLap(LongSession session, bool evictOriginals = true)
         {
             for (long key = 0; key < NumKeys; key++)

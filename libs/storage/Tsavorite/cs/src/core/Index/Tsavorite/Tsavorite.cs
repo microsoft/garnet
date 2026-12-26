@@ -935,9 +935,9 @@ namespace Tsavorite.core
                     for (int bucket_entry = 0; bucket_entry < Constants.kOverflowBucketIndex; bucket_entry++)
                         if (IsValidIndexEntry(b.bucket_entries[bucket_entry], floor, beginAddress))
                             ++total_entry_count;
-                    if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask) == 0) break;
+                    if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask) == 0) break;
                     floor = Volatile.Read(ref indexFloor);
-                    b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask);
+                    b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask);
                 }
             }
             return total_entry_count;
@@ -1036,11 +1036,11 @@ namespace Tsavorite.core
                         slots_unused_by_nonofb_buckets_histogram[zeroed_out_slots]++;
                     }
 
-                    if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask) == 0)
+                    if ((b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask) == 0)
                         break;
 
                     floor = Volatile.Read(ref indexFloor);
-                    b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressMask);
+                    b = *(HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b.bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask);
                     is_bucket_in_ofb_table = true;
                 }
 
