@@ -613,6 +613,13 @@ namespace Garnet.server
             // Get the key for List
             var key = parseState.GetArgSliceByRef(0);
 
+            var position = parseState.GetArgSliceByRef(1).ReadOnlySpan;
+            if (!position.EqualsUpperCaseSpanIgnoringCase(CmdStrings.BEFORE) &&
+                !position.EqualsUpperCaseSpanIgnoringCase(CmdStrings.AFTER))
+            {
+                return AbortWithErrorMessage(CmdStrings.RESP_SYNTAX_ERROR);
+            }
+
             // Prepare input
             var header = new RespInputHeader(GarnetObjectType.List) { ListOp = ListOperation.LINSERT };
             var input = new ObjectInput(header, ref parseState, startIdx: 1);

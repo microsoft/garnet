@@ -995,6 +995,20 @@ namespace Garnet.test
         }
 
         [Test]
+        public void LInsertWithInvalidPosition([Values] bool keyExists)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "mylist";
+            if (keyExists)
+                db.ListRightPush(key, "a");
+
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute("LINSERT", key, "MIDDLE", "a", "b"));
+            ClassicAssert.AreEqual("ERR syntax error", ex.Message);
+            ClassicAssert.AreEqual(keyExists ? 1 : 0, db.ListLength(key));
+        }
+
+        [Test]
         public void CanDoLInsertWithNoElementLC()
         {
             using var lightClientRequest = TestUtils.CreateRequest();

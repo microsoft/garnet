@@ -87,6 +87,7 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> LASTSAVE => "LASTSAVE"u8;
         public static ReadOnlySpan<byte> BGSAVE => "BGSAVE"u8;
         public static ReadOnlySpan<byte> BEFORE => "BEFORE"u8;
+        public static ReadOnlySpan<byte> AFTER => "AFTER"u8;
         public static ReadOnlySpan<byte> MEMORY => "MEMORY"u8;
         public static ReadOnlySpan<byte> memory => "memory"u8;
         public static ReadOnlySpan<byte> MONITOR => "MONITOR"u8;
