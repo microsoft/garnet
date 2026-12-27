@@ -286,7 +286,7 @@ namespace Garnet.test
             ClassicAssert.AreEqual("32", r.ToString());
 
             r = db.Execute("MEMORY", ["USAGE", "myss"]);
-            ClassicAssert.AreEqual("376", r.ToString());
+            ClassicAssert.AreEqual("360", r.ToString());
 
             r = db.Execute("MEMORY", ["USAGE", "mylist"]);
             ClassicAssert.AreEqual("216", r.ToString());

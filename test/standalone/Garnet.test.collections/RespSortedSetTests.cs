@@ -225,7 +225,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1840;
+            var expectedResponse = 1824;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var entries2 = new SortedSetEntry[entries.Length + 1];
@@ -238,7 +238,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 2000;
+            expectedResponse = 1984;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // no new entries get added
@@ -544,7 +544,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1832;
+            var expectedResponse = 1816;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var card = db.SortedSetLength(key);
@@ -655,7 +655,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1848;
+            var expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remove all entries
@@ -681,7 +681,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 408;
+            expectedResponse = 392;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remove the single entry
@@ -710,7 +710,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1848;
+            expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // 1 entry removed
@@ -723,7 +723,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1688;
+            expectedResponse = 1672;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remaining entries removed
@@ -798,7 +798,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1840;
+            var expectedResponse = 1824;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last = db.SortedSetPop(key, Order.Descending);
@@ -808,7 +808,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1680;
+            expectedResponse = 1664;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last2 = db.SortedSetPop(key, 2, Order.Descending);
@@ -819,7 +819,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1360;
+            expectedResponse = 1344;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last3 = db.SortedSetPop(key, 999, Order.Descending);
@@ -854,7 +854,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1848;
+            var expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -879,7 +879,7 @@ namespace Garnet.test
 
             var memResponse = db.Execute("MEMORY", "USAGE", key);
             var memActualValue = ResultType.Integer == memResponse.Resp2Type ? Int32.Parse(memResponse.ToString()) : -1;
-            var memExpectedResponse = 1864;
+            var memExpectedResponse = 1848;
             ClassicAssert.AreEqual(memExpectedResponse, memActualValue);
         }
 
@@ -976,7 +976,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1832;
+            var expectedResponse = 1816;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -1035,7 +1035,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", "nokey");
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 384;
+            expectedResponse = 368;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 

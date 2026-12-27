@@ -649,7 +649,7 @@ namespace Garnet.server
         /// <summary>
         /// Counts the members at positions [first, last) of <see cref="sortedSet"/> that have not expired.
         /// </summary>
-        private int CountItems(int first, int last)
+        private int CountUnexpiredItems(int first, int last)
             => MayContainExpiredItems() ? sortedSet.GetRange(first, last - first).Count(x => !IsExpired(x.Element)) : last - first;
 
         /// <summary>
@@ -660,7 +660,7 @@ namespace Garnet.server
         /// <param name="reverse">Whether to go from the last of these members to the first</param>
         /// <param name="offset">Number of members to skip</param>
         /// <param name="count">Largest number of members to return after that, or negative to return all</param>
-        private IEnumerable<(double Score, byte[] Element)> GetItems(int first, int last, bool reverse = false, int offset = 0, int count = -1)
+        private IEnumerable<(double Score, byte[] Element)> GetUnexpiredItems(int first, int last, bool reverse = false, int offset = 0, int count = -1)
         {
             if (count < 0)
                 count = int.MaxValue;

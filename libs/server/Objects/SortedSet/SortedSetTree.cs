@@ -59,10 +59,13 @@ namespace Garnet.server
         {
             get
             {
+                if (root is null)
+                    return default;
+
                 var node = root;
-                while (node?.Left is not null)
+                while (node.Left is not null)
                     node = node.Left;
-                return node is null ? default : (node.Score, node.Element);
+                return (node.Score, node.Element);
             }
         }
 
@@ -73,10 +76,13 @@ namespace Garnet.server
         {
             get
             {
+                if (root is null)
+                    return default;
+
                 var node = root;
-                while (node?.Right is not null)
+                while (node.Right is not null)
                     node = node.Right;
-                return node is null ? default : (node.Score, node.Element);
+                return (node.Score, node.Element);
             }
         }
 

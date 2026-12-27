@@ -307,7 +307,7 @@ namespace Garnet.server
             }
 
             var (first, last) = GetScoreRange(minValue, maxValue, minExclusive, maxExclusive);
-            writer.WriteInt32(CountItems(first, last));
+            writer.WriteInt32(CountUnexpiredItems(first, last));
         }
 
         private void SortedSetIncrement(ref ObjectInput input, ref ObjectOutput output, byte respProtocolVersion)
@@ -510,7 +510,7 @@ namespace Garnet.server
 
                             // calculate number of elements
                             var n = maxIndex - minIndex + 1;
-                            var iterator = GetItems(0, sortedSet.Count, options.Reverse, minIndex, n);
+                            var iterator = GetUnexpiredItems(0, sortedSet.Count, options.Reverse, minIndex, n);
 
                             WriteSortedSetResult(options.WithScores, n, respProtocolVersion, iterator, ref writer);
                         }
@@ -742,7 +742,7 @@ namespace Garnet.server
             }
             else
             {
-                var rank = CountItems(0, sortedSet.CountBefore(score, member));
+                var rank = CountUnexpiredItems(0, sortedSet.CountBefore(score, member));
 
                 if (!ascending)
                     rank = Count() - rank - 1;
@@ -996,11 +996,11 @@ namespace Garnet.server
                     : sortedSet.CountBefore(minScore, minValueChars, inclusive: minValueExclusive);
                 var last = maxValueInfinity == SpecialRanges.InfiniteMax ? sortedSet.Count
                     : sortedSet.CountBefore(minScore, maxValueChars, inclusive: !maxValueExclusive);
-                elementsInLex.AddRange(GetItems(first, Math.Max(first, last), doReverse, limit.offset, validLimit ? limit.count : -1));
+                elementsInLex.AddRange(GetUnexpiredItems(first, Math.Max(first, last), doReverse, limit.offset, validLimit ? limit.count : -1));
             }
             else
             {
-                foreach (var item in GetItems(sortedSet.CountBefore(minScore, minValueChars), sortedSet.Count))
+                foreach (var item in GetUnexpiredItems(sortedSet.CountBefore(minScore, minValueChars), sortedSet.Count))
                 {
                     if (minValueInfinity != SpecialRanges.InfiniteMin)
                     {
@@ -1086,7 +1086,7 @@ namespace Garnet.server
             }
 
             var (first, last) = GetScoreRange(minValue, maxValue, minExclusive, maxExclusive);
-            scoredElements.AddRange(GetItems(first, last, doReverse, limit.offset, validLimit ? limit.count : -1));
+            scoredElements.AddRange(GetUnexpiredItems(first, last, doReverse, limit.offset, validLimit ? limit.count : -1));
 
             if (rem)
             {
