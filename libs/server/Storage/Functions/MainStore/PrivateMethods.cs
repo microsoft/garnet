@@ -345,61 +345,26 @@ namespace Garnet.server
         void EvaluateExpireCopyUpdate(ExpireOption optionType, bool expiryExists, long newExpiry, ref SpanByte oldValue, ref SpanByte newValue, ref SpanByteAndMemory output)
         {
             ObjectOutputHeader* o = (ObjectOutputHeader*)output.SpanByte.ToPointer();
-            if (expiryExists)
+            var currentExpiry = expiryExists ? oldValue.ExtraMetadata : 0;
+
+            var apply = optionType switch
             {
-                switch (optionType)
-                {
-                    case ExpireOption.NX:
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        break;
-                    case ExpireOption.XX:
-                    case ExpireOption.None:
-                        newValue.ExtraMetadata = newExpiry;
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        o->result1 = 1;
-                        break;
-                    case ExpireOption.GT:
-                    case ExpireOption.XXGT:
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        bool replace = newExpiry < oldValue.ExtraMetadata;
-                        newValue.ExtraMetadata = replace ? oldValue.ExtraMetadata : newExpiry;
-                        if (replace)
-                            o->result1 = 0;
-                        else
-                            o->result1 = 1;
-                        break;
-                    case ExpireOption.LT:
-                    case ExpireOption.XXLT:
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        replace = newExpiry > oldValue.ExtraMetadata;
-                        newValue.ExtraMetadata = replace ? oldValue.ExtraMetadata : newExpiry;
-                        if (replace)
-                            o->result1 = 0;
-                        else
-                            o->result1 = 1;
-                        break;
-                }
-            }
-            else
-            {
-                switch (optionType)
-                {
-                    case ExpireOption.NX:
-                    case ExpireOption.None:
-                    case ExpireOption.LT:   // If expiry doesn't exist, LT should treat the current expiration as infinite
-                        newValue.ExtraMetadata = newExpiry;
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        o->result1 = 1;
-                        break;
-                    case ExpireOption.XX:
-                    case ExpireOption.GT:
-                    case ExpireOption.XXGT:
-                    case ExpireOption.XXLT:
-                        oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
-                        o->result1 = 0;
-                        break;
-                }
-            }
+                ExpireOption.None => true,
+                ExpireOption.NX => !expiryExists,
+                ExpireOption.XX => expiryExists,
+                ExpireOption.GT or ExpireOption.XXGT => expiryExists && newExpiry >= currentExpiry,
+                // A key without an expiration counts as expiring later than any time, except with XX
+                ExpireOption.LT => !expiryExists || newExpiry <= currentExpiry,
+                ExpireOption.XXLT => expiryExists && newExpiry <= currentExpiry,
+                _ => false
+            };
+
+            // Set the metadata before copying, as it moves the start of the value
+            if (apply || expiryExists)
+                newValue.ExtraMetadata = apply ? newExpiry : currentExpiry;
+            oldValue.AsReadOnlySpan().CopyTo(newValue.AsSpan());
+
+            o->result1 = apply ? 1 : 0;
         }
 
         static (int, int) NormalizeRange(int start, int end, int len)
