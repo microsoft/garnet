@@ -2839,6 +2839,48 @@ namespace Garnet.test
         }
 
         [Test]
+        public void KeyExpireKeepsValueWhenRecordIsNotMutable(
+            [Values(false, true)] bool evict,
+            [Values(false, true)] bool hasExpiry,
+            [Values(null, "NX", "XX", "GT", "LT")] string option)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "key";
+            var value = "valueA";
+            db.StringSet(key, value);
+            if (hasExpiry)
+                db.KeyExpire(key, TimeSpan.FromMinutes(5));
+
+            var log = server.Provider.StoreWrapper.store.Log;
+            if (evict)
+                log.FlushAndEvict(wait: true);
+            else
+                log.ShiftReadOnlyAddress(log.TailAddress, wait: true);
+
+            var expiry = TimeSpan.FromMinutes(10);
+            object[] args = option == null ? [key, (long)expiry.TotalSeconds] : [key, (long)expiry.TotalSeconds, option];
+            var applied = (int)db.Execute("EXPIRE", args);
+
+            var expected = option switch
+            {
+                "NX" => !hasExpiry,
+                "XX" or "GT" => hasExpiry,
+                "LT" => !hasExpiry,
+                _ => true
+            };
+            ClassicAssert.AreEqual(expected ? 1 : 0, applied);
+            ClassicAssert.AreEqual(value, (string)db.StringGet(key));
+
+            var ttl = db.KeyTimeToLive(key);
+            ClassicAssert.AreEqual(expected || hasExpiry, ttl.HasValue);
+            if (expected)
+                ClassicAssert.Greater(ttl.Value, TimeSpan.FromMinutes(5));
+            else if (hasExpiry)
+                ClassicAssert.LessOrEqual(ttl.Value, TimeSpan.FromMinutes(5));
+        }
+
+        [Test]
         [TestCase("EXPIREAT", false)]
         [TestCase("EXPIREAT", true)]
         [TestCase("PEXPIREAT", false)]

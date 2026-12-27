@@ -217,7 +217,12 @@ namespace Garnet.server
                     case RespCommand.PEXPIRE:
                     case RespCommand.EXPIREAT:
                     case RespCommand.PEXPIREAT:
-                        return sizeof(int) + t.Length + sizeof(long);
+                        // XX and GT leave a key without an expiration as it is
+                        var expireOption = new ExpirationWithOption(input.arg1).ExpireOption;
+                        if (t.MetadataSize == 0 && expireOption is ExpireOption.XX or ExpireOption.GT or ExpireOption.XXGT or ExpireOption.XXLT)
+                            return sizeof(int) + t.Length;
+
+                        return sizeof(int) + t.LengthWithoutMetadata + sizeof(long);
 
                     case RespCommand.SETRANGE:
                         var offset = input.parseState.GetInt(0);
