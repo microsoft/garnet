@@ -145,10 +145,10 @@ namespace Garnet.test
         }
 
         [Test]
-        public void ModificationDuringEnumerationThrows([Values] bool add)
+        public void ModificationDuringEnumerationThrows([Values] bool add, [Values(1, 10)] int count)
         {
             var tree = new SortedSetTree();
-            for (var i = 0; i < 10; i++)
+            for (var i = 0; i < count; i++)
                 _ = tree.Add((i, [(byte)i]));
 
             _ = Assert.Throws<InvalidOperationException>(() =>
@@ -158,7 +158,7 @@ namespace Garnet.test
             });
 
             // Removing works on a copy of the range
-            foreach (var item in tree.GetRange(2, 5).ToList())
+            foreach (var item in tree.GetRange(0, tree.Count / 2).ToList())
                 Assert.That(tree.Remove(item), Is.True);
             Assert.That(tree.IsValid(), Is.True);
         }

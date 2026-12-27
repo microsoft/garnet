@@ -196,10 +196,10 @@ namespace Garnet.server
                 var next = pending.Pop();
                 yield return (next.Score, next.Element);
 
-                if (--count == 0)
-                    yield break;
                 if (version != startVersion)
                     throw new InvalidOperationException("The sorted set was modified during enumeration.");
+                if (--count == 0)
+                    yield break;
 
                 for (var node = reverse ? next.Left : next.Right; node is not null; node = reverse ? node.Right : node.Left)
                     pending.Push(node);
