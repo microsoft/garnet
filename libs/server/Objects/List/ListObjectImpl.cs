@@ -483,7 +483,14 @@ namespace Garnet.server
             {
                 var sbParam = input.parseState.GetArgSliceByRef(currTokenIdx++).ReadOnlySpan;
 
-                if (sbParam.SequenceEqual(CmdStrings.RANK) || sbParam.SequenceEqual(CmdStrings.rank))
+                // Every option takes a value
+                if (currTokenIdx >= input.parseState.Count)
+                {
+                    error = CmdStrings.RESP_SYNTAX_ERROR;
+                    return false;
+                }
+
+                if (sbParam.EqualsUpperCaseSpanIgnoringCase(CmdStrings.RANK))
                 {
                     if (!input.parseState.TryGetInt(currTokenIdx++, out rank))
                     {
@@ -491,7 +498,7 @@ namespace Garnet.server
                         return false;
                     }
                 }
-                else if (sbParam.SequenceEqual(CmdStrings.COUNT) || sbParam.SequenceEqual(CmdStrings.count))
+                else if (sbParam.EqualsUpperCaseSpanIgnoringCase(CmdStrings.COUNT))
                 {
                     if (!input.parseState.TryGetInt(currTokenIdx++, out count))
                     {
@@ -501,7 +508,7 @@ namespace Garnet.server
 
                     isDefaultCount = false;
                 }
-                else if (sbParam.SequenceEqual(CmdStrings.MAXLEN) || sbParam.SequenceEqual(CmdStrings.maxlen))
+                else if (sbParam.EqualsUpperCaseSpanIgnoringCase(CmdStrings.MAXLEN))
                 {
                     if (!input.parseState.TryGetInt(currTokenIdx++, out maxlen))
                     {
