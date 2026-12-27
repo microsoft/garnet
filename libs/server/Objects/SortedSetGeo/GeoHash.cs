@@ -45,6 +45,14 @@ namespace Garnet.server
         public const int CodeLength = 11;
 
         /// <summary>
+        /// The most score ranges <see cref="GetSearchRanges"/> returns.
+        /// </summary>
+        internal const int MaxSearchRanges = 9;
+
+        // Based on the WGS-84 system
+        private const double EarthRadiusInMeters = 6372797.560856;
+
+        /// <summary>
         /// Encodes the tuple of (<paramref name="latitude"/>, <paramref name="longitude"/>) coordinates to a unique 52-bit integer
         /// </summary>
         public static long GeoToLongValue(double latitude, double longitude)
@@ -261,9 +269,6 @@ namespace Garnet.server
         {
             static double DegreesToRadians(double degrees) => degrees * Math.PI / 180;
 
-            //Measure based on WGS-84 system
-            const double EarthRadiusInMeters = 6372797.560856;
-
             var lonRadians = DegreesToRadians(sourceLon - targetLon);
             var lonHaversine = Math.Pow(Math.Sin(lonRadians / 2), 2);
 
@@ -312,6 +317,88 @@ namespace Garnet.server
 
             distance = Distance(latCenterPoint, lonCenterPoint, lat2, lon2);
             return true;
+        }
+
+        /// <summary>
+        /// Gets the score ranges of the grid cells that a search area touches, in ascending order and without overlaps.
+        /// Each point that <see cref="IsPointWithinRadius"/> or <see cref="GetDistanceWhenInRectangle"/> accepts has its score
+        /// in one of them. The cells reach beyond the area, so the points in them still have to be checked.
+        /// </summary>
+        /// <param name="latCenterPoint">Center point latitude</param>
+        /// <param name="lonCenterPoint">Center point longitude</param>
+        /// <param name="halfWidthMts">Radius, or half the width of the rectangle, in meters</param>
+        /// <param name="halfHeightMts">Radius, or half the height of the rectangle, in meters</param>
+        /// <param name="ranges">Receives up to <see cref="MaxSearchRanges"/> ranges. The start is inclusive, the end is exclusive.</param>
+        /// <returns>The number of ranges</returns>
+        internal static int GetSearchRanges(double latCenterPoint, double lonCenterPoint, double halfWidthMts, double halfHeightMts, Span<(long Start, long End)> ranges)
+        {
+            // Radians, about 0.6 meters on the ground. Close to a pole, the rounding errors in Distance can add up to more than half a cell.
+            const double Margin = 1e-7;
+
+            var widthAngle = (halfWidthMts / EarthRadiusInMeters) + Margin;
+            var latDelta = double.RadiansToDegrees((halfHeightMts / EarthRadiusInMeters) + Margin);
+            var latLow = latCenterPoint - latDelta;
+            var latHigh = latCenterPoint + latDelta;
+
+            // In the haversine formula, a point in the area has cos(latitude) * sin(longitude difference / 2) <= sin(widthAngle / 2).
+            // The latitude nearest to a pole allows the largest difference. An area that reaches a pole can have points at any longitude.
+            var lonDelta = LongitudeMax;
+            if (latLow > LatitudeMin && latHigh < LatitudeMax)
+            {
+                var sine = Math.Sin(Math.Min(widthAngle, Math.PI) / 2) / Math.Cos(double.DegreesToRadians(Math.Max(-latLow, latHigh)));
+                if (sine < 1)
+                    lonDelta = double.RadiansToDegrees(2 * Math.Asin(sine));
+            }
+
+            var lonLow = lonCenterPoint - lonDelta;
+            var lonHigh = lonCenterPoint + lonDelta;
+            var crossesLonMax = lonLow < LongitudeMin || lonHigh > LongitudeMax;
+            if (lonLow < LongitudeMin)
+                lonLow += LongitudeMax - LongitudeMin;
+            if (lonHigh > LongitudeMax)
+                lonHigh -= LongitudeMax - LongitudeMin;
+
+            // The first and last row (latitude) and column (longitude) in the finest grid, which has one cell per score
+            const int GridBits = BitsOfPrecision / 2;
+            var (rowFrom, columnFrom) = MortonDecode((ulong)GeoToLongValue(Math.Max(latLow, LatitudeMin), lonLow));
+            var (rowTo, columnTo) = MortonDecode((ulong)GeoToLongValue(Math.Min(latHigh, LatitudeMax), lonHigh));
+            if (crossesLonMax)
+                columnTo += 1u << GridBits;
+
+            // Halve the grid until the area touches few enough cells
+            var shift = 0;
+            long rows, columns;
+            while (true)
+            {
+                rows = (rowTo >> shift) - (rowFrom >> shift) + 1;
+                columns = Math.Min((columnTo >> shift) - (columnFrom >> shift) + 1, 1u << (GridBits - shift));
+                if (rows * columns <= MaxSearchRanges)
+                    break;
+                shift++;
+            }
+
+            // Points in the same cell share the leading bits of their scores
+            var count = 0;
+            for (var row = 0u; row < rows; row++)
+            {
+                for (var column = 0u; column < columns; column++)
+                {
+                    var cell = (long)MortonEncode((rowFrom >> shift) + row, ((columnFrom >> shift) + column) & ((1u << (GridBits - shift)) - 1));
+                    ranges[count++] = (cell << (2 * shift), (cell + 1) << (2 * shift));
+                }
+            }
+            ranges[..count].Sort();
+
+            // Join ranges that follow each other
+            var last = 0;
+            for (var i = 1; i < count; i++)
+            {
+                if (ranges[i].Start == ranges[last].End)
+                    ranges[last].End = ranges[i].End;
+                else
+                    ranges[++last] = ranges[i];
+            }
+            return last + 1;
         }
 
         /// <summary>

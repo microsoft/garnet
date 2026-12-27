@@ -65,5 +65,28 @@ namespace Garnet.test
             // The final character cannot be derived from the stored bits, so it is always '0'.
             ClassicAssert.AreEqual(expectedHash, hash);
         }
+
+        [Test]
+        [TestCase(37.5, 15)]
+        [TestCase(0, 0)]
+        [TestCase(45, 180)]
+        public void SearchRangesOfSmallAreaAreSmall(double latitude, double longitude)
+        {
+            var ranges = new (long Start, long End)[GeoHash.MaxSearchRanges];
+            var count = GeoHash.GetSearchRanges(latitude, longitude, halfWidthMts: 1000, halfHeightMts: 1000, ranges);
+
+            var total = 0L;
+            var previousEnd = -1L;
+            foreach (var (start, end) in ranges.AsSpan(0, count))
+            {
+                ClassicAssert.Greater(start, previousEnd);
+                ClassicAssert.Greater(end, start);
+                total += end - start;
+                previousEnd = end;
+            }
+
+            // At most one in 25 million scores
+            ClassicAssert.Less(total, (1L << GeoHash.BitsOfPrecision) / 25_000_000);
+        }
     }
 }
