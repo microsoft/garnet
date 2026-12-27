@@ -904,6 +904,25 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase("ZRANGE", "key", "0", "-1", "BOGUS")]
+        [TestCase("ZRANGE", "key", "0", "-1", "WITHSCORES", "BOGUS")]
+        [TestCase("ZREVRANGE", "key", "0", "-1", "BOGUS")]
+        [TestCase("ZRANGEBYSCORE", "key", "0", "9", "BOGUS")]
+        [TestCase("ZREVRANGEBYSCORE", "key", "9", "0", "BOGUS")]
+        [TestCase("ZRANGEBYLEX", "key", "-", "+", "BOGUS")]
+        [TestCase("ZRANGESTORE", "dst", "key", "0", "-1", "BOGUS")]
+        public void ZRangeWithUnknownOption(string command, params string[] args)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            db.SortedSetAdd("key", "a", 1);
+
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute(command, args));
+            ClassicAssert.AreEqual("ERR syntax error", ex.Message);
+            ClassicAssert.IsFalse(db.KeyExists("dst"));
+        }
+
+        [Test]
         public void ZRangeStoreInvalidParamsReturnErrorAndKeepSessionAlive()
         {
             using var lightClientRequest = TestUtils.CreateRequest();

@@ -454,6 +454,12 @@ namespace Garnet.server
                         {
                             options.WithScores = true;
                         }
+                        else
+                        {
+                            writer.WriteError(CmdStrings.RESP_SYNTAX_ERROR);
+                            output.result1 = RangeError;
+                            return;
+                        }
                     }
                 }
 
