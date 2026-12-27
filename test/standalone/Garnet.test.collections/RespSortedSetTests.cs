@@ -3775,6 +3775,84 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// Several clients read a sorted set while another client adds, moves and removes members. Every reply has to fit
+        /// the state between two writes.
+        /// </summary>
+        [Test]
+        public async Task ReadsAreConsistentDuringWrites()
+        {
+            const int Fixed = 512, Moving = 256;
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // Member f{i} keeps score i. The writer only uses scores between a multiple of 8 and the next integer, so the
+            // members with the 7 scores after that never change, while their positions do.
+            _ = db.SortedSetAdd("key1", [.. Enumerable.Range(0, Fixed).Select(i => new SortedSetEntry($"f{i}", i))]);
+
+            var readers = Task.WhenAll(Enumerable.Range(0, 4).Select(seed => Task.Run(() => Read(seed))));
+            var random = new Random(4);
+            var scores = new Dictionary<string, double>();
+            while (!readers.IsCompleted)
+            {
+                var batch = db.CreateBatch();
+                var replies = new List<Task>();
+                for (var i = 0; i < 32; i++)
+                {
+                    var name = $"m{random.Next(Moving)}";
+                    var score = (8 * random.Next(Fixed / 8)) + 0.5;
+                    var exists = scores.Remove(name, out var oldScore);
+                    switch (random.Next(3))
+                    {
+                        case 0:
+                            replies.Add(AssertReply(!exists, batch.SortedSetAddAsync("key1", name, score)));
+                            scores[name] = score;
+                            break;
+                        case 1:
+                            replies.Add(AssertReply(score, batch.SortedSetIncrementAsync("key1", name, score - oldScore)));
+                            scores[name] = score;
+                            break;
+                        default:
+                            replies.Add(AssertReply(exists, batch.SortedSetRemoveAsync("key1", name)));
+                            break;
+                    }
+                }
+                batch.Execute();
+                await Task.WhenAll(replies).ConfigureAwait(false);
+            }
+            await readers.ConfigureAwait(false);
+
+            static async Task AssertReply<T>(T expected, Task<T> reply)
+                => ClassicAssert.AreEqual(expected, await reply.ConfigureAwait(false));
+
+            static void Read(int seed)
+            {
+                using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+                var db = redis.GetDatabase(0);
+                var random = new Random(seed);
+                for (var i = 0; i < 1000; i++)
+                {
+                    // All fixed members with a lower score come before this one, and at most all moving members
+                    var member = random.Next(Fixed);
+                    ClassicAssert.That(db.SortedSetRank("key1", $"f{member}"), Is.InRange(member, member + Moving));
+
+                    var first = (8 * random.Next(Fixed / 8)) + 1;
+                    ClassicAssert.AreEqual(7, db.SortedSetLength("key1", first, first + 6));
+                    CollectionAssert.AreEqual(Enumerable.Range(first, 7).Select(score => $"f{score}"),
+                        db.SortedSetRangeByScore("key1", first, first + 6).Select(m => (string)m));
+
+                    // A page is in order and doesn't skip a fixed member
+                    var start = random.Next(Fixed - 100);
+                    var page = db.SortedSetRangeByRankWithScores("key1", start, start + 99);
+                    ClassicAssert.AreEqual(100, page.Length);
+                    ClassicAssert.That(page.Select(e => e.Score), Is.Ordered);
+                    var fixedScores = page.Where(e => e.Element.StartsWith("f")).Select(e => (int)e.Score).ToArray();
+                    CollectionAssert.AreEqual(Enumerable.Range(fixedScores[0], fixedScores.Length), fixedScores);
+                }
+            }
+        }
+
+        /// <summary>
         /// Compares lexicographical range replies with a sorted list, for members with the same score.
         /// </summary>
         [Test]
