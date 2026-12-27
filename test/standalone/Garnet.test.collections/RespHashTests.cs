@@ -564,6 +564,21 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase("3.0", "3")]
+        [TestCase("+5", "5")]
+        [TestCase("1.50", "1.5")]
+        [TestCase("007", "7")]
+        public void HashIncrementFloatFormatsNewField(string increment, string expected)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "key";
+
+            ClassicAssert.AreEqual(expected, (string)db.Execute("HINCRBYFLOAT", key, "field", increment));
+            ClassicAssert.AreEqual(expected, (string)db.HashGet(key, "field"));
+        }
+
+        [Test]
         public async Task HINCRBYFLOATNormalizeFloatAsync()
         {
             await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
