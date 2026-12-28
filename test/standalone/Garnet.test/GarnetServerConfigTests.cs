@@ -1111,7 +1111,7 @@ namespace Garnet.test
             ClassicAssert.IsTrue(options.EnableCluster);
             ClassicAssert.AreEqual("foobared", options.Password);
             ClassicAssert.AreEqual(4, options.ThreadPoolMinThreads);
-            ClassicAssert.AreEqual(15000, options.ClusterTimeout);
+            ClassicAssert.AreEqual(15, options.ClusterTimeout);
             ClassicAssert.AreEqual(LogLevel.Information, options.LogLevel);
             ClassicAssert.AreEqual(10, options.ReplicaSyncDelayMs);
             ClassicAssert.IsTrue(options.EnableTLS);
@@ -1143,6 +1143,48 @@ namespace Garnet.test
             ClassicAssert.IsTrue(File.Exists(garnetConfigPath));
 
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+        }
+
+        [TestCase("15000", 15)]
+        [TestCase("15001", 16)]
+        [TestCase("1000", 1)]
+        [TestCase("999", 1)]
+        [TestCase("1", 1)]
+        [TestCase("0", 0)]
+        [TestCase("2147483647", 2147484)]
+        public void ImportRedisConfigClusterNodeTimeout(string redisValue, int expectedSeconds)
+        {
+            var parseSuccessful = TryImportRedisClusterNodeTimeout(redisValue, out var options, out var invalidOptions);
+            ClassicAssert.IsTrue(parseSuccessful);
+            ClassicAssert.AreEqual(0, invalidOptions.Count);
+            ClassicAssert.AreEqual(expectedSeconds, options.ClusterTimeout);
+        }
+
+        [TestCase("-1")]
+        [TestCase("-15000")]
+        public void ImportRedisConfigRejectsNegativeClusterNodeTimeout(string redisValue)
+        {
+            var parseSuccessful = TryImportRedisClusterNodeTimeout(redisValue, out _, out var invalidOptions);
+            ClassicAssert.IsFalse(parseSuccessful);
+            CollectionAssert.AreEqual(new[] { nameof(Options.ClusterTimeout) }, invalidOptions);
+        }
+
+        private static bool TryImportRedisClusterNodeTimeout(string redisValue, out Options options, out List<string> invalidOptions)
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            try
+            {
+                Directory.CreateDirectory(TestUtils.MethodTestDir);
+                var redisConfigPath = Path.Combine(TestUtils.MethodTestDir, "redis.conf");
+                File.WriteAllText(redisConfigPath, $"cluster-node-timeout {redisValue}\n");
+
+                var args = new[] { "--config-import-path", redisConfigPath, "--config-import-format", "RedisConf" };
+                return ServerSettingsManager.TryParseCommandLineArguments(args, out options, out invalidOptions, out _, out _, silentMode: true);
+            }
+            finally
+            {
+                TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            }
         }
 
         [Test]
