@@ -49,12 +49,14 @@ namespace Garnet.cluster
 
                     if (state == SlotState.MIGRATING)
                     {
-                        var canOperate = CanOperateOnKey(ref keySlice, _slot, readOnly: true, out var retry);
+                        var canOperate = CanOperateOnKey(ref keySlice, _slot, readOnly: true, out var retry, out var timedOut);
                         if (retry)
                         {
                             config = clusterProvider.clusterManager.CurrentConfig;
                             goto tryAgain;
                         }
+                        if (timedOut)
+                            return new(SlotVerifiedState.TIMEOUT, _slot);
                         return canOperate ? new(SlotVerifiedState.OK, _slot) : new(SlotVerifiedState.ASK, _slot);
                     }
 
@@ -121,7 +123,7 @@ namespace Garnet.cluster
 
                     if (state == SlotState.MIGRATING)
                     {
-                        var canOperate = CanOperateOnKey(ref keySlice, _slot, readOnly: false, out var retry);
+                        var canOperate = CanOperateOnKey(ref keySlice, _slot, readOnly: false, out var retry, out var timedOut);
                         // Ensure that epoch did not change because otherwise it could mean
                         // there is a state transitions at the node level that needs to be observe.
                         if (retry)
@@ -129,6 +131,8 @@ namespace Garnet.cluster
                             config = clusterProvider.clusterManager.CurrentConfig;
                             goto tryAgain;
                         }
+                        if (timedOut)
+                            return new(SlotVerifiedState.TIMEOUT, _slot);
                         return canOperate ? new(SlotVerifiedState.OK, _slot) : new(SlotVerifiedState.ASK, _slot);
                     }
 
@@ -152,8 +156,8 @@ namespace Garnet.cluster
             // For both read and read/write ops we need to ensure that key will not be removed
             // while we try to operate on it so we will delay the corresponding operation
             // as long as the key is being actively transmitted
-            bool CanOperateOnKey(ref PinnedSpanByte key, int slot, bool readOnly, out bool retry)
-                => clusterProvider.migrationManager.WaitForKeyAccess(ref basicGarnetApi, this, key, slot, readOnly, out retry);
+            bool CanOperateOnKey(ref PinnedSpanByte key, int slot, bool readOnly, out bool retry, out bool timedOut)
+                => clusterProvider.migrationManager.WaitForKeyAccess(ref basicGarnetApi, this, key, slot, readOnly, out retry, out timedOut);
 
 
             void WaitForSlotToStabilize(ushort slot, PinnedSpanByte keySlice, ref ClusterConfig config)
@@ -192,6 +196,9 @@ namespace Garnet.cluster
             ref var firstKey = ref parseState.GetArgSliceByRef(searchArgs.firstIdx);
             var firstSlot = HashSlotUtils.HashSlot(firstKey);
             var firstSlotVerifyResult = SingleKeySlotVerify(ref config, ref firstKey, csvi.readOnly, csvi.sessionAsking > 0, waitForStableSlot, firstSlot);
+            // Do not wait again on the remaining keys once one wait has timed out
+            if (firstSlotVerifyResult.state == SlotVerifiedState.TIMEOUT)
+                return firstSlotVerifyResult;
 
             // Verify remaining keys from the first spec (starting from second key)
             var verifyResult = VerifyKeysInRange(ref config, ref parseState, ref csvi, searchArgs.firstIdx + searchArgs.step,
@@ -226,6 +233,8 @@ namespace Garnet.cluster
 
                 if (slot != firstSlot)
                     return new(SlotVerifiedState.CROSSSLOT, firstSlot);
+                if (result.state == SlotVerifiedState.TIMEOUT)
+                    return result;
                 if (result.state != verifyResult.state)
                     return new(SlotVerifiedState.TRYAGAIN, firstSlot);
             }

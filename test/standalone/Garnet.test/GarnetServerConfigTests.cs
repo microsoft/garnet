@@ -471,6 +471,40 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
+        [TestCase(null, 15)]
+        [TestCase("2", 2)]
+        [TestCase("0", 0)]
+        [TestCase("-1", null)]
+        public void MigrationKeyOperationWaitTimeoutOptions(string timeoutSeconds, int? expectedSeconds)
+        {
+            string[] args = timeoutSeconds == null ? [] : ["--migrate-key-operation-wait-timeout-seconds", timeoutSeconds];
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(args, out var options, out _, out _, out _, silentMode: true),
+                Is.EqualTo(expectedSeconds.HasValue));
+            if (expectedSeconds.HasValue)
+                Assert.That(options.GetServerOptions().MigrationKeyOperationWaitTimeout, Is.EqualTo(Expected(expectedSeconds.Value)));
+        }
+
+        [TestCase(2, true)]
+        [TestCase(0, true)]
+        [TestCase(-1, false)]
+        public void MigrationKeyOperationWaitTimeoutConfiguration(int timeoutSeconds, bool valid)
+        {
+            var json = JsonSerializer.Serialize(new { MigrationKeyOperationWaitTimeoutSeconds = timeoutSeconds });
+            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.EqualTo(valid));
+            if (valid)
+                Assert.That(options.GetServerOptions().MigrationKeyOperationWaitTimeout, Is.EqualTo(Expected(timeoutSeconds)));
+        }
+
+        // 0 seconds means wait indefinitely
+        static TimeSpan Expected(int seconds)
+            => seconds == 0 ? System.Threading.Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(seconds);
+
+        [Test]
+        public void MigrationKeyOperationWaitTimeoutRejectsNonPositiveServerValue()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(new GarnetServerOptions { MigrationKeyOperationWaitTimeout = TimeSpan.Zero }));
+        }
+
         [TestCase("0", true)]
         [TestCase("1", true)]
         [TestCase("16", true)]
@@ -486,6 +520,7 @@ namespace Garnet.test
 
         [TestCase("--pmt", "16")]
         [TestCase("--fast-migrate", "true")]
+        [TestCase("--use-scan-ahead-migration", "true")]
         public void RemovedMigrationOptionsAreRejected(string option, string value)
         {
             Assert.That(ServerSettingsManager.TryParseCommandLineArguments([option, value], out _, out _, out _, out _, silentMode: true), Is.False);

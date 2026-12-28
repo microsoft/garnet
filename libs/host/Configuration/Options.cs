@@ -191,6 +191,10 @@ namespace Garnet
         [Option("migrate-protection", Required = false, HelpText = "How slot migration protects keys of in-flight batches from concurrent requests. Value options: CollectionBased")]
         public MigrationProtectionType MigrationProtection { get; set; }
 
+        [IntRangeValidation(0, int.MaxValue)]
+        [Option("migrate-key-operation-wait-timeout-seconds", Required = false, HelpText = "Seconds a client operation waits for a key protected by an in-flight migration batch before failing with TRYAGAIN (0 = wait indefinitely, default: 15).")]
+        public int MigrationKeyOperationWaitTimeoutSeconds { get; set; }
+
         [Option("auth", Required = false, HelpText = "Authentication mode of Garnet. This impacts how AUTH command is processed and how clients are authenticated against Garnet. Value options: NoAuth, Password, Aad, ACL")]
         public GarnetAuthenticationMode AuthenticationMode { get; set; }
 
@@ -1001,6 +1005,7 @@ namespace Garnet
                 MigrationPipelineDepth = MigrationPipelineDepth,
                 MigrationDeleteBatchSize = MigrationDeleteBatchSize,
                 MigrationProtection = MigrationProtection,
+                MigrationKeyOperationWaitTimeout = MigrationKeyOperationWaitTimeoutSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(MigrationKeyOperationWaitTimeoutSeconds),
                 AuthSettings = GetAuthenticationSettings(logger),
                 AclStrictCustomCommands = AclStrictCustomCommands.GetValueOrDefault(true),
                 EnableAOF = EnableAOF.GetValueOrDefault(),

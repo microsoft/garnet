@@ -479,6 +479,34 @@ namespace Garnet.test.cluster
             Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
         }
 
+        [Test]
+        [CancelAfter(60000)]
+        public async Task ProtectedWriteFailsWithTryAgainAfterWaitTimeout(CancellationToken cancellationToken)
+        {
+            const int keyCount = 8;
+            await CreateOperationAsync(3, keyCount: keyCount, prepare: false);
+            // Read on the first wait, so it applies to the running server.
+            provider.serverOptions.MigrationKeyOperationWaitTimeout = TimeSpan.FromMilliseconds(200);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
+
+            // The batch stays protected past the timeout, so the write gives up instead of waiting for it.
+            using var writer = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            writer.Connect();
+            var tryAgain = Assert.ThrowsAsync<Exception>(async () =>
+                await writer.ExecuteAsync("SET", Key(0), "updated-while-transmitting").WaitAsync(cancellationToken));
+            Assert.That(tryAgain.Message, Is.EqualTo("TRYAGAIN Key is being migrated, retry later"));
+            // Reads of a transmitting batch are still served.
+            Assert.That(await source.ExecuteAsync("GET", Key(0)).WaitAsync(cancellationToken), Is.EqualTo("value-0"));
+
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
+            Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
         [TestCase("DEL")]
         [TestCase("PEXPIRE")]
         [CancelAfter(60000)]

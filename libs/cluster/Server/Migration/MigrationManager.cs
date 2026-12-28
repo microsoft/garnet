@@ -35,6 +35,11 @@ namespace Garnet.cluster
         readonly LimitedFixedBufferPool networkPool;
 
         /// <summary>
+        /// Canceled when the server shuts down, so that requests waiting for a key protected by a migration batch stop waiting.
+        /// </summary>
+        readonly CancellationTokenSource shutdownCancellation = new();
+
+        /// <summary>
         /// Get NetworkBuffers object
         /// </summary>
         public NetworkBufferSettings GetNetworkBufferSettings => networkBufferSettings;
@@ -71,6 +76,8 @@ namespace Garnet.cluster
         /// </summary>
         public void Dispose()
         {
+            // Not disposed: sessions may still link to its token while the server shuts down.
+            shutdownCancellation.Cancel();
             migrationTaskStore?.Dispose();
             networkPool?.Dispose();
         }
@@ -168,6 +175,10 @@ namespace Garnet.cluster
         /// request only, bound to <paramref name="api"/>, so it never sees another session's storage API. While waiting,
         /// releases the epoch <paramref name="clusterSession"/> is gated on so that the migration's epoch barriers can complete. If that epoch changed meanwhile, the slot's configuration
         /// may have changed too, so this returns false with <paramref name="retry"/> set and the caller must verify the slot again.
+        /// Once the request has waited longer than <see cref="GarnetServerOptions.MigrationKeyOperationWaitTimeout"/>, or the server
+        /// shuts down, this returns false with <paramref name="timedOut"/> set and the request fails with TRYAGAIN instead of holding
+        /// its network thread any longer. The cancellation token behind it comes from <paramref name="clusterSession"/>, so that an
+        /// asynchronous wait can later await on the same token.
         /// </remarks>
         /// <param name="api">Storage API of the calling client session.</param>
         /// <param name="clusterSession">The calling client session, whose epoch is released while waiting.</param>
@@ -175,48 +186,73 @@ namespace Garnet.cluster
         /// <param name="slot">Slot of <paramref name="key"/>.</param>
         /// <param name="readOnly">Whether the request only reads the key.</param>
         /// <param name="retry">Set when the epoch changed while waiting.</param>
-        /// <returns>True if the source owns the key and serves the request; false if the request is redirected with -ASK, or on retry.</returns>
+        /// <param name="timedOut">Set when the wait exceeded the configured timeout, or the server is shutting down.</param>
+        /// <returns>True if the source owns the key and serves the request; false if the request is redirected with -ASK, or on retry or timeout.</returns>
         public bool WaitForKeyAccess(ref BasicGarnetApi api, ClusterSession clusterSession,
-            PinnedSpanByte key, int slot, bool readOnly, out bool retry)
+            PinnedSpanByte key, int slot, bool readOnly, out bool retry, out bool timedOut)
         {
             switch (migrationProtection)
             {
                 case MigrationProtectionType.CollectionBased:
                     var keyProtectionPolicy = new CollectionBasedKeyProtectionPolicy(ref api);
-                    return WaitForKeyAccess(ref keyProtectionPolicy, clusterSession, key, slot, readOnly, out retry);
+                    return WaitForKeyAccess(ref keyProtectionPolicy, clusterSession, key, slot, readOnly, out retry, out timedOut);
                 default:
                     throw new GarnetException($"Unsupported migration protection {migrationProtection}");
             }
         }
 
         bool WaitForKeyAccess<TKeyProtectionPolicy>(ref TKeyProtectionPolicy keyProtectionPolicy, ClusterSession clusterSession,
-            PinnedSpanByte key, int slot, bool readOnly, out bool retry)
+            PinnedSpanByte key, int slot, bool readOnly, out bool retry, out bool timedOut)
             where TKeyProtectionPolicy : IKeyProtectionPolicy, allows ref struct
         {
             retry = false;
+            timedOut = false;
             var epoch = clusterSession.EpochForWait;
             // Probes scan migration workers, so bound CPU-local retries before parking this synchronous caller.
             var spinner = ConfiguredSpinWait.CpuLocal();
             // Created on the first park only, so requests that never wait pay nothing for it.
             ExponentialBackoff backoff = default;
-            KeyAccess access;
-            while ((access = migrationTaskStore.CanOperateOnKey(ref keyProtectionPolicy, key, slot, readOnly)) == KeyAccess.Wait)
+            // Started on the first wait only, for the same reason; the timeout is read live so it can be changed while running.
+            var waiting = false;
+            CancellationToken waitCancellation = default;
+            try
             {
-                clusterSession.ReleaseEpochForWait();
-                if (!spinner.TryWait())
+                KeyAccess access;
+                while ((access = migrationTaskStore.CanOperateOnKey(ref keyProtectionPolicy, key, slot, readOnly)) == KeyAccess.Wait)
                 {
-                    if (backoff.FailureCount == 0)
-                        backoff = new(KeyAccessMinBackoff, KeyAccessMaxBackoff);
-                    Thread.Sleep(backoff.RecordFailure());
+                    if (!waiting)
+                    {
+                        waiting = true;
+                        waitCancellation = clusterSession.BeginKeyMigrationWait(
+                            clusterProvider.serverOptions.MigrationKeyOperationWaitTimeout, shutdownCancellation.Token);
+                    }
+                    else if (waitCancellation.IsCancellationRequested)
+                    {
+                        timedOut = true;
+                        return false;
+                    }
+
+                    clusterSession.ReleaseEpochForWait();
+                    if (!spinner.TryWait())
+                    {
+                        if (backoff.FailureCount == 0)
+                            backoff = new(KeyAccessMinBackoff, KeyAccessMaxBackoff);
+                        Thread.Sleep(backoff.RecordFailure());
+                    }
+                    clusterSession.AcquireEpochAfterWait();
+                    if (epoch != clusterSession.EpochForWait)
+                    {
+                        retry = true;
+                        return false;
+                    }
                 }
-                clusterSession.AcquireEpochAfterWait();
-                if (epoch != clusterSession.EpochForWait)
-                {
-                    retry = true;
-                    return false;
-                }
+                return access == KeyAccess.Ok;
             }
-            return access == KeyAccess.Ok;
+            finally
+            {
+                if (waiting)
+                    clusterSession.EndKeyMigrationWait();
+            }
         }
 
         /// <summary>

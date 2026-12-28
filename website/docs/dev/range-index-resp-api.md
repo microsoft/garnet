@@ -2858,15 +2858,19 @@ and retries with backoff (CPU-local spinning, then sleeps from 1 ms to 16 ms). O
 released the key no longer exists on the source, so the request gets `-ASK` to the target.
 If the cluster configuration changed while it waited, slot verification starts over.
 
-`-TRYAGAIN` is returned only for multi-key requests whose keys span slots in different states,
-as in Redis.
+The wait is bounded by `--migrate-key-operation-wait-timeout-seconds` (`MigrationKeyOperationWaitTimeoutSeconds`, default 15 s).
+A request still waiting when it expires fails with `-TRYAGAIN Key is being migrated, retry later`,
+which the client must retry. `0` waits indefinitely. `-TRYAGAIN` is otherwise returned only for
+multi-key requests whose keys span slots in different states, as in Redis.
 
-> **Known limitation: long waits.** A RangeIndex batch stays protected for the whole snapshot and
-> stream, which can take much longer than an ordinary batch. The waiting request holds its network
+> **Why the wait is bounded.** A RangeIndex batch stays protected for the whole snapshot and
+> stream, which can take much longer than an ordinary batch. A waiting request holds its network
 > thread, and with multiplexed clients such as StackExchange.Redis it stalls every command pipelined
-> behind it on the same connection. Long enough waits can exceed the client's `SyncTimeout` /
-> `AsyncTimeout`, or trip its dead-socket detection and force a reconnect. Bounding the wait and
-> returning `-TRYAGAIN` once it is exceeded would avoid this, but is not implemented.
+> behind it on the same connection. Long enough waits exceed the client's `SyncTimeout` /
+> `AsyncTimeout` (5 s by default) or trip its dead-socket detection and force a reconnect. The
+> timeout caps that stall; a wait shorter than it still holds the thread. With the default of
+> 15 s, a client using the default 5 s timeout gives up first, so set it below the client timeout
+> if clients should see `-TRYAGAIN` instead.
 
 #### Failure modes
 

@@ -100,6 +100,12 @@ namespace Garnet.server
         public MigrationProtectionType MigrationProtection = MigrationProtectionType.CollectionBased;
 
         /// <summary>
+        /// Longest a client operation waits for a key protected by an in-flight migration batch before it fails with TRYAGAIN.
+        /// <see cref="System.Threading.Timeout.InfiniteTimeSpan"/> waits indefinitely.
+        /// </summary>
+        public TimeSpan MigrationKeyOperationWaitTimeout = TimeSpan.FromSeconds(15);
+
+        /// <summary>
         /// Validate migration settings.
         /// </summary>
         public void ValidateMigrationOptions()
@@ -111,6 +117,8 @@ namespace Garnet.server
             ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MigrationDeleteBatchSize);
             if (!Enum.IsDefined(MigrationProtection))
                 throw new ArgumentOutOfRangeException(nameof(MigrationProtection), MigrationProtection, "Unsupported migration protection.");
+            if (MigrationKeyOperationWaitTimeout <= TimeSpan.Zero && MigrationKeyOperationWaitTimeout != System.Threading.Timeout.InfiniteTimeSpan)
+                throw new ArgumentOutOfRangeException(nameof(MigrationKeyOperationWaitTimeout), MigrationKeyOperationWaitTimeout, "Must be positive, or infinite.");
         }
 
         /// <summary>

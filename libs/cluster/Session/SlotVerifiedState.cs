@@ -31,6 +31,10 @@ namespace Garnet.cluster
         /// <summary>
         /// Used for multi-key operations referring to a collection of keys some of which have migrated
         /// </summary>
-        TRYAGAIN
+        TRYAGAIN,
+        /// <summary>
+        /// A key stayed protected by an in-flight migration batch for longer than the configured wait timeout
+        /// </summary>
+        TIMEOUT
     }
 }

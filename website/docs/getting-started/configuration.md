@@ -92,6 +92,8 @@ Each slot-migration worker finishes shipping, acknowledgments, and deletion of a
 
 Set `MigrationDeleteBatchSize` in `garnet.conf`, or use `--migrate-delete-batch-size`, to control the maximum eligible source keys deleted per epoch-protected scope for slot and explicit-key migration. The default is `256`; any positive integer is accepted, and `1` uses a separate scope per key. Larger values reduce epoch entry/exit overhead but can delay memory reclamation. Batches are limited to the available keys, and partial batches are flushed after iteration. Deletion still follows target acknowledgments, and COPY does not delete source keys.
 
+Set `MigrationKeyOperationWaitTimeoutSeconds` in `garnet.conf`, or use `--migrate-key-operation-wait-timeout-seconds`, to bound how long a client operation waits for a key that an in-flight migration batch protects (writes while the batch is sent, reads and writes while it is deleted). The default is `15` seconds. When the wait exceeds it, or the server shuts down, the operation fails with `TRYAGAIN Key is being migrated, retry later` instead of holding its connection; clients must retry it themselves. `0` waits indefinitely. Clients whose own timeout is shorter (StackExchange.Redis defaults to 5 seconds) time out before they see `TRYAGAIN`; set it below the client timeout if they should get `TRYAGAIN` instead.
+
 ## Configurable Settings
 
 | `garnet.conf`<br/>keyword | Command line keyword(s) | Type | Valid Values | Description |
@@ -132,6 +134,7 @@ Set `MigrationDeleteBatchSize` in `garnet.conf`, or use `--migrate-delete-batch-
 | **ParallelMigrateTaskCount** | ```--parallel-migrate-task-count``` | ```int``` | Integer in range:<br/>[0, 16384] | Number of parallel migrate tasks to spawn when SLOTS or SLOTSRANGE option is used. |
 | **MigrationPipelineDepth** | ```--migrate-pipeline-depth``` | ```int``` | Integer in range:<br/>[1, 64] | Maximum unacknowledged migration batches per worker (default: 1). Batches are processed synchronously before acknowledgment. |
 | **MigrationDeleteBatchSize** | ```--migrate-delete-batch-size``` | ```int``` | Integer in range:<br/>[1, 2147483647] | Maximum eligible source keys deleted per epoch-protected migration scope (default: 256). Larger values hold epoch protection longer. |
+| **MigrationKeyOperationWaitTimeoutSeconds** | ```--migrate-key-operation-wait-timeout-seconds``` | ```int``` | Integer in range:<br/>[0, 2147483647] | Seconds a client operation waits for a key protected by an in-flight migration batch before failing with TRYAGAIN (0 = wait indefinitely, default: 15). |
 | **AuthenticationMode** | ```--auth``` | ```GarnetAuthenticationMode``` | NoAuth, Password, Aad, ACL, AclWithAad | Authentication mode of Garnet. This impacts how AUTH command is processed and how clients are authenticated against Garnet. Value options: NoAuth, Password, Aad, ACL |
 | **Password** | ```--password``` | ```string``` |  | Authentication string for password authentication. |
 | **ClusterUsername** | ```--cluster-username``` | ```string``` |  | Username to authenticate intra-cluster communication with. |
