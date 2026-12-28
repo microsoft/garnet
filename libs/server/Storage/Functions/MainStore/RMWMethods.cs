@@ -663,16 +663,10 @@ namespace Garnet.server
                         var newLength = BitmapManager.Length(bOffset);
                         if (logRecord.DataHeader.ValueIsInline)
                         {
-                            // We are removing expiration and not changing ETag presence. Precheck adequate length before making any changes.
-                            if (!logRecord.CanGrowPinnedValue(newLength, newETagLen: logRecord.ETagLen, newExpirationLen: 0, out var valueAddress, out var valueLength))
-                                return IPUResult.Failed;
-                            // Remove Expiration first to free up the space for value growth.
-                            _ = logRecord.RemoveExpiration();
+                            // Try to grow in place. We are not changing the presence of ETag or Expiration
+                            var (valueAddress, valueLength) = logRecord.PinnedValueAddressAndLength;
                             if (!logRecord.TrySetPinnedValueLength(newLength, valueAddress, ref valueLength, zeroInit: true))
-                            {
-                                Debug.Fail("Should have succeeded in growing the value as we have ensured there was space there already");
                                 return IPUResult.Failed;
-                            }
                         }
                         else
                         {
@@ -681,7 +675,6 @@ namespace Garnet.server
                             functionsState.storeWrapper.store.Log.PopulateRecordSizeInfo(ref sizeInfo);
                             if (!logRecord.TrySetContentLengths(newLength, in sizeInfo, zeroInit: true))
                                 return IPUResult.Failed;
-                            _ = logRecord.RemoveExpiration();
                             sizeInfo.AssertOptionalsIfSet(logRecord.DataHeader);
                         }
                     }
@@ -703,16 +696,10 @@ namespace Garnet.server
                         var newLength = BitmapManager.LengthFromType(bitFieldArgs);
                         if (logRecord.DataHeader.ValueIsInline)
                         {
-                            // We are removing expiration and not changing ETag presence. Precheck adequate length before making any changes.
-                            if (!logRecord.CanGrowPinnedValue(newLength, newETagLen: logRecord.ETagLen, newExpirationLen: 0, out var valueAddress, out var valueLength))
-                                return IPUResult.Failed;
-                            // Remove Expiration first to free up the space for value growth.
-                            _ = logRecord.RemoveExpiration();
+                            // Try to grow in place. We are not changing the presence of ETag or Expiration
+                            var (valueAddress, valueLength) = logRecord.PinnedValueAddressAndLength;
                             if (!logRecord.TrySetPinnedValueLength(newLength, valueAddress, ref valueLength, zeroInit: true))
-                            {
-                                Debug.Fail("Should have succeeded in growing the value as we have ensured there was space there already");
                                 return IPUResult.Failed;
-                            }
                         }
                         else
                         {
@@ -721,7 +708,6 @@ namespace Garnet.server
                             functionsState.storeWrapper.store.Log.PopulateRecordSizeInfo(ref sizeInfo);
                             if (!logRecord.TrySetContentLengths(newLength, in sizeInfo, zeroInit: true))
                                 return IPUResult.Failed;
-                            _ = logRecord.RemoveExpiration();
                             sizeInfo.AssertOptionalsIfSet(logRecord.DataHeader);
                         }
                     }
@@ -751,10 +737,7 @@ namespace Garnet.server
                     {
                         parseOk = result = HyperLogLog.DefaultHLL.IsValidHYLL(logRecord.PinnedValuePointer, valueLen);
                         if (result)
-                        {
-                            _ = logRecord.RemoveExpiration();
                             result = HyperLogLog.DefaultHLL.Update(ref input, logRecord.PinnedValuePointer, valueLen, ref updated);
-                        }
                     }
                     else
                     {
@@ -762,10 +745,7 @@ namespace Garnet.server
                         {
                             parseOk = result = HyperLogLog.DefaultHLL.IsValidHYLL(valuePtr, valueLen);
                             if (result)
-                            {
-                                _ = logRecord.RemoveExpiration();
                                 result = HyperLogLog.DefaultHLL.Update(ref input, valuePtr, valueLen, ref updated);
-                            }
                         }
                     }
 
@@ -809,10 +789,7 @@ namespace Garnet.server
                         var dstHLL = logRecord.PinnedValuePointer;
                         parseOk = result = HyperLogLog.DefaultHLL.IsValidHYLL(dstHLL, valueLen);
                         if (result)
-                        {
-                            _ = logRecord.RemoveExpiration();
                             result = HyperLogLog.DefaultHLL.TryMerge(srcHLL, dstHLL, valueLen);
-                        }
                     }
                     else
                     {
@@ -820,10 +797,7 @@ namespace Garnet.server
                         {
                             parseOk = result = HyperLogLog.DefaultHLL.IsValidHYLL(dstHLL, valueLen);
                             if (result)
-                            {
-                                _ = logRecord.RemoveExpiration();
                                 result = HyperLogLog.DefaultHLL.TryMerge(srcHLL, dstHLL, valueLen);
-                            }
                         }
                     }
 
