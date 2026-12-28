@@ -112,6 +112,7 @@ namespace Garnet.cluster
                     if (acc.RecordType == VectorManager.RecordType)
                     {
                         operation.EncounteredVectorSet(key.ToArray(), acc.VectorIndexValue, acc.VectorIndexExpiration);
+                        ProtectDeferredKey(key.ReadOnlySpan);
                         return new(true);
                     }
                     if (acc.RecordType == RangeIndexManager.RangeIndexRecordType)

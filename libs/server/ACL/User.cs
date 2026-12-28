@@ -451,6 +451,8 @@ namespace Garnet.server.ACL
             {
                 _passwordHashes.Add(password);
             }
+
+            IsPasswordless = false;
         }
 
         /// <summary>
@@ -489,6 +491,8 @@ namespace Garnet.server.ACL
 
             // Disable user
             this.IsEnabled = false;
+
+            this.IsPasswordless = false;
         }
 
         /// <summary>

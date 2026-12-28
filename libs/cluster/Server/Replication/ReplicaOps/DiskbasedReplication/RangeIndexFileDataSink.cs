@@ -65,7 +65,14 @@ namespace Garnet.cluster
             if (metadata.Length < RangeIndexFileDataSource.KeyHashLength)
                 ExceptionUtils.ThrowException(new GarnetException($"RangeIndex metadata too short ({metadata.Length} bytes) for type {type}"));
 
-            var keyHash = Encoding.ASCII.GetString(metadata[..RangeIndexFileDataSource.KeyHashLength]);
+            var keyHashBytes = metadata[..RangeIndexFileDataSource.KeyHashLength];
+            foreach (var value in keyHashBytes)
+            {
+                if (!char.IsAsciiHexDigit((char)value))
+                    ExceptionUtils.ThrowException(new GarnetException("RangeIndex metadata key hash must contain only ASCII hexadecimal characters"));
+            }
+
+            var keyHash = Encoding.ASCII.GetString(keyHashBytes);
             string filePath;
 
             if (type == CheckpointFileType.STORE_RANGEINDEX_FLUSH)

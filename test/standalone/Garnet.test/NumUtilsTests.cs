@@ -53,6 +53,14 @@ namespace Garnet.test
             AssertWritesExactly(expected, (ref byte* curr, byte* end) => RespWriteUtils.TryWriteInt32AsBulkString(value, ref curr, end));
         }
 
+        [Test]
+        [SetCulture("de-DE")]
+        public void TryWriteDoubleIgnoresCurrentCulture()
+        {
+            AssertWritesExactly("$4\r\n-1.5\r\n", (ref byte* curr, byte* end) => RespWriteUtils.TryWriteDoubleBulkString(-1.5, ref curr, end));
+            AssertWritesExactly(",-1.5\r\n", (ref byte* curr, byte* end) => RespWriteUtils.TryWriteDoubleNumeric(-1.5, ref curr, end));
+        }
+
         delegate bool Writer(ref byte* curr, byte* end);
 
         /// <summary>

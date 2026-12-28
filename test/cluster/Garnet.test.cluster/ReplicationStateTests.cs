@@ -873,6 +873,80 @@ namespace Garnet.test.cluster
             var current = (RedisResult[])await server.ExecuteAsync("ROLE");
             Assert.That(current[0].ToString(), Is.EqualTo("master"));
         }
+
+        [Test, CancelAfter(60_000)]
+        public async Task DiskbasedReattachReplacesUnremovedAofSyncDriver(CancellationToken cancellationToken)
+        {
+            const int primaryIndex = 0, replicaIndex = 1;
+            const ExceptionInjectionType hold = ExceptionInjectionType.Replication_Hold_Before_AofSyncDriver_Removal;
+            const ExceptionInjectionType beforeRemoval = ExceptionInjectionType.Replication_Signal_Before_AofSyncDriver_Removal;
+            const ExceptionInjectionType afterRemoval = ExceptionInjectionType.Replication_Signal_After_AofSyncDriver_Removal;
+
+            context.CreateInstances(2, enableAOF: true);
+            context.CreateConnection();
+            _ = context.clusterTestUtils.SimpleSetupCluster(1, 1, logger: context.logger);
+
+            using var client = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[primaryIndex]], allowAdmin: true));
+            var db = client.GetDatabase();
+            Assert.That(db.StringSet("before-reattach", "v1"), Is.True);
+            context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger, cancellationToken);
+
+            var store = ((ClusterProvider)context.nodes[primaryIndex].Provider.StoreWrapper.clusterProvider).replicationManager.AofSyncDriverStore;
+            var replicaId = context.clusterTestUtils.ClusterMyId(replicaIndex, context.logger);
+            var oldDriver = store.TryGetDriver(replicaId);
+            Assert.That(oldDriver, Is.Not.Null);
+            Assert.That(store.AofSyncDriverCount, Is.EqualTo(1));
+
+            ExceptionInjectionHelper.EnableException(hold);
+            ExceptionInjectionHelper.EnableException(beforeRemoval);
+            ExceptionInjectionHelper.EnableException(afterRemoval);
+            try
+            {
+                context.nodes[replicaIndex].Dispose(false);
+                context.nodes[replicaIndex] = null;
+                await ExceptionInjectionHelper.WaitOnClearAsync(beforeRemoval).WaitAsync(cancellationToken);
+
+                Assert.That(store.AofSyncDriverCount, Is.EqualTo(1),
+                    "The old driver must still be registered when reattach begins.");
+                Assert.That(store.TryGetDriver(replicaId), Is.SameAs(oldDriver));
+
+                context.nodes[replicaIndex] = context.CreateInstance(
+                    context.clusterTestUtils.GetEndPoint(replicaIndex),
+                    tryRecover: true,
+                    enableAOF: true,
+                    cleanClusterConfig: false);
+                context.nodes[replicaIndex].Start();
+
+                await context.clusterTestUtils.WaitForConnectedReplicaCountAsync(primaryIndex, 1, context.logger).WaitAsync(cancellationToken);
+                context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger, cancellationToken);
+
+                Assert.That(store.AofSyncDriverCount, Is.EqualTo(1),
+                    "Reattach must replace the old driver rather than registering a duplicate.");
+                var replacementDriver = store.TryGetDriver(replicaId);
+                Assert.That(replacementDriver, Is.Not.Null.And.Not.SameAs(oldDriver));
+
+                ExceptionInjectionHelper.DisableException(hold);
+                await ExceptionInjectionHelper.WaitOnClearAsync(afterRemoval).WaitAsync(cancellationToken);
+
+                Assert.That(store.AofSyncDriverCount, Is.EqualTo(1),
+                    "Late cleanup of the old driver must not remove the replacement driver.");
+                Assert.That(store.TryGetDriver(replicaId), Is.SameAs(replacementDriver));
+
+                Assert.That(db.StringSet("after-reattach", "v2"), Is.True);
+                context.clusterTestUtils.WaitForReplicaAofSync(primaryIndex, replicaIndex, context.logger, cancellationToken);
+
+                using var replicaClient = ConnectionMultiplexer.Connect(TestUtils.GetConfig([context.endpoints[replicaIndex]], allowAdmin: true));
+                var replica = replicaClient.GetServer(context.endpoints[replicaIndex]);
+                replica.Execute("READONLY");
+                Assert.That(replica.Execute("GET", ["after-reattach"], CommandFlags.NoRedirect).ToString(), Is.EqualTo("v2"));
+            }
+            finally
+            {
+                ExceptionInjectionHelper.DisableException(hold);
+                ExceptionInjectionHelper.DisableException(beforeRemoval);
+                ExceptionInjectionHelper.DisableException(afterRemoval);
+            }
+        }
 #endif
 
         [Test, CancelAfter(30_000)]
@@ -1493,6 +1567,54 @@ namespace Garnet.test.cluster
             {
                 await manager.DrainReplicaRecoveryAsync();
                 manager.EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+            }
+        }
+
+        [TestCase(0)]
+        [TestCase(60)]
+        [CancelAfter(30_000)]
+        public async Task ReplayDisconnectCancelsIncompleteStreamInitialization(int replicaSyncTimeout)
+        {
+            context.CreateInstances(1, enableAOF: true, sublogCount: 2, replayTaskCount: 2, replicaSyncTimeout: replicaSyncTimeout);
+            var manager = ((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).replicationManager;
+            manager.ResetReplicaReplayDriverStore();
+            var generation = manager.ReplicaReplayDriverStore;
+            var cancellation = generation.ReplayCancellationToken;
+            var initialize = Task.Factory.StartNew(() =>
+            {
+                try
+                {
+                    manager.InitializeReplicaReplayDriver(0, null, out _);
+                    return null;
+                }
+                catch (Exception ex)
+                {
+                    return ex;
+                }
+            }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+            Task dispose = null;
+
+            try
+            {
+                Assert.That(() => generation.GetReplayDriver(0), Is.Not.Null.After(5_000, 10),
+                    "The first stream must hold its initialization lock before disposal starts.");
+                dispose = Task.Factory.StartNew(() => manager.DisposeReplicaReplayDriverStore(generation),
+                    CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
+                await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+                Assert.That(cancellation.IsCancellationRequested, Is.True);
+                Assert.That(await initialize.WaitAsync(TimeSpan.FromSeconds(5)), Is.InstanceOf<OperationCanceledException>());
+            }
+            finally
+            {
+                // Supply the missing stream so cleanup also completes when cancellation is not delivered.
+                if (!initialize.IsCompleted)
+                    generation.AddReplicaReplayDriver(1, null);
+                await initialize.WaitAsync(TimeSpan.FromSeconds(5));
+                if (dispose != null)
+                    await dispose.WaitAsync(TimeSpan.FromSeconds(5));
+                else
+                    manager.DisposeReplicaReplayDriverStore(generation);
             }
         }
 

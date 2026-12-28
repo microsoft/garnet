@@ -491,7 +491,7 @@ namespace Garnet.server
         private bool NetworkArrayPING()
         {
             var count = parseState.Count;
-            if (count > 1)
+            if ((uint)count > 1)
             {
                 return AbortWithWrongNumberOfArguments(nameof(RespCommand.PING));
             }

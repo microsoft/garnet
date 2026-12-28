@@ -173,22 +173,33 @@ namespace Garnet.cluster
                                     logger?.LogCritical("Flush failed before deletion of Vector Set {key} duration migration", SpanByte.ToShortString(key));
                                     return false;
                                 }
-
-                                // Delete the index on this node now that it's moved over to the destination node
-                                unsafe
-                                {
-                                    fixed (byte* keyPtr = key)
-                                    {
-                                        var pinnedKeySpan = PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length);
-                                        slotsParallelMigrateOperations[0].DeleteVectorSet(pinnedKeySpan);
-                                    }
-                                }
                             }
                         }
                         finally
                         {
                             ArrayPool<byte>.Shared.Return(serializeBufferArr);
                         }
+
+                        // Every vector set is on the destination node: block reads as well before deleting the indexes here
+                        deferredKeysProtection.PublishStateTransition(BatchState.Deleting);
+                        if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
+                        {
+                            logger?.LogError("Failed to protect vector set deletion");
+                            return false;
+                        }
+
+                        foreach (var key in vectorSets.Keys)
+                        {
+                            unsafe
+                            {
+                                fixed (byte* keyPtr = key)
+                                {
+                                    var pinnedKeySpan = PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length);
+                                    slotsParallelMigrateOperations[0].DeleteVectorSet(pinnedKeySpan);
+                                }
+                            }
+                        }
+                        deferredKeysProtection.PublishStateTransition(BatchState.Idle);
                     }
                 }
                 catch (Exception ex)
