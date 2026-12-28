@@ -352,7 +352,9 @@ namespace Garnet.cluster
             /// <summary>
             /// Transmit data in namespaces during a MIGRATE ... KEYS operation.
             /// 
-            /// Doesn't delete anything, just scans and transmits.
+            /// Doesn't delete anything, just scans and transmits. Leaves the published protection of the user keys untouched:
+            /// clients reach element records only through their vector set key, which is one of the user keys, so the user keys
+            /// must stay protected until <c>DeleteKeysAsync</c> deletes them.
             /// </summary>
             public async ValueTask<bool> TransmitKeysNamespacesAsync(ILogger logger)
             {
@@ -369,25 +371,16 @@ namespace Garnet.cluster
                 while (true)
                 {
                     var current = cursor;
-                    // TODO: this pass reuses the batch protection that holds the user's keys, so they are unprotected
-                    // from here until DeleteKeysAsync and can lose writes. Fix in a separate change.
-                    migrateOperation.PublishStateTransition(BatchState.Idle);
                     migrateOperation.Scan(ref current, workerEndAddress, workerEndAddress);
 
                     // Stop if no keys have been found
                     if (migrateOperation.BatchKeys.IsEmpty) break;
 
                     logger?.LogWarning("Scan from {cursor} to {current} and discovered {count} keys", cursor, current, migrateOperation.BatchKeys.Count);
-
-                    // Transition EPSM to MIGRATING
-                    migrateOperation.PrepareBatch(cursor, current);
-                    migrateOperation.PublishStateTransition(BatchState.Transmitting);
-                    if (!await migrateOperation.session.WaitForConfigPropagationAsync().ConfigureAwait(false))
-                    {
-                        logger?.LogError("Failed to protect MIGRATE KEYS namespace batch");
-                        return false;
-                    }
                     migrateOperation.ThrowIfCancelled();
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting).ConfigureAwait(false);
+#endif
 
                     // Transmit all keys gathered
                     if (!await migrateOperation.TransmitSlotsAsync().ConfigureAwait(false))
@@ -396,19 +389,8 @@ namespace Garnet.cluster
                         return false;
                     }
 
-                    // Transition EPSM to DELETING
-                    migrateOperation.PublishStateTransition(BatchState.Deleting);
-                    if (!await migrateOperation.session.WaitForConfigPropagationAsync().ConfigureAwait(false))
-                    {
-                        logger?.LogError("Failed to protect MIGRATE KEYS namespace batch deletion");
-                        return false;
-                    }
-                    migrateOperation.ThrowIfCancelled();
-
-                    // Clear keys from buffer and release their protection
+                    // Element records are deleted with their vector set, so only clear the gathered batch
                     migrateOperation.BatchKeys.Clear();
-                    migrateOperation.PublishStateTransition(BatchState.Idle);
-                    migrateOperation.PrepareBatch();
                     cursor = current;
                 }
 
