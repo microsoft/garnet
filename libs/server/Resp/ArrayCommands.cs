@@ -90,6 +90,48 @@ namespace Garnet.server
             return true;
         }
 
+        private bool NetworkDELValueConditional<TGarnetApi>(RespCommand cmd, ref TGarnetApi storageApi)
+            where TGarnetApi : IGarnetApi
+        {
+            var condition = ExistOptions.IFEQ;
+            var comparisonIndex = 1;
+            if (cmd == RespCommand.DELIFEQ)
+            {
+                if (parseState.Count != 2)
+                    return AbortWithWrongNumberOfArguments(nameof(RespCommand.DELIFEQ));
+            }
+            else
+            {
+                if (parseState.Count == 0)
+                    return AbortWithWrongNumberOfArguments(nameof(RespCommand.DELEX));
+                if (parseState.Count == 1)
+                    return NetworkDEL(ref storageApi);
+                if (parseState.Count != 3)
+                    return AbortWithErrorMessage(CmdStrings.RESP_ERR_GENERIC_SYNTAX_ERROR);
+
+                var option = parseState.GetArgSliceByRef(1).Span;
+                if (option.EqualsUpperCaseSpanIgnoringCase(CmdStrings.IFNE))
+                    condition = ExistOptions.IFNE;
+                else if (option.EqualsUpperCaseSpanIgnoringCase(CmdStrings.IFDEQ))
+                    condition = ExistOptions.IFDEQ;
+                else if (option.EqualsUpperCaseSpanIgnoringCase(CmdStrings.IFDNE))
+                    condition = ExistOptions.IFDNE;
+                else if (!option.EqualsUpperCaseSpanIgnoringCase(CmdStrings.IFEQ))
+                    return AbortWithErrorMessage(CmdStrings.RESP_ERR_GENERIC_SYNTAX_ERROR);
+                comparisonIndex = 2;
+            }
+
+            var args = parseState.Slice(comparisonIndex, 1);
+            var input = new StringInput(cmd, ref args, arg1: (long)condition);
+            var output = GetStringOutput();
+            var status = storageApi.DELETE_Conditional(parseState.GetArgSliceByRef(0), ref input, ref output);
+            if (status == GarnetStatus.WRONGTYPE)
+                WriteError(CmdStrings.RESP_ERR_WRONG_TYPE);
+            else
+                ProcessOutput(output.SpanByteAndMemory);
+            return true;
+        }
+
         private bool NetworkDEL<TGarnetApi>(ref TGarnetApi storageApi)
             where TGarnetApi : IGarnetApi
         {
@@ -313,8 +355,58 @@ namespace Garnet.server
                 }
             }
 
-            storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
-                !typeParameterValue.IsEmpty ? long.MaxValue : countValue, typeParameterValue);
+            GarnetAsserts.Assert(typeParameterValue.IsEmpty || (txnManager?.state ?? TxnState.None) == TxnState.None, "Cannot run SCAN with TYPE parameter in a transaction");
+
+        tryAgain:
+            _ = storageApi.DbScan(patternArgSlice, allKeys, cursorFromInput, out var cursor, out var keys,
+                !typeParameterValue.IsEmpty ? long.MaxValue : countValue);
+
+            // After the scan do some filtering by TYPE if needed
+            // 
+            // We can't do this during the scan because we can't touch the values then
+            if (!typeParameterValue.IsEmpty)
+            {
+                Span<byte> typeBuffer = stackalloc byte[64];
+
+                for (var i = 0; i < keys.Count; i++)
+                {
+                    var key = keys[i];
+
+                    fixed (byte* keyPtr = key)
+                    {
+                        var input = new UnifiedInput(RespCommand.TYPE);
+                        var output = new UnifiedOutput(SpanByteAndMemory.FromPinnedSpan(typeBuffer));
+                        try
+                        {
+                            var res = storageApi.TYPE(PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length), ref input, ref output);
+
+                            // The output will be +<type>\r\n (lower case) on OK here
+                            if (res != GarnetStatus.OK || output.SpanByteAndMemory.Length != (typeParameterValue.Length + 3) || !typeParameterValue.EqualsLowerCaseSpanIgnoringCase(output.SpanByteAndMemory.Span[1..^2], allowNonAlphabeticChars: false))
+                            {
+                                // Overwrite current with tail, then remove tail - avoids resizing underlying array
+                                keys[i] = keys[^1];
+                                keys.RemoveAt(keys.Count - 1);
+
+                                // Check the key we just swapped in next
+                                i--;
+
+                                continue;
+                            }
+                        }
+                        finally
+                        {
+                            output.Dispose();
+                        }
+                    }
+                }
+
+                // If post filtering removed all keys, try again
+                if (keys.Count == 0 && cursor != 0)
+                {
+                    cursorFromInput = cursor;
+                    goto tryAgain;
+                }
+            }
 
             // Prepare values for output
             if (keys.Count == 0)
@@ -399,7 +491,7 @@ namespace Garnet.server
         private bool NetworkArrayPING()
         {
             var count = parseState.Count;
-            if (count > 1)
+            if ((uint)count > 1)
             {
                 return AbortWithWrongNumberOfArguments(nameof(RespCommand.PING));
             }

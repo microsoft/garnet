@@ -18,6 +18,7 @@ namespace Garnet.cluster
         ClusterProvider clusterProvider,
         AofAddress replicaAofBeginAddress,
         AofAddress replicaAofTailAddress,
+        Guid? attachId = null,
         SyncMetadata replicaSyncMetadata = null,
         CancellationToken token = default,
         string replicaNodeId = null,
@@ -27,6 +28,7 @@ namespace Garnet.cluster
     {
         readonly StoreWrapper storeWrapper = storeWrapper;
         readonly ClusterProvider clusterProvider = clusterProvider;
+        public readonly Guid? attachId = attachId;
         public readonly SyncMetadata replicaSyncMetadata = replicaSyncMetadata;
         readonly CancellationToken token = token;
         readonly CancellationTokenSource cts = new();
@@ -96,14 +98,15 @@ namespace Garnet.cluster
                 return false;
             }
 
+            var transferSettings = storeWrapper.runtimeConfig.GetReplicaDiskBasedSyncSettings();
             GarnetClientSession gcs = new(
                 new IPEndPoint(IPAddress.Parse(address), port),
-                clusterProvider.replicationManager.GetRSSNetworkBufferSettings,
+                ReplicationManager.CreateRSSNetworkBufferSettings(transferSettings.ChunkSize),
                 clusterProvider.replicationManager.GetNetworkPool,
                 tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                 authUsername: clusterProvider.ClusterUsername,
                 authPassword: clusterProvider.ClusterPassword,
-                clientName: nameof(ReplicaSyncSession.SendCheckpointAsync),
+                clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.CheckpointTransfer, attachId),
                 logger: logger);
             CheckpointEntry localEntry = default;
             AofSyncDriver aofSyncDriver = null;
@@ -137,8 +140,11 @@ namespace Garnet.cluster
                 {
                     logger?.LogInformation("Sending main store checkpoint {version} {storeHlogToken} {storeIndexToken} to replica", localEntry.metadata.storeVersion, localEntry.metadata.storeHlogToken, localEntry.metadata.storeIndexToken);
 
-                    using var checkpointTransmissionDriver = new SnapshotTransmissionDriver(gcs, storeWrapper.serverOptions.ReplicaSyncTimeout, logger);
-                    checkpointTransmissionDriver.AddReader(new TsavoriteSnapshotReader(clusterProvider, localEntry, hlog_size, index_size, storeWrapper.serverOptions.ReplicaSyncTimeout, logger));
+                    // Borrow the manager's startup recorder; a null value keeps shipment timing disabled.
+                    using var checkpointTransmissionDriver = new SnapshotTransmissionDriver(gcs, storeWrapper.serverOptions.ReplicaSyncTimeout, logger,
+                        clusterProvider.replicationManager.BenchmarkTiming);
+                    checkpointTransmissionDriver.AddReader(new TsavoriteSnapshotReader(clusterProvider, localEntry, hlog_size, index_size,
+                        storeWrapper.serverOptions.ReplicaSyncTimeout, transferSettings, logger));
 
                     // Add RangeIndex files if RI is enabled
                     if (storeWrapper.serverOptions.EnableRangeIndexPreview)
@@ -159,7 +165,7 @@ namespace Garnet.cluster
                 var recoverFromRemote = !skipLocalMainStoreCheckpoint;
                 var checkpointAofBeginAddress = localEntry.GetMinAofCoveredAddress();
                 var beginAddress = checkpointAofBeginAddress;
-                var sameHistory2 = string.IsNullOrEmpty(clusterProvider.replicationManager.PrimaryReplId2) && clusterProvider.replicationManager.PrimaryReplId2.Equals(replicaAssignedPrimaryId);
+                var sameHistory2 = !string.IsNullOrEmpty(clusterProvider.replicationManager.PrimaryReplId2) && clusterProvider.replicationManager.PrimaryReplId2.Equals(replicaAssignedPrimaryId);
 
                 // Calculate replay AOF range
                 var sameMainStoreCheckpointHistory = !string.IsNullOrEmpty(replicaCheckpointEntry.metadata.storePrimaryReplId) && replicaCheckpointEntry.metadata.storePrimaryReplId.Equals(localEntry.metadata.storePrimaryReplId);
@@ -191,12 +197,13 @@ namespace Garnet.cluster
                 clusterProvider.storeWrapper.appendOnlyFile.DataLossCheck(possibleAofDataLoss, syncFromAofAddress, logger);
 
                 // Check what happens if we fail after recovery and start AOF stream
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Before_Aof_Stream_Start);
                 ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Replication_Fail_Before_Background_AOF_Stream_Task_Start);
 
                 // We have already added the iterator for the covered address above but replica might request an address
                 // that is ahead of the covered address so we should start streaming from that address in order not to
                 // introduce duplicate insertions.
-                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref syncFromAofAddress, out aofSyncDriver))
+                if (!clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref syncFromAofAddress, out aofSyncDriver, attachId))
                     throw new GarnetException("Failed trying to try update replication task");
                 if (!clusterProvider.replicationManager.TryConnectToReplica(replicaNodeId, ref syncFromAofAddress, aofSyncDriver, out _))
                     throw new GarnetException("Failed connecting to replica for aofSync");
@@ -295,12 +302,9 @@ namespace Garnet.cluster
                     }
                 }
 
-                // Validate that AofSyncDriver has been terminated
-                clusterProvider.replicationManager.AofSyncDriverStore.AssertDoesNotExist(replicaNodeId);
-
                 // Enqueue AOF sync task with startAofAddress to prevent future AOF truncations
                 // and check if truncation has happened in between retrieving the latest checkpoint and enqueuing the aofSyncTask
-                if (clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref startAofAddress, out aofSyncDriver))
+                if (clusterProvider.replicationManager.AofSyncDriverStore.TryAddReplicationDriver(replicaNodeId, ref startAofAddress, out aofSyncDriver, attachId))
                     break;
 
                 // Unlock last checkpoint because associated startAofAddress is no longer available

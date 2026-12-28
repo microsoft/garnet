@@ -23,6 +23,13 @@ namespace Garnet.server
 
         #region GET
         /// <inheritdoc />
+        public GarnetStatus DIGEST(PinnedSpanByte key, ref StringInput input, ref StringOutput output)
+        {
+            garnetApi.WATCH(key, StoreType.Main);
+            return garnetApi.DIGEST(key, ref input, ref output);
+        }
+
+        /// <inheritdoc />
         public GarnetStatus GET(PinnedSpanByte key, ref StringInput input, ref StringOutput output)
         {
             garnetApi.WATCH(key, StoreType.Main);
@@ -316,10 +323,10 @@ namespace Garnet.server
         }
 
         /// <inheritdoc />
-        public GarnetStatus SetIsMember(PinnedSpanByte key, PinnedSpanByte[] members, out int[] result)
+        public GarnetStatus SetIsMember(PinnedSpanByte key, ReadOnlySpan<PinnedSpanByte> members, ref Span<int> result)
         {
             garnetApi.WATCH(key, StoreType.Object);
-            return garnetApi.SetIsMember(key, members, out result);
+            return garnetApi.SetIsMember(key, members, ref result);
         }
 
         /// <inheritdoc />
@@ -591,9 +598,9 @@ namespace Garnet.server
         }
 
         /// <inheritdoc />
-        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long cursorStore, out List<byte[]> keys, long count = 10, ReadOnlySpan<byte> type = default)
+        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long cursorStore, out List<byte[]> keys, long count = 10)
         {
-            return garnetApi.DbScan(patternB, allKeys, cursor, out cursorStore, out keys, count, type);
+            return garnetApi.DbScan(patternB, allKeys, cursor, out cursorStore, out keys, count);
         }
 
         /// <inheritdoc />
@@ -687,7 +694,7 @@ namespace Garnet.server
         }
 
         /// <inheritdoc/>
-        public GarnetStatus VectorSetInfo(PinnedSpanByte key, out VectorQuantType quantType, out VectorDistanceMetricType distanceMetricType, out uint vectorDimensions, out uint reducedDimensions, out uint buildExplorationFactor, out uint numberOfLinks, out long size, out bool importPending)
+        public GarnetStatus VectorSetInfo(PinnedSpanByte key, out VectorQuantType quantType, out VectorDistanceMetricType distanceMetricType, out uint vectorDimensions, out uint reducedDimensions, out uint buildExplorationFactor, out uint numberOfLinks, out long size, out VectorSetImportState importPending)
         {
             garnetApi.WATCH(key, StoreType.Main);
             return garnetApi.VectorSetInfo(key, out quantType, out distanceMetricType, out vectorDimensions, out reducedDimensions, out buildExplorationFactor, out numberOfLinks, out size, out importPending);

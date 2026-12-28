@@ -53,6 +53,21 @@ namespace Garnet.server
         public CommandStats GetCommandStats => commandStats;
 
         /// <summary>
+        /// Updates the session's command counters for a command that did not pass through the message loop,
+        /// as the loop does for each command it processes.
+        /// </summary>
+        /// <param name="cmd">The command that was executed or rejected.</param>
+        internal void CountCommandProcessed(RespCommand cmd)
+        {
+            if (sessionMetrics == null)
+                return;
+
+            sessionMetrics.total_commands_processed++;
+            sessionMetrics.total_write_commands_processed += cmd.OneIfWrite();
+            sessionMetrics.total_read_commands_processed += cmd.OneIfRead();
+        }
+
+        /// <summary>
         /// Get a copy of latencyMetrics
         /// </summary>
         public GarnetLatencyMetricsSession GetLatencyMetrics() => LatencyMetrics;
@@ -224,7 +239,18 @@ namespace Garnet.server
         /// <summary>
         /// Client name for the session
         /// </summary>
-        string clientName = null;
+        string clientName
+        {
+            get => clientNameValue;
+            set
+            {
+                clientNameValue = value;
+                if (clusterSession != null)
+                    clusterSession.ClientName = value;
+            }
+        }
+
+        string clientNameValue = null;
 
         /// <summary>
         /// Name of the client library.
@@ -337,6 +363,7 @@ namespace Garnet.server
             clusterSession = cp?.CreateClusterSession(txnManager, this._authenticator, this._userHandle, sessionMetrics, basicGarnetApi, storageSession.stringBasicContext, storageSession.vectorBasicContext, networkSender, logger);
             clusterSession?.SetUserHandle(this._userHandle);
             sessionScriptCache?.SetUserHandle(this._userHandle);
+            sessionScriptCache?.SetEpochOwner(clusterSession);
 
             parseState.Initialize();
             readHead = 0;
@@ -542,6 +569,17 @@ namespace Garnet.server
         bool txnSkip = false;
         bool consistentReadActive = false;
 
+        /// <inheritdoc />
+        public override long GetRequiredReceiveBufferSize(byte* buffer, int bytes)
+        {
+            // While a transaction is queued its commands stay at the head of the buffer, parsed up to readHead; scanning
+            // them on every receive would be quadratic in the size of the transaction.
+            var parsed = txnSkip ? readHead : 0;
+            Debug.Assert(parsed <= bytes);
+            var required = RespReceiveSize.GetRequiredBytes(buffer + parsed, bytes - parsed);
+            return required == 0 ? 0 : parsed + required;
+        }
+
         public override int TryConsumeMessages(byte* reqBuffer, int bytesReceived)
         {
             bytesRead = bytesReceived;
@@ -700,6 +738,14 @@ namespace Garnet.server
         internal void SetTransactionMode(bool enable)
             => txnManager.state = enable ? TxnState.Running : TxnState.None;
 
+        /// <summary>
+        /// Whether a blocking command on this session may wait for an item. It may not while a transaction is running
+        /// (EXEC, or a script in transaction mode): the transaction holds its keys' locks until commit, so no other
+        /// client can add an item. Nor may it in a session that runs scripts, since a script must not wait on other
+        /// clients. A blocking command that may not wait takes an available item or replies as on timeout.
+        /// </summary>
+        internal bool CanBlock => txnManager.state != TxnState.Running && noScriptBitmap == null;
+
         private void ProcessMessages<TBasicApi, TTxnApi>(ref TBasicApi basicApi, ref TTxnApi transactionalApi)
             where TBasicApi : IGarnetApi
             where TTxnApi : IGarnetApi
@@ -734,7 +780,8 @@ namespace Garnet.server
                     {
                         // In RESP2, only a small set of commands are allowed while in subscription mode.
                         // RESP3 uses distinct push types for subscription messages, so all commands are valid.
-                        if (isSubscriptionSession && respProtocolVersion == 2 && !cmd.IsAllowedInSubscriptionMode())
+                        // Commands replayed by EXEC were queued before subscription mode began; rejecting them would skip the commit.
+                        if (isSubscriptionSession && respProtocolVersion == 2 && txnManager.state != TxnState.Running && !cmd.IsAllowedInSubscriptionMode())
                         {
                             while (!RespWriteUtils.TryWriteError(string.Format(CmdStrings.GenericPubSubCommandNotAllowed, cmd.ToString()), ref dcurr, dend))
                                 SendAndReset();
@@ -743,7 +790,15 @@ namespace Garnet.server
                         {
                             if (txnManager.state == TxnState.Running)
                             {
-                                _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                try
+                                {
+                                    _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                }
+                                catch when (txnManager.HasDatabaseFlushLocks)
+                                {
+                                    txnManager.Reset(true);
+                                    throw;
+                                }
                             }
                             else _ = cmd switch
                             {
@@ -793,6 +848,12 @@ namespace Garnet.server
 
                         // Track rejected command (ACL or script permission failure)
                         commandStats?.IncrementRejected(cmd);
+
+                        // If we're queuing up a transaction, abort it on error
+                        if (txnManager.state == TxnState.Started)
+                        {
+                            txnManager.Abort();
+                        }
                     }
                 }
                 else
@@ -842,8 +903,14 @@ namespace Garnet.server
             //
             // Note that _all_ of these bytes are <= 95 in the common case
             // and there's no need to scan the whole string in those cases.
+            //
+            // These offsets only hold when the array length and the command length
+            // are both a single digit, so check that '$' and '\r' surround the
+            // command length first. For a request like *10002\r\n$5\r\nhmget\r\n,
+            // byte 5 is a digit of the array length and the check would look at the
+            // wrong bytes.
 
-            if (len >= 12)
+            if (len >= 12 && *(ptr + 4) == (byte)'$' && *(ptr + 6) == (byte)'\r')
             {
                 var cmdLen = (uint)(*(ptr + 5) - '2');
                 if (cmdLen <= 6 && (ptr + 4 + cmdLen + sizeof(ulong)) <= (ptr + len))
@@ -897,6 +964,7 @@ namespace Garnet.server
             _ = cmd switch
             {
                 RespCommand.GET => NetworkGET(ref storageApi),
+                RespCommand.DIGEST => NetworkDIGEST(ref storageApi),
                 RespCommand.GETEX => NetworkGETEX(ref storageApi),
                 RespCommand.SET => NetworkSET(ref storageApi),
                 RespCommand.SETEX => NetworkSETEX(false, ref storageApi),
@@ -904,9 +972,11 @@ namespace Garnet.server
                 RespCommand.PSETEX => NetworkSETEX(true, ref storageApi),
                 RespCommand.SETEXNX => NetworkSETEXNX(ref storageApi),
                 RespCommand.DEL => NetworkDEL(ref storageApi),
+                RespCommand.DELIFEQ or RespCommand.DELEX => NetworkDELValueConditional(cmd, ref storageApi),
                 RespCommand.RENAME => NetworkRENAME(ref storageApi),
                 RespCommand.RENAMENX => NetworkRENAMENX(ref storageApi),
-                RespCommand.EXISTS => NetworkEXISTS(ref storageApi),
+                RespCommand.EXISTS => NetworkEXISTS(RespCommand.EXISTS, ref storageApi),
+                RespCommand.TOUCH => NetworkEXISTS(RespCommand.TOUCH, ref storageApi),
                 RespCommand.EXPIRE => NetworkEXPIRE(RespCommand.EXPIRE, ref storageApi),
                 RespCommand.PEXPIRE => NetworkEXPIRE(RespCommand.PEXPIRE, ref storageApi),
                 RespCommand.EXPIRETIME => NetworkEXPIRETIME(RespCommand.EXPIRETIME, ref storageApi),
@@ -1246,7 +1316,7 @@ namespace Garnet.server
                 TryTransactionProc(currentCustomTransaction.id,
                     customCommandManagerSession
                         .GetCustomTransactionProcedure(currentCustomTransaction.id, this, txnManager,
-                            scratchBufferAllocator, out _));
+                            scratchBufferAllocator, out _, out _));
                 currentCustomTransaction = null;
                 return true;
             }

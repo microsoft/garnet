@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -33,13 +34,46 @@ namespace Garnet.cluster
         unsafe byte* dcurr, dend;
         long localCurrentEpoch = 0;
 
+        // Session whose epoch is released while waiting for a key; null when this session's own epoch is
+        ClusterSession epochOwner;
+
         public long LocalCurrentEpoch => Volatile.Read(ref localCurrentEpoch);
 
         bool readOnlySession;
         bool internalWriteSession;
+        bool waitForAofBlocking = true;
 
         public bool ReadOnlySession => readOnlySession;
         public bool IsInternalWriteSession => internalWriteSession;
+
+        /// <inheritdoc/>
+        public bool IsWritePaused => clusterProvider.failoverManager.IsWritePaused;
+
+        /// <inheritdoc/>
+        public void WaitForWritesToResume()
+        {
+            // Internal replay must keep applying replication data so the replica can catch up and complete failover.
+            if (internalWriteSession || !IsWritePaused ||
+                clusterProvider.clusterManager.CurrentConfig.LocalNodeRole != NodeRole.PRIMARY)
+                return;
+
+            // Failover drains session epochs before releasing the pause.
+            ReleaseEpochForWait();
+            try
+            {
+                // Keep short pauses allocation-free; task blocking lets the pool compensate for longer waits.
+                var spinner = ConfiguredSpinWait.CpuLocal();
+                while (IsWritePaused)
+                {
+                    if (!spinner.TryWait())
+                        AsyncUtils.BlockingWait(clusterProvider.failoverManager.WaitForWritesToResumeAsync());
+                }
+            }
+            finally
+            {
+                AcquireEpochAfterWait();
+            }
+        }
 
         public void SetReadOnlySession() => readOnlySession = true;
         public void SetReadWriteSession() => readOnlySession = false;
@@ -50,6 +84,20 @@ namespace Garnet.cluster
 
         /// <inheritdoc/>
         public IGarnetServer Server { get; set; }
+
+        /// <inheritdoc/>
+        public string ClientName
+        {
+            get => clientName;
+            set
+            {
+                clientName = value;
+                clientAttachId = ReplicaAttachConnectionName.TryParse(value, out var attachId) ? attachId : null;
+            }
+        }
+
+        string clientName;
+        Guid? clientAttachId;
 
         private StringBasicContext stringBasicContext;
         private VectorBasicContext vectorBasicContext;
@@ -82,8 +130,9 @@ namespace Garnet.cluster
                 rangeIndexMigrationState = new RangeIndexMigrationReceiveState(clusterProvider.storeWrapper.DefaultDatabase.RangeIndexManager, clusterProvider.storeWrapper.appendOnlyFile, logger);
         }
 
-        public unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend)
+        public unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend, bool waitForAofBlocking)
         {
+            this.waitForAofBlocking = waitForAofBlocking || !command.IsAofIndependent();
             this.dcurr = dcurr;
             this.dend = dend;
             this.parseState = parseState;
@@ -127,6 +176,7 @@ namespace Garnet.cluster
             {
                 dcurr = this.dcurr;
                 dend = this.dend;
+                this.waitForAofBlocking = true;
 
                 // this.parseState is a copy of the caller's struct, so it holds its own reference to the
                 // session's pinned root buffer. Left populated it survives the owning session's shrink and
@@ -158,7 +208,8 @@ namespace Garnet.cluster
             byte* d = networkSender.GetResponseObjectHead();
             if ((int)(dcurr - d) > 0)
             {
-                Send(d);
+                // Send up to this caller's position. The dcurr field belongs to ProcessClusterCommands and is stale here.
+                Send(d, dcurr);
                 networkSender.GetResponseObject();
                 dcurr = networkSender.GetResponseObjectHead();
                 dend = networkSender.GetResponseObjectTail();
@@ -171,21 +222,27 @@ namespace Garnet.cluster
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        unsafe void Send(byte* d)
+        unsafe void Send(byte* d) => Send(d, dcurr);
+
+        /// <summary>
+        /// Sends the response bytes from <paramref name="d"/> up to <paramref name="end"/>.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        unsafe void Send(byte* d, byte* end)
         {
             // #if DEBUG
-            // logger?.LogTrace("SEND: [{send}]", Encoding.UTF8.GetString(new Span<byte>(d, (int)(dcurr - d))).Replace("\n", "|").Replace("\r", ""));
+            // logger?.LogTrace("SEND: [{send}]", Encoding.UTF8.GetString(new Span<byte>(d, (int)(end - d))).Replace("\n", "|").Replace("\r", ""));
             // #endif
 
-            if ((int)(dcurr - d) > 0)
+            if ((int)(end - d) > 0)
             {
-                // Debug.WriteLine("SEND: [" + Encoding.UTF8.GetString(new Span<byte>(d, (int)(dcurr - d))).Replace("\n", "|").Replace("\r", "!") + "]");
-                if (clusterProvider.storeWrapper.appendOnlyFile != null && clusterProvider.storeWrapper.serverOptions.WaitForCommit)
+                // Debug.WriteLine("SEND: [" + Encoding.UTF8.GetString(new Span<byte>(d, (int)(end - d))).Replace("\n", "|").Replace("\r", "!") + "]");
+                if (waitForAofBlocking && clusterProvider.storeWrapper.appendOnlyFile != null && clusterProvider.storeWrapper.serverOptions.WaitForCommit)
                 {
                     var task = clusterProvider.storeWrapper.appendOnlyFile.Log.WaitForCommitAsync();
                     if (!task.IsCompletedSuccessfully) AsyncUtils.BlockingWait(task);
                 }
-                int sendBytes = (int)(dcurr - d);
+                int sendBytes = (int)(end - d);
                 networkSender.SendResponse((int)(d - networkSender.GetResponseObjectHead()), sendBytes);
                 sessionMetrics?.incr_total_net_output_bytes((ulong)sendBytes);
             }
@@ -218,15 +275,40 @@ namespace Garnet.cluster
         /// </summary>
         public void ReleaseCurrentEpoch() => Volatile.Write(ref localCurrentEpoch, 0);
 
+        /// <inheritdoc/>
+        public void SetEpochOwner(IClusterSession owner) => epochOwner = (ClusterSession)owner;
+
+        /// <summary>
+        /// Releases the epoch that this session's progress is gated on, before a wait that depends on other sessions
+        /// moving past a configuration change.
+        /// </summary>
+        void ReleaseEpochForWait() => (epochOwner ?? this).ReleaseCurrentEpoch();
+
+        /// <summary>
+        /// Re-acquires the epoch released by <see cref="ReleaseEpochForWait"/>.
+        /// </summary>
+        void AcquireEpochAfterWait() => (epochOwner ?? this).AcquireCurrentEpoch();
+
+        /// <summary>
+        /// The epoch announced by the session that <see cref="ReleaseEpochForWait"/> and <see cref="AcquireEpochAfterWait"/> act on.
+        /// </summary>
+        long EpochForWait => (epochOwner ?? this).LocalCurrentEpoch;
+
         /// <summary>
         /// Release epoch, wait for config transition and re-acquire the epoch
         /// </summary>
-        public async ValueTask<bool> UnsafeBumpAndWaitForEpochTransitionAsync()
+        /// <param name="token">Cancellation token for the transition wait.</param>
+        public async ValueTask<bool> UnsafeBumpAndWaitForEpochTransitionAsync(CancellationToken token = default)
         {
             ReleaseCurrentEpoch();
-            var result = await clusterProvider.BumpAndWaitForEpochTransitionAsync().ConfigureAwait(false);
-            AcquireCurrentEpoch();
-            return result;
+            try
+            {
+                return await clusterProvider.BumpAndWaitForEpochTransitionAsync(token).ConfigureAwait(false);
+            }
+            finally
+            {
+                AcquireCurrentEpoch();
+            }
         }
 
         /// <summary>
@@ -251,9 +333,9 @@ namespace Garnet.cluster
             // will reach.
             chunkedRecordReassembler?.Dispose();
 
-            // Call dispose on ref of this session if this session is a replication task
+            // Drain replay before the network handler releases this session's receive buffer.
             if (IsReplicating)
-                replicaReplayDriverStore?.Dispose();
+                clusterProvider.replicationManager.DisposeReplicaReplayDriverStore(replicaReplayDriverStore);
         }
     }
 }

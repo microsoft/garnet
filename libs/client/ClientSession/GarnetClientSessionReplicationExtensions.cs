@@ -17,8 +17,6 @@ namespace Garnet.client
     public sealed unsafe partial class GarnetClientSession : IServerHook, IMessageConsumer
     {
         private static ReadOnlySpan<byte> initiate_replica_sync => "INITIATE_REPLICA_SYNC"u8;
-        private static ReadOnlySpan<byte> send_ckpt_metadata => "SEND_CKPT_METADATA"u8;
-        private static ReadOnlySpan<byte> send_ckpt_file_segment => "SEND_CKPT_FILE_SEGMENT"u8;
         private static ReadOnlySpan<byte> begin_replica_recover => "BEGIN_REPLICA_RECOVER"u8;
         private static ReadOnlySpan<byte> attach_sync => "ATTACH_SYNC"u8;
         private static ReadOnlySpan<byte> sync => "SYNC"u8;
@@ -111,156 +109,30 @@ namespace Garnet.client
         }
 
         /// <summary>
-        /// Send checkpoint metadata to replica
+        /// Send checkpoint metadata to replica using CLUSTER SNAPSHOT_DATA.
         /// </summary>
         /// <param name="fileTokenBytes"></param>
         /// <param name="fileType"></param>
         /// <param name="data"></param>
-        /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSendCheckpointMetadata"/>
+        /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSnapshotData"/>
         public Task<string> ExecuteClusterSendCheckpointMetadata(Memory<byte> fileTokenBytes, int fileType, Memory<byte> data)
-        {
-            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcsQueue.Enqueue(tcs);
-            byte* curr = offset;
-            int arraySize = 5;
-
-            while (!RespWriteUtils.TryWriteArrayLength(arraySize, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //1
-            while (!RespWriteUtils.TryWriteDirect(CLUSTER, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //2
-            while (!RespWriteUtils.TryWriteBulkString(send_ckpt_metadata, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //3
-            while (!RespWriteUtils.TryWriteBulkString(fileTokenBytes.Span, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //4
-            while (!RespWriteUtils.TryWriteArrayItem(fileType, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //5
-            while (!RespWriteUtils.TryWriteBulkString(data.Span, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-            Flush();
-            Interlocked.Increment(ref numCommands);
-            return tcs.Task;
-        }
+            => ExecuteClusterSnapshotData(fileTokenBytes, fileType, -1, data.Span);
 
         /// <summary>
-        /// Send checkpoint file segments
+        /// Send checkpoint file segments using CLUSTER SNAPSHOT_DATA.
         /// </summary>
         /// <param name="fileTokenBytes"></param>
         /// <param name="fileType"></param>
         /// <param name="startAddress"></param>
         /// <param name="data"></param>
-        /// <param name="segmentId"></param>
-        /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSendCheckpointFileSegment"/>
+        /// <param name="segmentId">Unused; retained for existing callers.</param>
+        /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSnapshotData"/>
         public Task<string> ExecuteClusterSendCheckpointFileSegment(Memory<byte> fileTokenBytes, int fileType, long startAddress, Span<byte> data, int segmentId = -1)
-        {
-            var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
-            tcsQueue.Enqueue(tcs);
-            byte* curr = offset;
-            int arraySize = 7;
-
-            while (!RespWriteUtils.TryWriteArrayLength(arraySize, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //1
-            while (!RespWriteUtils.TryWriteDirect(CLUSTER, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //2
-            while (!RespWriteUtils.TryWriteBulkString(send_ckpt_file_segment, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //3
-            while (!RespWriteUtils.TryWriteBulkString(fileTokenBytes.Span, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //4
-            while (!RespWriteUtils.TryWriteArrayItem(fileType, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //5
-            while (!RespWriteUtils.TryWriteArrayItem(startAddress, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //6
-            while (!RespWriteUtils.TryWriteBulkString(data, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            //7
-            while (!RespWriteUtils.TryWriteArrayItem(segmentId, ref curr, end))
-            {
-                Flush();
-                curr = offset;
-            }
-            offset = curr;
-
-            Flush();
-            Interlocked.Increment(ref numCommands);
-            return tcs.Task;
-        }
+            => ExecuteClusterSnapshotData(fileTokenBytes, fileType, startAddress, data);
 
         /// <summary>
         /// Send snapshot data (file segments or metadata) via unified CLUSTER SNAPSHOT_DATA command.
+        /// Chunk OKs confirm acceptance; an empty file payload's OK confirms all writes completed and the file closed.
         /// </summary>
         /// <param name="fileTokenBytes">The checkpoint token bytes.</param>
         /// <param name="fileType">The checkpoint file type (including metadata variants).</param>
@@ -268,16 +140,34 @@ namespace Garnet.client
         /// <param name="data">The data to send.</param>
         /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSnapshotData"/>
         public Task<string> ExecuteClusterSnapshotData(Memory<byte> fileTokenBytes, int fileType, long startAddress, Span<byte> data)
+            => ExecuteClusterSnapshotData(fileTokenBytes, fileType, startAddress, data, flush: true);
+
+        /// <summary>
+        /// Frame snapshot data with optional flushing for a single producer's bounded batch.
+        /// Chunk OKs confirm acceptance; an empty file payload's OK confirms all writes completed and the file closed.
+        /// </summary>
+        /// <param name="fileTokenBytes">The checkpoint token bytes.</param>
+        /// <param name="fileType">The checkpoint file type (including metadata variants).</param>
+        /// <param name="startAddress">The start address for this chunk (-1 for metadata).</param>
+        /// <param name="data">The data to send.</param>
+        /// <param name="flush">Flush after framing; false lets the single producer batch requests before explicitly flushing.</param>
+        /// <seealso cref="M:Garnet.cluster.ClusterSession.NetworkClusterSnapshotData"/>
+        public Task<string> ExecuteClusterSnapshotData(Memory<byte> fileTokenBytes, int fileType, long startAddress, Span<byte> data, bool flush)
         {
             // The data payload must fit in the send buffer (as a RESP bulk string) after a flush,
             // otherwise the TryWriteBulkString/Flush loop below will spin forever.
-            if (data.Length > networkBufferSettings.sendBufferSize)
+            const int BulkStringFramingBytes = 1 + 2 + 2; // '$' and two CRLF pairs, excluding length digits.
+            var framedLength = (long)data.Length + NumUtils.CountDigits(data.Length) + BulkStringFramingBytes;
+            if (framedLength > networkBufferSettings.sendBufferSize)
                 ExceptionUtils.ThrowException(new InvalidOperationException(
-                    $"Snapshot data chunk ({data.Length} bytes) exceeds send buffer size ({networkBufferSettings.sendBufferSize} bytes)"));
+                    $"Snapshot data chunk ({data.Length} bytes, {framedLength} bytes with bulk framing) exceeds send buffer size ({networkBufferSettings.sendBufferSize} bytes)"));
 
             var tcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
             tcsQueue.Enqueue(tcs);
             byte* curr = offset;
+#if DEBUG
+            ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Checkpoint_Pause_Before_Payload_Copy);
+#endif
             int arraySize = 6;
 
             while (!RespWriteUtils.TryWriteArrayLength(arraySize, ref curr, end))
@@ -335,7 +225,8 @@ namespace Garnet.client
             }
             offset = curr;
 
-            Flush();
+            if (flush)
+                Flush();
             Interlocked.Increment(ref numCommands);
             return tcs.Task;
         }

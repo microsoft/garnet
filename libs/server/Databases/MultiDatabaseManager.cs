@@ -716,11 +716,9 @@ namespace Garnet.server
 
             try
             {
-                var databaseMapSnapshot = databases.Map;
-                var enableAof = StoreWrapper.serverOptions.EnableAOF;
-                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true);
-                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true);
-
+                // SWAPDB is rejected while another session is connected. The check precedes every mutation, so a
+                // rejected swap leaves the databases and the sessions as they were.
+                RespServerSession onlySession = null;
                 var activeSessions = 0;
                 foreach (var server in StoreWrapper.Servers)
                 {
@@ -729,13 +727,19 @@ namespace Garnet.server
                     foreach (var session in serverBase.ActiveConsumers())
                     {
                         if (session is not RespServerSession respServerSession) continue;
-                        activeSessions++;
 
-                        if (activeSessions > 1) return false;
+                        if (++activeSessions > 1) return false;
 
-                        respServerSession.TrySwapDatabaseSessions(dbId1, dbId2);
+                        onlySession = respServerSession;
                     }
                 }
+
+                var databaseMapSnapshot = databases.Map;
+                var enableAof = StoreWrapper.serverOptions.EnableAOF;
+                databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true);
+                databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true);
+
+                onlySession?.TrySwapDatabaseSessions(dbId1, dbId2);
             }
             finally
             {
@@ -867,7 +871,15 @@ namespace Garnet.server
             if (!success)
                 throw new GarnetException($"Database with ID {dbId} was not found.");
 
-            FlushDatabase(db, unsafeTruncateLog);
+            db.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushDb);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
@@ -880,7 +892,16 @@ namespace Garnet.server
             for (var i = 0; i < activeDbIdsMapSize; i++)
             {
                 var dbId = activeDbIdsMapSnapshot[i];
-                FlushDatabase(databaseMapSnapshot[dbId], unsafeTruncateLog);
+                var db = databaseMapSnapshot[dbId];
+                db.FlushLock.WriteLock();
+                try
+                {
+                    FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushAll);
+                }
+                finally
+                {
+                    db.FlushLock.WriteUnlock();
+                }
             }
         }
 
@@ -1165,8 +1186,8 @@ namespace Garnet.server
         public override (long numExpiredKeysFound, long totalRecordsScanned) ExpiredKeyDeletionScan(int dbId)
             => StoreExpiredKeyDeletionScan(GetDbById(dbId));
 
-        public override (long keyCount, long expireCount) GetKeyspaceStats(int dbId)
-            => GetDatabaseKeyspaceStats(GetDbById(dbId));
+        public override (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction)
+            => GetDatabaseKeyspaceStats(GetDbById(dbId), inTransaction);
 
         private GarnetDatabase GetDbById(int dbId)
         {

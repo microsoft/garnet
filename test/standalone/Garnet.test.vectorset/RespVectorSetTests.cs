@@ -70,8 +70,18 @@ namespace Garnet.test
             ReadOnlySpan<RespCommand> vectorSetCommands = [RespCommand.VADD, RespCommand.VCARD, RespCommand.VDIM, RespCommand.VEMB, RespCommand.VGETATTR, RespCommand.VINFO, RespCommand.VISMEMBER, RespCommand.VLINKS, RespCommand.VRANDMEMBER, RespCommand.VREM, RespCommand.VSETATTR, RespCommand.VSIM, RespCommand.XVCREATE, RespCommand.XVIMPORT];
             foreach (var cmd in vectorSetCommands)
             {
+                var cmdStr = cmd.ToString();
+                object[] args =
+                    cmd switch
+                    {
+                        RespCommand.VCARD or RespCommand.VDIM or RespCommand.VINFO => ["foo"],
+                        RespCommand.VGETATTR or RespCommand.VISMEMBER or RespCommand.VREM => ["foo", "bar"],
+                        RespCommand.VSETATTR => ["foo", "bar", "fizz"],
+                        _ => [],
+                    };
+
                 // Should all fault before any validation
-                var exc = ClassicAssert.Throws<RedisServerException>(() => db.Execute(cmd.ToString()));
+                var exc = ClassicAssert.Throws<RedisServerException>(() => db.Execute(cmdStr, args));
                 ClassicAssert.AreEqual("ERR Vector Set (preview) commands are not enabled", exc.Message);
             }
         }
@@ -180,7 +190,7 @@ namespace Garnet.test
                 ClassicAssert.AreEqual("OK", (string)db.Execute("xvimport", "target", term.Name.ToLowerInvariant(), term.Id, term.Value));
                 CollectionAssert.AreEqual(term.Value, ReadRawVectorTerm("target", term.Tag, term.Id));
                 var info = ((string[])db.Execute("VINFO", "target")).Chunk(2).ToDictionary(static pair => pair[0], static pair => pair[1]);
-                ClassicAssert.AreEqual("1", info["import-pending"]);
+                ClassicAssert.AreEqual("pending", info["import-state"]);
                 ClassicAssert.AreEqual("q8", info["quant-type"]);
                 ClassicAssert.AreEqual("3", info["input-vector-dimensions"]);
                 ClassicAssert.IsFalse(info.ContainsKey("size"));
@@ -191,12 +201,12 @@ namespace Garnet.test
             ClassicAssert.Throws<RedisServerException>(() => db.Execute("XVIMPORT", "target", "EXTMAP", startPointKey, externalId));
             ClassicAssert.Throws<RedisServerException>(() => db.Execute("XVIMPORT", "target", "INTMAP", "start", startPointKey));
 
+            await VerifyImportingVectorSetAsync(db, "target").ConfigureAwait(false);
+
             ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "target", "FINISH"));
 
-            await WaitForXVIMPORTCompletionAsync(db, "target").ConfigureAwait(false);
-
             var finishedInfo = ((string[])db.Execute("VINFO", "target")).Chunk(2).ToDictionary(static pair => pair[0], static pair => pair[1]);
-            ClassicAssert.AreEqual("0", finishedInfo["import-pending"]);
+            ClassicAssert.AreEqual("not-importing", finishedInfo["import-state"]);
             ClassicAssert.AreEqual("1", finishedInfo["size"]);
             CollectionAssert.AreEqual(startNeighbors, ReadRawVectorTerm("target", DiskANNService.NeighborList, startPointKey));
             ClassicAssert.AreEqual(1, (int)db.Execute("VCARD", "target"));
@@ -231,8 +241,9 @@ namespace Garnet.test
                 }
                 if (finish)
                 {
+                    await VerifyImportingVectorSetAsync(db, "imported").ConfigureAwait(false);
+
                     ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
-                    await WaitForXVIMPORTCompletionAsync(db, "imported").ConfigureAwait(false);
                 }
             }
             if (checkpoint)
@@ -250,9 +261,14 @@ namespace Garnet.test
             {
                 var db = recovered.GetDatabase(databaseId);
                 var info = ((string[])db.Execute("VINFO", "imported")).Chunk(2).ToDictionary(static pair => pair[0], static pair => pair[1]);
-                ClassicAssert.AreEqual(finish ? "0" : "1", info["import-pending"]);
+                ClassicAssert.AreEqual(finish ? "not-importing" : "pending", info["import-state"]);
+
+                if (!finish)
+                {
+                    await VerifyImportingVectorSetAsync(db, "imported").ConfigureAwait(false);
+                }
+
                 ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
-                await WaitForXVIMPORTCompletionAsync(db, "imported").ConfigureAwait(false);
 
                 ClassicAssert.AreEqual(1, (int)db.Execute("VCARD", "imported"));
                 CollectionAssert.AreEqual(new[] { (float)databaseId, 2f, 3f }, ((string[])db.Execute("VEMB", "imported", "member")).Select(float.Parse).ToArray());
@@ -261,9 +277,27 @@ namespace Garnet.test
             }
         }
 
-        [Test]
+        private static IEnumerable<TestCaseData> XVIMPORTAofRecoveryCases()
+        {
+            foreach (var quantizer in new[] { "NOQUANT", "Q8", "XSPHERICAL2", "XSPHERICAL2_I8", "XSPHERICAL2_U8", "XSPHERICAL4", "XSPHERICAL4_I8", "XSPHERICAL4_U8" })
+            {
+                foreach (var chunked in new[] { false, true })
+                {
+                    foreach (var replayTasks in new[] { 1, 4 })
+                    {
+                        if (quantizer is "NOQUANT" or "Q8")
+                        {
+                            yield return new TestCaseData(false, quantizer, chunked, replayTasks);
+                        }
+                        yield return new TestCaseData(true, quantizer, chunked, replayTasks);
+                    }
+                }
+            }
+        }
+
+        [TestCaseSource(nameof(XVIMPORTAofRecoveryCases))]
         [CancelAfter(30_000)]
-        public async Task XVIMPORTAofRecoveryAsync([Values] bool finish, [Values("NOQUANT", "Q8")] string quantizer, [Values] bool chunked, [Values(1, 4)] int replayTasks)
+        public async Task XVIMPORTAofRecoveryAsync(bool finish, string quantizer, bool chunked, int replayTasks)
         {
             server.Dispose(deleteDir: true);
             server = CreateImportServer(false);
@@ -271,18 +305,39 @@ namespace Garnet.test
             server.Provider.StoreWrapper.DefaultDatabase.VectorManager.AllocateTestContexts(preAllocatedContexts);
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase();
-            var vector = MemoryMarshal.AsBytes(new float[] { 1, 2, 3 }.AsSpan()).ToArray();
+            var byteVectors = quantizer.EndsWith("_I8", StringComparison.Ordinal) || quantizer.EndsWith("_U8", StringComparison.Ordinal);
+            byte[] vector = byteVectors ? [1, 2, 3] : MemoryMarshal.AsBytes(new float[] { 1, 2, 3 }.AsSpan()).ToArray();
+            var vectorFormat = byteVectors ? quantizer.EndsWith("_I8", StringComparison.Ordinal) ? "XI8" : "XU8" : "FP32";
             var attributes = chunked ? new string('x', 3 * 1024 * 1024) : "{\"id\":1}";
             byte[] id = [1, 0, 0, 0];
             var startPointKey = BitConverter.GetBytes(42u);
             var neighbors = MemoryMarshal.AsBytes(new uint[] { 1, 0, 0, 0, 1 }.AsSpan()).ToArray();
             object[] create = ["imported", "DIM", 3, quantizer, "M", 4, "EF", 37, "START_POINT", 42];
             byte[] quantized = null;
-            if (quantizer == "Q8")
+            if (quantizer != "NOQUANT")
             {
-                _ = db.Execute("VADD", "source", "FP32", vector, "member", "Q8", "M", 4);
+                var trainingVectors = quantizer == "Q8" ? 1 : 1024;
+                for (var vectorIndex = 0; vectorIndex < trainingVectors; vectorIndex++)
+                {
+                    var value = vectorIndex % 16 + 1;
+                    ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "source", "VALUES", 3, value, value + 1, value + 2, $"training:{vectorIndex}", quantizer, "M", 4));
+                }
+                if (quantizer != "Q8")
+                {
+                    var manager = server.Provider.StoreWrapper.DefaultDatabase.VectorManager;
+                    while (manager.QuantizationRequestsProcessed < 1 || manager.QuantizationBackfillsProcessed < Environment.ProcessorCount)
+                    {
+                        await Task.Delay(10, TestContext.CurrentContext.CancellationToken).ConfigureAwait(false);
+                    }
+                }
                 var stateKey = BitConverter.GetBytes(BinaryPrimitives.ReadUInt32BigEndian("_qnt"u8));
-                create = [.. create, "QUANT_STATE", ReadRawVectorTerm("source", DiskANNService.Metadata, stateKey)];
+                var state = ReadRawVectorTerm("source", DiskANNService.Metadata, stateKey);
+                if (quantizer != "Q8")
+                {
+                    ClassicAssert.AreEqual(1, state[0]);
+                    state = state.AsSpan(1).ToArray();
+                }
+                create = [.. create, "QUANT_STATE", state];
                 quantized = ReadRawVectorTerm("source", DiskANNService.QuantizedVector, BitConverter.GetBytes(0u));
             }
             ClassicAssert.AreEqual("OK", (string)db.Execute("XVCREATE", create));
@@ -302,19 +357,21 @@ namespace Garnet.test
             }
             if (finish)
             {
-                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
-                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
+                await VerifyImportingVectorSetAsync(db, "imported").ConfigureAwait(false);
 
-                await WaitForXVIMPORTCompletionAsync(db, "imported").ConfigureAwait(false);
+                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
+                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
 
                 ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "imported", "VALUES", 3, 4, 5, 6, "after", quantizer, "M", 4));
             }
             ClassicAssert.AreEqual("OK", (string)db.Execute("XVCREATE", "empty", "DIM", 3, "NOQUANT", "M", 4, "START_POINT", 42));
-            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "VECTOR", startPointKey, vector));
+            var startVector = MemoryMarshal.AsBytes(new float[] { 1, 2, 3 }.AsSpan()).ToArray();
+            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "VECTOR", startPointKey, startVector));
             ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "NEIGHBORS", startPointKey, new byte[5 * sizeof(uint)]));
-            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "FINISH"));
 
-            await WaitForXVIMPORTCompletionAsync(db, "empty").ConfigureAwait(false);
+            await VerifyImportingVectorSetAsync(db, "empty").ConfigureAwait(false);
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "FINISH"));
 
             ClassicAssert.IsTrue(await server.Store.CommitAOFAsync(CancellationToken.None));
             redis.Dispose();
@@ -324,31 +381,39 @@ namespace Garnet.test
 
             using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             db = recovered.GetDatabase();
-            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "FINISH"));
 
-            await WaitForXVIMPORTCompletionAsync(db, "empty").ConfigureAwait(false);
+            // Verification has already happened
+            ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "empty", "FINISH"));
 
             ClassicAssert.AreEqual(0, (int)db.Execute("VCARD", "empty"));
             var info = ((string[])db.Execute("VINFO", "imported")).Chunk(2).ToDictionary(static pair => pair[0], static pair => pair[1]);
-            ClassicAssert.AreEqual(finish ? "0" : "1", info["import-pending"]);
+            ClassicAssert.AreEqual(finish ? "not-importing" : "pending", info["import-state"]);
             ClassicAssert.AreEqual("37", info["build-exploration-factor"]);
+            ClassicAssert.AreEqual(quantizer == "NOQUANT" ? "f32" : quantizer.ToLowerInvariant(), info["quant-type"]);
             CollectionAssert.AreEqual(vector, ReadRawVectorTerm("imported", DiskANNService.FullVector, id));
             CollectionAssert.AreEqual(vector, ReadRawVectorTerm("imported", DiskANNService.FullVector, startPointKey));
+            if (quantized != null)
+            {
+                CollectionAssert.AreEqual(quantized, ReadRawVectorTerm("imported", DiskANNService.QuantizedVector, id));
+                CollectionAssert.AreEqual(quantized, ReadRawVectorTerm("imported", DiskANNService.QuantizedVector, startPointKey));
+            }
             if (finish)
             {
                 ClassicAssert.AreEqual("2", info["size"]);
-                CollectionAssert.AreEqual(new[] { "member" }, (string[])db.Execute("VSIM", "imported", "FP32", vector, "COUNT", 1));
-                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
+                CollectionAssert.AreEqual(new[] { "member" }, (string[])db.Execute("VSIM", "imported", vectorFormat, vector, "COUNT", 1));
 
-                await WaitForXVIMPORTCompletionAsync(db, "imported").ConfigureAwait(false);
+                // Verification has already happened
+
+                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
             }
             else
             {
                 ClassicAssert.IsFalse(info.ContainsKey("size"));
                 ClassicAssert.Throws<RedisServerException>(() => db.Execute("VCARD", "imported"));
-                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
 
-                await WaitForXVIMPORTCompletionAsync(db, "imported").ConfigureAwait(false);
+                await VerifyImportingVectorSetAsync(db, "imported").ConfigureAwait(false);
+
+                ClassicAssert.AreEqual("OK", (string)db.Execute("XVIMPORT", "imported", "FINISH"));
 
                 ClassicAssert.AreEqual(1, (int)db.Execute("VCARD", "imported"));
             }
@@ -425,9 +490,32 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task XVIMPORTIdValueValidationAsync()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            // All of these terms are internally stored under a 4-byte key
+            var exc0 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "VECTOR", "", "abcdf"]));
+            ClassicAssert.AreEqual("ERR imported id for this term must be 4-bytes", exc0.Message);
+            var exc1 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "NEIGHBORS", "", "abcdf"]));
+            ClassicAssert.AreEqual("ERR imported id for this term must be 4-bytes", exc1.Message);
+            var exc2 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "QUANT", "", "abcdf"]));
+            ClassicAssert.AreEqual("ERR imported id for this term must be 4-bytes", exc2.Message);
+            var exc3 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "ATTRS", "", "abcdf"]));
+            ClassicAssert.AreEqual("ERR imported id for this term must be 4-bytes", exc3.Message);
+            var exc4 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "EXTMAP", "", "abcdf"]));
+            ClassicAssert.AreEqual("ERR imported id for this term must be 4-bytes", exc4.Message);
+
+            // INTMAP stores, under an arbitrary length key, a 4-byte value
+            var exc5 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", ["foo", "INTMAP", "asdfasfdasfd", ""]));
+            ClassicAssert.AreEqual("ERR imported INTMAP value must 4-bytes", exc5.Message);
+        }
+
+        [Test]
         public async Task XVIMPORTFinishParsingAsync()
         {
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false);
             var db = redis.GetDatabase();
             ClassicAssert.IsTrue(RespCommandsInfo.TryGetRespCommandInfo(RespCommand.XVIMPORT, out var commandInfo));
             ClassicAssert.AreEqual(-3, commandInfo.Arity);
@@ -464,7 +552,6 @@ namespace Garnet.test
                 ClassicAssert.Throws<RedisServerException>(() => db.Execute("XVIMPORT", "missing", "FINISH")).Message);
             ClassicAssert.IsFalse(db.KeyExists("missing"));
 
-            await WaitForXVIMPORTCompletionAsync(db, "FINISH").ConfigureAwait(false);
             ClassicAssert.Throws<RedisServerException>(() => db.Execute("XVIMPORT", "FINISH", "VECTOR", new byte[] { 1, 0, 0, 0 }, new byte[12]));
 
             ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "FINISH", "FP32", new byte[12], "first", "NOQUANT", "M", 4));
@@ -591,7 +678,7 @@ namespace Garnet.test
         }
 
         [Test]
-        public void XVCREATEQuantizers([Values("NOQUANT", "Q8", "BIN", "XNOQUANT_U8", "XNOQUANT_I8", "XBIN_U8", "XBIN_I8")] string quantizer)
+        public void XVCREATEQuantizers([Values("NOQUANT", "Q8", "BIN", "XNOQUANT_U8", "XNOQUANT_I8", "XBIN_U8", "XBIN_I8", "XSPHERICAL2", "XSPHERICAL2_I8", "XSPHERICAL2_U8", "XSPHERICAL4", "XSPHERICAL4_I8", "XSPHERICAL4_U8")] string quantizer)
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase();
@@ -702,7 +789,7 @@ namespace Garnet.test
         }
 
         [Test]
-        public void XVCREATERejectsReductionForByteQuantizers([Values("XNOQUANT_U8", "XNOQUANT_I8", "XBIN_U8", "XBIN_I8")] string quantizer)
+        public void XVCREATERejectsReductionForByteQuantizers([Values("XNOQUANT_U8", "XNOQUANT_I8", "XBIN_U8", "XBIN_I8", "XSPHERICAL2_I8", "XSPHERICAL2_U8", "XSPHERICAL4_I8", "XSPHERICAL4_U8")] string quantizer)
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase();
@@ -821,7 +908,7 @@ namespace Garnet.test
         [Test]
         [CancelAfter(120_000)]
         public async Task XVCREATEQuantStateSurvivesRecreationAsync(
-            [Values("Q8", "BIN")] string quantizer,
+            [Values("Q8", "BIN", "XSPHERICAL2", "XSPHERICAL4")] string quantizer,
             [Values(false, true)] bool checkpoint,
             CancellationToken cancellation)
         {
@@ -835,7 +922,7 @@ namespace Garnet.test
             {
                 var db = redis.GetDatabase();
                 var vectorManager = server.Provider.StoreWrapper.DefaultDatabase.VectorManager;
-                var vectors = new byte[quantizer == "BIN" ? 1024 : 16][];
+                var vectors = new byte[quantizer == "Q8" ? 16 : 1024][];
                 var random = new Random(42);
                 var stateKey = new byte[sizeof(uint)];
                 BinaryPrimitives.WriteUInt32LittleEndian(stateKey, BinaryPrimitives.ReadUInt32BigEndian("_qnt"u8));
@@ -853,7 +940,7 @@ namespace Garnet.test
                     ClassicAssert.AreEqual(1, (int)await db.ExecuteAsync("VADD", "source", "FP32", vectors[vectorIndex], $"item:{vectorIndex}", quantizer, "M", 32));
                 }
 
-                if (quantizer == "BIN")
+                if (quantizer != "Q8")
                 {
                     while (vectorManager.QuantizationRequestsProcessed < 1 || vectorManager.QuantizationBackfillsProcessed < Environment.ProcessorCount)
                     {
@@ -865,7 +952,7 @@ namespace Garnet.test
 
                 var storedState = ReadRawVectorTerm("source", DiskANNService.Metadata, stateKey);
                 var suppliedState = storedState;
-                if (quantizer == "BIN")
+                if (quantizer != "Q8")
                 {
                     ClassicAssert.AreEqual(1, storedState[0]);
                     suppliedState = storedState.AsSpan(1).ToArray();
@@ -960,7 +1047,7 @@ namespace Garnet.test
                         out var buildExplorationFactor, out var numLinks, out var metric, out _, out _);
                     ClassicAssert.AreEqual(8, dimensions);
                     ClassicAssert.AreEqual(0, reduceDims);
-                    ClassicAssert.AreEqual(quantizer == "BIN" ? VectorQuantType.Bin : VectorQuantType.Q8, quantType);
+                    ClassicAssert.AreEqual(Enum.Parse<VectorQuantType>(quantizer, ignoreCase: true), quantType);
                     ClassicAssert.AreEqual(64, buildExplorationFactor);
                     ClassicAssert.AreEqual(32, numLinks);
                     ClassicAssert.AreEqual(VectorDistanceMetricType.L2, metric);
@@ -973,7 +1060,7 @@ namespace Garnet.test
         }
 
         [Test]
-        public void XVCREATEFailedQuantStateLeavesNoKey([Values("Q8", "BIN")] string quantizer, [Values(0, 1, 7, 8)] int stateLength)
+        public void XVCREATEFailedQuantStateLeavesNoKey([Values("Q8", "BIN", "XSPHERICAL2", "XSPHERICAL4")] string quantizer, [Values(0, 1, 7, 8)] int stateLength)
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
             var db = redis.GetDatabase();
@@ -1365,6 +1452,30 @@ namespace Garnet.test
                     };
 
                 ClassicAssert.AreEqual(expected, float.Parse(res7[i]));
+            }
+        }
+
+        [Test, CancelAfter(10_000)]
+        public async Task VSIMDoesNotRequireExclusiveIndexLockAsync(CancellationToken cancellationToken)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", ["foo", "VALUES", "3", "1.0", "2.0", "3.0", new byte[] { 0, 0, 0, 0 }, "NOQUANT"]));
+
+            // Holding a shared lock on the Vector Set stands in for a concurrent reader; another reader must not wait for it.
+            var vectorManager = server.Provider.StoreWrapper.DefaultDatabase.VectorManager;
+            var locks = (ReadOptimizedLock)typeof(VectorManager).GetField("vectorSetLocks", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).GetValue(vectorManager);
+            var keyHash = server.Provider.StoreWrapper.DefaultDatabase.Store.GetKeyHash((FixedSpanByteKey)"foo"u8);
+            locks.AcquireSharedLock(keyHash, out var sharedLock);
+            try
+            {
+                var search = (byte[][])await db.ExecuteAsync("VSIM", ["foo", "VALUES", "3", "1.0", "2.0", "3.0", "COUNT", "1"]).WaitAsync(cancellationToken);
+                ClassicAssert.AreEqual(1, search.Length);
+            }
+            finally
+            {
+                locks.ReleaseLock(sharedLock);
             }
         }
 
@@ -2247,6 +2358,24 @@ namespace Garnet.test
         }
 
         [Test]
+        public void TouchVectorSet()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", "vectors", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+            ClassicAssert.IsTrue(db.KeyExpire("vectors", TimeSpan.FromMinutes(5)));
+            var expiration = (long)db.Execute("PEXPIRETIME", "vectors");
+
+            ClassicAssert.IsTrue(db.KeyTouch("vectors"));
+            ClassicAssert.AreEqual(2, db.KeyTouch(["vectors", "missing", "vectors"]));
+            ClassicAssert.AreEqual(expiration, (long)db.Execute("PEXPIRETIME", "vectors"));
+            ClassicAssert.AreEqual(1, (int)db.Execute("VCARD", "vectors"));
+            ClassicAssert.AreEqual(1, (int)db.Execute("VISMEMBER", "vectors", "member"));
+            ClassicAssert.IsFalse(db.KeyExists("missing"));
+        }
+
+        [Test]
         public async Task ExpirationAsync()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
@@ -2694,7 +2823,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -2748,7 +2878,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -2801,7 +2932,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -2871,7 +3003,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -3004,7 +3137,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -3136,7 +3270,8 @@ namespace Garnet.test
                         Garnet.server.VectorOutput,
                         long, Garnet.server.VectorSessionFunctions,
                         Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>,
-                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>
+                        Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>,
+                        Tsavorite.core.BasicSessionLocker<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>, Tsavorite.core.ObjectAllocator<Tsavorite.core.StoreFunctions<Garnet.common.GarnetKeyComparer, Garnet.server.GarnetRecordTriggers>>>
                     > ignored = default;
                     batch.CompletePending(ref ignored);
                 }
@@ -3498,7 +3633,7 @@ namespace Garnet.test
                                 ClassicAssert.AreEqual(values["build-exploration-factor"], expectedEf);
                                 ClassicAssert.AreEqual(values["num-links"], expectedNumLinks);
                                 ClassicAssert.AreEqual(values["size"], "1");
-                                ClassicAssert.AreEqual(values["import-pending"], "0");
+                                ClassicAssert.AreEqual(values["import-state"], "not-importing");
 
                                 // Add another element and try again
                                 res = db.Execute("VADD", GenerateVADDOptions(fooKey, quantizer, reduceValueToUse, ef, numLinks, vectorData2, [0, 0, 0, 1]));
@@ -3514,7 +3649,7 @@ namespace Garnet.test
                                 ClassicAssert.AreEqual(values["build-exploration-factor"], expectedEf);
                                 ClassicAssert.AreEqual(values["num-links"], expectedNumLinks);
                                 ClassicAssert.AreEqual(values["size"], "2");
-                                ClassicAssert.AreEqual(values["import-pending"], "0");
+                                ClassicAssert.AreEqual(values["import-state"], "not-importing");
 
                                 // Delete vector set
                                 db.KeyDelete(fooKey);
@@ -3739,6 +3874,31 @@ namespace Garnet.test
         }
 
         [Test]
+        public void VREMRemovesImmutableMember([Values] bool evictToDisk)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            const string Key = "vectors";
+            byte[] removed = [1, 0, 0, 0];
+            byte[] retained = [2, 0, 0, 0];
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", [Key, "VALUES", "3", "1", "2", "3", removed, "NOQUANT"]));
+            ClassicAssert.AreEqual(1, (int)db.Execute("VADD", [Key, "VALUES", "3", "4", "5", "6", retained, "NOQUANT"]));
+
+            var log = server.Provider.StoreWrapper.store.Log;
+            if (evictToDisk)
+                log.FlushAndEvict(wait: true);
+            else
+                log.ShiftReadOnlyAddress(log.TailAddress, wait: true);
+
+            ClassicAssert.AreEqual(1, (int)db.Execute("VREM", Key, removed));
+            ClassicAssert.AreEqual(0, (int)db.Execute("VISMEMBER", Key, removed));
+            ClassicAssert.AreEqual(0, (int)db.Execute("VREM", Key, removed));
+            ClassicAssert.AreEqual(1, (int)db.Execute("VCARD", Key));
+            var hits = (byte[][])db.Execute("VSIM", [Key, "VALUES", "3", "1", "2", "3", "COUNT", "2"]);
+            CollectionAssert.AreEqual(new[] { retained }, hits);
+        }
+
+        [Test]
         public void SimpleInternalIdReuse()
         {
             const string Key = "SimpleInternalIdReuse";
@@ -3873,7 +4033,8 @@ namespace Garnet.test
         [Test]
         [CancelAfter(30_000)]
         public async Task WithQuantizationBackfillAsync(
-            [Values(VectorQuantType.NoQuant, VectorQuantType.Bin, VectorQuantType.Q8, VectorQuantType.XNoQuant_I8, VectorQuantType.XNoQuant_U8, VectorQuantType.XBin_I8, VectorQuantType.XBin_U8)] VectorQuantType quantType,
+            [Values(VectorQuantType.NoQuant, VectorQuantType.Bin, VectorQuantType.Q8, VectorQuantType.XNoQuant_I8, VectorQuantType.XNoQuant_U8, VectorQuantType.XBin_I8, VectorQuantType.XBin_U8,
+                VectorQuantType.XSpherical2, VectorQuantType.XSpherical2_I8, VectorQuantType.XSpherical2_U8, VectorQuantType.XSpherical4, VectorQuantType.XSpherical4_I8, VectorQuantType.XSpherical4_U8)] VectorQuantType quantType,
             [Values(true)] bool concurrentAdds,
             [Values(true)] bool concurrentSearches,
             CancellationToken cancellation)
@@ -4665,7 +4826,7 @@ namespace Garnet.test
 
         [Test]
         [CancelAfter(30_000)]
-        public async Task VEMBRawAsync([Values("NOQUANT", "Q8", "BIN", "XNOQUANT_U8", "XNOQUANT_I8", "XBIN_I8", "XBIN_U8")] string quantizer, CancellationToken cancellation)
+        public async Task VEMBRawAsync([Values("NOQUANT", "Q8", "BIN", "XNOQUANT_U8", "XNOQUANT_I8", "XBIN_I8", "XBIN_U8", "XSPHERICAL2", "XSPHERICAL2_I8", "XSPHERICAL2_U8", "XSPHERICAL4", "XSPHERICAL4_I8", "XSPHERICAL4_U8")] string quantizer, CancellationToken cancellation)
         {
             const string VectorSetName = nameof(VEMBRawAsync);
             const string ElementName = nameof(ElementName);
@@ -4730,6 +4891,8 @@ namespace Garnet.test
                         "NOQUANT" => "fp32",
                         "Q8" or "XNOQUANT_I8" or "XNOQUANT_U8" => "q8",
                         "BIN" or "XBIN_I8" or "XBIN_U8" => "bin",
+                        "XSPHERICAL2" or "XSPHERICAL2_I8" or "XSPHERICAL2_U8" => "spherical2",
+                        "XSPHERICAL4" or "XSPHERICAL4_I8" or "XSPHERICAL4_U8" => "spherical4",
                         _ => throw new InvalidOperationException($"Unexpected quantizer: {quantizer}"),
                     };
                 ClassicAssert.AreEqual(expectedQType, Encoding.ASCII.GetString(preQuantVEMBRaw[0]));
@@ -5628,6 +5791,218 @@ namespace Garnet.test
 #endif
 
         [Test]
+        [CancelAfter(10_000)]
+        public async Task VectorOpsInTransactionsAsync()
+        {
+            const string Key = nameof(VectorOpsInTransactionsAsync);
+            const string Element = nameof(Element);
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            var tran = db.CreateTransaction();
+            var addTask = tran.VectorSetAddAsync(Key, VectorSetAddRequest.Member(Element, new float[] { 1, 2, 3, 4 }, "{\"hello\":\"world\"}"));
+            var card1Task = tran.VectorSetLengthAsync(Key);
+            var simTask = tran.VectorSetSimilaritySearchAsync(Key, VectorSetSimilaritySearchRequest.ByVector(new float[] { 1, 2, 3, 4 }));
+            var remTask = tran.VectorSetRemoveAsync(Key, Element);
+
+            ClassicAssert.True(await tran.ExecuteAsync().ConfigureAwait(false));
+
+            ClassicAssert.True(await addTask.ConfigureAwait(false));
+            ClassicAssert.AreEqual(1, await card1Task.ConfigureAwait(false));
+
+            using var simRes = await simTask.ConfigureAwait(false);
+            ClassicAssert.AreEqual(1, simRes.Span.Length);
+            ClassicAssert.AreEqual(Element, (string)simRes.Span[0].Member);
+
+            ClassicAssert.True(await remTask.ConfigureAwait(false));
+        }
+
+        [Test]
+        public async Task BigGraphTransactionsAsync()
+        {
+            const string Key = nameof(BigGraphTransactionsAsync);
+            const string ElementPrefix = nameof(ElementPrefix) + "_";
+            const int ElementCount = 10_000;
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            var tran = db.CreateTransaction();
+
+            var addTasks = new List<Task<bool>>();
+
+            for (var ix = 0; ix < ElementCount; ix++)
+            {
+                var addTask = tran.VectorSetAddAsync(Key, VectorSetAddRequest.Member(ElementPrefix + ix, new float[] { ix, ix, ix, ix }, $"{{\"id\":{ix}}}"));
+                addTasks.Add(addTask);
+            }
+
+            var embTasks = new List<Task<Lease<float>>>();
+            for (var ix = 0; ix < ElementCount; ix++)
+            {
+                var embTask = tran.VectorSetGetApproximateVectorAsync(Key, ElementPrefix + ix);
+                embTasks.Add(embTask);
+            }
+
+            ClassicAssert.True(await tran.ExecuteAsync().ConfigureAwait(false));
+
+            foreach (var addTask in addTasks)
+            {
+                ClassicAssert.True(await addTask.ConfigureAwait(false));
+            }
+
+            for (var ix = 0; ix < ElementCount; ix++)
+            {
+                using var emb = await embTasks[ix].ConfigureAwait(false);
+
+                ClassicAssert.IsTrue(emb.Span.SequenceEqual([ix, ix, ix, ix]));
+            }
+        }
+
+        [Test]
+        public async Task ConcurrentTransactionsAsync()
+        {
+            const string VectorSetKeyPrefix = nameof(VectorSetKeyPrefix) + "_";
+            const string ElementPrefix = nameof(ElementPrefix) + "_";
+            const string StringKeyPrefix = nameof(StringKeyPrefix);
+            const int Writers = 8;
+            const int VectorSets = Writers / 2;
+            const int TransactionsPerWriter = 500;
+
+            using var startWriters = new SemaphoreSlim(0, Writers);
+
+            var writeTasks = new Task[Writers];
+            for (var i = 0; i < writeTasks.Length; i++)
+            {
+                var startIx = i * TransactionsPerWriter;
+
+                var vectorSetKey = VectorSetKeyPrefix + (i % VectorSets);
+
+                writeTasks[i] =
+                    Task.Run(
+                        async () =>
+                        {
+                            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                            var db = redis.GetDatabase();
+
+                            await startWriters.WaitAsync().ConfigureAwait(false);
+
+                            for (var ix = 0; ix < TransactionsPerWriter; ix++)
+                            {
+                                var eIx = ix + startIx;
+                                var elemId = ElementPrefix + eIx;
+
+                                var tran = db.CreateTransaction();
+                                var addTask = tran.VectorSetAddAsync(vectorSetKey, VectorSetAddRequest.Member(elemId, new float[] { eIx, eIx, eIx, eIx }, $"{{\"id\":{eIx}}}"));
+                                var embTask = tran.VectorSetGetApproximateVectorAsync(vectorSetKey, elemId);
+
+                                ClassicAssert.True(await tran.ExecuteAsync().ConfigureAwait(false));
+                                ClassicAssert.True(await addTask.ConfigureAwait(false));
+
+                                using var embRes = await embTask.ConfigureAwait(false);
+
+                                ClassicAssert.True(embRes.Span.SequenceEqual([eIx, eIx, eIx, eIx]));
+                            }
+                        }
+                    );
+            }
+
+            using var cancel = new CancellationTokenSource();
+
+            using var nonVectorSetTasksRunning = new SemaphoreSlim(0, 2);
+
+            var scanTask =
+                Task.Run(
+                        async () =>
+                        {
+                            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                            var s = redis.GetServers().Single();
+                            var db = redis.GetDatabase();
+
+                            var first = true;
+
+                            while (!cancel.IsCancellationRequested)
+                            {
+                                foreach (string key in s.Keys(0))
+                                {
+                                    if (key.StartsWith(StringKeyPrefix))
+                                    {
+                                        ClassicAssert.AreEqual(RedisType.String, await db.KeyTypeAsync(key).ConfigureAwait(false));
+                                    }
+                                    else
+                                    {
+                                        ClassicAssert.AreEqual(RedisType.VectorSet, await db.KeyTypeAsync(key).ConfigureAwait(false));
+                                    }
+                                }
+
+                                if (first)
+                                {
+                                    _ = nonVectorSetTasksRunning.Release();
+                                    first = false;
+                                }
+                            }
+                        }
+                    );
+
+            var nonVectorSetWriteTask =
+                Task.Run(
+                        async () =>
+                        {
+                            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                            var db = redis.GetDatabase();
+
+                            var first = true;
+
+                            while (!cancel.IsCancellationRequested)
+                            {
+                                var randomSuffix = Random.Shared.NextInt64();
+
+                                ClassicAssert.True(await db.StringSetAsync(StringKeyPrefix + randomSuffix, randomSuffix.ToString()).ConfigureAwait(false));
+
+                                if (first)
+                                {
+                                    _ = nonVectorSetTasksRunning.Release();
+                                    first = false;
+                                }
+                            }
+                        }
+                    );
+
+            // Get all modifying tasks working
+            nonVectorSetTasksRunning.Wait();
+            nonVectorSetTasksRunning.Wait();
+
+            _ = startWriters.Release(writeTasks.Length);
+
+            // Wait for them to finish
+            await Task.WhenAll(writeTasks).ConfigureAwait(false);
+            cancel.Cancel();
+            await scanTask.ConfigureAwait(false);
+            await nonVectorSetWriteTask.ConfigureAwait(false);
+
+            await using var outerRedis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var outerDB = outerRedis.GetDatabase();
+
+            // Validate results
+            for (var i = 0; i < writeTasks.Length; i++)
+            {
+                var startIx = i * TransactionsPerWriter;
+
+                var vectorSetKey = VectorSetKeyPrefix + (i % VectorSets);
+
+                for (var j = 0; j < TransactionsPerWriter; j++)
+                {
+                    var eIx = j + startIx;
+                    var elemId = ElementPrefix + eIx;
+
+                    using var embRes = await outerDB.VectorSetGetApproximateVectorAsync(vectorSetKey, elemId).ConfigureAwait(false);
+                    ClassicAssert.True(embRes.Span.SequenceEqual([eIx, eIx, eIx, eIx]));
+                }
+            }
+        }
+
+        [Test]
         public async Task VeryLargeVectorSetOptionsAsync()
         {
             const int DataLength = VectorManager.MaxVectorDimensions;
@@ -5658,33 +6033,63 @@ namespace Garnet.test
             ClassicAssert.AreEqual(1, info.Value.Length);
         }
 
-        /// <summary>
-        /// Wait for a `XVIMPORT ... FINISH` to complete on the given key.
-        /// </summary>
-        private static async Task WaitForXVIMPORTCompletionAsync(IDatabase db, string key)
+        [Test]
+        public async Task XVIMPORTVerifyErrorsAsync()
         {
-            while (true)
-            {
-                TestContext.CurrentContext.CancellationToken.ThrowIfCancellationRequested();
+            const string MissingKey = nameof(XVIMPORTVerifyErrorsAsync) + "_Missing";
+            const string NotImportingKey = nameof(XVIMPORTVerifyErrorsAsync) + "_NotImporting";
+            const string ImportingKey = nameof(XVIMPORTVerifyErrorsAsync) + "_Importing";
 
-                try
-                {
-                    var resRaw = await db.ExecuteAsync("VINFO", [key]).ConfigureAwait(false);
-                    var res = resRaw.ToDictionary();
-                    if (res.ContainsKey("import-pending") && (int)res["import-pending"] == 0)
-                    {
-                        break;
-                    }
-                }
-                catch
-                {
-                    // Ignore
-                }
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
 
-                await Task.Delay(100).ConfigureAwait(false);
-            }
+            // Vector Set doesn't exist
+            var exc0 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [MissingKey, "VERIFY", "0", "1"]));
+            ClassicAssert.AreEqual("ERR Vector Set not found", exc0.Message);
+
+            // Vector Set not importing
+            ClassicAssert.IsTrue(await db.VectorSetAddAsync(NotImportingKey, VectorSetAddRequest.Member("foo", new float[] { 1 })).ConfigureAwait(false));
+
+            var exc1 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "0", "1"]));
+            ClassicAssert.AreEqual("ERR Vector set is not importing", exc1.Message);
+
+            // Too few args
+            ClassicAssert.AreEqual("OK", (string)await db.ExecuteAsync("XVCREATE", [ImportingKey, "DIM", 3, "M", 4, "NOQUANT", "START_POINT", "0"]).ConfigureAwait(false));
+            var exc2 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY"]));
+            ClassicAssert.AreEqual("ERR wrong number of arguments for 'XVIMPORT' command", exc2.Message);
+
+            // Task index malformed
+            var exc3 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "abc", "1"]));
+            ClassicAssert.AreEqual("ERR XVIMPORT VERIFY must have integer taskIndex and taskCount parameters", exc3.Message);
+
+            // Task count malformed
+            var exc4 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "0", "abc"]));
+            ClassicAssert.AreEqual("ERR XVIMPORT VERIFY must have integer taskIndex and taskCount parameters", exc4.Message);
+
+            // Task index out of bounds
+            var exc5 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "-1", "1"]));
+            ClassicAssert.AreEqual("ERR Task configuration invalid", exc5.Message);
+
+            // Task count out of bounds
+            var exc6 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "0", "0"]));
+            ClassicAssert.AreEqual("ERR Task configuration invalid", exc6.Message);
+
+            // Task count and index mismatch
+            var exc7 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("XVIMPORT", [NotImportingKey, "VERIFY", "1", "1"]));
+            ClassicAssert.AreEqual("ERR Task configuration invalid", exc7.Message);
         }
 
+        /// <summary>
+        /// Run XVIMPORT ... VERIFY on the given vector set.
+        /// 
+        /// This intentionally does not fan out and does verification serially for easier debugging.
+        /// </summary>
+        private static Task VerifyImportingVectorSetAsync(IDatabase db, string importingVectorSet)
+        {
+            const int NumTasks = 4;
+
+            return Task.WhenAll(Enumerable.Range(0, NumTasks).Select(async taskIx => ClassicAssert.AreEqual("OK", (string)await db.ExecuteAsync("XVIMPORT", [importingVectorSet, "VERIFY", taskIx, NumTasks]).ConfigureAwait(false))));
+        }
 
         /// <summary>
         /// Create a new GarnetServer instance with a small enough log that ordinary writes flush pages.

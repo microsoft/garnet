@@ -73,6 +73,13 @@ namespace Garnet.server
             }
         }
 
+        /// <summary>
+        /// True if the VectorManager currently active is being run in a transaction.
+        /// 
+        /// This assumes that the Vector Set being operated on has been EXCLUSIVELY locked in the transaction.
+        /// </summary>
+        private static bool InTransaction => ActiveThreadSession.txnManager?.state == TxnState.Running;
+
         private readonly ReadOptimizedLock vectorSetLocks;
 
         private readonly int vectorSetElementSelectMask;
@@ -155,6 +162,7 @@ namespace Garnet.server
 
             Debug.Assert(ActiveThreadSession == null, "Shouldn't enter context when already in one");
             ActiveThreadSession = storageSession;
+
             wouldBlock = false;
             try
             {
@@ -213,7 +221,15 @@ namespace Garnet.server
                     GarnetStatus readRes;
                     try
                     {
-                        readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                        if (InTransaction)
+                        {
+                            readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringTransactionalContext);
+                        }
+                        else
+                        {
+                            readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                        }
+
                         Debug.Assert(indexConfigOutput.SpanByteAndMemory.IsSpanByte, "Should never need to move index onto the heap");
                     }
                     catch
@@ -335,7 +351,14 @@ namespace Garnet.server
                             {
                                 ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.VectorSet_Pause_Before_Recreate_Rmw);
 
-                                writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                                if (InTransaction)
+                                {
+                                    writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringTransactionalContext);
+                                }
+                                else
+                                {
+                                    writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                                }
 
                                 if (writeRes != GarnetStatus.OK)
                                 {
@@ -362,7 +385,7 @@ namespace Garnet.server
                             // Post recreate the index might already need quantization - if so, queue it up
                             if (requestQuantization)
                             {
-                                EnqueueQuantization(new(key.ToArray(), QuantizationOrImportStep.BuildQuantizationTable, 0, null));
+                                EnqueueQuantization(new(key.ToArray(), QuantizationStep.BuildQuantizationTable, 0));
                             }
 
                             // Try again so we don't hold an exclusive lock while performing a search
@@ -386,13 +409,6 @@ namespace Garnet.server
                         importPending = false;
 
                         return default;
-                    }
-
-                    if (!lockToken.IsExclusive && !vectorSetLocks.TryPromoteSharedLock(keyHash, ref lockToken))
-                    {
-                        vectorSetLocks.ReleaseLock(lockToken);
-                        takeExclusiveLock = true;
-                        continue;
                     }
 
                     status = GarnetStatus.OK;
@@ -451,6 +467,7 @@ namespace Garnet.server
 
             Debug.Assert(ActiveThreadSession == null, "Shouldn't enter context when already in one");
             ActiveThreadSession = storageSession;
+
             try
             {
                 var keyHash = storageSession.stringBasicContext.GetKeyHash((FixedSpanByteKey)key);
@@ -479,7 +496,15 @@ namespace Garnet.server
                     GarnetStatus readRes;
                     try
                     {
-                        readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                        if (InTransaction)
+                        {
+                            readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringTransactionalContext);
+                        }
+                        else
+                        {
+                            readRes = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                        }
+
                         Debug.Assert(indexConfigOutput.SpanByteAndMemory.IsSpanByte, "Should never need to move index onto the heap");
                     }
                     catch
@@ -612,7 +637,14 @@ namespace Garnet.server
                         {
                             try
                             {
-                                writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                                if (InTransaction)
+                                {
+                                    writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringTransactionalContext);
+                                }
+                                else
+                                {
+                                    writeRes = storageSession.RMW_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                                }
 
                                 if (writeRes != GarnetStatus.OK)
                                 {
@@ -633,7 +665,14 @@ namespace Garnet.server
 
                             if (!needsRecreate)
                             {
-                                UpdateContextMetadata(ref storageSession.vectorBasicContext);
+                                if (InTransaction)
+                                {
+                                    UpdateContextMetadata(ref storageSession.vectorTransactionalContext);
+                                }
+                                else
+                                {
+                                    UpdateContextMetadata(ref storageSession.vectorBasicContext);
+                                }
                             }
                         }
                         catch
@@ -648,7 +687,7 @@ namespace Garnet.server
                             // Post (re)create the index might already need quantization - if so, queue it up
                             if (requestQuantization)
                             {
-                                EnqueueQuantization(new(key.ToArray(), QuantizationOrImportStep.BuildQuantizationTable, 0, null));
+                                EnqueueQuantization(new(key.ToArray(), QuantizationStep.BuildQuantizationTable, 0));
                             }
 
                             // Try again so we don't hold an exclusive lock while adding a vector (which might be time consuming)
@@ -720,7 +759,14 @@ namespace Garnet.server
             var acquiredLock = AcquireExclusiveLocks(storageSession, key);
             try
             {
-                status = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                if (InTransaction)
+                {
+                    status = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringTransactionalContext);
+                }
+                else
+                {
+                    status = storageSession.Read_MainStore(key, ref input, ref indexConfigOutput, ref storageSession.stringBasicContext);
+                }
                 Debug.Assert(indexConfigOutput.SpanByteAndMemory.IsSpanByte, "Should never need to move index onto the heap");
             }
             catch

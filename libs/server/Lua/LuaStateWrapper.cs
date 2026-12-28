@@ -870,6 +870,14 @@ namespace Garnet.server
         [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
         internal static unsafe nint LuaAllocateBytes(nint udPtr, nint ptr, nuint osize, nuint nsize)
         {
+            // We're never going to be able to allocate this much contiguously, so bail
+            if (nsize > int.MaxValue)
+            {
+                return 0;
+            }
+
+            var effectiveNewSize = (int)nsize;
+
             try
             {
                 // See: https://www.lua.org/manual/5.4/manual.html#lua_Alloc
@@ -885,7 +893,7 @@ namespace Garnet.server
 
                     ref var dataRef = ref Unsafe.AsRef<byte>((void*)ptr);
 
-                    if (nsize == 0)
+                    if (effectiveNewSize == 0)
                     {
                         customAllocator.Free(ref dataRef, (int)osize);
 
@@ -893,7 +901,7 @@ namespace Garnet.server
                     }
                     else
                     {
-                        ref var ret = ref customAllocator.ResizeAllocation(ref dataRef, (int)osize, (int)nsize, out var failed);
+                        ref var ret = ref customAllocator.ResizeAllocation(ref dataRef, (int)osize, effectiveNewSize, out var failed);
                         if (failed)
                         {
                             return 0;
@@ -908,7 +916,7 @@ namespace Garnet.server
                 {
                     // Now osize is the size of the object being allocated, but nsize is the desired size
 
-                    ref var ret = ref customAllocator.AllocateNew((int)nsize, out var failed);
+                    ref var ret = ref customAllocator.AllocateNew(effectiveNewSize, out var failed);
                     if (failed)
                     {
                         return 0;

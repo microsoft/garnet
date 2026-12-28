@@ -24,6 +24,7 @@ namespace Garnet.cluster
         private readonly ILogger logger;
         private readonly IOCallbackContext ioContext = new();
         private volatile uint lastIOErrorCode;
+        private volatile uint lastIOBytes;
 
         public CheckpointFileType Type { get; }
         public Guid Token { get; }
@@ -76,12 +77,20 @@ namespace Garnet.cluster
 
             device.WriteAsync((IntPtr)pbuffer.aligned_pointer, (ulong)startAddress, (uint)numBytesToWrite, IOCallback, ioContext);
 
-            // The IOCallbackContext roots the buffer for GC safety while the IO is in-flight.
-            // On timeout or cancellation the buffer is intentionally abandoned (not returned to
-            // the pool) — the exception aborts the replication session, so the stale semaphore
-            // count left by the callback is harmless.
-            if (!writeSemaphore.Wait(timeout, cancellationToken))
+            bool completed;
+            try
             {
+                completed = writeSemaphore.Wait(timeout, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cleanup must not close the device or reuse the checkpoint files before this write finishes.
+                writeSemaphore.Wait();
+                throw;
+            }
+            if (!completed)
+            {
+                writeSemaphore.Wait();
                 ExceptionUtils.ThrowException(new GarnetException(
                     $"Timed out writing {Type} checkpoint file at address {startAddress} (requested {numBytesToWrite} bytes)"));
             }
@@ -92,6 +101,16 @@ namespace Garnet.cluster
             {
                 ExceptionUtils.ThrowException(new GarnetException(
                     $"I/O error {errorCode} writing {Type} checkpoint file at address {startAddress} (requested {numBytesToWrite} bytes)"));
+            }
+
+            // Zero means the device does not report a count; a known count below the padded length is a short write.
+            // The write has completed, so the buffer can be returned before failing.
+            var bytesWritten = lastIOBytes;
+            if (bytesWritten != 0 && bytesWritten < numBytesToWrite)
+            {
+                pbuffer.Return();
+                ExceptionUtils.ThrowException(new GarnetException(
+                    $"Short write of {bytesWritten} bytes writing {Type} checkpoint file at address {startAddress} (requested {numBytesToWrite} bytes)"));
             }
 
             // IO completed successfully — return buffer to pool for reuse.
@@ -113,6 +132,7 @@ namespace Garnet.cluster
         private void IOCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
             lastIOErrorCode = errorCode;
+            lastIOBytes = numBytes;
             if (errorCode != 0)
             {
                 var errorMessage = Utility.GetCallbackErrorMessage(errorCode, numBytes, context);

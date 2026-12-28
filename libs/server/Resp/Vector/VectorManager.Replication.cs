@@ -83,7 +83,7 @@ namespace Garnet.server
         /// 
         /// This the Primary part, on a Replica <see cref="HandleVectorSetAddReplication"/> runs.
         /// </summary>
-        internal void ReplicateVectorSetAdd(ReadOnlySpan<byte> key, ref StringInput input, ref StringBasicContext context)
+        internal void ReplicateVectorSetAdd(StorageSession session, ReadOnlySpan<byte> key, ref StringInput input)
         {
             Debug.Assert(input.header.cmd == RespCommand.VADD, "Shouldn't be called with anything but VADD inputs");
 
@@ -92,11 +92,26 @@ namespace Garnet.server
 
             ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.VectorSet_Pause_Before_Synthetic_Replication_Rmw);
 
-            var res = context.RMW((FixedSpanByteKey)key, ref inputCopy);
+            var inTransaction = session.txnManager.state == TxnState.Running;
 
-            if (res.IsPending)
+            Status res;
+            if (inTransaction)
             {
-                CompletePending(ref res, ref context);
+                res = session.stringTransactionalContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringTransactionalContext);
+                }
+            }
+            else
+            {
+                res = session.stringBasicContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringBasicContext);
+                }
             }
 
             if (!res.IsCompletedSuccessfully)
@@ -115,7 +130,7 @@ namespace Garnet.server
         /// 
         /// This the Primary part, on a Replica <see cref="HandleVectorSetRemoveReplication"/> runs.
         /// </summary>
-        internal void ReplicateVectorSetRemove(ReadOnlySpan<byte> key, ReadOnlySpan<byte> element, ref StringInput input, ref StringBasicContext context)
+        internal void ReplicateVectorSetRemove(StorageSession session, ReadOnlySpan<byte> key, ReadOnlySpan<byte> element, ref StringInput input)
         {
             Debug.Assert(input.header.cmd == RespCommand.VREM, "Shouldn't be called with anything but VREM inputs");
 
@@ -126,11 +141,26 @@ namespace Garnet.server
 
             ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.VectorSet_Pause_Before_Synthetic_Replication_Rmw);
 
-            var res = context.RMW((FixedSpanByteKey)key, ref inputCopy);
+            var inTransaction = session.txnManager.state == TxnState.Running;
 
-            if (res.IsPending)
+            Status res;
+            if (inTransaction)
             {
-                CompletePending(ref res, ref context);
+                res = session.stringTransactionalContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringTransactionalContext);
+                }
+            }
+            else
+            {
+                res = session.stringBasicContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringBasicContext);
+                }
             }
 
             if (!res.IsCompletedSuccessfully)
@@ -140,7 +170,7 @@ namespace Garnet.server
             }
         }
 
-        internal void ReplicateVectorSetSetAttribute(ReadOnlySpan<byte> key, ReadOnlySpan<byte> element, ReadOnlySpan<byte> attribute, ref StringInput input, ref StringBasicContext context)
+        internal void ReplicateVectorSetSetAttribute(StorageSession session, ReadOnlySpan<byte> key, ReadOnlySpan<byte> element, ReadOnlySpan<byte> attribute, ref StringInput input)
         {
             Debug.Assert(input.header.cmd == RespCommand.VSETATTR, "Shouldn't be called with anything but VSETATTR inputs");
 
@@ -151,11 +181,26 @@ namespace Garnet.server
 
             ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.VectorSet_Pause_Before_Synthetic_Replication_Rmw);
 
-            var res = context.RMW((FixedSpanByteKey)key, ref inputCopy);
+            var inTransaction = session.txnManager.state == TxnState.Running;
 
-            if (res.IsPending)
+            Status res;
+            if (inTransaction)
             {
-                CompletePending(ref res, ref context);
+                res = session.stringTransactionalContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringTransactionalContext);
+                }
+            }
+            else
+            {
+                res = session.stringBasicContext.RMW((FixedSpanByteKey)key, ref inputCopy);
+
+                if (res.IsPending)
+                {
+                    CompletePending(ref res, ref session.stringBasicContext);
+                }
             }
 
             if (!res.IsCompletedSuccessfully)
@@ -214,6 +259,13 @@ namespace Garnet.server
             ReplicateImportOperation(key, ref input);
         }
 
+        private static void ReplicateVectorSetFailedImport(ReadOnlySpan<byte> key)
+        {
+            var input = new StringInput(RespCommand.XVIMPORT);
+            input.arg1 = XVImportFailedArg;
+            ReplicateImportOperation(key, ref input);
+        }
+
         internal void HandleVectorSetImportReplication(StorageSession session, Func<RespServerSession> obtainServerSession, ReadOnlySpan<byte> key, ref StringInput input)
         {
             if (!IsEnabled)
@@ -222,8 +274,6 @@ namespace Garnet.server
             }
 
             Debug.Assert(input.header.cmd is RespCommand.XVCREATE or RespCommand.XVIMPORT, "Only XVCREATE and XVIMPORT should be redirected here");
-
-            WaitForImportFinalization(key);
 
             GarnetStatus status;
             VectorManagerResult result;
@@ -241,10 +291,16 @@ namespace Garnet.server
             }
             else if (input.parseState.Count == 0)
             {
-                if (input.arg1 != 0)
+                if (input.arg1 == XVImportFailedArg)
+                {
+                    SetFlags(key, VectorSetFlags.ImportPending | VectorSetFlags.ImportFailed, ref session.stringBasicContext, operation: SetImportStateArg);
+                    return;
+                }
+                else if (input.arg1 != 0)
                 {
                     throw new GarnetException("Invalid XVIMPORT FINISH AOF payload");
                 }
+
                 status = session.VectorSetFinishImport(PinnedSpanByte.FromPinnedSpan(key), out result, out error);
             }
             else if (input.parseState.Count == 3 && input.parseState.GetArgSliceByRef(0).Length == sizeof(uint))
@@ -265,6 +321,7 @@ namespace Garnet.server
             {
                 throw new GarnetException("Invalid XVIMPORT AOF payload");
             }
+
             if (status != GarnetStatus.OK || result != VectorManagerResult.OK)
             {
                 throw new GarnetException($"Vector Set import replay failed: {status}, {result}, {Encoding.UTF8.GetString(error)}");
@@ -391,8 +448,6 @@ namespace Garnet.server
         )
         {
             Debug.Assert(Volatile.Read(ref replicationReplayStarted) != -1, "VectorManager replication channels were disposed and HandleVectorSetAddReplication was called");
-
-            WaitForImportFinalization(key);
 
             if (input.arg1 == MigrateElementKeyLogArg)
             {
@@ -765,8 +820,6 @@ namespace Garnet.server
         /// </summary>
         internal void HandleVectorSetRemoveReplication(StorageSession storageSession, ReadOnlySpan<byte> key, ref StringInput input)
         {
-            WaitForImportFinalization(key);
-
             Span<byte> indexSpan = stackalloc byte[IndexSizeBytes];
             var element = input.parseState.GetArgSliceByRef(0);
 
@@ -795,8 +848,6 @@ namespace Garnet.server
         /// </summary>
         internal void HandleVectorSetSetAttributeReplication(StorageSession storageSession, ReadOnlySpan<byte> key, ref StringInput input)
         {
-            WaitForImportFinalization(key);
-
             Span<byte> indexSpan = stackalloc byte[IndexSizeBytes];
             var element = input.parseState.GetArgSliceByRef(0);
             var attribute = input.parseState.GetArgSliceByRef(1);

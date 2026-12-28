@@ -60,6 +60,42 @@ namespace Garnet.server
         /// eXtension Binary quantized Unsigned integer 8 bits
         /// </summary>
         XBin_U8 = 7,
+
+        /// <summary>
+        /// Vectors stored as floats (32 bits). XSpherical2 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized
+        /// </summary>
+        XSpherical2 = 8,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits signed). XSpherical2_I8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized Integer 8 bits
+        /// </summary>
+        XSpherical2_I8 = 9,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits unsigned). XSpherical2_U8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized Unsigned integer 8 bits
+        /// </summary>
+        XSpherical2_U8 = 10,
+
+        /// <summary>
+        /// Vectors stored as floats (32 bits). XSpherical4 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized
+        /// </summary>
+        XSpherical4 = 11,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits signed). XSpherical4_I8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized Integer 8 bits
+        /// </summary>
+        XSpherical4_I8 = 12,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits unsigned). XSpherical4_U8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized Unsigned integer 8 bits
+        /// </summary>
+        XSpherical4_U8 = 13,
     }
 
     /// <summary>
@@ -202,6 +238,34 @@ namespace Garnet.server
         /// FINISH failed terminally; the set must be deleted before importing again.
         /// </summary>
         ImportFailed = 1 << 3,
+
+        /// <summary>
+        /// Covers all legal flag options
+        /// </summary>
+        All = SuppressCleanup | ImportPending | ImportCompleted | ImportFailed,
+    }
+
+    /// <summary>
+    /// State for VINFO about importing.
+    /// </summary>
+    public enum VectorSetImportState
+    {
+        /// <summary>
+        /// Default, Vector Set is not importing.
+        /// 
+        /// Either it never was importing, or importing has finished.
+        /// </summary>
+        None = 0,
+
+        /// <summary>
+        /// Vector Set is being imported into.
+        /// </summary>
+        ImportInProgress = 1,
+
+        /// <summary>
+        /// Vector Set has importing has failed.
+        /// </summary>
+        ImportFailed = 2,
     }
 
     /// <summary>
@@ -217,7 +281,7 @@ namespace Garnet.server
             result = VectorManagerResult.BadParams;
             errorMsg = default;
 
-            if (reduceDims != 0 && quantizer is VectorQuantType.XNoQuant_U8 or VectorQuantType.XNoQuant_I8 or VectorQuantType.XBin_U8 or VectorQuantType.XBin_I8)
+            if (reduceDims != 0 && quantizer is VectorQuantType.XNoQuant_U8 or VectorQuantType.XNoQuant_I8 or VectorQuantType.XBin_U8 or VectorQuantType.XBin_I8 or VectorQuantType.XSpherical2_I8 or VectorQuantType.XSpherical2_U8 or VectorQuantType.XSpherical4_I8 or VectorQuantType.XSpherical4_U8)
             {
                 errorMsg = "ERR REDUCE is not supported with this quantization"u8;
                 result = VectorManagerResult.BadParams;
@@ -234,18 +298,11 @@ namespace Garnet.server
                 (uint)buildExplorationFactor, (uint)numLinks, distanceMetric, quantState.HasValue, quantState.GetValueOrDefault().ReadOnlySpan, startPointId, out result, out errorMsg);
         }
 
-        /// <inheritdoc cref="IGarnetApi.VectorSetImport"/>
+        /// <inheritdoc/>
         public GarnetStatus VectorSetImport(PinnedSpanByte key, VectorImportTermType termType, PinnedSpanByte id, PinnedSpanByte value,
             out VectorManagerResult result, out ReadOnlySpan<byte> errorMsg)
         {
             Debug.Assert(Enum.IsDefined(termType) && termType != VectorImportTermType.Invalid, "Should have validate termType before calling");
-
-            if (!vectorManager.IsEnabled)
-            {
-                errorMsg = "ERR Vector Set (preview) commands are not enabled"u8;
-                result = VectorManagerResult.BadParams;
-                return GarnetStatus.OK;
-            }
 
             if (id.ReadOnlySpan.IsEmpty || value.ReadOnlySpan.IsEmpty)
             {
@@ -282,18 +339,16 @@ namespace Garnet.server
             }
         }
 
-        /// <inheritdoc cref="IGarnetApi.VectorSetFinishImport"/>
-        public GarnetStatus VectorSetFinishImport(PinnedSpanByte key, out VectorManagerResult result, out ReadOnlySpan<byte> errorMsg)
+        /// <inheritdoc/>
+        public GarnetStatus VectorSetVerifyImport(PinnedSpanByte key, int taskIndex, int taskCount, out VectorManagerResult result, out ReadOnlySpan<byte> errorMsg)
         {
-            result = VectorManagerResult.BadParams;
-            errorMsg = default;
-            if (!vectorManager.IsEnabled)
+            if (taskCount < 0 || taskIndex < 0 || taskIndex >= taskCount)
             {
-                errorMsg = "ERR Vector Set (preview) commands are not enabled"u8;
+                result = VectorManagerResult.BadParams;
+                errorMsg = "ERR Task configuration invalid"u8;
                 return GarnetStatus.OK;
             }
 
-            result = VectorManagerResult.Invalid;
             parseState.InitializeWithArgument(key);
             var input = new StringInput(RespCommand.XVIMPORT, ref parseState);
             Span<byte> indexSpan = stackalloc byte[VectorManager.IndexSizeBytes];
@@ -301,20 +356,48 @@ namespace Garnet.server
             {
                 if (status != GarnetStatus.OK)
                 {
+                    errorMsg = "ERR Vector Set not found"u8;
+                    result = VectorManagerResult.Invalid;
                     return status;
                 }
 
-                var finishResult = vectorManager.FinishImport(key, indexSpan);
-                if (finishResult == NativeDiskANNMethods.DiskANNImportResult.Success)
+                if (vectorManager.TryVerifyImport(key, indexSpan, taskIndex, taskCount, out errorMsg))
                 {
                     result = VectorManagerResult.OK;
                 }
                 else
                 {
-                    errorMsg = finishResult == NativeDiskANNMethods.DiskANNImportResult.FinishFailed
-                        ? "ERR vector set import finalization failed"u8
-                        : "ERR vector set import verification failed"u8;
+                    result = VectorManagerResult.MissingElement;
                 }
+
+                return GarnetStatus.OK;
+            }
+        }
+
+        /// <inheritdoc/>
+        public GarnetStatus VectorSetFinishImport(PinnedSpanByte key, out VectorManagerResult result, out ReadOnlySpan<byte> errorMsg)
+        {
+            parseState.InitializeWithArgument(key);
+            var input = new StringInput(RespCommand.XVIMPORT, ref parseState);
+            Span<byte> indexSpan = stackalloc byte[VectorManager.IndexSizeBytes];
+            using (vectorManager.ReadVectorIndex(this, key, ref input, indexSpan, out var status, out _))
+            {
+                if (status != GarnetStatus.OK)
+                {
+                    errorMsg = "ERR Vector Set not found"u8;
+                    result = VectorManagerResult.Invalid;
+                    return status;
+                }
+
+                if (vectorManager.TryFinishImport(key, indexSpan, out errorMsg))
+                {
+                    result = VectorManagerResult.OK;
+                }
+                else
+                {
+                    result = VectorManagerResult.Invalid;
+                }
+
                 return GarnetStatus.OK;
             }
         }
@@ -364,7 +447,7 @@ namespace Garnet.server
                 if (result is VectorManagerResult.OK or VectorManagerResult.Duplicate)
                 {
                     // On successful addition, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetAdd(key, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetAdd(this, key, ref input);
                 }
 
                 return GarnetStatus.OK;
@@ -396,7 +479,7 @@ namespace Garnet.server
                 if (res == VectorManagerResult.OK)
                 {
                     // On successful removal, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetRemove(key, element, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetRemove(this, key, element, ref input);
 
                     return GarnetStatus.OK;
                 }
@@ -429,7 +512,7 @@ namespace Garnet.server
                 if (vectorManager.TrySetAttribute(indexSpan, element, attribute))
                 {
                     // On successful update, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetSetAttribute(key, element, attribute, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetSetAttribute(this, key, element, attribute, ref input);
 
                     return GarnetStatus.OK;
                 }
@@ -580,13 +663,13 @@ namespace Garnet.server
             out uint buildExplorationFactor,
             out uint numberOfLinks,
             out long size,
-            out bool importPending)
+            out VectorSetImportState importPending)
         {
             parseState.InitializeWithArgument(key);
 
             var input = new StringInput(RespCommand.VINFO, ref parseState);
             Span<byte> indexSpan = stackalloc byte[VectorManager.IndexSizeBytes];
-            using (vectorManager.ReadVectorIndex(this, key, ref input, indexSpan, out var status, out importPending))
+            using (vectorManager.ReadVectorIndex(this, key, ref input, indexSpan, out var status, out var importPendingBool))
             {
                 if (status != GarnetStatus.OK)
                 {
@@ -597,21 +680,27 @@ namespace Garnet.server
                     buildExplorationFactor = 0;
                     numberOfLinks = 0;
                     size = 0;
+                    importPending = VectorSetImportState.None;
+
                     return status;
                 }
 
                 // After a successful read we extract metadata
                 VectorManager.ReadIndex(indexSpan, out var context, out vectorDimensions, out reducedDimensions, out quantType, out buildExplorationFactor, out numberOfLinks, out distanceMetricType, out var flags, out var indexPtr);
-                if (importPending)
+                if (importPendingBool)
                 {
                     // Can't check cardinality if Vector Set is being imported
                     size = 0;
+
+                    importPending = flags.HasFlag(VectorSetFlags.ImportFailed) ? VectorSetImportState.ImportFailed : VectorSetImportState.ImportInProgress;
+
                     return GarnetStatus.OK;
                 }
 
                 var cardinality = NativeDiskANNMethods.card(context, indexPtr);
                 size = cardinality == ulong.MaxValue ? -1 : (long)cardinality;
 
+                importPending = VectorSetImportState.None;
                 return GarnetStatus.OK;
             }
         }

@@ -7,6 +7,7 @@ using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.ACL;
 using Garnet.server.Auth;
@@ -70,6 +71,7 @@ namespace Garnet.server
         // It's OK if this wraps around, because ~4 billion invocations are unlikely
         // to race.
         uint timeoutRunningCookie;
+        uint activeTimeoutCookie;
 
         public SessionScriptCache(StoreWrapper storeWrapper, IGarnetAuthenticator authenticator, LuaTimeoutManager timeoutManager, ILogger logger = null)
         {
@@ -106,18 +108,28 @@ namespace Garnet.server
         /// batch boundary of its own to drive the trim from, and Lua resets its buffer many times
         /// within a single script -- once per string while decoding JSON, for instance -- so those resets
         /// cannot drive it either. The owning network session calls this from its own trim, outside any
-        /// script execution. Both the buffer <c>redis.call</c> requests are built in and the one their replies
-        /// are written into are covered.
+        /// script execution. The buffer <c>redis.call</c> requests are built in, the one their replies
+        /// are written into, and the allocator that holds the values the fast-path commands read are covered.
         /// </remarks>
         internal void TrimScratchBuffer()
         {
             processor.scratchBufferBuilder.ResetAndTrimNow();
+            processor.scratchBufferAllocator.Trim();
             scratchBufferNetworkSender.Trim();
         }
 
         public void SetUserHandle(UserHandle userHandle)
         {
             processor.SetUserHandle(userHandle);
+        }
+
+        /// <summary>
+        /// Makes the commands the processor runs wait for migrating keys on behalf of the network session that owns this cache.
+        /// </summary>
+        /// <param name="owner">The owning network session's cluster session.</param>
+        internal void SetEpochOwner(IClusterSession owner)
+        {
+            processor.clusterSession?.SetEpochOwner(owner);
         }
 
         /// <summary>
@@ -137,8 +149,13 @@ namespace Garnet.server
 
             if (timeoutRegistration != null)
             {
-                timeoutRegistration.SetCookie(++timeoutRunningCookie);
-                timeoutRunningScript = script;
+                var cookie = ++timeoutRunningCookie;
+                if (cookie == 0)
+                    cookie = ++timeoutRunningCookie;
+
+                Volatile.Write(ref timeoutRunningScript, script);
+                Volatile.Write(ref activeTimeoutCookie, cookie);
+                timeoutRegistration.SetCookie(cookie);
             }
 
             return true;
@@ -154,7 +171,8 @@ namespace Garnet.server
             if (timeoutRegistration != null)
             {
                 timeoutRegistration.SetCookie(0);
-                timeoutRunningScript = null;
+                Volatile.Write(ref activeTimeoutCookie, 0);
+                Volatile.Write(ref timeoutRunningScript, null);
             }
 
             _ = scriptRunMonitor.Exit();
@@ -165,10 +183,21 @@ namespace Garnet.server
         /// </summary>
         public void RequestTimeout(uint cookie)
         {
-            if (cookie == timeoutRunningCookie)
+            if (cookie == 0)
+                return;
+
+            // Do not gate on scriptRunMonitor.TryEnter(): Clear()/Dispose() closes scriptRunMonitor
+            // before waiting for an in-flight script to exit, so rejecting timeouts while draining would
+            // deadlock disposal on a running infinite script. LuaStateWrapper.TrySetHook already
+            // synchronizes with LuaStateWrapper.Dispose() via stateUpdateLock.
+            if (cookie == Volatile.Read(ref activeTimeoutCookie))
             {
-                // No race, request the timeout
-                timeoutRunningScript.RequestTimeout();
+                var script = Volatile.Read(ref timeoutRunningScript);
+                if (script != null && cookie == Volatile.Read(ref activeTimeoutCookie))
+                {
+                    // No race, request the timeout
+                    script.RequestTimeout();
+                }
             }
         }
 

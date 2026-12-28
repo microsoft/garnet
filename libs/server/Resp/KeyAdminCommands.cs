@@ -32,27 +32,38 @@ namespace Garnet.server
 
             var key = parseState.GetArgSliceByRef(0);
 
-            if (!parseState.TryGetInt(parseState.Count - 2, out var expiry))
+            if (!parseState.TryGetLong(parseState.Count - 2, out var ttlMs))
             {
-                return AbortWithErrorMessage(CmdStrings.RESP_ERR_TIMEOUT_NOT_VALID_FLOAT);
+                return AbortWithErrorMessage(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
+            }
+
+            if (ttlMs < 0)
+            {
+                return AbortWithErrorMessage(CmdStrings.RESP_ERR_INVALID_EXPIRE_TIME);
+            }
+
+            var expirationTicks = 0L;
+            if (ttlMs > 0 && !ConvertUtils.TryRelativeMillisecondsToTicks(ttlMs, out expirationTicks))
+            {
+                return AbortWithErrorMessage(CmdStrings.GenericErrInvalidExpireTime, "restore");
             }
 
             var value = parseState.GetArgSliceByRef(2);
 
             var valueSpan = value.ReadOnlySpan;
 
-            // Restore is only implemented for string type
-            if (valueSpan[0] != 0x00)
-            {
-                while (!RespWriteUtils.TryWriteError("ERR RESTORE currently only supports string types", ref dcurr, dend))
-                    SendAndReset();
-                return true;
-            }
-
             // check if length of value is at least 10
             if (valueSpan.Length < 10)
             {
                 while (!RespWriteUtils.TryWriteError("ERR DUMP payload version or checksum are wrong", ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
+            // Restore is only implemented for string type
+            if (valueSpan[0] != 0x00)
+            {
+                while (!RespWriteUtils.TryWriteError("ERR RESTORE currently only supports string types", ref dcurr, dend))
                     SendAndReset();
                 return true;
             }
@@ -91,6 +102,15 @@ namespace Garnet.server
                 return true;
             }
 
+            // Validate decoded length matches payload body before the 10-byte footer (2-byte RDB version + 8-byte CRC64)
+            var availablePayloadLength = valueSpan.Length - 10 - (payloadStart + 1);
+            if (length < 0 || availablePayloadLength < 0 || length != availablePayloadLength)
+            {
+                while (!RespWriteUtils.TryWriteError("ERR DUMP payload version or checksum are wrong", ref dcurr, dend))
+                    SendAndReset();
+                return true;
+            }
+
             // Start from payload start and skip the value type byte
             var val = value.ReadOnlySpan.Slice(payloadStart + 1, length);
 
@@ -99,10 +119,9 @@ namespace Garnet.server
             parseState.InitializeWithArgument(valArgSlice);
 
             StringInput input;
-            if (expiry > 0)
+            if (ttlMs > 0)
             {
-                var inputArg = DateTimeOffset.UtcNow.Ticks + TimeSpan.FromSeconds(expiry).Ticks;
-                input = new StringInput(RespCommand.SETEXNX, ref parseState, arg1: inputArg);
+                input = new StringInput(RespCommand.SETEXNX, ref parseState, arg1: expirationTicks);
             }
             else
             {
@@ -315,31 +334,34 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// EXISTS multiple keys
+        /// EXISTS or TOUCH multiple keys.
         /// </summary>
         /// <typeparam name="TGarnetApi"></typeparam>
+        /// <param name="command"></param>
         /// <param name="storageApi"></param>
         /// <returns></returns>
-        private bool NetworkEXISTS<TGarnetApi>(ref TGarnetApi storageApi)
+        private bool NetworkEXISTS<TGarnetApi>(RespCommand command, ref TGarnetApi storageApi)
             where TGarnetApi : IGarnetApi
         {
             var count = parseState.Count;
             if (count < 1)
             {
-                return AbortWithWrongNumberOfArguments(nameof(RespCommand.EXISTS));
+                return AbortWithWrongNumberOfArguments(command.ToString());
             }
 
             var exists = 0;
 
             // Prepare input
-            var input = new UnifiedInput(RespCommand.EXISTS);
+            var input = new UnifiedInput(command);
 
             var output = new UnifiedOutput();
 
             for (var i = 0; i < parseState.Count; i++)
             {
                 var key = parseState.GetArgSliceByRef(i);
-                var status = storageApi.EXISTS(key, ref input, ref output);
+                var status = command == RespCommand.TOUCH
+                    ? storageApi.TOUCH(key, ref input, ref output)
+                    : storageApi.EXISTS(key, ref input, ref output);
                 if (status == GarnetStatus.OK)
                     exists++;
             }

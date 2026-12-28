@@ -45,55 +45,30 @@ namespace Garnet.server
         /// <param name="storeCursor"></param>
         /// <param name="keys">The list with the keys from the store</param>
         /// <param name="count">size of every block or keys to return</param>
-        /// <param name="typeObject">The type object to filter out</param>
         /// <returns></returns>
-        internal unsafe bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> keys, long count = 10, ReadOnlySpan<byte> typeObject = default)
+        internal unsafe bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> keys, long count = 10)
         {
             Keys ??= new();
             Keys.Clear();
 
             keys = Keys;
 
-            Type matchType = null;
-            if (!typeObject.IsEmpty)
-            {
-                if (typeObject.SequenceEqual(CmdStrings.ZSET) || typeObject.SequenceEqual(CmdStrings.zset))
-                {
-                    matchType = typeof(SortedSetObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.LIST) || typeObject.SequenceEqual(CmdStrings.list))
-                {
-                    matchType = typeof(ListObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.SET) || typeObject.SequenceEqual(CmdStrings.set))
-                {
-                    matchType = typeof(SetObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.HASH) || typeObject.SequenceEqual(CmdStrings.hash))
-                {
-                    matchType = typeof(HashObject);
-                }
-                else if (typeObject.SequenceEqual(CmdStrings.STRING) || typeObject.SequenceEqual(CmdStrings.stringt))
-                {
-                    matchType = typeof(string);
-                }
-                else if (!typeObject.SequenceEqual(CmdStrings.STRING) && !typeObject.SequenceEqual(CmdStrings.stringt))
-                {
-                    // Unexpected typeObject type
-                    storeCursor = lastScanCursor = 0;
-                    return true;
-                }
-            }
-
             var patternPtr = patternB.ToPointer();
 
             unifiedStoreDbScanFuncs ??= IsConsistentReadSession ? new ConsistentUnifiedStoreGetDBKeys(readSessionState) : new UnifiedStoreGetDBKeys();
-            unifiedStoreDbScanFuncs.Initialize(Keys, allKeys ? null : patternPtr, patternB.Length, matchType);
+            unifiedStoreDbScanFuncs.Initialize(Keys, allKeys ? null : patternPtr, patternB.Length);
 
             storeCursor = cursor;
-            long remainingCount = count;
+            var remainingCount = count;
 
-            unifiedBasicContext.Session.ScanCursor(ref storeCursor, count, unifiedStoreDbScanFuncs, validateCursor: cursor != 0 && cursor != lastScanCursor);
+            if (txnManager?.state == TxnState.Running)
+            {
+                _ = unifiedBasicContext.Session.UnsafeNullLockingScanCursor(ref storeCursor, count, unifiedStoreDbScanFuncs, validateCursor: cursor != 0 && cursor != lastScanCursor);
+            }
+            else
+            {
+                _ = unifiedBasicContext.Session.ScanCursor(ref storeCursor, count, unifiedStoreDbScanFuncs, validateCursor: cursor != 0 && cursor != lastScanCursor);
+            }
 
             lastScanCursor = storeCursor;
             return true;
@@ -160,7 +135,16 @@ namespace Garnet.server
             // Snapshot semantics: emit each unique live key exactly once based on its latest in-range
             // version at scan-start, even if a concurrent RCU moves the key's tail above the captured
             // TailAddress during the scan. Equivalent to the legacy tempKv-backed Iterate(...).
-            _ = unifiedBasicContext.Session.IterateLookupSnapshot(ref unifiedStoreDbKeysFuncs);
+
+            if (txnManager?.state == TxnState.Running)
+            {
+                // If we're in a transaction, we've already locked everything - so skip lock acquisition
+                _ = unifiedBasicContext.Session.UnsafeNullLockingIterateLookupSnapshot(ref unifiedStoreDbKeysFuncs);
+            }
+            else
+            {
+                _ = unifiedBasicContext.Session.IterateLookupSnapshot(ref unifiedStoreDbKeysFuncs);
+            }
 
             return Keys;
         }
@@ -174,7 +158,15 @@ namespace Garnet.server
             unifiedStoreDbSizeFuncs ??= new();
             unifiedStoreDbSizeFuncs.Initialize();
             long cursor = 0;
-            unifiedBasicContext.Session.ScanCursor(ref cursor, long.MaxValue, unifiedStoreDbSizeFuncs);
+
+            if (txnManager?.state == TxnState.Running)
+            {
+                _ = unifiedBasicContext.Session.UnsafeNullLockingScanCursor(ref cursor, long.MaxValue, unifiedStoreDbSizeFuncs);
+            }
+            else
+            {
+                _ = unifiedBasicContext.Session.ScanCursor(ref cursor, long.MaxValue, unifiedStoreDbSizeFuncs);
+            }
 
             return unifiedStoreDbSizeFuncs.Count;
         }
@@ -185,12 +177,20 @@ namespace Garnet.server
         /// The key count uses the same non-expired predicate as <see cref="DbSize"/>, so the two are consistent.
         /// </summary>
         /// <returns>A tuple of (total live keys, live keys with an expiration set).</returns>
-        internal (long keyCount, long expireCount) KeyspaceStats()
+        internal (long keyCount, long expireCount) KeyspaceStats(bool inTransaction)
         {
             unifiedStoreKeyspaceStatsFuncs ??= new();
             unifiedStoreKeyspaceStatsFuncs.Initialize();
             long cursor = 0;
-            unifiedBasicContext.Session.ScanCursor(ref cursor, long.MaxValue, unifiedStoreKeyspaceStatsFuncs);
+
+            if (inTransaction)
+            {
+                _ = unifiedBasicContext.Session.UnsafeNullLockingScanCursor(ref cursor, long.MaxValue, unifiedStoreKeyspaceStatsFuncs);
+            }
+            else
+            {
+                _ = unifiedBasicContext.Session.ScanCursor(ref cursor, long.MaxValue, unifiedStoreKeyspaceStatsFuncs);
+            }
 
             return (unifiedStoreKeyspaceStatsFuncs.KeyCount, unifiedStoreKeyspaceStatsFuncs.ExpireCount);
         }
@@ -203,14 +203,12 @@ namespace Garnet.server
                 internal List<byte[]> keys;
                 internal byte* patternB;
                 internal int patternLength;
-                internal Type matchType;
 
-                internal void Initialize(List<byte[]> keys, byte* patternB, int length, Type matchType = null)
+                internal void Initialize(List<byte[]> keys, byte* patternB, int length)
                 {
                     this.keys = keys;
                     this.patternB = patternB;
                     this.patternLength = length;
-                    this.matchType = matchType;
                 }
             }
 
@@ -227,6 +225,8 @@ namespace Garnet.server
                 public long totalCount;
                 public long deletedCount;
                 protected StorageSession storageSession;
+
+                bool IScanIteratorFunctions.IncludeValues => false;
 
                 public void Initialize(StorageSession storageSession)
                     => this.storageSession = storageSession;
@@ -281,14 +281,19 @@ namespace Garnet.server
             {
                 private readonly GetDBKeysInfo info;
 
+                // Disable fetching values, per Reader that is illegal
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal UnifiedStoreGetDBKeys() => info = new();
 
-                internal void Initialize(List<byte[]> keys, byte* patternB, int length, Type matchType = null)
-                    => info.Initialize(keys, patternB, length, matchType);
+                internal void Initialize(List<byte[]> keys, byte* patternB, int length)
+                    => info.Initialize(keys, patternB, length);
 
                 public virtual bool Reader<TSourceLogRecord>(in TSourceLogRecord logRecord, RecordMetadata recordMetadata, long numberOfRecords, out CursorRecordResult cursorRecordResult)
                     where TSourceLogRecord : ISourceLogRecord
                 {
+                    // It is ILLEGAL to touch the value of any values in here, as we are not necessarily holding locks for them
+
                     if (IsInternalRecord(in logRecord) || CheckExpiry(in logRecord))
                     {
                         cursorRecordResult = CursorRecordResult.Skip;
@@ -309,14 +314,6 @@ namespace Garnet.server
                             cursorRecordResult = CursorRecordResult.Skip;
                             return true;
                         }
-                    }
-
-                    if (info.matchType != null &&
-                        ((logRecord.DataHeader.ValueIsObject && (info.matchType == typeof(string) || info.matchType != logRecord.ValueObject.GetType())) ||
-                         (!logRecord.DataHeader.ValueIsObject && info.matchType != typeof(string))))
-                    {
-                        cursorRecordResult = CursorRecordResult.Skip;
-                        return true;
                     }
 
                     info.keys.Add(key.ToArray());
@@ -342,6 +339,8 @@ namespace Garnet.server
                 private readonly GetDBSizeInfo info;
 
                 internal int Count => info.count;
+
+                bool IScanIteratorFunctions.IncludeValues => false;
 
                 internal UnifiedStoreGetDBSize() => info = new();
 
@@ -387,6 +386,8 @@ namespace Garnet.server
 
                 internal long ExpireCount => info.expireCount;
 
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 internal UnifiedStoreGetKeyspaceStats() => info = new();
 
                 internal void Initialize() => info.Initialize();
@@ -394,6 +395,8 @@ namespace Garnet.server
                 public bool Reader<TSourceLogRecord>(in TSourceLogRecord logRecord, RecordMetadata recordMetadata, long numberOfRecords, out CursorRecordResult cursorRecordResult)
                     where TSourceLogRecord : ISourceLogRecord
                 {
+                    // You CANNOT touch any values safely, as this may be invoked without locks if run in a transaction
+
                     cursorRecordResult = CursorRecordResult.Skip;
                     if (!IsInternalRecord(in logRecord) && !CheckExpiry(in logRecord))
                     {
@@ -420,6 +423,8 @@ namespace Garnet.server
             {
                 private StorageSession storageSession;
                 private HashSet<int> slots;
+
+                bool IScanIteratorFunctions.IncludeValues => false;
 
                 internal void Initialize(StorageSession storageSession, HashSet<int> slots)
                 {
@@ -454,6 +459,8 @@ namespace Garnet.server
             {
                 private List<int> slots;
                 internal bool Found;
+
+                bool IScanIteratorFunctions.IncludeValues => false;
 
                 internal void Initialize(List<int> slots)
                 {

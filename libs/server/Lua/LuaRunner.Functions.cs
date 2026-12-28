@@ -14,6 +14,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Garnet.common;
+using Garnet.common.Parsing;
 using KeraLua;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
@@ -316,13 +317,13 @@ namespace Garnet.server
         /// Entry point for redis.call method from a Lua script (transactional mode)
         /// </summary>
         public int GarnetCallWithTransaction(nint luaStatePtr)
-        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.transactionalGarnetApi);
+        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.transactionalGarnetApi, inTransaction: true);
 
         /// <summary>
         /// Entry point for redis.call method from a Lua script (non-transactional mode)
         /// </summary>
         public int GarnetCall(nint luaStatePtr)
-        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi);
+        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi, inTransaction: false);
 
         /// <summary>
         /// Registers a debug hook which forces a timeout.
@@ -1135,7 +1136,7 @@ namespace Garnet.server
             // Encode the unknown type on the top of the stack
             static int Encode(LuaRunner self, int depth)
             {
-                if (depth > 1000)
+                if (depth > RespLimits.MaxNestingDepth)
                 {
                     // Match Redis max decoding depth
                     return self.LuaWrappedError(1, self.constStrs.CannotSerializeNesting);
@@ -1174,7 +1175,12 @@ namespace Garnet.server
 
                 var data = self.state.ToBoolean(self.state.StackTop) ? "true"u8 : "false"u8;
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(data.Length).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, data.Length).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 data.CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(data.Length);
 
@@ -1188,7 +1194,12 @@ namespace Garnet.server
             {
                 Debug.Assert(self.state.Type(self.state.StackTop) == LuaType.Nil, "Expected nil on top of stack");
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(4).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 4).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 "null"u8.CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(4);
 
@@ -1211,7 +1222,12 @@ namespace Garnet.server
                     return self.LuaWrappedError(1, self.constStrs.UnableToFormatNumber);
                 }
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(written).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, written).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 space[..written].CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(written);
 
@@ -1227,13 +1243,24 @@ namespace Garnet.server
 
                 self.state.KnownStringToBuffer(self.state.StackTop, out var buff);
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'"';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'"';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 var escapeIx = buff.IndexOfAny((byte)'"', (byte)'\\');
                 while (escapeIx != -1)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(escapeIx + 2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, escapeIx + 2).Span;
+                    if (!allocSuccess)
+                    {
+                        return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                    }
+
                     buff[..escapeIx].CopyTo(into);
 
                     into[escapeIx] = (byte)'\\';
@@ -1254,7 +1281,12 @@ namespace Garnet.server
                     escapeIx = buff.IndexOfAny((byte)'"', (byte)'\\');
                 }
 
-                var tailInto = self.scratchBufferBuilder.ViewRemainingArgSlice(buff.Length + 1).Span;
+                var tailInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, buff.Length + 1).Span;
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
                 buff.CopyTo(tailInto);
                 tailInto[buff.Length] = (byte)'"';
                 self.scratchBufferBuilder.MoveOffset(buff.Length + 1);
@@ -1337,14 +1369,26 @@ namespace Garnet.server
 
                 var tableIndex = self.state.StackTop;
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'[';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'[';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 for (var ix = 1; ix <= length; ix++)
                 {
                     if (ix != 1)
                     {
-                        self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)',';
+                        var sepInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                        if (!allocSuccess)
+                        {
+                            return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                        }
+
+                        sepInto.Span[0] = (byte)',';
                         self.scratchBufferBuilder.MoveOffset(1);
                     }
 
@@ -1356,7 +1400,13 @@ namespace Garnet.server
                     }
                 }
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)']';
+                var closeInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                closeInto.Span[0] = (byte)']';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 // Remove table
@@ -1380,7 +1430,13 @@ namespace Garnet.server
 
                 var tableIndex = self.state.StackTop;
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'{';
+                var startInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                startInto.Span[0] = (byte)'{';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 var firstValue = true;
@@ -1401,7 +1457,13 @@ namespace Garnet.server
 
                     if (!firstValue)
                     {
-                        self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)',';
+                        var sepInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                        if (!allocSuccess)
+                        {
+                            return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                        }
+
+                        sepInto.Span[0] = (byte)',';
                         self.scratchBufferBuilder.MoveOffset(1);
                     }
 
@@ -1428,7 +1490,13 @@ namespace Garnet.server
                         return r1;
                     }
 
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)':';
+                    var colonInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                    }
+
+                    colonInto.Span[0] = (byte)':';
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     // Encode value
@@ -1441,7 +1509,13 @@ namespace Garnet.server
                     firstValue = false;
                 }
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)'}';
+                var stopInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                }
+
+                stopInto.Span[0] = (byte)'}';
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 // Remove table
@@ -1483,12 +1557,12 @@ namespace Garnet.server
 
             try
             {
-                var parsed = JsonNode.Parse(buff, documentOptions: new JsonDocumentOptions { MaxDepth = 1000 });
+                var parsed = JsonNode.Parse(buff, documentOptions: new JsonDocumentOptions { MaxDepth = RespLimits.MaxNestingDepth });
                 return Decode(this, parsed);
             }
             catch (Exception e)
             {
-                if (e.Message.Contains("maximum configured depth of 1000"))
+                if (e.Message.Contains($"maximum configured depth of {RespLimits.MaxNestingDepth}"))
                 {
                     // Maximum depth exceeded, munge to a compatible Redis error
                     return LuaWrappedError(1, constStrs.FoundTooManyNested);
@@ -1702,7 +1776,14 @@ namespace Garnet.server
                             // Redis treats a too deeply nested table as a null
                             //
                             // This is weird, but we match it
-                            self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = 0xC0;
+                            var nullInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                            if (!allocSuccess)
+                            {
+                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                                return false;
+                            }
+
+                            nullInto.Span[0] = 0xC0;
                             self.scratchBufferBuilder.MoveOffset(1);
 
                             self.state.Remove(stackIndex);
@@ -1729,7 +1810,14 @@ namespace Garnet.server
             {
                 Debug.Assert(self.state.Type(stackIndex) is not (LuaType.Boolean or LuaType.Number or LuaType.String or LuaType.Table), "Expected null-ish type");
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = 0xC0;
+                var nullInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
+                nullInto.Span[0] = 0xC0;
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 self.state.Remove(stackIndex);
@@ -1745,7 +1833,14 @@ namespace Garnet.server
 
                 var value = (byte)(self.state.ToBoolean(stackIndex) ? 0xC3 : 0xC2);
 
-                self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = value;
+                var boolInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
+
+                boolInto.Span[0] = value;
                 self.scratchBufferBuilder.MoveOffset(1);
 
                 self.state.Remove(stackIndex);
@@ -1782,7 +1877,14 @@ namespace Garnet.server
                 // positive 7-bit fixint
                 if ((byte)(value & 0b0111_1111) == value)
                 {
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)value;
+                    var intInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
+                    intInto.Span[0] = (byte)value;
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     constStrRegisteryIndex = -1;
@@ -1792,7 +1894,14 @@ namespace Garnet.server
                 // negative 5-bit fixint
                 if ((sbyte)(value | 0b1110_0000) == value)
                 {
-                    self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span[0] = (byte)value;
+                    var intInto = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1);
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
+                    intInto.Span[0] = (byte)value;
                     self.scratchBufferBuilder.MoveOffset(1);
 
                     constStrRegisteryIndex = -1;
@@ -1802,7 +1911,12 @@ namespace Garnet.server
                 // 8-bit int
                 if (value is >= sbyte.MinValue and <= sbyte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD0;
                     into[1] = (byte)value;
@@ -1815,7 +1929,12 @@ namespace Garnet.server
                 // 8-bit uint
                 if (value is >= byte.MinValue and <= byte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCC;
                     into[1] = (byte)value;
@@ -1828,7 +1947,12 @@ namespace Garnet.server
                 // 16-bit int
                 if (value is >= short.MinValue and <= short.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD1;
                     BinaryPrimitives.WriteInt16BigEndian(into[1..], (short)value);
@@ -1841,7 +1965,12 @@ namespace Garnet.server
                 // 16-bit uint
                 if (value is >= ushort.MinValue and <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCD;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)value);
@@ -1854,7 +1983,12 @@ namespace Garnet.server
                 // 32-bit int
                 if (value is >= int.MinValue and <= int.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD2;
                     BinaryPrimitives.WriteInt32BigEndian(into[1..], (int)value);
@@ -1867,7 +2001,12 @@ namespace Garnet.server
                 // 32-bit uint
                 if (value is >= uint.MinValue and <= uint.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCE;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)value);
@@ -1880,7 +2019,12 @@ namespace Garnet.server
                 // 64-bit uint
                 if (value > uint.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xCF;
                     BinaryPrimitives.WriteUInt64BigEndian(into[1..], (ulong)value);
@@ -1892,7 +2036,12 @@ namespace Garnet.server
 
                 // 64-bit int
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD3;
                     BinaryPrimitives.WriteInt64BigEndian(into[1..], value);
@@ -1909,7 +2058,12 @@ namespace Garnet.server
                 // While Redis has code that attempts to pack doubles into floats
                 // it doesn't appear to do anything, so we just always write a double
 
-                var into = self.scratchBufferBuilder.ViewRemainingArgSlice(9).Span;
+                var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 9).Span;
+                if (!allocSuccess)
+                {
+                    constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                    return false;
+                }
 
                 into[0] = 0xCB;
                 BinaryPrimitives.WriteDoubleBigEndian(into[1..], value);
@@ -1928,7 +2082,12 @@ namespace Garnet.server
 
                 if (data.Length < 32)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = (byte)(0xA0 | data.Length);
                     data.CopyTo(into[1..]);
@@ -1936,7 +2095,12 @@ namespace Garnet.server
                 }
                 else if (data.Length <= byte.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(2 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 2 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xD9;
                     into[1] = (byte)data.Length;
@@ -1945,7 +2109,12 @@ namespace Garnet.server
                 }
                 else if (data.Length <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDA;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)data.Length);
@@ -1954,7 +2123,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5 + data.Length).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5 + data.Length).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDB;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)data.Length);
@@ -2045,13 +2219,24 @@ namespace Garnet.server
                 // Encode length
                 if (count <= 15)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
+
                     into[0] = (byte)(0b1001_0000 | count);
                     self.scratchBufferBuilder.MoveOffset(1);
                 }
                 else if (count <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDC;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)count);
@@ -2059,7 +2244,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDD;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)count);
@@ -2105,14 +2295,24 @@ namespace Garnet.server
                 // Encode length
                 if (count <= 15)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(1).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 1).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = (byte)(0b1000_0000 | count);
                     self.scratchBufferBuilder.MoveOffset(1);
                 }
                 else if (count <= ushort.MaxValue)
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(3).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 3).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDE;
                     BinaryPrimitives.WriteUInt16BigEndian(into[1..], (ushort)count);
@@ -2120,7 +2320,12 @@ namespace Garnet.server
                 }
                 else
                 {
-                    var into = self.scratchBufferBuilder.ViewRemainingArgSlice(5).Span;
+                    var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 5).Span;
+                    if (!allocSuccess)
+                    {
+                        constStrRegisteryIndex = self.constStrs.OutOfMemory;
+                        return false;
+                    }
 
                     into[0] = 0xDF;
                     BinaryPrimitives.WriteUInt32BigEndian(into[1..], (uint)count);
@@ -2192,7 +2397,7 @@ namespace Garnet.server
 
                 try
                 {
-                    if (!TryDecode(this, ref data, out var constStrErrId))
+                    if (!TryDecode(this, ref data, 0, out var constStrErrId))
                     {
                         return LuaWrappedError(0, constStrErrId);
                     }
@@ -2221,8 +2426,15 @@ namespace Garnet.server
             return decodedCount + 2;
 
             // Decode a msg pack
-            static bool TryDecode(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecode(LuaRunner self, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
+                if (depth > RespLimits.MaxNestingDepth)
+                {
+                    // Match Redis max decoding depth, and avoid unbounded recursion into nested arrays/maps
+                    constStrErrId = self.constStrs.FoundTooManyNested;
+                    return false;
+                }
+
                 var sigil = data[0];
                 data = data[1..];
 
@@ -2252,11 +2464,11 @@ namespace Garnet.server
                     case 0xC5: goto case 0xDA;
                     case 0xC6: goto case 0xDB;
                     // <= 15 element arrays are handled below
-                    case 0xDC: return TryDecodeMidArray(self, ref data, out constStrErrId);
-                    case 0xDD: return TryDecodeLargeArray(self, ref data, out constStrErrId);
+                    case 0xDC: return TryDecodeMidArray(self, ref data, depth, out constStrErrId);
+                    case 0xDD: return TryDecodeLargeArray(self, ref data, depth, out constStrErrId);
                     // <= 15 pair maps are handled below
-                    case 0xDE: return TryDecodeMidMap(self, ref data, out constStrErrId);
-                    case 0xDF: return TryDecodeLargeMap(self, ref data, out constStrErrId);
+                    case 0xDE: return TryDecodeMidMap(self, ref data, depth, out constStrErrId);
+                    case 0xDF: return TryDecodeLargeMap(self, ref data, depth, out constStrErrId);
 
                     default:
                         if ((sigil & 0b1000_0000) == 0)
@@ -2273,11 +2485,11 @@ namespace Garnet.server
                         }
                         else if ((sigil & 0b1111_0000) == 0b1001_0000)
                         {
-                            return TryDecodeSmallArray(self, sigil, ref data, out constStrErrId);
+                            return TryDecodeSmallArray(self, sigil, ref data, depth, out constStrErrId);
                         }
                         else if ((sigil & 0b1111_0000) == 0b1000_0000)
                         {
-                            return TryDecodeSmallMap(self, sigil, ref data, out constStrErrId);
+                            return TryDecodeSmallMap(self, sigil, ref data, depth, out constStrErrId);
                         }
 
                         self.logger?.LogError("Unexpected MsgPack sigil {sigil}", sigil);
@@ -2511,7 +2723,7 @@ namespace Garnet.server
             }
 
             // Decode an array with <= 15 items, moving past it in data and pushing it to the stack
-            static bool TryDecodeSmallArray(LuaRunner self, byte sigil, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeSmallArray(LuaRunner self, byte sigil, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Space for the temporary item
                 const int NeededStackSpace = 1;
@@ -2534,7 +2746,7 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the element onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -2547,7 +2759,7 @@ namespace Garnet.server
             }
 
             // Decode an array with <= 65,535 items, moving past it in data and pushing it to the stack
-            static bool TryDecodeMidArray(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeMidArray(LuaRunner self, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Space for the temporary item
                 const int NeededStackSpace = 1;
@@ -2571,7 +2783,7 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the element onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -2584,7 +2796,7 @@ namespace Garnet.server
             }
 
             // Decode an array with <= 4,294,967,295 items, moving past it in data and pushing it to the stack
-            static bool TryDecodeLargeArray(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeLargeArray(LuaRunner self, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Space for the temporary item
                 const int NeededStackSpace = 1;
@@ -2616,7 +2828,7 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the element onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -2629,7 +2841,7 @@ namespace Garnet.server
             }
 
             // Decode an map with <= 15 key-value pairs, moving past it in data and pushing it to the stack
-            static bool TryDecodeSmallMap(LuaRunner self, byte sigil, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeSmallMap(LuaRunner self, byte sigil, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Reserve extra space for the 
                 // Space for the temporary key & value
@@ -2655,13 +2867,13 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the key onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
 
                     // Push the value onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -2676,7 +2888,7 @@ namespace Garnet.server
             }
 
             // Decode a map with <= 65,535 key-value pairs, moving past it in data and pushing it to the stack
-            static bool TryDecodeMidMap(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeMidMap(LuaRunner self, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Reserve extra space for the 
                 // Space for the temporary key & value
@@ -2703,13 +2915,13 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the key onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
 
                     // Push the value onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -2723,7 +2935,7 @@ namespace Garnet.server
             }
 
             // Decode a map with <= 4,294,967,295 key-value pairs, moving past it in data and pushing it to the stack
-            static bool TryDecodeLargeMap(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
+            static bool TryDecodeLargeMap(LuaRunner self, ref ReadOnlySpan<byte> data, int depth, out int constStrErrId)
             {
                 // Reserve extra space for the 
                 // Space for the temporary key & value
@@ -2758,13 +2970,13 @@ namespace Garnet.server
                 for (var i = 1; i <= len; i++)
                 {
                     // Push the key onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
 
                     // Push the value onto the stack
-                    if (!TryDecode(self, ref data, out constStrErrId))
+                    if (!TryDecode(self, ref data, depth + 1, out constStrErrId))
                     {
                         return false;
                     }
@@ -3145,9 +3357,287 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Push the Lua value a null reply converts to, for the RESP version the script is currently using.
+        /// <para>
+        /// Under RESP2 a null reply reaches the script as <c>false</c>; under RESP3 it reaches it as <c>nil</c>,
+        /// so a script that called <c>redis.setresp(3)</c> sees a missing key or field as <c>nil</c>.
+        /// </para>
+        /// </summary>
+        private void PushNullReply()
+        {
+            if (respServerSession.respProtocolVersion >= 3)
+            {
+                state.PushNil();
+            }
+            else
+            {
+                state.PushBoolean(false);
+            }
+        }
+
+        /// <summary>
+        /// Largest TTL in seconds the EXPIRE fast path will handle, about 3,170 years. Keeping well
+        /// inside the representable range means the fast path never has to reason about overflow;
+        /// anything larger falls through to the RESP path.
+        /// </summary>
+        private const long MaxFastPathExpireSeconds = 100_000_000_000L;
+
+        /// <summary>
+        /// Reads a <c>redis.call</c> argument off the Lua stack as a byte span, converting numbers
+        /// to their string form in place.
+        /// </summary>
+        /// <param name="stackIndex">Stack slot holding the argument.</param>
+        /// <param name="span">Receives the argument bytes, pinned for as long as the value stays on the stack.</param>
+        /// <param name="outOfMemory">Set when the failure was an allocation failure rather than a bad type.</param>
+        /// <returns>True if the slot held a string or a number.</returns>
+        private bool TryGetFastPathArg(int stackIndex, out ReadOnlySpan<byte> span, out bool outOfMemory)
+        {
+            outOfMemory = false;
+
+            var argType = state.Type(stackIndex);
+            if (argType == LuaType.String)
+            {
+                state.KnownStringToBuffer(stackIndex, out span);
+                return true;
+            }
+
+            if (argType == LuaType.Number)
+            {
+                if (!state.TryNumberToString(stackIndex, out span))
+                {
+                    outOfMemory = true;
+                    return false;
+                }
+
+                return true;
+            }
+
+            span = default;
+            return false;
+        }
+
+        /// <summary>
+        /// Pushes a value an API call left in the processor's scratch space onto the Lua stack, then releases
+        /// that space.
+        /// </summary>
+        /// <remarks>
+        /// A fast path bypasses the RESP batch boundary that resets the scratch space for every other command,
+        /// so nothing else would release it before the script ends.
+        /// </remarks>
+        /// <returns>The Lua return count: 1 on success, or the result of raising an out-of-memory error.</returns>
+        private int PushScratchValue(PinnedSpanByte value)
+        {
+            var pushed = state.TryPushBuffer(value.ReadOnlySpan);
+            respServerSession.scratchBufferAllocator.Reset();
+
+            return pushed ? 1 : LuaWrappedError(1, constStrs.OutOfMemory);
+        }
+
+        /// <summary>
+        /// Counts a command served by a fast path in the command stats and the session counters. Commands that
+        /// go through RESP dispatch are counted by <see cref="RespServerSession"/> when it processes them.
+        /// </summary>
+        private void CountCall(RespCommand cmd)
+        {
+            respServerSession.GetCommandStats?.IncrementCalls(cmd);
+            respServerSession.CountCommandProcessed(cmd);
+        }
+
+        /// <summary>
+        /// Counts a command a fast path refused for lack of ACL permission, as RESP dispatch does: in the
+        /// command stats as a rejected call, and in the session counters as a processed command.
+        /// </summary>
+        private void CountRejected(RespCommand cmd)
+        {
+            respServerSession.GetCommandStats?.IncrementRejected(cmd);
+            respServerSession.CountCommandProcessed(cmd);
+        }
+
+        /// <summary>
+        /// Whether a fast path may operate on <paramref name="key"/>. A fast path calls the storage API directly,
+        /// which does not check slot ownership, so on a clustered node the key must be one the node serves.
+        /// Otherwise the command runs through the RESP path, which verifies the key and reports the redirect.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private bool CanServeFastPathKey(RespCommand cmd, PinnedSpanByte key)
+            => respServerSession.clusterSession is null || CanServeFastPathKeyInCluster(cmd, key);
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool CanServeFastPathKeyInCluster(RespCommand cmd, PinnedSpanByte key)
+            => respServerSession.CanServeSlotForScriptKey(cmd, key);
+
+        /// <summary>
+        /// Serves <c>HGET key field</c> through the storage API. The arguments are on the Lua stack.
+        /// </summary>
+        /// <returns>
+        /// True if the command was served and <paramref name="luaReturn"/> holds the Lua return count; false if
+        /// the command must run through the RESP path, which reports errors a fast path cannot.
+        /// </returns>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryRunHashGet<TGarnetApi>(ref TGarnetApi api, out int luaReturn)
+            where TGarnetApi : IGarnetApi
+        {
+            if (!respServerSession.CheckACLPermissions(RespCommand.HGET))
+            {
+                CountRejected(RespCommand.HGET);
+                luaReturn = LuaWrappedError(1, constStrs.ErrNoPerm);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(2, out var hashKeySpan, out var hashKeyOom))
+            {
+                luaReturn = LuaWrappedError(1, hashKeyOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(3, out var fieldSpan, out var fieldOom))
+            {
+                luaReturn = LuaWrappedError(1, fieldOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            // Spans are (implicitly) pinned since they're actually on the Lua stack
+            var hashKey = PinnedSpanByte.FromPinnedSpan(hashKeySpan);
+
+            // The scalar hash API treats an empty key as absent, whereas the RESP path serves it
+            // like any other key, so an empty key is left to the RESP path.
+            if (hashKeySpan.Length > 0 && CanServeFastPathKey(RespCommand.HGET, hashKey))
+            {
+                var field = PinnedSpanByte.FromPinnedSpan(fieldSpan);
+                var hashStatus = api.HashGet(hashKey, field, out PinnedSpanByte fieldValue);
+
+                if (hashStatus == GarnetStatus.OK)
+                {
+                    CountCall(RespCommand.HGET);
+                    luaReturn = PushScratchValue(fieldValue);
+                    return true;
+                }
+
+                if (hashStatus == GarnetStatus.NOTFOUND)
+                {
+                    CountCall(RespCommand.HGET);
+                    PushNullReply();
+                    luaReturn = 1;
+                    return true;
+                }
+            }
+
+            // Any other status carries an error this fast path cannot report
+            luaReturn = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Serves <c>HSET key field value</c> through the storage API. The arguments are on the Lua stack.
+        /// </summary>
+        /// <inheritdoc cref="TryRunHashGet{TGarnetApi}"/>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryRunHashSet<TGarnetApi>(ref TGarnetApi api, out int luaReturn)
+            where TGarnetApi : IGarnetApi
+        {
+            if (!respServerSession.CheckACLPermissions(RespCommand.HSET))
+            {
+                CountRejected(RespCommand.HSET);
+                luaReturn = LuaWrappedError(1, constStrs.ErrNoPerm);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(2, out var keySpan, out var keyOom))
+            {
+                luaReturn = LuaWrappedError(1, keyOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(3, out var fieldSpan, out var fieldOom))
+            {
+                luaReturn = LuaWrappedError(1, fieldOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(4, out var valueSpan, out var valueOom))
+            {
+                luaReturn = LuaWrappedError(1, valueOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            // Spans are (implicitly) pinned since they're actually on the Lua stack
+            var key = PinnedSpanByte.FromPinnedSpan(keySpan);
+
+            // An empty key is left to the RESP path, as for HGET
+            if (keySpan.Length > 0 && CanServeFastPathKey(RespCommand.HSET, key))
+            {
+                var field = PinnedSpanByte.FromPinnedSpan(fieldSpan);
+                var value = PinnedSpanByte.FromPinnedSpan(valueSpan);
+
+                if (api.HashSet(key, field, value, out var count) == GarnetStatus.OK)
+                {
+                    CountCall(RespCommand.HSET);
+                    state.PushInteger(count);
+                    luaReturn = 1;
+                    return true;
+                }
+            }
+
+            // Any other status carries an error this fast path cannot report
+            luaReturn = 0;
+            return false;
+        }
+
+        /// <summary>
+        /// Serves <c>EXPIRE key seconds</c> through the storage API. The arguments are on the Lua stack.
+        /// </summary>
+        /// <inheritdoc cref="TryRunHashGet{TGarnetApi}"/>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryRunExpire<TGarnetApi>(ref TGarnetApi api, out int luaReturn)
+            where TGarnetApi : IGarnetApi
+        {
+            if (!respServerSession.CheckACLPermissions(RespCommand.EXPIRE))
+            {
+                CountRejected(RespCommand.EXPIRE);
+                luaReturn = LuaWrappedError(1, constStrs.ErrNoPerm);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(2, out var keySpan, out var keyOom))
+            {
+                luaReturn = LuaWrappedError(1, keyOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            if (!TryGetFastPathArg(3, out var ttlSpan, out var ttlOom))
+            {
+                luaReturn = LuaWrappedError(1, ttlOom ? constStrs.OutOfMemory : constStrs.ErrBadArg);
+                return true;
+            }
+
+            // Span is (implicitly) pinned since it's actually on the Lua stack
+            var key = PinnedSpanByte.FromPinnedSpan(keySpan);
+
+            // Only take the fast path for a plainly in-range TTL, parsed as RESP dispatch parses it. A
+            // malformed, negative or extreme value falls through to the RESP path, which reports it correctly.
+            if (ParseUtils.TryReadLong(PinnedSpanByte.FromPinnedSpan(ttlSpan), out var seconds) &&
+                seconds >= 0 && seconds <= MaxFastPathExpireSeconds &&
+                CanServeFastPathKey(RespCommand.EXPIRE, key))
+            {
+                var status = api.EXPIRE(key, TimeSpan.FromSeconds(seconds), out var timeoutSet, out var error);
+
+                if (!error && (status == GarnetStatus.OK || status == GarnetStatus.NOTFOUND))
+                {
+                    CountCall(RespCommand.EXPIRE);
+                    state.PushInteger(status == GarnetStatus.OK && timeoutSet ? 1 : 0);
+                    luaReturn = 1;
+                    return true;
+                }
+            }
+
+            luaReturn = 0;
+            return false;
+        }
+
+        /// <summary>
         /// Entry point method for executing commands from a Lua Script
         /// </summary>
-        private unsafe int ProcessCommandFromScripting<TGarnetApi>(nint luaStatePtr, ref TGarnetApi api)
+        private unsafe int ProcessCommandFromScripting<TGarnetApi>(nint luaStatePtr, ref TGarnetApi api, bool inTransaction)
             where TGarnetApi : IGarnetApi
         {
             // 1 slot for the result (if any)
@@ -3176,11 +3666,13 @@ namespace Garnet.server
 
                 state.KnownStringToBuffer(1, out var cmdSpan);
 
-                // We special-case a few performance-sensitive operations to directly invoke via the storage API
+                // We special-case a few performance-sensitive operations to directly invoke via the storage API.
+                // Each falls through to the RESP path below whenever it cannot serve the command itself.
                 if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "SET"u8) && argCount == 3)
                 {
                     if (!respServerSession.CheckACLPermissions(RespCommand.SET))
                     {
+                        CountRejected(RespCommand.SET);
                         return LuaWrappedError(1, constStrs.ErrNoPerm);
                     }
 
@@ -3224,15 +3716,20 @@ namespace Garnet.server
                     var key = PinnedSpanByte.FromPinnedSpan(keySpan);
                     var value = PinnedSpanByte.FromPinnedSpan(valSpan);
 
-                    _ = api.SET(key, value);
+                    if (CanServeFastPathKey(RespCommand.SET, key))
+                    {
+                        _ = api.SET(key, value);
 
-                    state.PushConstantString(constStrs.Ok);
-                    return 1;
+                        CountCall(RespCommand.SET);
+                        state.PushConstantString(constStrs.Ok);
+                        return 1;
+                    }
                 }
                 else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "GET"u8) && argCount == 2)
                 {
                     if (!respServerSession.CheckACLPermissions(RespCommand.GET))
                     {
+                        CountRejected(RespCommand.GET);
                         return LuaWrappedError(1, constStrs.ErrNoPerm);
                     }
 
@@ -3256,22 +3753,66 @@ namespace Garnet.server
 
                     // Span is (implicitly) pinned since it's actually on the Lua stack
                     var key = PinnedSpanByte.FromPinnedSpan(keySpan);
-                    var status = api.GET(key, out PinnedSpanByte value);
 
-                    if (status == GarnetStatus.OK)
+                    if (CanServeFastPathKey(RespCommand.GET, key))
                     {
-                        if (!state.TryPushBuffer(value.ReadOnlySpan))
+                        var status = api.GET(key, out PinnedSpanByte value);
+
+                        if (status == GarnetStatus.OK)
                         {
-                            return LuaWrappedError(1, constStrs.OutOfMemory);
+                            CountCall(RespCommand.GET);
+                            return PushScratchValue(value);
+                        }
+
+                        if (status == GarnetStatus.NOTFOUND)
+                        {
+                            CountCall(RespCommand.GET);
+                            PushNullReply();
+
+                            return 1;
                         }
                     }
-                    else
-                    {
-                        // Redis is weird, but false instead of Nil is correct here
-                        state.PushBoolean(false);
-                    }
 
-                    return 1;
+                    // Only OK and NOTFOUND are handled here. Any other status (WRONGTYPE, MOVED) carries
+                    // an error that this fast path cannot report, so fall through to the RESP path below,
+                    // which raises it to the script as an error, as it does for every other command.
+                }
+                else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "HGET"u8) && argCount == 3 && TryRunHashGet(ref api, out var hashGetReturn))
+                {
+                    return hashGetReturn;
+                }
+                else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "HSET"u8) && argCount == 4 && TryRunHashSet(ref api, out var hashSetReturn))
+                {
+                    return hashSetReturn;
+                }
+                else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "EXPIRE"u8) && argCount == 3 && TryRunExpire(ref api, out var expireReturn))
+                {
+                    return expireReturn;
+                }
+                else if (inTransaction)
+                {
+                    if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "SCAN"u8))
+                    {
+                        // SCAN's TYPE parameter is illegal in transactions, which needs special handling right here
+
+                        // SCAN is at 1, cursor is at 2, so flags start at 3
+                        for (var i = 3; i <= argCount; i += 2)
+                        {
+                            if (state.Type(i) == LuaType.String)
+                            {
+                                state.KnownStringToBuffer(i, out var flag);
+                                if (flag.EqualsUpperCaseSpanIgnoringCase("TYPE"u8))
+                                {
+                                    return LuaWrappedError(1, constStrs.NotAllowedInTransaction);
+                                }
+                            }
+                        }
+                    }
+                    else if (AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "HCOLLECT"u8) || AsciiUtils.EqualsUpperCaseSpanIgnoringCase(cmdSpan, "ZCOLLECT"u8))
+                    {
+                        // HCOLLECT and ZCOLLECT are just not allowed period in a transaction
+                        return LuaWrappedError(1, constStrs.NotAllowedInTransaction);
+                    }
                 }
 
                 // As fallback, we use RespServerSession with a RESP-formatted input. This could be optimized
@@ -3315,6 +3856,8 @@ namespace Garnet.server
                 // This keeps the stack size down for processing the response
                 state.Pop(argCount);
 
+                // The processor session consumes one ASKING credit per command, so each script command restores the outer connection's state
+                respServerSession.SessionAsking = scriptAsking;
                 _ = respServerSession.TryConsumeMessages(request.ptr, request.length);
 
                 var response = scratchBufferNetworkSender.GetResponse();

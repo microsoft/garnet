@@ -1,6 +1,9 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Diagnostics;
+using System.Runtime.CompilerServices;
+
 namespace Tsavorite.core
 {
 #pragma warning disable IDE0065 // Misplaced using directive
@@ -10,11 +13,29 @@ namespace Tsavorite.core
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
     {
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private OperationStatus ReadCacheCopyToTail<TInput, TOutput, TContext, TSessionFunctionsWrapper>(in LogRecord srcLogRecord,
+                TSessionFunctionsWrapper sessionFunctions, ref OperationState<TInput, TOutput, TContext> operationState,
+                ref OperationStackContext<TStoreFunctions, TAllocator> stackCtx)
+            where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
+        {
+            Debug.Assert(operationState.readCopyOptions.CopyFrom == ReadCopyFrom.AllImmutable,
+                "Read-cache second-chance copying requires ReadCopyFrom.AllImmutable");
+
+            // Only hits in the read-only, second-chance region need a fresh copy. The hash-entry CAS
+            // rejects a copy if an update or another promotion changed the chain after this lookup.
+            if (operationState.readCopyOptions.CopyTo != ReadCopyTo.None
+                    && AbsoluteAddress(stackCtx.recSrc.LogicalAddress) < readcacheBase.SafeReadOnlyAddress
+                    && TryCopyToReadCache(in srcLogRecord, sessionFunctions, ref operationState, ref stackCtx))
+                return OperationStatus.SUCCESS | OperationStatus.COPIED_RECORD_TO_READ_CACHE;
+            return OperationStatus.SUCCESS;
+        }
+
         /// <summary>
-        /// Copy a record from the disk to the read cache.
+        /// Copy a record from disk, the immutable main log, or the read cache to the read-cache tail.
         /// </summary>
         /// <param name="operationState"></param>
-        /// <param name="inputLogRecord">Input log record that was IO'd from disk</param>
+        /// <param name="inputLogRecord">Source log record.</param>
         /// <param name="stackCtx">Contains the <see cref="HashEntryInfo"/> and <see cref="RecordSource{TStoreFunctions, TAllocator}"/> structures for this operation,
         ///     and allows passing back the newLogicalAddress for invalidation in the case of exceptions.</param>
         /// <param name="sessionFunctions"></param>
@@ -25,6 +46,15 @@ namespace Tsavorite.core
             where TSessionFunctionsWrapper : ISessionFunctionsWrapper<TInput, TOutput, TContext, TStoreFunctions, TAllocator>
             where TSourceLogRecord : ISourceLogRecord
         {
+            // New tags hold LogAddress.kTempInvalidAddress in HashBucketEntry.Address. Eviction skips cached records whose
+            // RecordInfo.PreviousAddress holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
+            // A fetched main-log source below hlogBase.BeginAddress may still be returned to the in-progress read, but must not be cached.
+            // Check the source as well as the head: a colliding key can keep the head in range after the source is truncated.
+            // Read-cache sources have a separate address space and must not be compared with hlogBase.BeginAddress.
+            if (readCacheInsertionsSuspended || stackCtx.hei.Address < hlogBase.BeginAddress
+                || (!stackCtx.recSrc.HasReadCacheSrc && operationState.logicalAddress < hlogBase.BeginAddress))
+                return false;
+
             var sizeInfo = new RecordSizeInfo() { FieldInfo = inputLogRecord.GetRecordFieldInfo() };
             hlog.PopulateRecordSizeInfo(ref sizeInfo);
 
@@ -41,9 +71,13 @@ namespace Tsavorite.core
             // have changed hei.entry and failed this CAS - or it already existed when the pending read completed, in
             // which case the pending-read pre-check / re-issue (see InternalContinuePendingRead) would have used it
             // instead of promoting. So a successful CAS here cannot shadow a newer value.
-            if (!stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
+            // Allocation can refresh the epoch, so recheck suspension and truncation immediately before publication.
+            // No epoch refresh occurs between this check and the CAS, preserving the index-grow suspension barrier.
+            if (readCacheInsertionsSuspended || stackCtx.hei.Address < hlogBase.BeginAddress
+                || (!stackCtx.recSrc.HasReadCacheSrc && operationState.logicalAddress < hlogBase.BeginAddress)
+                || !stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
             {
-                // Another insert won the head; abandon this copy (read-cache population is best-effort).
+                // Population is best-effort; abandon a copy that cannot be published.
                 stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
                 OnDispose(ref newLogRecord, DisposeReason.InitialWriterCASFailed);
                 newLogRecord.InfoRef.PreviousAddress = kTempInvalidAddress;     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull

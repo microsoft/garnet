@@ -30,6 +30,7 @@ namespace Garnet.cluster
 
             try
             {
+                session?.ReleaseCurrentEpoch();
                 logger?.LogTrace("CLUSTER REPLICATE {nodeid}", options.NodeId);
                 if (options.TryAddReplica)
                 {
@@ -46,7 +47,7 @@ namespace Garnet.cluster
                 // Wait for threads to agree configuration change of this node
                 if (session != null)
                 {
-                    await session.UnsafeBumpAndWaitForEpochTransitionAsync().ConfigureAwait(false);
+                    await clusterProvider.BumpAndWaitForEpochTransitionAsync().ConfigureAwait(false);
                 }
 
                 if (options.Background)
@@ -66,6 +67,10 @@ namespace Garnet.cluster
                 logger?.LogError(ex, $"{nameof(TryReplicateDisklessSyncAsync)}");
                 return (false, errorMessage);
             }
+            finally
+            {
+                session?.AcquireCurrentEpoch();
+            }
 
             return (true, errorMessage);
 
@@ -78,6 +83,9 @@ namespace Garnet.cluster
 
                 var disklessSync = clusterProvider.serverOptions.ReplicaDisklessSync;
                 GarnetClientSession gcs = null;
+                var restoredPrimary = false;
+                var attachId = Guid.NewGuid();
+                Exception attachFailure = null;
                 resetHandler ??= new CancellationTokenSource();
                 using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ctsRepManager.Token, resetHandler.Token);
                 try
@@ -122,6 +130,7 @@ namespace Garnet.cluster
 
                     // Suspend background tasks that may interfere with AOF
                     await storeWrapper.SuspendPrimaryOnlyTasksAsync().ConfigureAwait(false);
+                    ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Replication_Fail_After_Primary_Task_Drain);
 
                     // Send request to primary
                     //      Primary will initiate background task and start sending checkpoint data
@@ -148,7 +157,8 @@ namespace Garnet.cluster
                         networkPool: clusterProvider.replicationManager.GetNetworkPool,
                         tlsOptions: clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                         authUsername: clusterProvider.ClusterUsername,
-                        authPassword: clusterProvider.ClusterPassword);
+                        authPassword: clusterProvider.ClusterPassword,
+                        clientName: ReplicaAttachConnectionName.Create(ReplicaAttachConnectionName.ReplicaAttach, attachId));
 
                     // Used only for disk-based replication
                     if (!disklessSync)
@@ -156,6 +166,7 @@ namespace Garnet.cluster
 
                     await gcs.ConnectAsync((int)clusterProvider.serverOptions.ReplicaSyncTimeout.TotalMilliseconds, linkedCts.Token).ConfigureAwait(false);
 
+                    _ = OpenReplicaRecovery(attachId);
                     SyncMetadata syncMetadata = new(
                         fullSync: false,
                         originNodeRole: current.LocalNodeRole,
@@ -175,30 +186,50 @@ namespace Garnet.cluster
                 }
                 catch (Exception ex)
                 {
+                    attachFailure = ex;
+                    if (ex is TimeoutException)
+                        ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Replication_Signal_Replica_Attach_Timeout);
                     logger?.LogError(ex, $"{nameof(TryBeginReplicaSyncAsync)}");
 
-                    if (options.AllowReplicaResetOnFailure)
-                        clusterProvider.clusterManager.TryResetReplica();
+                    restoredPrimary = options.AllowReplicaResetOnFailure;
 
                     return ex.Message;
                 }
                 finally
                 {
-                    if (downgradeLock)
+#if DEBUG
+                    await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Replication_Pause_Diskless_Attach_Cleanup).ConfigureAwait(false);
+#endif
+                    await DrainReplicaRecoveryAsync(attachId, attachFailure).ConfigureAwait(false);
+                    try
                     {
-                        EndRecovery(RecoveryStatus.ReadRole, downgradeLock: true);
+                        gcs?.Dispose();
+                        recvCheckpointHandler?.Dispose();
+                        recvCheckpointHandler = null;
+                        if (!resetHandler.TryReset())
+                        {
+                            resetHandler.Dispose();
+                            resetHandler = new CancellationTokenSource();
+                        }
+                        if (restoredPrimary)
+                        {
+                            clusterProvider.clusterManager.TryResetReplica();
+                            await storeWrapper.SuspendReplicaOnlyTasksAsync().ConfigureAwait(false);
+                        }
                     }
-                    else
+                    finally
                     {
-                        EndRecovery(RecoveryStatus.NoRecovery, downgradeLock: false);
+                        try
+                        {
+                            CompleteReplicaAttach(attachId);
+                        }
+                        finally
+                        {
+                            EndRecovery(downgradeLock ? RecoveryStatus.ReadRole : RecoveryStatus.NoRecovery, downgradeLock);
+                        }
                     }
-                    gcs?.Dispose();
-                    recvCheckpointHandler?.Dispose();
-                    if (!resetHandler.TryReset())
-                    {
-                        resetHandler.Dispose();
-                        resetHandler = new CancellationTokenSource();
-                    }
+                    if (restoredPrimary)
+                        storeWrapper.StartPrimaryTasks();
                 }
                 return null;
             }
@@ -225,6 +256,11 @@ namespace Garnet.cluster
                 ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Replication_Pause_Before_Diskless_Snapshot_Recovery);
 
                 storeWrapper.appendOnlyFile.Log.Initialize(aofBeginAddress, aofTailAddress);
+
+                // The primary streams to the new tail. Clear what this replica's AOF holds above it first, so that a later
+                // recovery cannot continue from the streamed records into the history they replace.
+                if (clusterProvider.serverOptions.AofReplayClearAboveTail)
+                    storeWrapper.appendOnlyFile.Log.PrepareToAppend();
 
                 // Set DB version
                 storeWrapper.store.SetVersion(primarySyncMetadata.currentStoreVersion);

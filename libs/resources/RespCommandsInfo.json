@@ -876,7 +876,7 @@
         "Command": "CLUSTER_REPLICATE",
         "Name": "CLUSTER|REPLICATE",
         "Arity": 3,
-        "Flags": "Admin, NoAsyncLoading, Stale",
+        "Flags": "Admin, NoAsyncLoading, NoMulti, Stale",
         "AclCategories": "Admin, Dangerous, Slow"
       },
       {
@@ -893,22 +893,6 @@
         "Arity": -2,
         "Flags": "Admin, NoScript, Stale",
         "AclCategories": "Admin, Dangerous, Slow"
-      },
-      {
-        "Command": "CLUSTER_SEND_CKPT_FILE_SEGMENT",
-        "Name": "CLUSTER|SEND_CKPT_FILE_SEGMENT",
-        "IsInternal": true,
-        "Arity": 6,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
-      },
-      {
-        "Command": "CLUSTER_SEND_CKPT_METADATA",
-        "Name": "CLUSTER|SEND_CKPT_METADATA",
-        "IsInternal": true,
-        "Arity": 4,
-        "Flags": "Admin, NoMulti, NoScript",
-        "AclCategories": "Admin, Dangerous, Slow, Garnet"
       },
       {
         "Command": "CLUSTER_SETCONFIGEPOCH",
@@ -1246,6 +1230,58 @@
     "StoreType": "All"
   },
   {
+    "Command": "DELEX",
+    "Name": "DELEX",
+    "Arity": -2,
+    "Flags": "Fast, Write",
+    "FirstKey": 1,
+    "LastKey": 1,
+    "Step": 1,
+    "AclCategories": "Fast, String, Write",
+    "KeySpecifications": [
+      {
+        "BeginSearch": {
+          "TypeDiscriminator": "BeginSearchIndex",
+          "Index": 1
+        },
+        "FindKeys": {
+          "TypeDiscriminator": "FindKeysRange",
+          "LastKey": 0,
+          "KeyStep": 1,
+          "Limit": 0
+        },
+        "Flags": "RW, Access, Delete"
+      }
+    ],
+    "StoreType": "All"
+  },
+  {
+    "Command": "DELIFEQ",
+    "Name": "DELIFEQ",
+    "Arity": 3,
+    "Flags": "Fast, Write",
+    "FirstKey": 1,
+    "LastKey": 1,
+    "Step": 1,
+    "AclCategories": "Fast, String, Write",
+    "KeySpecifications": [
+      {
+        "BeginSearch": {
+          "TypeDiscriminator": "BeginSearchIndex",
+          "Index": 1
+        },
+        "FindKeys": {
+          "TypeDiscriminator": "FindKeysRange",
+          "LastKey": 0,
+          "KeyStep": 1,
+          "Limit": 0
+        },
+        "Flags": "RW, Access, Delete"
+      }
+    ],
+    "StoreType": "Main"
+  },
+  {
     "Command": "DELIFGREATER",
     "Name": "DELIFGREATER",
     "Arity": 2,
@@ -1266,6 +1302,32 @@
           "Limit": 0
         },
         "Flags": "RM, Delete"
+      }
+    ],
+    "StoreType": "Main"
+  },
+  {
+    "Command": "DIGEST",
+    "Name": "DIGEST",
+    "Arity": 2,
+    "Flags": "Fast, ReadOnly",
+    "FirstKey": 1,
+    "LastKey": 1,
+    "Step": 1,
+    "AclCategories": "Fast, Read, String",
+    "KeySpecifications": [
+      {
+        "BeginSearch": {
+          "TypeDiscriminator": "BeginSearchIndex",
+          "Index": 1
+        },
+        "FindKeys": {
+          "TypeDiscriminator": "FindKeysRange",
+          "LastKey": 0,
+          "KeyStep": 1,
+          "Limit": 0
+        },
+        "Flags": "RO, Access"
       }
     ],
     "StoreType": "Main"
@@ -2027,6 +2089,7 @@
     "Command": "GETWITHETAG",
     "Name": "GETWITHETAG",
     "Arity": 2,
+    "Flags": "ReadOnly",
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
@@ -4011,7 +4074,7 @@
     "Command": "REPLICAOF",
     "Name": "REPLICAOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -4406,7 +4469,7 @@
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
-    "AclCategories": "Transaction, Garnet"
+    "AclCategories": "Transaction, Garnet, Custom, Dangerous"
   },
   {
     "Command": "SADD",
@@ -4593,7 +4656,7 @@
     "Command": "SECONDARYOF",
     "Name": "SECONDARYOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -4711,6 +4774,7 @@
     "Command": "SETIFMATCH",
     "Name": "SETIFMATCH",
     "Arity": -4,
+    "Flags": "Write",
     "FirstKey": 1,
     "LastKey": 1,
     "Step": 1,
@@ -4931,7 +4995,7 @@
     "Command": "SECONDARYOF",
     "Name": "SLAVEOF",
     "Arity": 3,
-    "Flags": "Admin, NoAsyncLoading, NoScript, Stale",
+    "Flags": "Admin, NoAsyncLoading, NoMulti, NoScript, Stale",
     "AclCategories": "Admin, Dangerous, Slow"
   },
   {
@@ -5385,6 +5449,36 @@
     ]
   },
   {
+    "Command": "TOUCH",
+    "Name": "TOUCH",
+    "Arity": -2,
+    "Flags": "Fast, ReadOnly",
+    "FirstKey": 1,
+    "LastKey": -1,
+    "Step": 1,
+    "AclCategories": "Fast, KeySpace, Read",
+    "Tips": [
+      "request_policy:multi_shard",
+      "response_policy:agg_sum"
+    ],
+    "KeySpecifications": [
+      {
+        "BeginSearch": {
+          "TypeDiscriminator": "BeginSearchIndex",
+          "Index": 1
+        },
+        "FindKeys": {
+          "TypeDiscriminator": "FindKeysRange",
+          "LastKey": -1,
+          "KeyStep": 1,
+          "Limit": 0
+        },
+        "Flags": "RO"
+      }
+    ],
+    "StoreType": "All"
+  },
+  {
     "Command": "TTL",
     "Name": "TTL",
     "Arity": 2,
@@ -5486,7 +5580,7 @@
   {
     "Command": "VADD",
     "Name": "VADD",
-    "Arity": -1,
+    "Arity": -5,
     "Flags": "DenyOom, Write, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5511,7 +5605,7 @@
   {
     "Command": "VCARD",
     "Name": "VCARD",
-    "Arity": -1,
+    "Arity": 2,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5536,7 +5630,7 @@
   {
     "Command": "VDIM",
     "Name": "VDIM",
-    "Arity": -1,
+    "Arity": 2,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5561,7 +5655,7 @@
   {
     "Command": "VEMB",
     "Name": "VEMB",
-    "Arity": -1,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5586,7 +5680,7 @@
   {
     "Command": "VGETATTR",
     "Name": "VGETATTR",
-    "Arity": -1,
+    "Arity": 3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5611,7 +5705,7 @@
   {
     "Command": "VINFO",
     "Name": "VINFO",
-    "Arity": -1,
+    "Arity": 2,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5661,7 +5755,7 @@
   {
     "Command": "VLINKS",
     "Name": "VLINKS",
-    "Arity": -1,
+    "Arity": -3,
     "Flags": "Fast, ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5686,7 +5780,7 @@
   {
     "Command": "VRANDMEMBER",
     "Name": "VRANDMEMBER",
-    "Arity": -1,
+    "Arity": -2,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5711,7 +5805,7 @@
   {
     "Command": "VREM",
     "Name": "VREM",
-    "Arity": -1,
+    "Arity": 3,
     "Flags": "Write, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5736,7 +5830,7 @@
   {
     "Command": "VSETATTR",
     "Name": "VSETATTR",
-    "Arity": -1,
+    "Arity": 4,
     "Flags": "Fast, Write, Module",
     "FirstKey": 1,
     "LastKey": 1,
@@ -5761,7 +5855,7 @@
   {
     "Command": "VSIM",
     "Name": "VSIM",
-    "Arity": -1,
+    "Arity": -4,
     "Flags": "ReadOnly, Module",
     "FirstKey": 1,
     "LastKey": 1,

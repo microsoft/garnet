@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 using System.Threading.Tasks;
 using Garnet.common;
 using Garnet.networking;
@@ -62,6 +63,13 @@ namespace Garnet.server
         RoleInfo GetReplicaInfo();
 
         /// <summary>
+        /// Reads the replica role and its primary information from one configuration snapshot.
+        /// </summary>
+        /// <param name="info">Replica information when the captured role is a replica.</param>
+        /// <returns>True for a replica snapshot; false for a primary.</returns>
+        bool TryGetReplicaInfo(out RoleInfo info);
+
+        /// <summary>
         /// Purger buffer pool for provided manager
         /// </summary>
         /// <param name="managerType"></param>
@@ -86,6 +94,18 @@ namespace Garnet.server
         /// </summary>
         /// <returns></returns>
         bool IsReplica();
+
+        /// <summary>
+        /// Whether application writes are paused for failover.
+        /// </summary>
+        bool IsWritePaused { get; }
+
+        /// <summary>
+        /// Advances the cluster epoch and waits for active sessions to observe the transition.
+        /// </summary>
+        /// <param name="token">Cancellation token for the transition wait.</param>
+        /// <returns>True if sessions drained; false if the wait was canceled.</returns>
+        ValueTask<bool> BumpAndWaitForEpochTransitionAsync(CancellationToken token = default);
 
         /// <summary>
         /// Returns true if the given nodeId is a replica, according to the current cluster configuration.
@@ -120,6 +140,16 @@ namespace Garnet.server
         void SafeTruncateAOF(in AofAddress truncateUntil);
 
         /// <summary>
+        /// Safely truncate the primary AOF and return its published logical truncation frontier.
+        /// </summary>
+        /// <param name="truncateUntil">Requested truncation boundary.</param>
+        /// <param name="truncatedUntil">Monotonic frontier captured under the sync-driver writer lock.
+        /// This does not imply completion of physical log reclamation.</param>
+        /// <exception cref="InvalidOperationException">The local node is not a primary.</exception>
+        /// <exception cref="ObjectDisposedException">The AOF sync-driver store has been disposed.</exception>
+        void SafeTruncateAOF(in AofAddress truncateUntil, out AofAddress truncatedUntil);
+
+        /// <summary>
         /// Start cluster operations
         /// </summary>
         void Start();
@@ -128,6 +158,14 @@ namespace Garnet.server
         /// Update cluster auth (atomically)
         /// </summary>
         void UpdateClusterAuth(string clusterUsername, string clusterPassword);
+
+        /// <summary>
+        /// Notifies the cluster provider that the gossip-client configuration group changed at runtime so the
+        /// live gossip clients can be swapped for new instances built from the updated configuration. The swap
+        /// is best-effort: new work observes the replacement immediately and the previous clients are retired
+        /// gracefully in the background so their in-flight requests can drain.
+        /// </summary>
+        void OnGossipClientConfigChanged();
 
         /// <summary>
         /// Get checkpoint info

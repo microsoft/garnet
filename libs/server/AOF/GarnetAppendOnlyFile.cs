@@ -218,7 +218,7 @@ namespace Garnet.server
                             // Bound replayUntilAddress to ReplicationOffset2 to avoid replaying divergent history only if connecting replica was attached to old primary
                             if (sameHistory2 && replayUntilAddress[sublogIdx] > replicationOffset2[sublogIdx])
                                 replayUntilAddress[sublogIdx] = replicationOffset2[sublogIdx];
-                            checkpointAofBeginAddress = replayUntilAddress;
+                            checkpointAofBeginAddress[sublogIdx] = replayUntilAddress[sublogIdx];
                         }
 
                         if (!sameMainStoreCheckpointHistory)

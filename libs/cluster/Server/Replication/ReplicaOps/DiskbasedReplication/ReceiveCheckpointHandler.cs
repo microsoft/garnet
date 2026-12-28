@@ -22,72 +22,33 @@ namespace Garnet.cluster
         // Active sink (one at a time, matching the sequential protocol)
         ISnapshotDataSink activeSink;
 
+        // Received chunks an overlapped file writer may hold, queued or being written; 0 writes each chunk synchronously.
+        readonly int writeBuffers;
+        readonly bool writeBuffersConcurrently;
+
         public ReceiveCheckpointHandler(ClusterProvider clusterProvider, ILogger logger = null)
         {
             this.clusterProvider = clusterProvider;
             this.logger = logger;
+            writeBuffers = clusterProvider.serverOptions.ReplicaDiskBasedSyncWriteBuffers;
+            writeBuffersConcurrently = clusterProvider.serverOptions.ReplicaDiskBasedSyncWriteBuffersConcurrently;
             cts = new();
         }
 
         public void Dispose()
         {
+            // Cancel first so overlapped writers stop waiting; each sink's Dispose then waits for its writer to finish,
+            // so the token source is disposed only after nothing can still be waiting on it.
             cts.Cancel();
-            cts.Dispose();
             activeSink?.Dispose();
             activeSink = null;
+            cts.Dispose();
             writeSemaphore?.Dispose();
             bufferPool?.Free();
             bufferPool = null;
         }
 
-        /// <summary>
-        /// Process file segments sent from primary.
-        /// An empty data span signals end-of-stream for the current file.
-        /// </summary>
-        /// <param name="token">The checkpoint token.</param>
-        /// <param name="type">The checkpoint file type.</param>
-        /// <param name="startAddress">The start address for this chunk.</param>
-        /// <param name="data">The data to write. Empty signals end-of-stream.</param>
-        public void ProcessFileSegment(Guid token, CheckpointFileType type, long startAddress, ReadOnlySpan<byte> data)
-        {
-            clusterProvider.replicationManager.UpdateLastPrimarySyncTime();
-
-            if (data.Length == 0)
-            {
-                activeSink?.Complete();
-                activeSink = null;
-                return;
-            }
-
-            if (activeSink == null)
-            {
-                // On retry, this may reopen an existing file from a previous failed attempt.
-                // This is safe because chunks are streamed from the start, overwriting any partial data.
-                var device = clusterProvider.replicationManager.CreateCheckpointDevice(token, type);
-                bufferPool ??= new SectorAlignedBufferPool(1, (int)device.SectorSize);
-                activeSink = new FileDataSink(type, token, device, bufferPool, writeSemaphore, clusterProvider.serverOptions.ReplicaSyncTimeout, cts.Token, logger);
-            }
-
-            activeSink.WriteChunk(startAddress, data);
-
-#if DEBUG
-            ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.Replication_Timeout_On_Receive_Checkpoint);
-#endif
-        }
-
-        /// <summary>
-        /// Process checkpoint metadata transmitted from primary during replica synchronization.
-        /// </summary>
-        /// <param name="token">Checkpoint metadata token.</param>
-        /// <param name="type">Checkpoint metadata filetype.</param>
-        /// <param name="checkpointMetadata">Raw bytes of checkpoint metadata.</param>
-        public void ProcessMetadata(Guid token, CheckpointFileType type, ReadOnlySpan<byte> checkpointMetadata)
-        {
-            clusterProvider.replicationManager.UpdateLastPrimarySyncTime();
-            using var sink = new MetadataDataSink(type, token, clusterProvider);
-            sink.WriteChunk(0, checkpointMetadata);
-            sink.Complete();
-        }
+        internal void Cancel() => cts.Cancel();
 
         /// <summary>
         /// Unified entry point for receiving snapshot data from primary.
@@ -102,6 +63,10 @@ namespace Garnet.cluster
         /// <param name="type">The checkpoint file type.</param>
         /// <param name="startAddress">The start address for this chunk, or -1 for single-message payloads.</param>
         /// <param name="data">The data to write. Empty signals end-of-stream for streamed file segments.</param>
+        /// <remarks>
+        /// File chunks are acknowledged after copying and queueing, which may block while every write buffer is in use.
+        /// End-of-stream waits for every queued write, reports any write failure, and closes the file before returning.
+        /// </remarks>
         public void ProcessSnapshotData(Guid token, CheckpointFileType type, long startAddress, ReadOnlySpan<byte> data)
         {
             clusterProvider.replicationManager.UpdateLastPrimarySyncTime();
@@ -162,7 +127,10 @@ namespace Garnet.cluster
                         // This is safe because chunks are streamed from the start, overwriting any partial data.
                         var device = clusterProvider.replicationManager.CreateCheckpointDevice(token, type);
                         bufferPool ??= new SectorAlignedBufferPool(1, (int)device.SectorSize);
-                        activeSink = new FileDataSink(type, token, device, bufferPool, writeSemaphore, clusterProvider.serverOptions.ReplicaSyncTimeout, cts.Token, logger);
+                        var timeout = clusterProvider.serverOptions.ReplicaSyncTimeout;
+                        activeSink = writeBuffers > 0
+                            ? new OverlappedFileDataSink(type, token, device, bufferPool, writeBuffers, timeout, cts.Token, logger, writeBuffersConcurrently)
+                            : new FileDataSink(type, token, device, bufferPool, writeSemaphore, timeout, cts.Token, logger);
                         break;
                     default:
                         ExceptionUtils.ThrowException(new GarnetException($"{nameof(ProcessSnapshotData)} invalid startAddress for checkpoint type: {type}!"));
@@ -173,7 +141,8 @@ namespace Garnet.cluster
             activeSink.WriteChunk(startAddress, data);
 
 #if DEBUG
-            ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.Replication_Timeout_On_Receive_Checkpoint);
+            // Hold the receiving thread until released or the receive is abandoned.
+            AsyncUtils.BlockingWait(ExceptionInjectionHelper.WaitOnClearAsync(ExceptionInjectionType.Replication_Timeout_On_Receive_Checkpoint).WaitAsync(cts.Token));
 #endif
         }
     }

@@ -52,6 +52,7 @@ namespace Garnet.common
         /// High-water mark of <see cref="liveBytes"/>.
         /// </summary>
         long peakLiveBytes;
+
         /// <summary>
         /// This is the maximum allocated buffer size that the instance can support based on the number of pool levels.
         /// </summary>
@@ -67,6 +68,11 @@ namespace Garnet.common
         /// Min allocation size
         /// </summary>
         public int MinAllocationSize => minAllocationSize;
+
+        /// <summary>
+        /// Maximum allocation size retained by this pool.
+        /// </summary>
+        public int MaxAllocationSize => maxAllocationSize;
 
         /// <summary>
         /// Process-wide live-buffer budget this pool participates in. Never null; disabled for pools that
@@ -93,6 +99,11 @@ namespace Garnet.common
         /// Total out of bound allocation requests
         /// </summary>
         int totalOutOfBoundAllocations;
+
+        /// <summary>
+        /// Total native buffers accounted by <see cref="TryAcquireNativeAccounting"/>
+        /// </summary>
+        int totalNativeAllocations;
 
 #if DEBUG
         /// <summary>
@@ -190,27 +201,36 @@ namespace Garnet.common
             {
                 if (pool[level] != null)
                 {
-                    if (Interlocked.Add(ref pooledBytes, length) <= maxPooledBytes)
+                    var pooledBytesReserved = TryReservePooledBytes(length);
+                    if (pooledBytesReserved && Interlocked.Increment(ref pool[level].size) <= maxEntriesPerLevel)
                     {
-                        if (Interlocked.Increment(ref pool[level].size) <= maxEntriesPerLevel)
-                        {
-                            Array.Clear(buffer.entry, 0, length);
-                            pool[level].items.Enqueue(buffer);
-                        }
-                        else
-                        {
-                            Interlocked.Decrement(ref pool[level].size);
-                            _ = Interlocked.Add(ref pooledBytes, -length);
-                        }
+                        Array.Clear(buffer.entry, 0, length);
+                        pool[level].items.Enqueue(buffer);
                     }
-                    else
+                    else if (pooledBytesReserved)
                     {
+                        Interlocked.Decrement(ref pool[level].size);
                         _ = Interlocked.Add(ref pooledBytes, -length);
                     }
                 }
             }
             Debug.Assert(totalReferences > 0, $"Return with {totalReferences}");
             Interlocked.Decrement(ref totalReferences);
+        }
+
+        // Reserves length bytes of the idle-byte budget only if they fit. The compare-and-swap keeps pooledBytes
+        // at or below maxPooledBytes at every instant, so a concurrent return never observes a transient overshoot
+        // and drops a buffer that would have fit. A buffer that does not fit is left to the GC.
+        bool TryReservePooledBytes(int length)
+        {
+            while (true)
+            {
+                var current = Volatile.Read(ref pooledBytes);
+                if (current > maxPooledBytes - length)
+                    return false;
+                if (Interlocked.CompareExchange(ref pooledBytes, current + length, current) == current)
+                    return true;
+            }
         }
 
         /// <summary>
@@ -270,12 +290,69 @@ namespace Garnet.common
                     return page;
                 }
             }
-            var entry = new PoolEntry(size, this);
+            var entry = NewEntry(size);
             entry.source = source;
 #if DEBUG
             outstandingEntries[entry] = 0;
 #endif
             return entry;
+        }
+
+        /// <summary>
+        /// Allocate a buffer that no size class had free, releasing its accounting if the allocation fails. Kept out of <see cref="Get"/> so that
+        /// the exception handling stays off its path.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        PoolEntry NewEntry(int size)
+        {
+            try
+            {
+                return new PoolEntry(size, this);
+            }
+            catch
+            {
+                ReleaseAccounting(size);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Account for a buffer larger than <see cref="MaxAllocationSize"/>, which no size class can recycle, kept in native memory instead of a
+        /// pinned array. See <see cref="NativeReceiveBuffer"/>.
+        /// </summary>
+        /// <param name="size">Buffer size in bytes</param>
+        /// <returns>False if the pool is disposed</returns>
+        internal bool TryAcquireNativeAccounting(int size)
+        {
+            Debug.Assert(size > maxAllocationSize, "Sizes the pool can recycle should come from Get");
+            if (Interlocked.Increment(ref totalReferences) < 0)
+            {
+                Interlocked.Decrement(ref totalReferences);
+                logger?.LogError("Invalid TryAcquireNativeAccounting on disposed pool");
+                return false;
+            }
+
+            var live = Interlocked.Add(ref liveBytes, size);
+            UpdatePeakLiveBytes(live);
+            budget.OnBufferAcquired();
+            Interlocked.Increment(ref totalNativeAllocations);
+            return true;
+        }
+
+        /// <summary>
+        /// Account for a buffer from <see cref="TryAcquireNativeAccounting"/> being released.
+        /// </summary>
+        internal void ReleaseNativeAccounting(int size) => ReleaseAccounting(size);
+
+        /// <summary>
+        /// Release the accounting for a buffer that does not go back to a size class: a native one, or one that failed to allocate.
+        /// </summary>
+        void ReleaseAccounting(int size)
+        {
+            _ = Interlocked.Add(ref liveBytes, -size);
+            budget.OnBufferReleased();
+            Debug.Assert(totalReferences > 0, $"Release with {totalReferences}");
+            Interlocked.Decrement(ref totalReferences);
         }
 
         void UpdatePeakLiveBytes(long live)
@@ -300,11 +377,12 @@ namespace Garnet.common
         {
             for (var i = 0; i < numLevels; i++)
             {
-                if (pool[i] == null) continue;
+                var level = Volatile.Read(ref pool[i]);
+                if (level == null) continue;
                 // Keep trying Dequeuing until no items left to free
-                while (pool[i].items.TryDequeue(out var entry))
+                while (level.items.TryDequeue(out var entry))
                 {
-                    Interlocked.Decrement(ref pool[i].size);
+                    Interlocked.Decrement(ref level.size);
                     _ = Interlocked.Add(ref pooledBytes, -entry.entry.Length);
                 }
             }
@@ -317,48 +395,56 @@ namespace Garnet.common
         ///     As a consequence it spin waits until totalReferences goes back down to 0 and blocks any future allocations.
         ///     In DEBUG builds, logs outstanding unreturned entries after a timeout for leak diagnosis.
         /// </summary>
+        /// <remarks>Concurrent calls wait for the same teardown to complete. Purge and statistics may run during teardown.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Dispose()
         {
-#if DEBUG
-            var sw = Stopwatch.StartNew();
-            var diagnosed = false;
-#endif
-            while (totalReferences > int.MinValue &&
-                Interlocked.CompareExchange(ref totalReferences, int.MinValue, 0) != 0)
+            // The reference-count sentinel closes allocation; the lock gives teardown a single owner.
+            lock (pool)
             {
+                if (Volatile.Read(ref totalReferences) < 0)
+                    return;
 #if DEBUG
-                if (!diagnosed && sw.ElapsedMilliseconds > DisposeWaitDiagnosticMs)
-                {
-                    diagnosed = true;
-                    var remaining = totalReferences;
-                    var ownerType = (PoolOwnerType)(ownerByte >> 8);
-                    logger?.LogError("LimitedFixedBufferPool.Dispose blocked with {remaining} unreturned references (poolOwner={ownerType}). Outstanding entries:", remaining, ownerType);
-                    foreach (var kvp in outstandingEntries)
-                    {
-                        var entryBufferType = (PoolEntryBufferType)(kvp.Key.source & 0xFF);
-                        var entryOwnerType = (PoolOwnerType)((kvp.Key.source >> 8) & 0xFF);
-                        logger?.LogCritical("  Unreturned buffer: ownerType={ownerType}, bufferType={bufferType}, size={size}",
-                            entryOwnerType, entryBufferType, kvp.Key.entry.Length);
-                    }
-                }
+                var sw = Stopwatch.StartNew();
+                var diagnosed = false;
 #endif
-                Thread.Yield();
-            }
-
-            for (var i = 0; i < numLevels; i++)
-            {
-                if (pool[i] == null) continue;
-                while (pool[i].size > 0)
+                while (totalReferences > int.MinValue &&
+                    Interlocked.CompareExchange(ref totalReferences, int.MinValue, 0) != 0)
                 {
-                    while (pool[i].items.TryDequeue(out var result))
+#if DEBUG
+                    if (!diagnosed && sw.ElapsedMilliseconds > DisposeWaitDiagnosticMs)
                     {
-                        Interlocked.Decrement(ref pool[i].size);
-                        _ = Interlocked.Add(ref pooledBytes, -result.entry.Length);
+                        diagnosed = true;
+                        var remaining = totalReferences;
+                        var ownerType = (PoolOwnerType)(ownerByte >> 8);
+                        logger?.LogError("LimitedFixedBufferPool.Dispose blocked with {remaining} unreturned references (poolOwner={ownerType}). Outstanding entries:", remaining, ownerType);
+                        foreach (var kvp in outstandingEntries)
+                        {
+                            var entryBufferType = (PoolEntryBufferType)(kvp.Key.source & 0xFF);
+                            var entryOwnerType = (PoolOwnerType)((kvp.Key.source >> 8) & 0xFF);
+                            logger?.LogCritical("  Unreturned buffer: ownerType={ownerType}, bufferType={bufferType}, size={size}",
+                                entryOwnerType, entryBufferType, kvp.Key.entry.Length);
+                        }
                     }
+#endif
                     Thread.Yield();
                 }
-                pool[i] = null;
+
+                for (var i = 0; i < numLevels; i++)
+                {
+                    var level = Volatile.Read(ref pool[i]);
+                    if (level == null) continue;
+                    while (level.size > 0)
+                    {
+                        while (level.items.TryDequeue(out var result))
+                        {
+                            Interlocked.Decrement(ref level.size);
+                            _ = Interlocked.Add(ref pooledBytes, -result.entry.Length);
+                        }
+                        Thread.Yield();
+                    }
+                    Volatile.Write(ref pool[i], null);
+                }
             }
         }
 
@@ -377,13 +463,15 @@ namespace Garnet.common
                 $"peakLiveBytes={Format.MemoryBytes(Interlocked.Read(ref peakLiveBytes))}," +
                 $"pooledBytes={Format.MemoryBytes(PooledBytes)}," +
                 $"maxPooledBytes={Format.MemoryBytes(maxPooledBytes)}," +
-                $"totalOutOfBoundAllocations={totalOutOfBoundAllocations}";
+                $"totalOutOfBoundAllocations={totalOutOfBoundAllocations}," +
+                $"totalNativeAllocations={totalNativeAllocations}";
 
             var bufferStats = "";
             var totalBufferCount = 0;
             for (var i = 0; i < numLevels; i++)
             {
-                var items = pool[i] == null || pool[i].items.IsEmpty ? 0 : pool[i].items.Count;
+                var level = Volatile.Read(ref pool[i]);
+                var items = level == null || level.items.IsEmpty ? 0 : level.items.Count;
                 totalBufferCount += items;
                 bufferStats += $",{items}={Format.MemoryBytes(minAllocationSize << i)}";
             }
