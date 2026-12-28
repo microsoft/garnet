@@ -10,11 +10,11 @@ using Garnet.client;
 using Garnet.cluster;
 using Garnet.common;
 using Garnet.server;
-using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
 #if DEBUG
 using System.Linq;
+using Microsoft.Extensions.Logging.Abstractions;
 using Tsavorite.core;
 #endif
 
