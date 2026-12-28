@@ -101,7 +101,7 @@ namespace Tsavorite.core
                     {
                         // Allocation retries can refresh the epoch after CanElide. A tail allocation is above the source,
                         // so retaining the source during a newly acquired pause preserves chain address ordering.
-                        if (options.elideSourceRecord && RevivificationManager.IsPaused)
+                        if (RevivificationManager.IsPaused)
                             options.elideSourceRecord = false;
                         return true;
                     }

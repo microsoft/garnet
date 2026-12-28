@@ -23,7 +23,7 @@ namespace Tsavorite.core
         internal double revivifiableFraction;
 
         internal int revivSuspendCount = -1;
-        // Disabled revivification uses -1 as its unpaused state.
+        // Stores the starting value of revivSuspendCount for this store (-1 if revivification is disabled, 0 if enabled).
         readonly int unpausedSuspendCount = -1;
 
         public void PauseRevivification() => Interlocked.Decrement(ref revivSuspendCount);
