@@ -47,11 +47,12 @@ namespace Garnet.test.cluster
             operation?.Dispose();
             session?.Dispose();
 #if DEBUG
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
+            // Release anything still parked without re-arming, so nothing parks again while the migration winds down
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
 #endif
             try
             {
@@ -70,13 +71,6 @@ namespace Garnet.test.cluster
             finally
             {
                 context.TearDown();
-#if DEBUG
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Before_Batch_Response);
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
-                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
-#endif
             }
         }
 
@@ -353,7 +347,7 @@ namespace Garnet.test.cluster
             await WaitForPauseAsync(ExceptionInjectionType.Migration_Before_Batch_Response, cancellationToken);
             Assert.That(operation.BatchKeys, Is.SameAs(collection));
             Assert.That(operation.BatchKeys.Count, Is.EqualTo(collectionBatchSize));
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
             Assert.That(await migration.WaitAsync(cancellationToken), Is.True);
             Assert.That(operation.BatchKeys, Is.SameAs(collection));
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
@@ -449,7 +443,7 @@ namespace Garnet.test.cluster
             Assert.That(await source.ExecuteAsync("SET", Key(pendingKey), "updated-before-scan")
                 .WaitAsync(cancellationToken), Is.EqualTo("OK"));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
             context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
             Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(keyCount.ToString()));
@@ -475,7 +469,7 @@ namespace Garnet.test.cluster
             Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
 
             // The waiting writer must release its epoch, or the barrier before deleting the batch never completes.
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
             var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
             Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
 
@@ -513,7 +507,7 @@ namespace Garnet.test.cluster
                 : writer.ExecuteAsync("PEXPIRE", vectorSet, "1");
             Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
             context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
             var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
             Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
@@ -549,7 +543,7 @@ namespace Garnet.test.cluster
             var write = writer.ExecuteAsync("SET", Key(0), "updated-during-namespace-pass");
             Assert.That(await Task.WhenAny(write, Task.Delay(500, cancellationToken)), Is.Not.SameAs(write));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
             Assert.That(await migrate.WaitAsync(cancellationToken), Is.EqualTo("OK"));
             var redirect = Assert.ThrowsAsync<Exception>(async () => await write.WaitAsync(cancellationToken));
             Assert.That(redirect.Message, Does.StartWith("ASK"));
@@ -576,7 +570,7 @@ namespace Garnet.test.cluster
             Assert.That(await source.ExecuteAsync("PERSIST", Key(KeySendBatchSize + 5)), Is.EqualTo("1"));
             Assert.That(await source.ExecuteAsync("SET", Key(KeySendBatchSize + 6), "updated"), Is.EqualTo("OK"));
 
-            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Before_Batch_Response);
             Assert.That(await migration.WaitAsync(cancellationToken), Is.True);
 
             Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));

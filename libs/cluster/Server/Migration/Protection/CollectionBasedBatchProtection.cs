@@ -14,7 +14,7 @@ namespace Garnet.cluster
     /// protection is released. <see cref="CollectionBasedKeyProtectionPolicy"/> decides client requests from it, with an existence check for ownership.
     /// </summary>
     /// <remarks>
-    /// The protocol of the former MigrationBatch sketch, behind <see cref="IMigrationBatchProtection{TSelf}"/>.
+    /// The default <see cref="IMigrationBatchProtection{TSelf}"/> (<see cref="MigrationProtectionType.CollectionBased"/>).
     /// It needs no log range, so it serves MIGRATE ... SLOTS and MIGRATE ... KEYS.
     /// </remarks>
     /// <typeparam name="TFilter">Membership filter, stored inline.</typeparam>

@@ -176,10 +176,6 @@ namespace Garnet
         [Option("migrate-key-send-batch-size", Required = false, HelpText = "Maximum keys collected per slot migration batch (1024-262143). Network buffers may split a batch into smaller sends.")]
         public int MigrateKeySendBatchSize { get; set; }
 
-        [OptionValidation]
-        [Option("use-scan-ahead-migration", Required = false, HelpText = "DEPRECATED: ignored. Slot migration always scans the next batch after the current batch is shipped and deleted.")]
-        public bool? UseScanAheadMigration { get; set; }
-
         [MemorySizeValidation(isRequired: false)]
         [Option("migrate-send-buffer-size", Required = false, HelpText = "Migration client send-buffer size, independent of log page size (rounds down to a power of 2; at least 1k and below 2g). Defaults to log page size. Larger records are chunked.")]
         public string MigrationSendBufferSize { get; set; }
@@ -862,9 +858,6 @@ namespace Garnet
                 logger?.LogWarning("The --use-native-device-linux option is deprecated. Please use --device-type Native instead.");
                 DeviceType = DeviceType.Native;
             }
-
-            if (UseScanAheadMigration.GetValueOrDefault())
-                logger?.LogWarning("The --use-scan-ahead-migration option is deprecated and ignored.");
 
             var deviceType = GetDeviceType(logger);
 

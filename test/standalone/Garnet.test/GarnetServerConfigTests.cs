@@ -416,20 +416,6 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
-        [TestCase(true)]
-        [TestCase(false)]
-        public void DeprecatedScanAheadMigrationOptionIsAccepted(bool enabled)
-        {
-            // Existing command lines and garnet.conf files that still set the option must keep parsing.
-            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--use-scan-ahead-migration", enabled.ToString()],
-                out var options, out _, out _, out _, silentMode: true), Is.True);
-            Assert.That(options.GetServerOptions(), Is.Not.Null);
-
-            var json = JsonSerializer.Serialize(new { UseScanAheadMigration = enabled });
-            Assert.That(TryParseGarnetConfOptions(json, out options, out _, out _), Is.True);
-            Assert.That(options.GetServerOptions(), Is.Not.Null);
-        }
-
         [TestCase(1, true)]
         [TestCase(4, true)]
         [TestCase(64, true)]

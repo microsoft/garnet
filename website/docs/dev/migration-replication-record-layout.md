@@ -15,7 +15,7 @@ one buffer) forms.
 >   (`NetworkClusterMigrate` / `NetworkClusterSync`, `CompleteChunkedRecordReassembly`).
 > - `libs/server/MigrationChunkWriterAccumulator.cs` / `libs/server/Storage/Functions/UnifiedStore/ReadMethods.cs` — migration's
 >   in-epoch capture (`HandleMigrate` fills the accumulator + inline portion).
-> - `libs/cluster/Server/Migration/MigrateSessionCommonUtils.cs` — migration send (per-key `Read_UnifiedStore`, assemble the
+> - `libs/cluster/Server/Migration/MigrateSession/MigrateSession.CommonUtils.cs` — migration send (per-key `Read_UnifiedStore`, assemble the
 >   captured pieces, `WriteOrSend*RecordAsync`).
 > - `libs/cluster/Server/Replication/PrimaryOps/DisklessReplication/ReplicationSnapshotIterator.cs` — replication send (`StoreSnapshotIterator.Reader` / `WriteRecord` / fan-out).
 > - `libs/storage/Tsavorite/cs/src/core/Allocator/ObjectSerialization/ChunkedRecordConstants.cs` — the continuation flag.
@@ -430,7 +430,7 @@ Migration and replication differ on write; they share the receive path. The reco
 - `MigrateSession.TransmitKeysAsync()`
   - *`MigrateOperation.cs`; iterate the keys being migrated*
   - `WriteOrSendRecordAsync(key)`
-    - *`MigrateSessionCommonUtils.cs`*
+    - *`MigrateSession.CommonUtils.cs`*
     - `BasicGarnetApi.Read_UnifiedStore(key)` → `HandleMigrate(srcLogRecord)`
       - *`UnifiedStore/ReadMethods.cs`; capture the record's pieces in-epoch (a migrating key is not locked, so its value may change concurrently)*
       - `DiskLogRecord.SerializeInlinePortionForMigration()`

@@ -2665,10 +2665,10 @@ and restores from the snapshot files at the expected paths.
 ### E. Key Migration (Cluster Slot Migration)
 
 > **Reference files:**
-> - `libs/cluster/Server/Migration/MigrateSession.RangeIndex.cs` — `TransmitRangeIndexAsync` and `MigrateRangeIndexKeysAsync`
-> - `libs/cluster/Server/Migration/MigrateScanFunctions.cs` — scan-time RI key detection
-> - `libs/cluster/Server/Migration/MigrateSessionSlots.cs` — SLOTS path orchestration
-> - `libs/cluster/Server/Migration/MigrateSessionKeys.cs` — KEYS path orchestration
+> - `libs/cluster/Server/Migration/MigrateSession/MigrateSession.RangeIndex.cs` — `TransmitRangeIndexAsync` and `MigrateRangeIndexKeysAsync`
+> - `libs/cluster/Server/Migration/MigrateSession/MigrateOperation/MigrateScanFunctions.cs` — scan-time RI key detection
+> - `libs/cluster/Server/Migration/MigrateSession/MigrateSession.Slots.cs` — SLOTS path orchestration
+> - `libs/cluster/Server/Migration/MigrateSession/MigrateSession.Keys.cs` — KEYS path orchestration
 > - `libs/server/Resp/RangeIndex/RangeIndexChunkedSerializer.cs` — pure state-machine serializer (no I/O)
 > - `libs/server/Resp/RangeIndex/RangeIndexMigrationReader.cs` — async wrapper that reads file data
 > - `libs/server/Resp/RangeIndex/RangeIndexChunkedDeserializer.cs` — stateful deserializer with file I/O
@@ -2841,54 +2841,32 @@ generic slot verification layer (`CanServeSlot` → `NetworkMultiKeySlotVerify`)
 extracts the key, hashes it to a slot, and checks migration state — no special code is
 needed inside the RI command handlers.
 
-When a slot is in `MIGRATING` state, `CanOperateOnKey` calls
-`migrationManager.CanAccessKey(key, slot, readOnly)`, which probes each worker's batch protection.
-Behavior depends on the published batch state:
+When a slot is in `MIGRATING` state, slot verification calls `MigrationManager.WaitForKeyAccess`, which asks the
+configured key protection policy (`CollectionBasedKeyProtectionPolicy` by default) whether the key can be served. The policy
+first probes each migrate operation's published batch state, then checks whether the key still exists on the source:
 
 | Batch State | Read commands (RI.GET, RI.SCAN…) | Write commands (RI.SET, RI.CREATE…) |
 |---|---|---|
-| `Idle` | ✅ Allowed | ✅ Allowed |
-| `Transmitting` | ✅ Allowed | ❌ **Returns `-TRYAGAIN`** |
-| `Deleting` | ❌ Returns `-TRYAGAIN` | ❌ Returns `-TRYAGAIN` |
+| `Idle` | ✅ Served if the key exists here, `-ASK` otherwise | ✅ Served if the key exists here, `-ASK` otherwise |
+| `Transmitting` | ✅ Served | ⏳ Waits for the batch |
+| `Deleting` | ⏳ Waits for the batch | ⏳ Waits for the batch |
 
-During the `Transmitting` phase — while the CPR snapshot is being taken and streamed —
-write commands return a `-TRYAGAIN` error immediately, signaling the client to retry later.
-Read commands remain unblocked during transmission. During the `Deleting` phase, both reads
-and writes return `-TRYAGAIN`.
+During the `Transmitting` phase, while the CPR snapshot is taken and streamed, writes to the
+batch's keys wait and reads are served. During the `Deleting` phase, reads and writes both wait.
+A waiting request releases its session epoch, so the migration's epoch barriers can complete,
+and retries with backoff (CPU-local spinning, then sleeps from 1 ms to 16 ms). Once the batch is
+released the key no longer exists on the source, so the request gets `-ASK` to the target.
+If the cluster configuration changed while it waited, slot verification starts over.
 
-**Why TRYAGAIN instead of spin-wait.** The default Garnet behavior for regular keys during
-migration is to spin-wait (`Thread.Yield()` in a loop). This is acceptable for regular keys
-because individual key transmission is fast. However, RangeIndex migration can take
-significantly longer — the BfTree must be snapshotted via CPR and streamed as chunked data.
-A long spin-wait has cascading effects on multiplexed clients like StackExchange.Redis:
+`-TRYAGAIN` is returned only for multi-key requests whose keys span slots in different states,
+as in Redis.
 
-- SE.Redis uses a single TCP connection with pipelined commands in FIFO order.
-- If the server spin-waits on command A, **all subsequent pipelined commands on that
-  connection also stall** — even for unrelated keys.
-- SE.Redis has a per-connection `SyncTimeout` (default 5s) / `AsyncTimeout`. Commands
-  exceeding the timeout are faulted with `TimeoutException` on the client side, but the
-  server-side command **continues executing** (fire-and-forget after timeout).
-- If nothing is read from the pipe for 4× the timeout (~20s), SE.Redis detects a "dead
-  socket" and **kills the connection entirely**, triggering a reconnect.
-
-Returning `-TRYAGAIN` avoids these problems: the response is immediate, the pipeline stays
-unblocked, and the client can implement retry logic with backoff.
-
-> **TRYAGAIN in the Redis protocol.** `-TRYAGAIN` is an official Redis cluster error
-> (see `cluster.c:1466`). Redis uses it for multi-key commands during migration when some
-> keys exist locally and some have already migrated — the command cannot be served atomically.
-> Our use extends this semantics: the key exists, but it cannot be served right now because
-> it is being serialized for migration. The error message and retry semantics are the same.
->
-> **Client handling.** SE.Redis does not auto-retry on TRYAGAIN — it surfaces as a
-> `RedisServerException("TRYAGAIN ...")` that the application must catch and retry manually.
-> This is consistent with Redis behavior for TRYAGAIN (no client auto-retries it).
->
-> **Comparison with Redis.** Redis is single-threaded, so migration and client commands are
-> naturally serialized — no spin-wait or TRYAGAIN is needed for single-key operations.
-> When a slot is `MIGRATING`, Redis serves the request if the key exists locally and returns
-> `-ASK` redirect if it doesn't. Redis only returns `-TRYAGAIN` for multi-key commands where
-> some keys have already migrated.
+> **Known limitation: long waits.** A RangeIndex batch stays protected for the whole snapshot and
+> stream, which can take much longer than an ordinary batch. The waiting request holds its network
+> thread, and with multiplexed clients such as StackExchange.Redis it stalls every command pipelined
+> behind it on the same connection. Long enough waits can exceed the client's `SyncTimeout` /
+> `AsyncTimeout`, or trip its dead-socket detection and force a reconnect. Bounding the wait and
+> returning `-TRYAGAIN` once it is exceeded would avoid this, but is not implemented.
 
 #### Failure modes
 
@@ -2940,7 +2918,7 @@ trees (scan not supported). Future fix: use `StorageBackend::Memory` with
 |---|---|---|
 | NEW | `libs/server/Resp/RangeIndex/RangeIndexManager.Persistence.cs` | `DisposeRecord` handler, `OnSnapshotRecord` handler, snapshot path derivation |
 | NEW | `libs/server/Resp/RangeIndex/RangeIndexManager.Migration.cs` | Source: `SnapshotForMigration()`, `SnapshotRangeIndexAndCreateReader()`, `GetRangeIndexKeysForMigration()`, `DeriveTempMigrationPath()`. Destination: `PublishMigratedIndex()`, `KeyExists()`. `DefaultMigrationChunkSize` const, nested `PublishMigratedIndexResult` enum. |
-| NEW | `libs/cluster/Server/Migration/MigrateSession.RangeIndex.cs` | Source-side driver: `TransmitRangeIndexAsync()` (snapshot → chunk stream → flush+ACK) and `MigrateRangeIndexKeysAsync()` (batch-protected cycle). |
+| NEW | `libs/cluster/Server/Migration/MigrateSession/MigrateSession.RangeIndex.cs` | Source-side driver: `TransmitRangeIndexAsync()` (snapshot → chunk stream → flush+ACK) and `MigrateRangeIndexKeysAsync()` (batch-protected cycle). |
 | NEW | `libs/server/Resp/RangeIndex/RangeIndexChunkedSerializer.cs` | Pure state-machine serializer (no I/O); `MinChunkSize` const. |
 | NEW | `libs/server/Resp/RangeIndex/RangeIndexMigrationReader.cs` | Async wrapper that reads snapshot file data and frames it via the serializer. |
 | NEW | `libs/server/Resp/RangeIndex/RangeIndexChunkedDeserializer.cs` | Stateful deserializer with file I/O; validates checksum, exposes `Key`/`Stub`/`TempPath`. |
@@ -2950,10 +2928,10 @@ trees (scan not supported). Future fix: use `StorageBackend::Memory` with
 | MOD | `libs/cluster/Server/Replication/CheckpointFileType.cs` | Add `RANGEINDEX_SNAPSHOT` enum value |
 | MOD | `libs/cluster/Server/Replication/PrimaryOps/ReplicaSyncSession.cs` | Send BfTree snapshot files during replica sync |
 | MOD | `libs/cluster/Session/RespClusterMigrateCommands.cs` | Destination dispatcher: route `SerializedRangeIndexStream` records to `RangeIndexMigrationReceiveState` (protocol-ordered). |
-| MOD | `libs/cluster/Server/Migration/MigrateOperation.cs` | Add `rangeIndexKeysToMigrate` set, `RangeIndexKeys`, `AddRangeIndexKey`, `DeleteRangeIndex`. Mirrors the Vector Set hooks. |
-| MOD | `libs/cluster/Server/Migration/MigrateSessionSlots.cs` | SLOTS path: after the scan workers finish and the Vector Set drain, run `MigrateRangeIndexKeysAsync` over the discovered RI keys. |
-| MOD | `libs/cluster/Server/Migration/MigrateSessionKeys.cs` | KEYS path: discover RI keys via `GetRangeIndexKeysForMigration`, skip them in `TransmitKeysAsync`, transmit each via `TransmitRangeIndexAsync`, then mark for deletion. |
-| MOD | `libs/cluster/Server/Migration/MigrateScanFunctions.cs` | `Reader`: detect `RangeIndexRecordType` and call `mo.AddRangeIndexKey(key.ToArray())` instead of shipping the record verbatim. |
+| MOD | `libs/cluster/Server/Migration/MigrateSession/MigrateOperation/MigrateOperation.cs` | Add `rangeIndexKeysToMigrate` set, `RangeIndexKeys`, `AddRangeIndexKey`, `DeleteRangeIndex`. Mirrors the Vector Set hooks. |
+| MOD | `libs/cluster/Server/Migration/MigrateSession/MigrateSession.Slots.cs` | SLOTS path: after the scan workers finish and the Vector Set drain, run `MigrateRangeIndexKeysAsync` over the discovered RI keys. |
+| MOD | `libs/cluster/Server/Migration/MigrateSession/MigrateSession.Keys.cs` | KEYS path: discover RI keys via `GetRangeIndexKeysForMigration`, skip them in `TransmitKeysAsync`, transmit each via `TransmitRangeIndexAsync`, then mark for deletion. |
+| MOD | `libs/cluster/Server/Migration/MigrateSession/MigrateOperation/MigrateScanFunctions.cs` | `Reader`: detect `RangeIndexRecordType` and call `mo.AddRangeIndexKey(key.ToArray())` instead of shipping the record verbatim. |
 | MOD | `libs/client/ClientSession/GarnetClientSessionIncremental.cs` | Add `MigrationRecordSpanType.SerializedRangeIndexStream = 4`. |
 | MOD | `libs/server/Resp/RangeIndex/RangeIndexManager.cs` | Make `RangeIndexRecordType` and migration entry points `public` — they are called from `Garnet.cluster`, which is a separate assembly without `InternalsVisibleTo`. |
 
