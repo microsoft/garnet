@@ -5679,6 +5679,31 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// SETRANGE past the end of a value that was shortened in place pads with zeros, not with the bytes left behind it in the record.
+        /// </summary>
+        [Test]
+        public void SetRangeZeroPadsShortenedValue([Values] bool withExpiry)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var key = "setRangeKey";
+            var maxTtl = TimeSpan.FromSeconds(100);
+            var expiry = withExpiry ? new Expiration(maxTtl) : Expiration.Default;
+            ClassicAssert.IsTrue(db.StringSet(key, "hello-world", expiry));
+            ClassicAssert.IsTrue(db.StringSet(key, "hi", expiry));
+
+            ClassicAssert.AreEqual(9, (long)db.StringSetRange(key, 8, "X"));
+            ClassicAssert.AreEqual("hi\0\0\0\0\0\0X", (string)db.StringGet(key));
+
+            // The expiry is stored right after the value, so it moves when the value grows
+            var ttl = db.KeyTimeToLive(key);
+            ClassicAssert.AreEqual(withExpiry, ttl.HasValue);
+            if (withExpiry)
+                ClassicAssert.IsTrue(ttl.Value > TimeSpan.Zero && ttl.Value <= maxTtl);
+        }
+
+        /// <summary>
         /// APPEND rejects a result longer than the maximum string size, as SETRANGE does, and leaves the value unchanged.
         /// </summary>
         [Test]
