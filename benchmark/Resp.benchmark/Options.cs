@@ -90,6 +90,15 @@ namespace Resp.benchmark
         [Option("dynamic-shards", Default = false, HelpText = "Enable Online ClusterBench slot ownership updates and one bounded MOVED/ASK replay with GarnetClient or SERedis. Uses uniform slot and key sampling.")]
         public bool DynamicShards { get; set; }
 
+        [Option("migration-frequency-seconds", Default = 0, HelpText = "Online ClusterBench (Garnet only): wake the migration driver at this interval; if the previous migration finished, start a random MIGRATE SLOTS. Enables dynamic shards; 0 disables migrations. Keep well below --runtime.")]
+        public int MigrationFrequencySeconds { get; set; }
+
+        [Option("migrate-slot-count", Default = 4, HelpText = "Maximum number of populated slots moved together in each scheduled migration.")]
+        public int MigrateSlotCount { get; set; } = 4;
+
+        [Option("migration-timeout-ms", Default = 60000, HelpText = "Deadline for each scheduled migration, from issuing MIGRATE until both primaries confirm the new owner. Also passed to MIGRATE as its timeout.")]
+        public int MigrationTimeoutMs { get; set; } = 60000;
+
         [Option("online-request-timeout-ms", Default = 30000, HelpText = "Total deadline for a dynamic-shard Online request, including redirect connection setup and its single replay.")]
         public int OnlineRequestTimeoutMs { get; set; } = 30000;
 
@@ -152,27 +161,6 @@ namespace Resp.benchmark
 
         [Option("cluster-bench", Required = false, Default = false, HelpText = "Enable cluster benchmark mode. Distributes workload across discovered cluster shards.")]
         public bool ClusterBench { get; set; }
-
-        [Option("migration-workload-directory", HelpText = "Controlled cluster migration workload: existing numeric keys, atomic phase requests, traces and validation.")]
-        public string MigrationWorkloadDirectory { get; set; }
-
-        [Option("migration-dataset", HelpText = "Initial shard/slot manifest for the fixed-worker GarnetClientSession migration workload.")]
-        public string MigrationDataset { get; set; }
-
-        [Option("migration-client-index", Default = 0, HelpText = "Zero-based client index for disjoint fixed-worker migration key partitions.")]
-        public int MigrationClientIndex { get; set; }
-
-        [Option("migration-client-count", Default = 1, HelpText = "Number of fixed-worker migration client processes.")]
-        public int MigrationClientCount { get; set; }
-
-        [Option("migration-target", HelpText = "Second primary address for the controlled SERedis migration workload.")]
-        public string MigrationTarget { get; set; }
-
-        [Option("migration-request-timeout-ms", Default = 10000, HelpText = "Request timeout for controlled migration traffic.")]
-        public int MigrationRequestTimeoutMs { get; set; }
-
-        [Option("migration-profile-every", Default = 1000, HelpText = "Profile one logical operation in this many for sampled redirect accounting.")]
-        public int MigrationProfileEvery { get; set; }
 
         [Option("replica-ops-percent", Required = false, Default = 0, HelpText = "Percentage of operations routed to replicas (0-100). For write ops (SET, MSET), generates corresponding reads (GET, MGET) for the same keys and routes them to replicas. Actual: X% writes to primary, (100-X)% reads split between replica/primary based on this percentage.")]
         public int ReplicaOpsPercent { get; set; }

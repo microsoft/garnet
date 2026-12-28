@@ -12,8 +12,6 @@ remain in their existing locations.
 | `preload.conf` | Native benchmark profile, defaulting to 256-byte values; the runner generates per-size/worker copies |
 | `throughput.ps1` | Linux-client coordinator for the faster pipelining/buffer/worker matrix |
 | `sample-nic.ps1` | Route-selected 100 ms directional NIC counters |
-| `foreground.ps1` | Shared foreground pass orchestration and phase-aware evidence summaries |
-| `validation.ps1` | Foreground validation policy and per-transfer cardinality evidence checks |
 
 Both servers use the shared
 [`garnet-cluster-diskless.conf`](../../02-platform/tools/config/garnet/garnet-cluster-diskless.conf).
@@ -30,6 +28,11 @@ These are opt-in experimental workflows, not the default ClusterBench workload.
 the older contract. Neither runner adds these capabilities to the deployed server.
 The benchmark-only scan-ahead toggle and wire counters described below require
 separately instrumented builds.
+
+These runners measure migration throughput on an otherwise idle cluster. To
+migrate slots while a client workload runs, use the Online ClusterBench
+`--migration-frequency-seconds` option described in the
+[Resp.benchmark README](../../../Resp.benchmark/README.md#online-migration-workload).
 
 ## Faster pipelining comparison
 
@@ -129,95 +132,6 @@ have a bounded 180-second timeout to accommodate full-log scans.
 The coordinator flushes their data and stops only the server/sampler processes
 it starts. Existing unrelated services must be stopped explicitly beforehand.
 Results are written locally on the client and remote logs are retrieved on exit.
-
-## Controlled foreground helpers
-
-### Fixed-worker Valkey/Garnet comparison
-
-`Resp.benchmark --migration-workload-directory <directory> --migration-dataset <manifest>`
-selects a separate fixed-worker `GarnetClientSession` workload. The manifest is a
-JSON array of initial `{ Address, Port, StartSlot, EndSlot }` shards covering all
-16,384 slots. Keys are exactly eight printable ASCII bytes, distributed across
-every initial slot, with a checked base-62 suffix capacity. `DbSize` is the
-number of keys **per initial primary**, and the manifest stays unchanged when
-slots move.
-
-Use `UseFixedWorkerPool=true`, `NumThreads=[64]`, `BatchSize=[64]`,
-`Client=GarnetClientSession`, `KeyLength=8`, `ValueLength=1024`,
-`OpWorkload=[GET,SET]`, and `OpPercent=[95,5]` or `[50,50]`. Set
-`MigrationClientCount` and zero-based `MigrationClientIndex` identically for
-preload and foreground traffic. Preload requires one process per initial shard
-with `SkipLoad=false`; foreground traffic uses `SkipLoad=true`. Each foreground
-worker owns a disjoint key partition across all clients.
-
-Every response is checked. `MOVED` updates the shared slot routing table; `ASK`
-retries use `ASKING` without changing permanent ownership. Other errors and
-timeouts fail the run rather than count as successful throughput. Paused phase
-validation checks retained acknowledged writes, including their version tokens.
-Binary traces record logical issue-to-observed-reply latency, including redirects
-and client scheduling. Exact UTC issue windows use the existing trace analyzer;
-percentiles must be merged from histogram bins, never averaged.
-
-`valkey.ps1` runs on a Linux coordinator after binaries and the manifests have
-been staged. `-Action Setup` creates six primaries and six dedicated replicas.
-`-Action Run -Load` preloads the configured dataset, warms up migration, and
-measures three disjoint atomic migration pairs under both mixes, returning slots
-between passes. `-KeyCount 104857600` is 100 GiB of **values** per primary, plus
-keys and server overhead. Slots moved per source are the first
-`floor(initialSlotCount / 10)`, so useful migration bytes are determined exactly
-from the key layout. Values are 1,024 bytes throughout.
-
-Validate the workflow with a small dataset before full-size measurements, for
-example `-KeyCount 1048576 -WindowSeconds 2 -Repetitions 3` (1 GiB of values
-per primary). A separate root and manifest port allow an isolated validation
-cluster alongside a loaded experiment. All shards must use the same port.
-Publish control files with atomic replacement; readers tolerate an absent
-mailbox but reject malformed requests. The coordinator checks client liveness
-while waiting for phase acknowledgements.
-
-The inventory contains `Shards` as above, twelve `Servers` entries ordered as six
-primaries then their corresponding replicas, and six `Clients` entries; each
-server/client entry contains `Vm` and private `Address`. All paths are under
-`-Root`, including `bin/valkey-server`, `bin/valkey-cli`, `client/Resp.benchmark.dll`,
-`sample-nic.ps1`, `valkey-dataset.json`, and `valkey-inventory.json`. Two clients
-on the same VM use non-overlapping 64-vCPU affinity sets. Hosts must allow private
-TCP ports 7000/17000, provide passwordless inter-host SSH, and have the documented
-TCP/file-descriptor/THP tuning applied before execution.
-
-The runner retains effective server configurations, replication offsets,
-cardinality and ownership checks, atomic migration job states, workload histograms,
-100-ms data-NIC samples and failure evidence. Diskless replication receive uses
-`flush-before-load`: this is a disposable benchmark cluster, **not** a durable
-production profile. `-FlushExperimentData` explicitly removes data only from the
-declared experiment primaries. Never point it at a shared cluster.
-
-`Resp.benchmark --migration-workload-directory <directory>` enables the separate
-controlled workload implemented by `ClusterMigrationWorkload`. It requires online
-cluster SERedis traffic, `--skipload`, GET/SET percentages, `--itp 1`, numeric
-eight-byte keys, 2,048-byte values, and `--migration-target <second-primary>`.
-TLS and replica traffic are not supported. Each worker awaits one request at a
-time; these results are not interchangeable with pipelined LightClient results.
-
-`foreground.ps1` and `validation.ps1` are helpers for a coordinator that supplies
-workload control and transfer operations. Neither `run.ps1` nor `throughput.ps1`
-launches this foreground workload automatically. The helpers' bandwidth summaries
-assume the fixed key/value layout above.
-
-### Measurement windows
-
-The concurrent-workload harness runs one baseline window before all measured
-forward migrations and one recovery window immediately after the final measured
-forward migration, before its return transfer. Each window defaults to 30 seconds.
-Intermediate passes retain their preconditioning, exact migration-overlap
-accounting, request draining, and source/target DBSIZE checks, but do not repeat
-baseline or recovery windows.
-
-Each updated case records `Mode=OncePerCase` in `measurement-windows.json` and
-retains `foreground-baseline.json` and `foreground-recovery.json` alongside the
-per-pass migration replies. `Get-ForegroundSummary` requires both complete windows
-and aggregates each exactly once. Historical cases without this metadata retain
-their original per-pass phase interpretation. Keep the phase policy with the
-results when comparing cases.
 
 ## Legacy runner prerequisites
 
@@ -328,13 +242,6 @@ The runner checks actual load workers, deployed migration worker/batch settings,
 observed collection batch sizes, slot ownership, source/destination key counts,
 key conservation, and sample value lengths. Full-slot transfers must move every
 loaded key. Failures terminate the workflow.
-
-Controlled foreground experiments fully verify acknowledged write values only
-when the dataset payload (`key count * value bytes`) is at most 1 GiB. Larger
-datasets use exact source/target `DBSIZE` conservation after every forward and
-return migration, without exhaustive value verification. Each case records its
-validation mode in `validation-policy.json`; older cases retain their original
-verification mode.
 
 Generated configurations, preload/migration/batch logs, and `measurements.csv`
 are saved under the existing ignored `03-workload\results\migrate-slots-*`

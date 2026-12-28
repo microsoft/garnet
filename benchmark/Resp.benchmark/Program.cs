@@ -107,6 +107,28 @@ namespace Resp.benchmark
 
         static bool DisabledFeatures(Options opts)
         {
+            if (opts.MigrationFrequencySeconds is < 0 or > (int)((uint.MaxValue - 1) / 1000))
+            {
+                Console.Error.WriteLine("--migration-frequency-seconds must be a nonnegative timer interval (0 disables migrations).");
+                return true;
+            }
+            if (opts.MigrationFrequencySeconds > 0)
+            {
+                if (!opts.ClusterBench || !opts.Online)
+                {
+                    Console.Error.WriteLine("--migration-frequency-seconds requires Online ClusterBench (--cluster-bench --online).");
+                    return true;
+                }
+                if (opts.MigrateSlotCount < 1 || opts.MigrationTimeoutMs < 1)
+                {
+                    Console.Error.WriteLine("Scheduled migrations require a positive --migrate-slot-count and --migration-timeout-ms.");
+                    return true;
+                }
+                opts.DynamicShards = true;
+                if (opts.RunTime >= 0 && 2L * opts.MigrationFrequencySeconds >= opts.RunTime)
+                    Console.Error.WriteLine("Warning: Set --migration-frequency-seconds to well below --runtime to allow repeated migrations during measurement.");
+            }
+
             if (opts.DynamicShards && (!opts.ClusterBench || !opts.Online ||
                 opts.Client is not (ClientType.GarnetClient or ClientType.SERedis) || opts.Zipf || opts.OnlineRequestTimeoutMs <= 0))
             {
@@ -135,10 +157,10 @@ namespace Resp.benchmark
 
             if (opts.Online)
             {
-                // Legacy online mode controls in-flight parallelism with --itp; the migration driver uses batches.
+                // Online mode issues one command per operation; in-flight parallelism is controlled by --itp.
+                // Force batch size to a single entry of 1 (batching/pipelining via --batchsize is an offline concept).
                 var batches = opts.BatchSize.ToList();
-                if ((batches.Count != 1 || batches[0] != 1) &&
-                    !(opts.ClusterBench && opts.MigrationDataset != null && opts.MigrationWorkloadDirectory != null))
+                if (batches.Count != 1 || batches[0] != 1)
                 {
                     Console.WriteLine("Batch size parameter should be one entry of size 1, for the online benchmark, setting to [ 1 ]. Use --itp to control batch size instead.");
                     opts.BatchSize = [1];
@@ -272,7 +294,7 @@ namespace Resp.benchmark
             BenchUtils.ConfigureTlsValidation(opts.IssuerCertificatePath);
             loggerFactory = CreateLoggerFactory(opts);
 
-            if (!(opts.Client == ClientType.InProc || opts.AofBench || opts.MigrationWorkloadDirectory != null))
+            if (!(opts.Client == ClientType.InProc || opts.AofBench))
                 WaitForServer(opts);
 
             if (opts.SaveFreqSecs > 0)
@@ -281,7 +303,7 @@ namespace Resp.benchmark
                 new Thread(() => pc.Start(opts.Address, opts.Port)).Start();
             }
 
-            if (opts.Client == ClientType.SERedis && opts.MigrationWorkloadDirectory == null)
+            if (opts.Client == ClientType.SERedis)
                 redis = ConnectionMultiplexer.Connect(BenchUtils.GetConfig(opts.Address, opts.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost));
 
             if (!opts.ClusterBench)
@@ -340,14 +362,6 @@ namespace Resp.benchmark
 
             if (opts.ClusterBench)
             {
-                if (opts.MigrationWorkloadDirectory != null)
-                {
-                    if (opts.MigrationDataset != null)
-                        ClusterMigrationBatchWorkload.Run(opts);
-                    else
-                        ClusterMigrationWorkload.RunAsync(opts).GetAwaiter().GetResult();
-                    return;
-                }
                 using var clusterBench = new ClusterBench(opts, loggerFactory);
                 clusterBench.DiscoverTopology();
                 if (!opts.SkipLoad)

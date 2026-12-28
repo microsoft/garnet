@@ -257,9 +257,8 @@ slot ownership. Loading does not benchmark workload throughput.
 
 Standard ClusterBench Online workloads support `--client GarnetClient` or
 `--client SERedis`. LightClient and GarnetClientSession are Offline workload
-clients only. This does not change standalone Online clients
-or the dedicated migration workload drivers. Online preload may still use
-LightClient internally, independently of the workload client.
+clients only. This does not change standalone Online clients. Online preload may
+still use LightClient internally, independently of the workload client.
 
 SERedis supports GET, SET, INCR, and DEL with the configured operation mix and
 primary/replica read routing. By default, it sends directly to the captured shard
@@ -400,6 +399,82 @@ dotnet $RB --online --op-workload GET --op-percent 100 --dbsize 1000000 -t 8 --i
 ```
 
 `--runtime -1` runs until interrupted; `0` is invalid for online.
+
+### Online migration workload
+
+Add `--migration-frequency-seconds` to an Online ClusterBench run to move slots
+between primaries while the workload runs. It needs a Garnet cluster with at
+least two primaries and full slot coverage, and `--client GarnetClient` or
+`--client SERedis`. A positive interval enables `--dynamic-shards` automatically;
+zero (the default) disables migrations.
+
+| Option | Default | Meaning |
+|--------|---------|---------|
+| `--migration-frequency-seconds` | 0 (off) | Interval at which `MigrationDriver` wakes |
+| `--migrate-slot-count` | 4 | Maximum slots moved by each `MIGRATE SLOTS` |
+| `--migration-timeout-ms` | 60000 | Deadline for one migration; also passed to `MIGRATE` |
+
+`MigrationDriver` runs for the whole measurement. On each tick it checks the
+outstanding `MigrationActionWorker`. If that worker is still running, the tick
+is skipped. If it finished, the driver accumulates its stats and starts a new
+worker. The new worker picks a random source primary and a different target,
+then moves up to `--migrate-slot-count` slots that contain loaded keys. It
+leaves at least one slot on the source. Each worker issues `MIGRATE ... SLOTS`,
+waits for the source's `CLUSTER MTASKS` to reach zero, and then requires both
+primaries to report the new owner. It records the total time from issuing
+`MIGRATE` to that confirmation. At most one migration is in flight.
+
+Choose an interval that is a small fraction of `--runtime`, for example 5 seconds
+for a 60-second run. Otherwise only one or two migrations start. An interval of
+at least half the runtime prints a warning but is still accepted.
+
+Example: three local primaries with 1,000 keys each, a 90/10 GET/SET mix, and four
+slots moved every two seconds. Start three Garnet instances with `--cluster`,
+assign slots, and join them, for example:
+
+```powershell
+# One terminal per port: 7000, 7001, 7002
+dotnet run -c Release -f net10.0 --project main/GarnetServer -- --cluster --port 7000
+
+redis-cli -p 7000 CLUSTER ADDSLOTSRANGE 0 5460
+redis-cli -p 7001 CLUSTER ADDSLOTSRANGE 5461 10922
+redis-cli -p 7002 CLUSTER ADDSLOTSRANGE 10923 16383
+redis-cli -p 7000 CLUSTER MEET 127.0.0.1 7001
+redis-cli -p 7000 CLUSTER MEET 127.0.0.1 7002
+```
+
+Then run the benchmark against any node:
+
+```powershell
+dotnet run -c Release -f net10.0 --project benchmark/Resp.benchmark -- `
+    --cluster-bench --online --client GarnetClient --host 127.0.0.1 --port 7000 `
+    --threads 2 --dbsize 1000 --keylength 8 --valuelength 64 `
+    --op-workload GET,SET --op-percent 90,10 --runtime 30 `
+    --migration-frequency-seconds 2 --migrate-slot-count 4
+```
+
+Declarative JSON configurations use the property names `MigrationFrequencySeconds`,
+`MigrateSlotCount` and `MigrationTimeoutMs`. Each migration prints
+`Starting MIGRATE SLOTS` and `Completed MIGRATE SLOTS ... in <ms>`. The final
+report, before `=== BENCHMARK RESULTS COMPLETE ===`, adds:
+
+```text
+Migrations:
+  Frequency: 2s, slots per migration: 4, timeout: 60000 ms
+  Started: 14, completed: 14, failed: 0, busy ticks skipped: 0, slots moved: 56
+  Completion time (ms): min=41.2 p50=63.9 p95=118.5 p99=131.1 max=131.1 avg=71.4
+```
+
+The completion-time distribution covers every completed migration, including
+one drained after measurement. Measurement stops on schedule. The benchmark
+then waits for an in-flight migration outside the measured duration, bounded by
+`--migration-timeout-ms`. A failed, timed-out or unconfirmed migration prints
+the summary and fails the run.
+
+Use one migrating benchmark process per cluster and avoid other topology changes
+during the run. Slot ownership is not restored afterward. Reload against the new
+topology or restore the original assignment before reusing the dataset with
+`--skipload`.
 
 ### Methodology (read before trusting numbers)
 

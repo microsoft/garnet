@@ -28,10 +28,12 @@ namespace Resp.benchmark
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
         SlotOwnershipMap slotOwnership;
+        MigrationDriver migrationDriver;
 
         public ClusterBench(Options opts, ILoggerFactory loggerFactory = null)
         {
             this.opts = opts;
+            opts.DynamicShards |= opts.MigrationFrequencySeconds > 0;
 
             // Resolve the workload seed once, per process. -1 => auto-generate a unique random
             // salt (via Guid) so that multiple benchmark instances running the same command in
@@ -87,6 +89,8 @@ namespace Resp.benchmark
                         : new StaticShardKeySource(shard, keySpace));
                 if (opts.DynamicShards)
                     slotOwnership = new SlotOwnershipMap(shards);
+                if (opts.MigrationFrequencySeconds > 0)
+                    migrationDriver = new MigrationDriver(opts, shards, keySpace);
                 Console.WriteLine($"Online key encoding: SlotPrefixCatalog v{SlotPrefixCatalog.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
                 Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
             }
@@ -649,6 +653,7 @@ namespace Resp.benchmark
                 Console.WriteLine($"Replica throughput:     {replicaOpsPerSec:N0} ops/sec ({replicaOpsPerSec / 1000:N1} Kops/sec) ({replicaOpType})");
             }
 
+            migrationDriver?.PrintSummary();
             Console.WriteLine(ResultsCompleteMarker);
 
             // Report hit rates from INFO STATS
@@ -758,6 +763,7 @@ namespace Resp.benchmark
                 Console.WriteLine($"Replica throughput:     {replicaOpsPerSec:N0} ops/sec ({replicaOpsPerSec / 1000:N1} Kops/sec) ({replicaOpType})");
             }
 
+            migrationDriver?.PrintSummary();
             Console.WriteLine(ResultsCompleteMarker);
 
             // Report hit rates from INFO STATS

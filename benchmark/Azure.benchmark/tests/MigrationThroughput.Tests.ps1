@@ -1,6 +1,4 @@
 $benchmarkDir = Split-Path -Parent $PSScriptRoot
-. (Join-Path $benchmarkDir 'experiments\migration\validation.ps1')
-. (Join-Path $benchmarkDir 'experiments\migration\foreground.ps1')
 $tokens = $null
 $errors = $null
 $ast = [Management.Automation.Language.Parser]::ParseFile(
@@ -13,53 +11,6 @@ foreach ($name in @('New-ThroughputServerConfig', 'Get-ThroughputTiming', 'Asser
     }, $true)
     Invoke-Expression $function.Extent.Text
 }
-Describe 'Migration validation policy' {
-    It 'fully verifies up to one GiB and uses DBSIZE above it' -TestCases @(
-        @{ Keys = 262144; Mode = 'Full' }
-        @{ Keys = 524288; Mode = 'Full' }
-        @{ Keys = 524289; Mode = 'DbSizeOnly' }
-        @{ Keys = 4194304; Mode = 'DbSizeOnly' }
-        @{ Keys = 52232192; Mode = 'DbSizeOnly' }
-    ) {
-        param($Keys, $Mode)
-        (Get-MigrationValidationPolicy $Keys 2048).Mode | Should Be $Mode
-    }
-
-    It 'requires exact source and target counts in both directions' {
-        $dir = Join-Path $TestDrive 'counts'
-        $null = New-Item -ItemType Directory -Force $dir
-        Get-MigrationValidationPolicy 4194304 2048 | ConvertTo-Json |
-            Set-Content (Join-Path $dir 'validation-policy.json')
-        $counts = foreach ($direction in 'pass', 'return') {
-            [pscustomobject]@{ Tag = "test-$($direction)1-source"; Expected = 0; Actual = 0 }
-            [pscustomobject]@{ Tag = "test-$($direction)1-target"; Expected = 4194304; Actual = 4194304 }
-        }
-        $counts | Export-Csv (Join-Path $dir 'key-counts.csv') -NoTypeInformation
-        Assert-MigrationValidationResult $dir 4194304 2048 1 0 | Should Be 'DbSizeOnly'
-        { Assert-MigrationValidationResult $dir 4194304 2048 1 1 } | Should Throw 'must not claim'
-        $counts[-1].Actual--
-        $counts | Export-Csv (Join-Path $dir 'key-counts.csv') -NoTypeInformation
-        { Assert-MigrationValidationResult $dir 4194304 2048 1 0 } | Should Throw 'DBSIZE evidence'
-        $counts | Select-Object -Skip 1 | Export-Csv (Join-Path $dir 'key-counts.csv') -NoTypeInformation
-        { Assert-MigrationValidationResult $dir 4194304 2048 1 0 } | Should Throw 'DBSIZE evidence'
-    }
-
-    It 'still requires acknowledged-write verification for a one-GiB dataset' {
-        $dir = Join-Path $TestDrive 'full'
-        $null = New-Item -ItemType Directory -Force $dir
-        Get-MigrationValidationPolicy 524288 2048 | ConvertTo-Json |
-            Set-Content (Join-Path $dir 'validation-policy.json')
-        $counts = foreach ($direction in 'pass', 'return') {
-            [pscustomobject]@{ Tag = "test-$($direction)1-source"; Expected = 0; Actual = 0 }
-            [pscustomobject]@{ Tag = "test-$($direction)1-target"; Expected = 524288; Actual = 524288 }
-        }
-        $counts | Export-Csv (Join-Path $dir 'key-counts.csv') -NoTypeInformation
-        { Assert-MigrationValidationResult $dir 524288 2048 1 0 } | Should Throw 'acknowledged-write verification'
-        Assert-MigrationValidationResult $dir 524288 2048 1 1 | Should Be 'Full'
-        { Assert-MigrationValidationResult $dir 4194304 2048 1 1 } | Should Throw 'Incorrect recorded'
-    }
-}
-
 Describe 'Streamlined migration experiment' {
     It 'configures matching insertion-complete pipeline modes without modifying the shared profile' -TestCases @(
         @{ Depth = 1; Workers = 1; Buffer = 131072 }
@@ -77,101 +28,6 @@ Describe 'Streamlined migration experiment' {
         $config.EnableStorageTier | Should Be $false
         $config.UseAofNullDevice | Should Be $true
         $text.Contains('$eth1') | Should Be $true
-    }
-
-    Context 'Once-per-case foreground windows' {
-        function Send-WorkloadControl([string]$Name, [bool]$Running = $false, [bool]$Validate = $false,
-            [Nullable[datetime]]$WindowStart = $null, [Nullable[datetime]]$WindowEnd = $null, [bool]$Stop = $false) {
-            throw 'Control must be mocked.'
-        }
-        function Wait-WorkloadDuration([int]$Seconds) { throw 'Wait must be mocked.' }
-        function Redis([string]$Address, [string[]]$Command) { throw 'Redis must be mocked.' }
-
-        It 'runs one baseline and preserves minimum pass and duration requirements' {
-            $OutputDirectory = Join-Path $TestDrive 'orchestration'
-            $null = New-Item -ItemType Directory $OutputDirectory
-            $SourceAddress = 'source'; $TargetAddress = 'target'
-            $BaselineSeconds = 30; $MinimumPasses = 5; $MaximumPasses = 40; $MinimumSeconds = 30
-            $passes = [Collections.Generic.List[object]]::new()
-            Mock Send-WorkloadControl { [pscustomobject]@{ Phase = $Name } }
-            Mock Wait-WorkloadDuration {}
-            function Invoke-Transfer([string]$From, [string]$To, [string]$Tag, [int]$ValueBytes,
-                [int]$PassNumber, [double]$PriorMigrationSeconds) {
-                if ($Tag -match '-pass(\d+)$') {
-                    if ($PassNumber -ne [int]$Matches[1] -or $PriorMigrationSeconds -ne ($PassNumber - 1) * 2.5) {
-                        throw 'Incorrect final-pass inputs.'
-                    }
-                }
-                [pscustomobject]@{ Tag = $Tag; Seconds = 2.5 }
-            }
-            $result = Invoke-MigrationMeasuredPasses 'test' 2048
-            $result.Measured.Count | Should Be 12
-            $result.Seconds | Should Be 30
-            $passes.Count | Should Be 12
-            Assert-MockCalled Send-WorkloadControl -Scope It -Times 1 -Exactly -ParameterFilter { $Name -eq 'test-baseline' }
-            Assert-MockCalled Send-WorkloadControl -Scope It -Times 1 -Exactly -ParameterFilter { $Name -eq 'test-baseline-paused' }
-            Assert-MockCalled Wait-WorkloadDuration -Scope It -Times 1 -Exactly
-        }
-
-        It 'runs recovery only when both final-pass requirements are satisfied' {
-            $cell = 'test'
-            $MinimumPasses = 3; $MinimumSeconds = 7.5; $RecoverySeconds = 30
-            Mock Send-WorkloadControl {}
-            Mock Wait-WorkloadDuration {}
-            Invoke-MigrationRecovery 1 10 | Should Be $false
-            Invoke-MigrationRecovery 3 2.5 | Should Be $false
-            Invoke-MigrationRecovery 3 7.5 | Should Be $true
-            Assert-MockCalled Send-WorkloadControl -Scope It -Times 1 -Exactly -ParameterFilter { $Name -eq 'test-recovery' -and $Running }
-            Assert-MockCalled Wait-WorkloadDuration -Scope It -Times 1 -Exactly -ParameterFilter { $Seconds -eq 30 }
-            Assert-MockCalled Send-WorkloadControl -Scope It -Times 0 -Exactly -ParameterFilter { $Name -match '-baseline$' }
-        }
-
-        It 'aggregates singleton windows once and preserves legacy per-pass evidence' -TestCases @(
-            @{ Once = $true; ExpectedSeconds = 30; ExpectedMode = 'OncePerCase' }
-            @{ Once = $false; ExpectedSeconds = 60; ExpectedMode = 'PerPass' }
-        ) {
-            param($Once, $ExpectedSeconds, $ExpectedMode)
-            $dir = Join-Path $TestDrive "summary-$ExpectedMode"
-            $null = New-Item -ItemType Directory $dir
-            $distribution = @{ Count = 10; Errors = 0; Bins = @(@{ Value = 100; Count = 10 }) }
-            $measurements = @{
-                Seconds = 30; GET = $distribution; SET = $distribution
-                ProfiledOperations = 0; SampledAsk = 0; SampledMoved = 0
-            }
-            foreach ($pass in 1, 2) {
-                $phases = @(@{ Name = "test-pass$pass-migration"; Measurements = $measurements })
-                if (-not $Once) {
-                    $phases += @{ Name = "test-pass$pass-baseline"; Measurements = $measurements }
-                    $phases += @{ Name = "test-pass$pass-recovery"; Measurements = $measurements }
-                }
-                @{
-                    Phase = "test-pass$pass-paused"; VerifiedWrites = 0; Phases = $phases
-                    Window = @{ Seconds = 2; Measurements = $measurements }
-                } | ConvertTo-Json -Depth 20 | Set-Content "$dir/test-pass$pass-foreground.json"
-            }
-            if ($Once) {
-                @{ Mode = 'OncePerCase'; Cell = 'test'; BaselineSeconds = 30; RecoverySeconds = 30 } |
-                    ConvertTo-Json | Set-Content "$dir/measurement-windows.json"
-                foreach ($phase in 'baseline', 'recovery') {
-                    @{ Phases = @(@{ Name = "test-$phase"; Measurements = $measurements }) } |
-                        ConvertTo-Json -Depth 20 | Set-Content "$dir/foreground-$phase.json"
-                }
-            }
-            $summary = Get-ForegroundSummary $dir
-            $summary.MeasurementWindowMode | Should Be $ExpectedMode
-            $summary.Passes | Should Be 2
-            ($summary.Phases | Where-Object Phase -eq 'baseline').Seconds | Should Be $ExpectedSeconds
-            ($summary.Phases | Where-Object Phase -eq 'recovery').Seconds | Should Be $ExpectedSeconds
-            ($summary.Phases | Where-Object Phase -eq 'migration').GET.Count | Should Be 20
-            ($summary.Phases | Where-Object Phase -eq 'migration').Seconds | Should Be 4
-            if ($Once) {
-                Remove-Item "$dir/foreground-recovery.json"
-                { Get-ForegroundSummary $dir } | Should Throw 'Missing once-per-case recovery evidence'
-                @{ Phases = @(@{ Name = 'test-recovery'; Measurements = @{ Seconds = 1 } }) } |
-                    ConvertTo-Json -Depth 20 | Set-Content "$dir/foreground-recovery.json"
-                { Get-ForegroundSummary $dir } | Should Throw 'incomplete once-per-case recovery'
-            }
-        }
     }
 
     It 'supports larger resident datasets without changing batch or page sizes' {

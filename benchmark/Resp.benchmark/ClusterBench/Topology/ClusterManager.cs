@@ -25,8 +25,7 @@ namespace Resp.benchmark
         /// </summary>
         public ShardInfo[] DiscoverShards()
         {
-            using var redis = ConnectionMultiplexer.Connect(
-                BenchUtils.GetConfig(opts.Address, opts.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true));
+            using var redis = Connect();
 
             var server = redis.GetServer(new IPEndPoint(IPAddress.Parse(opts.Address), opts.Port));
             var clusterConfig = server.ClusterNodes();
@@ -35,6 +34,13 @@ namespace Resp.benchmark
             ValidateFullSlotCoverage(shards);
 
             return shards;
+        }
+
+        internal ConnectionMultiplexer Connect()
+        {
+            var config = BenchUtils.GetConfig(opts.Address, opts.Port, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost, allowAdmin: true);
+            config.Password = opts.Auth;
+            return ConnectionMultiplexer.Connect(config);
         }
 
         /// <summary>

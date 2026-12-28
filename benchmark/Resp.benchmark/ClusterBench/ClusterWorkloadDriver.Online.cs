@@ -11,96 +11,75 @@ namespace Resp.benchmark
     {
         private void RunOnline()
         {
+            var allProviders = opts.UseFixedWorkerPool ? workers.SelectMany(w => w.Providers).ToArray() : providers;
             if (opts.DynamicShards)
             {
-                var allProviders = opts.UseFixedWorkerPool ? workers.SelectMany(worker => worker.Providers) : providers;
                 foreach (var provider in allProviders)
                     provider.InitializeConnections();
             }
+            var runTime = TimeSpan.FromSeconds(opts.RunTime == -1 ? int.MaxValue : opts.RunTime);
+            using var startSignal = new ManualResetEventSlim(false);
+            using var migrationStop = new CancellationTokenSource();
+            using var migrationConnection = migrationDriver == null ? null : new ClusterManager(opts).Connect();
+
             if (opts.UseFixedWorkerPool)
-                RunWorkerPoolOnline();
+                Console.WriteLine($"Starting worker pool online benchmark ({opts.RunTime}s, {workers.Length} workers × {shards.Length} shards = {workers.Length * shards.Length} providers, itp={opts.IntraThreadParallelism})...");
             else
-                RunShardedOnline();
-        }
-
-        private void RunWorkerPoolOnline()
-        {
-            var runTime = TimeSpan.FromSeconds(opts.RunTime == -1 ? int.MaxValue : opts.RunTime);
-            var startSignal = new ManualResetEventSlim(false);
-
-            Console.WriteLine($"Starting worker pool online benchmark ({opts.RunTime}s, {workers.Length} workers × {shards.Length} shards = {workers.Length * shards.Length} providers, itp={opts.IntraThreadParallelism})...");
+                Console.WriteLine($"Starting online benchmark ({opts.RunTime}s, {shards.Length} shards x {opts.NumThreads.First()} workers/shard = {providers.Length} workers, itp={opts.IntraThreadParallelism})...");
             PrintOnlineHeader();
 
-            var threads = new Thread[workers.Length];
-            for (var i = 0; i < workers.Length; i++)
+            var threads = new Thread[opts.UseFixedWorkerPool ? workers.Length : providers.Length];
+            for (var i = 0; i < threads.Length; i++)
             {
-                var worker = workers[i];
-                threads[i] = new Thread(() => worker.RunOnline(startSignal, runTime));
+                var index = i;
+                threads[i] = opts.UseFixedWorkerPool
+                    ? new Thread(() => workers[index].RunOnline(startSignal, runTime))
+                    : new Thread(() => providers[index].RunOnline(startSignal, runTime));
                 threads[i].Start();
             }
 
-            // Start all workers simultaneously
             var sw = Stopwatch.StartNew();
             startSignal.Set();
+            var migrations = migrationDriver?.RunAsync(migrationConnection, sw, runTime, migrationStop.Token);
 
-            // Monitor and report metrics periodically
-            var allProviders = workers.SelectMany(w => w.Providers).ToArray();
-            MonitorOnline(sw, runTime, allProviders);
-
-            // Signal all providers to stop
-            foreach (var provider in allProviders)
-                provider.Stop();
-
-            // Wait for all threads to complete
-            foreach (var t in threads)
-                t.Join();
-
-            // Final report
-            PrintWorkerPoolFinalReport(sw.Elapsed);
-        }
-
-        private void RunShardedOnline()
-        {
-            var runTime = TimeSpan.FromSeconds(opts.RunTime == -1 ? int.MaxValue : opts.RunTime);
-            var startSignal = new ManualResetEventSlim(false);
-
-            Console.WriteLine($"Starting online benchmark ({opts.RunTime}s, {shards.Length} shards x {opts.NumThreads.First()} workers/shard = {providers.Length} workers, itp={opts.IntraThreadParallelism})...");
-            PrintOnlineHeader();
-
-            var threads = new Thread[providers.Length];
-            for (var i = 0; i < providers.Length; i++)
+            try
             {
-                var p = providers[i];
-                threads[i] = new Thread(() => p.RunOnline(startSignal, runTime));
-                threads[i].Start();
+                MonitorOnline(sw, runTime, allProviders, migrations);
+            }
+            finally
+            {
+                migrationStop.Cancel();
+                foreach (var provider in allProviders)
+                    provider.Stop();
+                foreach (var thread in threads)
+                    thread.Join();
+
+                // Keep the migration drain out of measured throughput.
+                sw.Stop();
+                try
+                {
+                    migrations?.GetAwaiter().GetResult();
+                }
+                catch
+                {
+                    migrationDriver.PrintSummary();
+                    throw;
+                }
             }
 
-            // Start all workers simultaneously
-            var sw = Stopwatch.StartNew();
-            startSignal.Set();
-
-            // Monitor and report metrics periodically
-            MonitorOnline(sw, runTime, providers);
-
-            // Signal all providers to stop
-            foreach (var provider in providers)
-                provider.Stop();
-
-            // Wait for all threads to complete
-            foreach (var t in threads)
-                t.Join();
-
-            // Final report
-            PrintFinalReport(sw.Elapsed);
+            if (opts.UseFixedWorkerPool)
+                PrintWorkerPoolFinalReport(sw.Elapsed);
+            else
+                PrintFinalReport(sw.Elapsed);
         }
 
-        private void MonitorOnline(Stopwatch sw, TimeSpan runTime, IEnumerable<ClientRequestProvider> allProviders)
+        private void MonitorOnline(Stopwatch sw, TimeSpan runTime, IEnumerable<ClientRequestProvider> allProviders, Task migrations)
         {
             long lastTotalOps = 0;
             var reportInterval = TimeSpan.FromSeconds(1);
             var summary = new LongHistogram(HISTOGRAM_LOWER_BOUND, HISTOGRAM_UPPER_BOUND, 2);
 
-            while (sw.Elapsed < runTime)
+            while (sw.Elapsed < runTime && migrations?.IsFaulted != true)
             {
                 Thread.Sleep(reportInterval);
 
