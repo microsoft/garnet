@@ -1092,6 +1092,9 @@ namespace Garnet.networking
         /// <inheritdoc />
         public override void Throttle() { }
 
+        /// <inheritdoc />
+        public override bool IsPeerConnected() => networkSender.IsPeerConnected();
+
         static void LogSecurityInfo(SslStream stream, string remoteEndpointName, ILogger logger = null)
         {
             logger?.LogTrace("[{remoteEndpointName}] Cipher Suite: {NegotiatedCipherSuite}", remoteEndpointName, stream.NegotiatedCipherSuite);

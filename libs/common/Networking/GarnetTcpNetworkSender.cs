@@ -378,6 +378,20 @@ namespace Garnet.common
         }
 
         /// <inheritdoc />
+        public override bool IsPeerConnected()
+        {
+            try
+            {
+                // Readable with nothing to read means the peer closed or reset the connection
+                return !(socket.Poll(0, SelectMode.SelectRead) && socket.Available == 0);
+            }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+            {
+                return false;
+            }
+        }
+
+        /// <inheritdoc />
         public override bool TryClose()
         {
             // Only one caller gets to invoke Close, as we'd expect subsequent ones to fail and throw

@@ -287,6 +287,14 @@ namespace Garnet.server
                         if (observer.Status != ObserverStatus.WaitingForResult)
                             return;
 
+                        // The client may have disconnected before the broker got to its observer
+                        if (!observer.Session.IsPeerConnected)
+                        {
+                            sessionIdToObserver.TryRemove(observer.Session.ObjectStoreSessionID, out _);
+                            observer.HandleSetResult(CollectionItemResult.Empty, true);
+                            return;
+                        }
+
                         // The key has an empty observer queue, try to retrieve next available item
                         if (!TryGetResult(key, observer.Session.storageSession, observer.Command, observer.CommandArgs, failOnSrcTypeMismatch: true,
                                 out _, out var result))
@@ -360,6 +368,16 @@ namespace Garnet.server
                             if (observer.Status != ObserverStatus.WaitingForResult)
                             {
                                 _ = observers.TryDequeue(out _);
+                                continue;
+                            }
+
+                            // A client that disconnected while blocked must not consume the item. Its session is
+                            // still blocked, so nothing has noticed yet: unblock it and move to the next observer.
+                            if (!observer.Session.IsPeerConnected)
+                            {
+                                _ = observers.TryDequeue(out _);
+                                sessionIdToObserver.TryRemove(observer.Session.ObjectStoreSessionID, out _);
+                                observer.HandleSetResult(CollectionItemResult.Empty, true);
                                 continue;
                             }
 

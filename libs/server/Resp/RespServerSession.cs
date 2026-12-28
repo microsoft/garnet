@@ -290,6 +290,11 @@ namespace Garnet.server
         long slowLogThreshold;
 
         /// <summary>
+        /// Whether the client of this session still has its connection open
+        /// </summary>
+        internal bool IsPeerConnected => networkSender?.IsPeerConnected() ?? true;
+
+        /// <summary>
         /// Create a new RESP server session
         /// </summary>
         /// <param name="id"></param>
