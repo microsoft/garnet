@@ -17,6 +17,7 @@ namespace Resp.benchmark
         private long pendingBytesSent;
         private long pendingBytesReceived;  // For non-LightClient tracking
         private bool pendingUsedReplica;
+        private bool onlineOperationPending;
 
         internal void InitializeConnections(CancellationToken cancellationToken = default)
         {
@@ -89,26 +90,33 @@ namespace Resp.benchmark
             if (!connectionsInitialized)
                 InitializeConnections();
 
-            var op = opts.Client == ClientType.SERedis ? SelectOpType() : opts.Op;
-            var dbSizePerShard = opts.DbSize;
-            var key = CreateKey(dbSizePerShard);
+            onlineOperationPending = false;
+            var op = opts.Client == ClientType.SERedis || opts.DynamicShards ? SelectOpType() : opts.Op;
+            if (!TryCreateOnlineKey(out var key))
+                return;
             pendingStartTimestamp = Stopwatch.GetTimestamp();
             var useReplica = ShouldUseReplica(op);
             pendingBatchSize = 1;
             pendingBytesSent = 0;
             pendingUsedReplica = useReplica;
-
-            switch (opts.Client)
+            if (opts.DynamicShards)
             {
-                case ClientType.GarnetClient:
-                    SendSingleGarnetClient(key, useReplica);
-                    break;
-                case ClientType.SERedis:
-                    SendSingleSERedis(op, key, useReplica);
-                    break;
-                default:
-                    throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+                pendingKey = key;
+                pendingOperation = op;
+                pendingOnlineTask = SendOnlineCommand(op, pendingKey, useReplica, fixedValue);
             }
+            else switch (opts.Client)
+                {
+                    case ClientType.GarnetClient:
+                        SendSingleGarnetClient(key, useReplica);
+                        break;
+                    case ClientType.SERedis:
+                        SendSingleSERedis(op, key, useReplica);
+                        break;
+                    default:
+                        throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+                }
+            onlineOperationPending = true;
         }
 
         /// <summary>
@@ -118,17 +126,33 @@ namespace Resp.benchmark
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void CompletePendingAndRecordOnlineMetrics()
         {
-            switch (opts.Client)
+            if (!onlineOperationPending)
+                return;
+            onlineOperationPending = false;
+            if (opts.DynamicShards)
             {
-                case ClientType.GarnetClient:
-                    CompleteSingleGarnetClient(pendingUsedReplica);
-                    break;
-                case ClientType.SERedis:
-                    CompleteSingleSERedis();
-                    break;
-                default:
-                    throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+                try
+                {
+                    pendingUsedReplica = CompleteRedirectedOnlineTask(
+                        pendingOnlineTask, pendingKey, pendingOperation, pendingStartTimestamp, pendingUsedReplica);
+                }
+                finally
+                {
+                    pendingKey = null;
+                    pendingOnlineTask = null;
+                }
             }
+            else switch (opts.Client)
+                {
+                    case ClientType.GarnetClient:
+                        CompleteSingleGarnetClient(pendingUsedReplica);
+                        break;
+                    case ClientType.SERedis:
+                        CompleteSingleSERedis();
+                        break;
+                    default:
+                        throw new NotSupportedException($"Online client {opts.Client} is not supported.");
+                }
 
             // Record latency
             var elapsed = Stopwatch.GetTimestamp() - pendingStartTimestamp;
@@ -149,6 +173,18 @@ namespace Resp.benchmark
         /// </summary>
         private void DisposeWorkerPoolConnections()
         {
+            if (askingGarnetClients != null)
+            {
+                foreach (var client in askingGarnetClients.Values)
+                    client.Dispose();
+                askingGarnetClients.Clear();
+            }
+            if (askingSERedisClients != null)
+            {
+                foreach (var client in askingSERedisClients.Values)
+                    client.Dispose();
+                askingSERedisClients.Clear();
+            }
             primaryLightClient?.Dispose();
             replicaLightClient?.Dispose();
             primaryGarnetSession?.Dispose();

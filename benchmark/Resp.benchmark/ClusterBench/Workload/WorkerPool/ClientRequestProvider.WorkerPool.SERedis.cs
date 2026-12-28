@@ -18,6 +18,20 @@ namespace Resp.benchmark
 
         private void InitializeSERedisConnections(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint)
         {
+            if (opts.DynamicShards)
+            {
+                var started = Stopwatch.GetTimestamp();
+                primarySERedis = ConnectOnlineSERedis(OnlineSERedisConfiguration(primaryAddress, primaryPort, started), started);
+                primarySERedisServer = primarySERedis.GetServer(primaryEndpoint);
+                if (replicaEndpoint != null)
+                {
+                    started = Stopwatch.GetTimestamp();
+                    replicaSERedis = ConnectOnlineSERedis(OnlineSERedisConfiguration(replicaAddress, replicaPort, started), started);
+                    replicaSERedisServer = replicaSERedis.GetServer(replicaEndpoint);
+                    WaitForOnlineTask(replicaSERedisServer.ExecuteAsync("READONLY", null, CommandFlags.NoRedirect), started);
+                }
+                return;
+            }
             var primaryConfig = BenchUtils.GetConfig(primaryAddress, primaryPort, useTLS: opts.EnableTLS, tlsHost: opts.TlsHost);
             primaryConfig.BacklogPolicy = BacklogPolicy.FailFast;
             primaryConfig.AsyncTimeout = OfflineRequestTimeoutMs;
@@ -83,15 +97,16 @@ namespace Resp.benchmark
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private Task<RedisResult> SendSERedisCommand(OpType op, string key, bool useReplica)
+        private Task<RedisResult> SendSERedisCommand(OpType op, string key, bool useReplica, string value = null)
         {
             var server = useReplica ? replicaSERedisServer : primarySERedisServer;
+            var flags = CommandFlags.NoRedirect | (opts.DynamicShards ? CommandFlags.CommandRetryNever : CommandFlags.None);
             return op switch
             {
-                OpType.GET => server.ExecuteAsync("GET", [key], CommandFlags.NoRedirect),
-                OpType.SET => server.ExecuteAsync("SET", [key, GenerateValue()], CommandFlags.NoRedirect),
-                OpType.INCR => server.ExecuteAsync("INCR", [key], CommandFlags.NoRedirect),
-                OpType.DEL => server.ExecuteAsync("DEL", [key], CommandFlags.NoRedirect),
+                OpType.GET => server.ExecuteAsync("GET", [key], flags),
+                OpType.SET => server.ExecuteAsync("SET", [key, value ?? GenerateValue()], flags),
+                OpType.INCR => server.ExecuteAsync("INCR", [key], flags),
+                OpType.DEL => server.ExecuteAsync("DEL", [key], flags),
                 _ => throw new NotSupportedException($"Online SERedis operation {op} is not supported.")
             };
         }

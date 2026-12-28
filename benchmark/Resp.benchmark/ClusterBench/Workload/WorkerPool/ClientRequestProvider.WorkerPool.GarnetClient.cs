@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System.Diagnostics;
 using System.Net;
 using System.Net.Security;
 using System.Runtime.CompilerServices;
@@ -16,6 +17,13 @@ namespace Resp.benchmark
 
         private void InitializeGarnetClientConnections(IPEndPoint primaryEndpoint, IPEndPoint replicaEndpoint, SslClientAuthenticationOptions tls)
         {
+            if (opts.DynamicShards)
+            {
+                primaryGarnetClient = ConnectOnlineGarnetClient(primaryEndpoint, Stopwatch.GetTimestamp());
+                if (replicaEndpoint != null)
+                    replicaGarnetClient = ConnectOnlineGarnetClient(replicaEndpoint, Stopwatch.GetTimestamp(), readOnly: true);
+                return;
+            }
             primaryGarnetClient = new GarnetClient(primaryEndpoint, tls, recordLatency: opts.ClientHistogram);
             primaryGarnetClient.Connect();
             if (!string.IsNullOrEmpty(opts.Auth))

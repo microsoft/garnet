@@ -14,6 +14,11 @@ namespace Resp.benchmark
         /// </summary>
         public void RunOnline(ManualResetEventSlim startSignal, TimeSpan runTime)
         {
+            if (opts.DynamicShards)
+            {
+                RunOnlineDynamic(startSignal, runTime);
+                return;
+            }
             var primaryEndpoint = new IPEndPoint(IPAddress.Parse(primaryAddress), primaryPort);
             var replicaEndpoint = hasReplica ? new IPEndPoint(IPAddress.Parse(replicaAddress), replicaPort) : null;
 

@@ -27,6 +27,7 @@ namespace Resp.benchmark
         ShardInfo[] shards;
         ClientRequestProvider[] providers;  // Used in sharded mode
         Worker[] workers;                   // Used in worker pool mode
+        SlotOwnershipMap slotOwnership;
 
         public ClusterBench(Options opts, ILoggerFactory loggerFactory = null)
         {
@@ -70,6 +71,9 @@ namespace Resp.benchmark
         public void DiscoverTopology()
         {
             ValidateReplicaReadOptions();
+            if (opts.DynamicShards && (!opts.Online || opts.Client is not (ClientType.GarnetClient or ClientType.SERedis) ||
+                opts.Zipf || opts.OnlineRequestTimeoutMs <= 0))
+                throw new ArgumentException("Dynamic shards require GarnetClient or SERedis Online, uniform sampling and a positive request timeout.");
 
             var clusterManager = new ClusterManager(opts);
             shards = clusterManager.DiscoverShards();
@@ -78,7 +82,11 @@ namespace Resp.benchmark
                 var prefixes = new SlotPrefixCatalog();
                 var keySpace = new SlotKeySpace(prefixes, shards, opts.KeyLength, opts.DbSize);
                 foreach (var shard in shards)
-                    shard.InitializeKeySource(new StaticShardKeySource(shard, keySpace));
+                    shard.InitializeKeySource(opts.DynamicShards
+                        ? new DynamicShardKeySource(shard, keySpace)
+                        : new StaticShardKeySource(shard, keySpace));
+                if (opts.DynamicShards)
+                    slotOwnership = new SlotOwnershipMap(shards);
                 Console.WriteLine($"Online key encoding: SlotPrefixCatalog v{SlotPrefixCatalog.FormatVersion}, {prefixes.PrefixesPerSlot} prefix/slot across startup-owned slots.");
                 Console.WriteLine("Legacy per-shard-prefix datasets must be reloaded for Online workloads.");
             }
@@ -95,6 +103,18 @@ namespace Resp.benchmark
             else
             {
                 CreateShardedProviders();
+            }
+            if (slotOwnership != null)
+            {
+                var threadsPerShard = opts.NumThreads.First();
+                for (var t = 0; t < (opts.UseFixedWorkerPool ? workers.Length : threadsPerShard); t++)
+                {
+                    var peers = opts.UseFixedWorkerPool
+                        ? workers[t].Providers
+                        : shards.Select((_, s) => providers[s * threadsPerShard + t]).ToArray();
+                    foreach (var provider in peers)
+                        provider.InitializeSlotOwnership(slotOwnership, peers);
+                }
             }
         }
 

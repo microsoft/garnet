@@ -107,6 +107,13 @@ namespace Resp.benchmark
 
         static bool DisabledFeatures(Options opts)
         {
+            if (opts.DynamicShards && (!opts.ClusterBench || !opts.Online ||
+                opts.Client is not (ClientType.GarnetClient or ClientType.SERedis) || opts.Zipf || opts.OnlineRequestTimeoutMs <= 0))
+            {
+                Console.Error.WriteLine("--dynamic-shards requires Online ClusterBench with GarnetClient or SERedis, uniform sampling (no --zipf), and a positive --online-request-timeout-ms.");
+                return true;
+            }
+
             if (opts.FastLoad || (opts.ClusterBench && !opts.Online && !opts.SkipLoad))
             {
                 try
@@ -170,9 +177,9 @@ namespace Resp.benchmark
                             Console.WriteLine($"{wop} is not supported in online cluster-bench (single-key ops only). Remove it from --op-workload.");
                             return true;
                         }
-                        if (opts.Client == ClientType.SERedis && wop is not (OpType.GET or OpType.SET or OpType.INCR or OpType.DEL))
+                        if ((opts.Client == ClientType.SERedis || opts.DynamicShards) && wop is not (OpType.GET or OpType.SET or OpType.INCR or OpType.DEL))
                         {
-                            Console.WriteLine($"{wop} is not supported in SERedis online cluster-bench. Use GET, SET, INCR, or DEL.");
+                            Console.WriteLine($"{wop} is not supported with the selected online cluster-bench client/key source. Use GET, SET, INCR, or DEL.");
                             return true;
                         }
                     }

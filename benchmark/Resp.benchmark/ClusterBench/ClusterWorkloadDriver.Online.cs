@@ -11,6 +11,12 @@ namespace Resp.benchmark
     {
         private void RunOnline()
         {
+            if (opts.DynamicShards)
+            {
+                var allProviders = opts.UseFixedWorkerPool ? workers.SelectMany(worker => worker.Providers) : providers;
+                foreach (var provider in allProviders)
+                    provider.InitializeConnections();
+            }
             if (opts.UseFixedWorkerPool)
                 RunWorkerPoolOnline();
             else

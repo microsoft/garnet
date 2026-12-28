@@ -87,6 +87,12 @@ namespace Resp.benchmark
         [Option("use-parallel-fan-out", Required = false, Default = false, HelpText = "With --use-fixed-worker-pool, each worker sends shard-specific work to every shard before draining all responses and starting the next round. Requests overlap across shards; no additional worker threads are created.")]
         public bool UseParallelFanOut { get; set; }
 
+        [Option("dynamic-shards", Default = false, HelpText = "Enable Online ClusterBench slot ownership updates and one bounded MOVED/ASK replay with GarnetClient or SERedis. Uses uniform slot and key sampling.")]
+        public bool DynamicShards { get; set; }
+
+        [Option("online-request-timeout-ms", Default = 30000, HelpText = "Total deadline for a dynamic-shard Online request, including redirect connection setup and its single replay.")]
+        public int OnlineRequestTimeoutMs { get; set; } = 30000;
+
         [Option("tls", Required = false, Default = false, HelpText = "Enable TLS.")]
         public bool EnableTLS { get; set; }
 

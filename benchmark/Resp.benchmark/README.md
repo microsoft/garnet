@@ -262,9 +262,10 @@ or the dedicated migration workload drivers. Online preload may still use
 LightClient internally, independently of the workload client.
 
 SERedis supports GET, SET, INCR, and DEL with the configured operation mix and
-primary/replica read routing. It sends directly to the captured shard endpoints
-with `NoRedirect`: slot ownership must remain static, and MOVED/ASK replies are
-surfaced as errors without retries or topology refresh. Sharded mode pipelines
+primary/replica read routing. By default, it sends directly to the captured shard
+endpoints with `NoRedirect`: slot ownership must remain static, and MOVED/ASK
+replies are surfaced as errors. Opt into migration-aware routing with
+`--dynamic-shards`, described below. Sharded mode pipelines
 `--itp` commands per iteration; the fixed worker pool sends one command per
 selected provider, or one per shard in each fan-out round.
 
@@ -300,8 +301,9 @@ This guarantee does not apply to the legacy single-tag-per-shard Offline loader.
 This key encoding differs from the legacy single-tag-per-shard Offline and
 fast-load datasets: reload using Online mode before measuring. `--skipload` can
 reuse an Online dataset only with matching keyspace settings and slot ownership.
-Runtime ownership refresh and MOVED/ASK handling are not implemented by this
-generation change; slot selection uses the discovered startup topology.
+Slot selection uses the discovered startup topology unless `--dynamic-shards`
+is enabled. Keep the dataset's original per-slot bounds throughout a run;
+ownership changes must not redistribute or enlarge those loaded domains.
 
 Each shard is represented by a shared `ShardInfo` containing its primary,
 replicas, immutable initial slot ranges and one `IKeySource`. Primaries and replicas
@@ -317,8 +319,38 @@ without owning a prefix catalog or topology. Providers and workers use
 `IKeySource`; the default `StaticShardKeySource` maps shard-local indexes to captured
 slots, prefixes and suffixes, and owns legacy per-shard prefix selection. It assumes
 slot ownership remains fixed throughout an operation and does not refresh topology.
-Both Online and Offline currently use this static source; migration-aware Online
-selection is a separate step.
+Online and Offline use this static source by default.
+
+`--dynamic-shards` selects `DynamicShardKeySource` for Online ClusterBench with
+GarnetClient or SERedis, using GET, SET, INCR and DEL. It requires uniform sampling
+(no `--zipf`). Runtime generation samples currently owned populated slots, then
+keys within their immutable loaded domains. Indexed preload enumeration remains
+identical to the static source. Empty sources generate no requests or completions.
+
+The source tracks ownership using a private 16,384-entry dense slot map, reverse
+indexes and a count, with a second dense map for populated slots.
+Membership queries and `TryGetSlot` use volatile reads without locking or
+per-call allocation. Writers use `System.Threading.Lock` to serialize duplicate-safe
+add/remove operations. Additions initialize an entry before publishing the count;
+removal swaps in the last slot and retains the tail entry for stale readers.
+Selection may return a slot that has changed ownership; redirects repair this
+staleness. Initial slot ranges remain unchanged.
+
+`SlotOwnershipMap` resolves a MOVED endpoint to a known startup primary and
+serializes the removal/addition of that single slot. Duplicate or superseded
+reports do not transfer it again. Stable request generation never consults this
+coordinator or takes its lock. There is no background topology polling; redirects
+to newly discovered nodes or replacement primaries are rejected explicitly.
+
+Both clients replay a redirected request at most once, retaining its original
+key, operation and SET value without overwriting the destination provider's
+pending request. ASK uses exclusive per-provider connections without changing
+ownership; SERedis batches ASKING and the replay on a single-endpoint connection.
+`--online-request-timeout-ms` (default 30000) bounds the original request and replay,
+including redirect connection setup and ASKING. Second redirects, server errors,
+disconnects and timeouts propagate without further retries; successful pipeline
+siblings are never resent. SERedis handling recognizes its pinned 3.4 package's
+rewritten `NoRedirect` errors and does not retry ordinary connection failures.
 
 For catalog-mapped sources, one immutable `SlotKeySpace` is constructed from the
 initial topology and preload configuration and shared by all sources and workers.
