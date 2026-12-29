@@ -69,7 +69,7 @@ namespace Garnet.cluster
                     : hostPort == 0 ? oldConfig.GetLocalNodeReplicaEndpoints() : null;
                 clients = endpoints != null ? new GarnetClient[endpoints.Count] : new GarnetClient[1];
 
-                if (clients.Length > 1)
+                if (endpoints != null)
                 {
                     for (var i = 0; i < endpoints.Count; i++)
                     {
