@@ -52,7 +52,7 @@ Garnet supports the `redis.conf` file format as a configuration file. Note that 
 | `cluster-enabled`   | `EnableCluster`        | |
 | `requirepass`      | `Password`       | |
 | `aclfile`   | `AclFile`        | |
-| `cluster-node-timeout`   | `ClusterTimeout`        | |
+| `cluster-node-timeout`   | `ClusterTimeout`        | Specified in milliseconds in `redis.conf` and in seconds in `garnet.conf`. The imported value is converted to seconds and rounded up. |
 | `tls-port`   | `EnableTLS`        | Value used to indicate if TLS should be used, port number is otherwise ignored
 | `tls-cert-file`   | `CertFileName`        | Garnet currently supports TLS using a .pfx file and passphrase, while Redis supports TLS using .crt and .key files. In order to use TLS in Garnet while using redis.conf, convert your certificate to .pfx format (see details in the [security](security.md#using-garnetserver-with-tls) section), then use the .pfx file path as the `tls-cert-file` value. If a passphrase was used when creating the original certificate, specify it in the `tls-key-file-pass` parameter as you would in Redis (or via the `--cert-password` command line argument). When starting the server, use the `--cert-subject-name` command line argument to set the certificate subject name, if applicable. |
 | `tls-key-file-pass`   | `CertPassword`        | See `tls-cert-file` notes |
