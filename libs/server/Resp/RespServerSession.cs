@@ -729,8 +729,8 @@ namespace Garnet.server
         }
 
         /// <summary>
-        /// Refuse the command that threw <paramref name="ex"/>: reply with the exception's message as an error, and end the session, since the
-        /// command stopped partway, as for other exceptions.
+        /// Refuse the command that threw <paramref name="ex"/>: reply with the exception's message as an error, on one line, and end the
+        /// session, since the command stopped partway, as for other exceptions.
         /// </summary>
         /// <param name="what">What the log says was refused, such as "a write".</param>
         /// <param name="ex">The exception that refused the command; its message is the reply.</param>
@@ -739,7 +739,9 @@ namespace Garnet.server
             sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
             logger?.LogWarning("Refused {what}: {message}", what, ex.Message);
 
-            while (!RespWriteUtils.TryWriteError($"ERR {ex.Message}", ref dcurr, dend))
+            // A RESP error is a single line, and the message can include a device's error text, which can span lines
+            var reply = $"ERR {ex.Message.ReplaceLineEndings(" ")}";
+            while (!RespWriteUtils.TryWriteError(reply, ref dcurr, dend))
                 SendAndReset();
 
             // A failed send leaves no response buffer, and nothing further can be sent.

@@ -22,6 +22,9 @@ namespace Garnet.test
         /// <summary>Whether the main-log device fails its writes. Read on every write, so the failure can be armed against a running server.</summary>
         internal volatile bool FailWrites;
 
+        /// <summary>The message of the exception with which each failed write completes.</summary>
+        internal volatile string FailureMessage = "Simulated log write failure";
+
         /// <summary>Creates a creator that wraps the main-log device of <paramref name="inner"/>.</summary>
         /// <param name="inner">The creator of the devices.</param>
         internal FailingLogWritesDeviceFactoryCreator(INamedDeviceFactoryCreator inner) => this.inner = inner;
@@ -81,7 +84,8 @@ namespace Garnet.test
             {
                 if (owner.FailWrites)
                 {
-                    _ = ThreadPool.UnsafeQueueUserWorkItem(_ => callback(uint.MaxValue, 0, context, new IOException("Simulated log write failure")), null);
+                    var exception = new IOException(owner.FailureMessage);
+                    _ = ThreadPool.UnsafeQueueUserWorkItem(_ => callback(uint.MaxValue, 0, context, exception), null);
                     return;
                 }
                 underlying.WriteAsync(sourceAddress, segmentId, destinationAddress, numBytesToWrite, callback, context);
