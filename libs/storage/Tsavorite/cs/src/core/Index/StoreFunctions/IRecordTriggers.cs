@@ -147,13 +147,16 @@ namespace Tsavorite.core
         /// implementations may safely mutate <paramref name="dstLogRecord"/>'s value bytes (e.g.
         /// adjust embedded native handles). The source record is still in the chain with its old
         /// state; implementations may also clear handles on the source if appropriate (analogous
-        /// to RIPROMOTE's PostCopyUpdater for live transfers).
+        /// to RIPROMOTE's PostCopyUpdater for live transfers), but not through <paramref name="srcLogRecord"/>
+        /// when that is a copy, as it is in compaction.
         ///
         /// <para>Only called when <see cref="CallPostCopyToTail"/> is true. Default implementation is a no-op.</para>
         /// </summary>
         /// <typeparam name="TSourceLogRecord">Source record type (in-memory log record or DiskLogRecord).</typeparam>
-        /// <param name="srcLogRecord">The source record that was copied from. For <see cref="CompactionType.Scan"/> compaction this is a copy that the
-        /// compaction holds in its temporary store, so a change to it does not reach the source record.</param>
+        /// <param name="srcLogRecord">The source record that was copied from, or a copy of it. Compaction passes a copy, so a change to the copy
+        /// does not reach the record in the log: for <see cref="CompactionType.Scan"/> compaction, its copy in the temporary store; for
+        /// <see cref="CompactionType.Lookup"/> compaction, the scan iterator's copy of a record in memory, or the record as read from the
+        /// device.</param>
         /// <param name="srcLogicalAddress">Logical address of the source record (or
         /// <see cref="LogAddress.kInvalidAddress"/> if not available, e.g. read-cache source, or <see cref="CompactionType.Scan"/> compaction).</param>
         /// <param name="dstLogRecord">The destination record at the tail (sealed).</param>
