@@ -328,6 +328,62 @@ namespace Garnet.test.cluster
             Assert.That(operation.State, Is.EqualTo(BatchState.Idle));
         }
 
+        [Test]
+        [CancelAfter(60000)]
+        public async Task MigrationFailsWhenRevivificationPauseIsNotObserved(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, keyCount: 1);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+
+            // A thread that holds the store epoch without refreshing it keeps the revivification pause from being observed.
+            var epoch = provider.storeWrapper.DefaultDatabase.Epoch;
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var holder = new Thread(() =>
+            {
+                epoch.Resume();
+                try
+                {
+                    held.Set();
+                    release.Wait();
+                }
+                finally
+                {
+                    epoch.Suspend();
+                }
+            });
+            holder.Start();
+            held.Wait(cancellationToken);
+            try
+            {
+                var endpoint = context.clusterTestUtils.GetEndPoint(1);
+                Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                    endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                    null, null, false, false, 200, [slot], null, TransferOption.SLOTS, out session), Is.True);
+                Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+                Assert.That(() => session.Status, Is.EqualTo(MigrateState.FAIL).After(10000).PollEvery(10));
+            }
+            finally
+            {
+                release.Set();
+                holder.Join();
+            }
+
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(SlotState(0, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE));
+            Assert.That(SlotState(1, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("1"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The failed pause was undone: a later migration of the slot completes.
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("1"));
+        }
+
+        Garnet.cluster.SlotState SlotState(int node, int slot)
+            => ((ClusterProvider)context.nodes[node].Provider.StoreWrapper.clusterProvider).clusterManager.CurrentConfig.GetState((ushort)slot);
+
 #if DEBUG
         [TestCase(1024)]
         [TestCase(1025)]

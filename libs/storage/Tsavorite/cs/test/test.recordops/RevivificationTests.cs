@@ -464,6 +464,111 @@ namespace Tsavorite.test.Revivification
 
             ClassicAssert.Less(tailAddress, store.Log.TailAddress, "Expected tail address to grow (recordPtr was not revivified)");
         }
+
+        [Test]
+        [Category(RevivificationCategory)]
+        public void PauseRevivificationFailsUntilEverySessionObservesIt()
+        {
+            // A thread that holds the epoch without refreshing it keeps the pause from being observed.
+            using var holder = new EpochHolder(store.epoch);
+            holder.Hold();
+
+            var timeout = Assert.Throws<TimeoutException>(() => store.PauseRevivification(TimeSpan.FromMilliseconds(100), CancellationToken.None));
+            Assert.That(timeout.Message, Does.Contain("revivification"));
+            Assert.That(store.RevivificationManager.IsEnabled, Is.True, "A failed pause must not leave revivification paused");
+
+            using var cancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+            _ = Assert.Throws<OperationCanceledException>(() => store.PauseRevivification(TimeSpan.FromSeconds(30), cancellation.Token));
+            Assert.That(store.RevivificationManager.IsEnabled, Is.True, "A cancelled pause must not leave revivification paused");
+
+            holder.Release();
+            store.PauseRevivification(TimeSpan.FromSeconds(30), CancellationToken.None);
+            Assert.That(store.RevivificationManager.IsEnabled, Is.False);
+            store.ResumeRevivification();
+            Assert.That(store.RevivificationManager.IsEnabled, Is.True);
+        }
+
+        [Test]
+        [Category(RevivificationCategory)]
+        public void TimedOutPauseDoesNotReleaseALaterPause()
+        {
+            // The first pause times out behind the first holder, leaving its epoch action pending.
+            using var first = new EpochHolder(store.epoch);
+            first.Hold();
+            _ = Assert.Throws<TimeoutException>(() => store.PauseRevivification(TimeSpan.FromMilliseconds(100), CancellationToken.None));
+
+            // The second pause must wait for the second holder, which entered after the first pause's bump.
+            using var second = new EpochHolder(store.epoch);
+            second.Hold();
+            var pause = Task.Run(() => store.PauseRevivification(TimeSpan.FromSeconds(30), CancellationToken.None));
+            Thread.Sleep(100);
+
+            // Releasing the first holder lets the first pause's action run at the next drain (any session's refresh);
+            // it must not complete the second pause.
+            first.Release();
+            var drain = new Thread(() =>
+            {
+                store.epoch.Resume();
+                try
+                {
+                    store.epoch.ProtectAndDrain();
+                }
+                finally
+                {
+                    store.epoch.Suspend();
+                }
+            });
+            drain.Start();
+            drain.Join();
+            Assert.That(pause.Wait(TimeSpan.FromMilliseconds(500)), Is.False, "The second pause completed while a session had not observed it");
+
+            second.Release();
+            Assert.That(pause.Wait(TimeSpan.FromSeconds(30)), Is.True);
+            store.ResumeRevivification();
+            Assert.That(store.RevivificationManager.IsEnabled, Is.True);
+        }
+
+        /// <summary>
+        /// Holds epoch protection on a dedicated thread, without refreshing it, until released.
+        /// </summary>
+        sealed class EpochHolder(LightEpoch epoch) : IDisposable
+        {
+            readonly ManualResetEventSlim held = new(), release = new();
+            Thread thread;
+
+            public void Hold()
+            {
+                thread = new Thread(() =>
+                {
+                    epoch.Resume();
+                    try
+                    {
+                        held.Set();
+                        release.Wait();
+                    }
+                    finally
+                    {
+                        epoch.Suspend();
+                    }
+                });
+                thread.Start();
+                held.Wait();
+            }
+
+            public void Release()
+            {
+                release.Set();
+                thread?.Join();
+                thread = null;
+            }
+
+            public void Dispose()
+            {
+                Release();
+                held.Dispose();
+                release.Dispose();
+            }
+        }
     }
     [TestFixture]
     class RevivificationSpanByteTests : TestBase

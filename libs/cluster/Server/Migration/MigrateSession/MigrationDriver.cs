@@ -135,6 +135,7 @@ namespace Garnet.cluster
             await Task.Yield();
 
             var configResumed = true;
+            var revivificationPaused = false;
             var compactionPaused = false;
             var enteredWorkers = 0;
             try
@@ -143,7 +144,9 @@ namespace Garnet.cluster
                 for (; enteredWorkers < slotsParallelMigrateOperations.Length; enteredWorkers++)
                     slotsParallelMigrateOperations[enteredWorkers].EnterWorker();
 
+                // Throws, leaving revivification as it was, unless every session observes the pause within the timeout.
                 clusterProvider.storeWrapper.store.PauseRevivification(_timeout, migrationCancellationSource.Token);
+                revivificationPaused = true;
 
                 // The scan covers a fixed log range; compaction would move unscanned records past it and truncate them.
                 await clusterProvider.storeWrapper.PauseCompactionAsync(_timeout, migrationCancellationSource.Token).ConfigureAwait(false);
@@ -239,7 +242,7 @@ namespace Garnet.cluster
                 {
                     if (!configResumed) clusterProvider.clusterManager.ResumeConfigMerge();
                     if (compactionPaused) clusterProvider.storeWrapper.ResumeCompaction();
-                    clusterProvider.storeWrapper.store.ResumeRevivification();
+                    if (revivificationPaused) clusterProvider.storeWrapper.store.ResumeRevivification();
                 }
                 finally
                 {

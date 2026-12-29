@@ -179,35 +179,48 @@ namespace Tsavorite.core
 
         internal Func<AllocatorSettings, TStoreFunctions, TAllocator> allocatorFactory;
 
-        internal readonly ManualResetEventSlim pauseRevivEvent = new(false);
         private readonly object pauseRevivLock = new();
 
         /// <summary>
-        /// Pause Revivification
+        /// Pause revivification and wait until every session has observed the pause. Every successful call must be paired with
+        /// <see cref="ResumeRevivification"/>; a call that throws leaves revivification as it was.
         /// </summary>
-        /// <param name="timeout"></param>
-        /// /// <param name="token"></param>
+        /// <param name="timeout">Maximum time to wait for every session to observe the pause.</param>
+        /// <param name="token">Cancels the wait.</param>
+        /// <exception cref="TimeoutException">Some session did not observe the pause within <paramref name="timeout"/>.</exception>
+        /// <exception cref="OperationCanceledException"><paramref name="token"/> was cancelled before every session observed the pause.</exception>
         public void PauseRevivification(TimeSpan timeout, CancellationToken token)
         {
             lock (pauseRevivLock)
             {
+                // Each pause waits on its own signal: a pause that gives up leaves its epoch action pending, and that action
+                // must not complete a later pause before the sessions that entered after it have observed the later pause.
+                // The signal is not disposed, because a pending action may still set it.
+                var observed = new ManualResetEventSlim(false);
+                var paused = false;
                 try
                 {
-                    epoch.Resume();
-                    // Pause Reviv
-                    RevivificationManager.PauseRevivification();
-                    // Reset event to be used for signaling that everyone has observed the pause signal
-                    pauseRevivEvent.Reset();
-                    // BumpEpoch with Set signal
-                    epoch.BumpCurrentEpoch(() => pauseRevivEvent.Set());
-                }
-                finally
-                {
-                    epoch.Suspend();
-                }
+                    try
+                    {
+                        epoch.Resume();
+                        RevivificationManager.PauseRevivification();
+                        paused = true;
+                        epoch.BumpCurrentEpoch(observed.Set);
+                    }
+                    finally
+                    {
+                        epoch.Suspend();
+                    }
 
-                // Wait for everyone to observe the reviv suspend signal
-                pauseRevivEvent.Wait(timeout, token);
+                    if (!observed.Wait(timeout, token))
+                        throw new TimeoutException("Timed out waiting for every session to observe the revivification pause");
+                }
+                catch
+                {
+                    if (paused)
+                        RevivificationManager.ResumeRevivification();
+                    throw;
+                }
             }
         }
 
@@ -899,7 +912,6 @@ namespace Tsavorite.core
             if (disposeCheckpointManager)
                 checkpointManager?.Dispose();
             RevivificationManager.Dispose();
-            pauseRevivEvent?.Dispose();
 
             // Currently this doesn't do much, but for future safety make sure it's called after its contained objects are disposed.
             Free();
