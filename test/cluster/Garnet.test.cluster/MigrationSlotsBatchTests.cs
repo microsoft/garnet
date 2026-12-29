@@ -76,9 +76,9 @@ namespace Garnet.test.cluster
 
         static string Key(int index) => $"{{slot-batch}}{index:D2}";
 
-        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false)
+        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false, string segmentSize = "1g")
         {
-            context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k",
+            context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k", segmentSize: segmentSize,
                 migrationSendBufferSize: "16k", migrationPipelineDepth: depth, enableRangeIndexPreview: enableRangeIndexPreview);
             context.CreateConnection();
             foreach (var options in context.nodeOptions)
@@ -541,6 +541,93 @@ namespace Garnet.test.cluster
             Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
             Assert.That(await target.ExecuteAsync("VCARD", vectorSet), Is.EqualTo("1"));
             Assert.That(await target.ExecuteAsync("PTTL", vectorSet), Is.EqualTo("-1"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task CompactionDuringSlotMigrationDoesNotSkipUnscannedKeys(CancellationToken cancellationToken)
+        {
+            // Small segments, so that one compaction pass covers every record in the scan range.
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting, cancellationToken);
+
+            // The first batch is gathered; the remaining keys of the slot are below the scan bound but not scanned yet.
+            // Compacting them now would copy them past the scan bound and truncate their scanned copies.
+            var beginAddress = log.BeginAddress;
+            await CompactAsync();
+            var beginAddressDuringMigration = log.BeginAddress;
+
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
+            for (var i = 0; i < KeyCount; i++)
+                Assert.That(await TargetAsync("GET", Key(i)), Is.EqualTo($"value-{i}"));
+            Assert.That(beginAddressDuringMigration, Is.EqualTo(beginAddress), "Compaction must not run while a slot migration scans the log");
+
+            // Compaction runs again once the migration is over.
+            log.FlushAndEvict(wait: true);
+            await CompactAsync();
+            Assert.That(log.BeginAddress, Is.GreaterThan(beginAddress));
+
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task CompactionIsPausedDuringKeysNamespacePass(CancellationToken cancellationToken)
+        {
+            const string vectorSet = "{slot-batch}vector-set";
+            const int elementCount = 16;
+            // The other keys are not migrated; they fill the log so that compaction has work to do.
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            for (var i = 0; i < elementCount; i++)
+            {
+                Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", $"{i}", $"{i % 7}", $"{i % 11}", $"element-{i}")
+                    .WaitAsync(cancellationToken), Is.EqualTo("1"));
+            }
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(vectorSet));
+            var sourceId = context.clusterTestUtils.GetNodeIdFromNode(0, NullLogger.Instance);
+            var targetId = context.clusterTestUtils.GetNodeIdFromNode(1, NullLogger.Instance);
+            Assert.That(context.clusterTestUtils.SetSlot(1, slot, "IMPORTING", sourceId), Is.EqualTo("OK"));
+            Assert.That(context.clusterTestUtils.SetSlot(0, slot, "MIGRATING", targetId), Is.EqualTo("OK"));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            var targetEndPoint = context.clusterTestUtils.GetEndPoint(1);
+            using var migrator = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            migrator.Connect();
+            var migrate = migrator.ExecuteAsync("MIGRATE", targetEndPoint.Address.ToString(), targetEndPoint.Port.ToString(),
+                "", "0", "-1", "KEYS", vectorSet);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting, cancellationToken);
+
+            // The pass scans a fixed log range for element records; compaction would move unscanned ones past it.
+            var beginAddress = log.BeginAddress;
+            await CompactAsync();
+            var beginAddressDuringMigration = log.BeginAddress;
+
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            Assert.That(await migrate.WaitAsync(cancellationToken), Is.EqualTo("OK"));
+            Assert.That(await TargetAsync("VCARD", vectorSet), Is.EqualTo(elementCount.ToString()));
+            Assert.That(beginAddressDuringMigration, Is.EqualTo(beginAddress), "Compaction must not run while the namespace pass scans the log");
+        }
+
+        Task CompactAsync()
+        {
+            var databaseManager = (IDatabaseManager)typeof(StoreWrapper)
+                .GetField("databaseManager", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(provider.storeWrapper);
+            return databaseManager.DoCompactionAsync().AsTask();
         }
 
         [Test]

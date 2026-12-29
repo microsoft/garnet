@@ -135,6 +135,7 @@ namespace Garnet.cluster
             await Task.Yield();
 
             var configResumed = true;
+            var compactionPaused = false;
             var enteredWorkers = 0;
             try
             {
@@ -143,6 +144,10 @@ namespace Garnet.cluster
                     slotsParallelMigrateOperations[enteredWorkers].EnterWorker();
 
                 clusterProvider.storeWrapper.store.PauseRevivification(_timeout, migrationCancellationSource.Token);
+
+                // The scan covers a fixed log range; compaction would move unscanned records past it and truncate them.
+                await clusterProvider.storeWrapper.PauseCompactionAsync(_timeout, migrationCancellationSource.Token).ConfigureAwait(false);
+                compactionPaused = true;
 
                 // Set target node to import state
                 if (!await TrySetSlotRangesAsync(GetSourceNodeId, MigrateState.IMPORT).ConfigureAwait(false))
@@ -231,6 +236,7 @@ namespace Garnet.cluster
                 try
                 {
                     if (!configResumed) clusterProvider.clusterManager.ResumeConfigMerge();
+                    if (compactionPaused) clusterProvider.storeWrapper.ResumeCompaction();
                     clusterProvider.storeWrapper.store.ResumeRevivification();
                 }
                 finally

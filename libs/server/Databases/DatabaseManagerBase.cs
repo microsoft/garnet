@@ -591,6 +591,25 @@ namespace Garnet.server
         {
             if (compactionType == LogCompactionType.None) return;
 
+            // Slot migration pauses compaction while it scans the log; skip this pass rather than wait for the migration.
+            if (!await StoreWrapper.TryEnterCompactionAsync().ConfigureAwait(false))
+            {
+                Logger?.LogInformation("Skipping store compaction while it is paused by slot migration, DB ID = {id}", db.Id);
+                return;
+            }
+
+            try
+            {
+                await CompactAsync(db, mainStoreMaxSegments, numSegmentsToCompact, compactionType, compactionForceDelete).ConfigureAwait(false);
+            }
+            finally
+            {
+                StoreWrapper.ExitCompaction();
+            }
+        }
+
+        private async ValueTask CompactAsync(GarnetDatabase db, int mainStoreMaxSegments, int numSegmentsToCompact, LogCompactionType compactionType, bool compactionForceDelete)
+        {
             var storeLog = db.Store.Log;
 
             var mainStoreMaxLogSize = (1L << StoreWrapper.serverOptions.SegmentSizeBits(isObj: false)) * mainStoreMaxSegments;
