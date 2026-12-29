@@ -568,6 +568,9 @@ namespace Garnet.server
         /// <returns>The compaction type to run.</returns>
         LogCompactionType GetCompactionTypeToRun(LogCompactionType compactionType)
         {
+            // EnableRangeIndexPreview is what tells this method that range indexes may exist. A server on which range indexes are always
+            // available must therefore still run Lookup in place of Scan, unless it can tell efficiently that no range index exists, or Scan
+            // compaction can transfer a range index's tree.
             if (compactionType != LogCompactionType.Scan || !StoreWrapper.serverOptions.EnableRangeIndexPreview)
                 return compactionType;
 
