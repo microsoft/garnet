@@ -10,6 +10,7 @@ using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Threading;
 using System.Threading.Channels;
 using System.Threading.Tasks;
 using Garnet.common;
@@ -190,7 +191,11 @@ namespace Garnet.server
 
         private readonly ILogger logger;
 
-        private readonly int dbId;
+        /// <summary>
+        /// The index of this manager's database. SWAPDB moves a database, with its manager, to another index, and updates it through
+        /// <see cref="MoveToDatabase"/>; a session that works on this manager's database switches to it through <see cref="SwitchToOwnDatabase"/>.
+        /// </summary>
+        private int dbId;
 
         /// <summary>
         /// Context of each Vector Set index record found during recovery, mapped to the hash slot of the key
@@ -285,6 +290,33 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Record that SWAPDB moved this manager's database to the index <paramref name="newDbId"/>.
+        /// </summary>
+        /// <param name="newDbId">The database's new index.</param>
+        internal void MoveToDatabase(int newDbId) => Volatile.Write(ref dbId, newDbId);
+
+        /// <summary>
+        /// Switch <paramref name="session"/> to this manager's database, wherever SWAPDB has moved it.
+        /// </summary>
+        /// <param name="session">The session to switch.</param>
+        /// <param name="purpose">What the session is for, for the exception message.</param>
+        /// <exception cref="GarnetException">The session could not be switched, or it reached another manager's database.</exception>
+        internal void SwitchToOwnDatabase(RespServerSession session, string purpose)
+        {
+            var id = Volatile.Read(ref dbId);
+            if (session.activeDbId != id && !session.TrySwitchActiveDatabaseSession(id))
+            {
+                throw new GarnetException($"Could not switch {purpose} session to database {id}");
+            }
+
+            // A SWAPDB between the read of the index and the switch leaves the session on the other database, whose store it must not change
+            if (!ReferenceEquals(session.storageSession.vectorManager, this))
+            {
+                throw new GarnetException($"The {purpose} session for database {id} reached another database, which SWAPDB moved there");
+            }
+        }
+
+        /// <summary>
         /// Load state necessary for VectorManager from main store.
         /// </summary>
         public void Initialize()
@@ -318,10 +350,7 @@ namespace Garnet.server
 
             // TODO: this doesn't work with non-RESP impls... which maybe we don't care about?
             using var session = (RespServerSession)getTempSession();
-            if (session.activeDbId != dbId && !session.TrySwitchActiveDatabaseSession(dbId))
-            {
-                throw new GarnetException($"Could not switch VectorManager resume session to {dbId}, initialization failed");
-            }
+            SwitchToOwnDatabase(session, "VectorManager resume");
 
             ref var ctx = ref session.storageSession.vectorBasicContext;
 

@@ -143,10 +143,7 @@ namespace Garnet.server
 
                 // TODO: this doesn't work with non-RESP impls... which maybe we don't care about?
                 using var dropSession = (RespServerSession)getTempSession();
-                if (dropSession.activeDbId != dbId && !dropSession.TrySwitchActiveDatabaseSession(dbId))
-                {
-                    throw new GarnetException($"Could not switch VectorManager cleanup session to {dbId}, initialization failed");
-                }
+                SwitchToOwnDatabase(dropSession, "VectorManager drop");
 
                 ActiveThreadSession = dropSession.storageSession;
                 try
@@ -209,10 +206,7 @@ namespace Garnet.server
                 {
                     // TODO: this doesn't work with non-RESP impls... which maybe we don't care about?
                     using var cleanupSession = (RespServerSession)getTempSession();
-                    if (cleanupSession.activeDbId != dbId && !cleanupSession.TrySwitchActiveDatabaseSession(dbId))
-                    {
-                        throw new GarnetException($"Could not switch VectorManager cleanup session to {dbId}, initialization failed");
-                    }
+                    SwitchToOwnDatabase(cleanupSession, "VectorManager cleanup");
 
                     ref var delCtx = ref cleanupSession.storageSession.vectorBasicContext;
 
@@ -281,10 +275,7 @@ namespace Garnet.server
 
                     // TODO: this doesn't work with non-RESP impls... which maybe we don't care about?
                     using var cleanupSession = (RespServerSession)getTempSession();
-                    if (cleanupSession.activeDbId != dbId && !cleanupSession.TrySwitchActiveDatabaseSession(dbId))
-                    {
-                        throw new GarnetException($"Could not switch VectorManager cleanup session to {dbId}, initialization failed");
-                    }
+                    SwitchToOwnDatabase(cleanupSession, "VectorManager cleanup");
 
                     // Scan context needs to know how to handle objects and all callbacks, while VectorSessionFunctions is intentionally kept svelte
                     //
@@ -474,10 +465,7 @@ namespace Garnet.server
                 try
                 {
                     using var session = (RespServerSession)self.getTempSession();
-                    if (session.activeDbId != self.dbId && !session.TrySwitchActiveDatabaseSession(self.dbId))
-                    {
-                        throw new GarnetException($"Could not switch VectorManager cleanup session to {self.dbId}, initialization failed");
-                    }
+                    self.SwitchToOwnDatabase(session, "VectorManager post-checkpoint");
 
                     // Just need a Vector Set command, which one doesn't matter
                     StringInput input = new(RespCommand.VINFO);

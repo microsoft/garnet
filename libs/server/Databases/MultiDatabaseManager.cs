@@ -739,6 +739,10 @@ namespace Garnet.server
                 databaseMapSnapshot[dbId1] = new GarnetDatabase(dbId1, db2, enableAof, copyLastSaveData: true);
                 databaseMapSnapshot[dbId2] = new GarnetDatabase(dbId2, db1, enableAof, copyLastSaveData: true);
 
+                // Each database keeps its Vector Set manager, whose background tasks find the database by its index
+                db2.VectorManager?.MoveToDatabase(dbId1);
+                db1.VectorManager?.MoveToDatabase(dbId2);
+
                 onlySession?.TrySwapDatabaseSessions(dbId1, dbId2);
             }
             finally

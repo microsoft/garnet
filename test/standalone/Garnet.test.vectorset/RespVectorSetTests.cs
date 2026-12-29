@@ -2454,6 +2454,102 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// SWAPDB moves each database, with its Vector Set manager, to the other's index. The check that follows a compaction must read each compacted
+        /// index record's key in the database that holds its manager after the swap: a Vector Set in either database must survive the compaction.
+        /// </summary>
+        [Test]
+        public void CompactionKeepsVectorSetsAfterSwapDb([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            _ = StartCompactingServer(compactionType);
+
+            // Only database 0's log goes to disk and is compacted
+            var context = CreateVectorSetsAndSwapDatabases(FillFlushAndEvict);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            ClassicAssert.AreEqual("OK", (string)redis.GetDatabase(0).Execute("SAVE"));
+
+            var (manager0, manager1) = WaitForSwappedVectorManagers();
+            manager0.GetContextState(context, out var inUse, out var cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The context of the Vector Set now in database 0 was released");
+            manager1.GetContextState(context, out inUse, out cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The context of the Vector Set now in database 1 was released");
+
+            CollectionAssert.AreEqual(new[] { 4f, 5f, 6f }, ((string[])redis.GetDatabase(0).Execute("VEMB", "one", "member")).Select(float.Parse).ToArray());
+            CollectionAssert.AreEqual(new[] { 1f, 2f, 3f }, ((string[])redis.GetDatabase(1).Execute("VEMB", "zero", "member")).Select(float.Parse).ToArray());
+        }
+
+        /// <summary>
+        /// SWAPDB moves each database, with its Vector Set manager, to the other's index. Deleting a Vector Set after the swap must delete its elements in
+        /// its own database, and leave those of the other database's Vector Set with the same context.
+        /// </summary>
+        [Test]
+        public void DeleteAfterSwapDbKeepsOtherDatabasesVectorSet()
+        {
+            var context = CreateVectorSetsAndSwapDatabases();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            ClassicAssert.IsTrue(redis.GetDatabase(1).KeyDelete("zero"));
+
+            var (manager0, manager1) = WaitForSwappedVectorManagers();
+            manager1.GetContextState(context, out var inUse, out var cleaningUp, out _);
+            ClassicAssert.IsFalse(inUse || cleaningUp, "The deleted Vector Set's context was not released");
+            manager0.GetContextState(context, out inUse, out cleaningUp, out _);
+            ClassicAssert.IsTrue(inUse && !cleaningUp, "The context of the Vector Set in database 0 was released");
+
+            CollectionAssert.AreEqual(new[] { 4f, 5f, 6f }, ((string[])redis.GetDatabase(0).Execute("VEMB", "one", "member")).Select(float.Parse).ToArray());
+        }
+
+        /// <summary>
+        /// Create the Vector Set "zero" in database 0 and "one" in database 1, which get the same context from their databases' managers; run
+        /// <paramref name="prepareDatabase0"/> on database 0; then swap databases 0 and 1. Return the context.
+        /// </summary>
+        private ulong CreateVectorSetsAndSwapDatabases(Action<IDatabase> prepareDatabase0 = null)
+        {
+            // With the same context in both databases, work that a manager does on the other database deletes the other Vector Set's elements
+            ClassicAssert.IsTrue(server.Provider.StoreWrapper.TryGetOrAddDatabase(1, out var database1, out _));
+            database1.VectorManager.AllocateTestContexts(preAllocatedContexts);
+
+            ulong context;
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db0 = redis.GetDatabase(0);
+                var db1 = redis.GetDatabase(1);
+                ClassicAssert.AreEqual(1, (int)db0.Execute("VADD", "zero", "VALUES", 3, 1, 2, 3, "member", "NOQUANT"));
+                ClassicAssert.AreEqual(1, (int)db1.Execute("VADD", "one", "VALUES", 3, 4, 5, 6, "member", "NOQUANT"));
+                context = GetVectorSetContext("zero");
+                prepareDatabase0?.Invoke(db0);
+            }
+
+            // SWAPDB is refused while another client is connected, so retry until the server has closed the multiplexer's connections
+            using (var client = TestUtils.CreateRequest())
+            {
+                var response = client.SendCommand("SWAPDB 0 1");
+                for (var retries = 0; !response.AsSpan().StartsWith("+OK"u8) && retries < 100; retries++)
+                {
+                    Thread.Sleep(100);
+                    response = client.SendCommand("SWAPDB 0 1");
+                }
+                TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", response);
+            }
+
+            ClassicAssert.AreEqual(context, GetVectorSetContext("one"));
+            return context;
+        }
+
+        /// <summary>
+        /// Wait until the Vector Set managers of databases 0 and 1 have finished their background work, and return them.
+        /// </summary>
+        private (VectorManager manager0, VectorManager manager1) WaitForSwappedVectorManagers()
+        {
+            var storeWrapper = server.Provider.StoreWrapper;
+            ClassicAssert.IsTrue(storeWrapper.TryGetOrAddDatabase(0, out var database0, out _));
+            ClassicAssert.IsTrue(storeWrapper.TryGetOrAddDatabase(1, out var database1, out _));
+            database0.VectorManager.WaitForQuiescence();
+            database1.VectorManager.WaitForQuiescence();
+            return (database0.VectorManager, database1.VectorManager);
+        }
+
+        /// <summary>
         /// Run <paramref name="createAndRelease"/>, which creates the Vector Set "released" and returns its context, leaving its index record in the log
         /// and its context released. Then check that a later Vector Set that is issued the same context survives a compaction of that record.
         /// </summary>
