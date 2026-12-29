@@ -586,6 +586,7 @@ namespace Tsavorite.core
         /// <summary>
         /// Wait for ongoing checkpoint to complete
         /// </summary>
+        /// <param name="token">Cancels this wait only: the checkpoint continues.</param>
         /// <returns></returns>
         public async ValueTask CompleteCheckpointAsync(CancellationToken token = default)
         {
@@ -596,6 +597,11 @@ namespace Tsavorite.core
             try
             {
                 await stateMachineDriver.CompleteAsync(token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested)
+            {
+                // Only this caller stopped waiting: the checkpoint runs on, and its state machine owns what the checkpoint holds
+                throw;
             }
             catch
             {

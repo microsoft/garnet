@@ -245,7 +245,8 @@ namespace Tsavorite.core
             var _stateMachineCompleted = stateMachineCompleted;
             if (_stateMachineCompleted != null)
             {
-                using var reg = token.Register(() => _stateMachineCompleted.TrySetCanceled());
+                // Cancellation ends only this caller's wait: the state machine runs on, and the completion task that Register handed back
+                // still reports its outcome
                 return await _stateMachineCompleted.Task.WithCancellationAsync(token).ConfigureAwait(false);
             }
             return false;
