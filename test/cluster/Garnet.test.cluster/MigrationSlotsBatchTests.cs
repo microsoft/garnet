@@ -663,6 +663,42 @@ namespace Garnet.test.cluster
             Assert.That(log.BeginAddress, Is.GreaterThan(beginAddress));
         }
 
+        [Test]
+        [CancelAfter(60000)]
+        public async Task TargetAppliesMigratedVectorSetsAfterItsReplicationRecordLeavesMemory(CancellationToken cancellationToken)
+        {
+            const string firstSet = "{vector-a}set", secondSet = "{vector-b}set";
+            await CreateOperationAsync(1, keyCount: 0, prepare: false);
+            foreach (var vectorSet in new[] { firstSet, secondSet })
+            {
+                for (var i = 0; i < 4; i++)
+                {
+                    Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", $"{i}", "1", "2", $"element-{i}")
+                        .WaitAsync(cancellationToken), Is.EqualTo("1"));
+                }
+            }
+            var targetId = context.clusterTestUtils.GetLocalNodeId(1);
+            var targetLog = ((ClusterProvider)context.nodes[1].Provider.StoreWrapper.clusterProvider).storeWrapper.store.Log;
+
+            // The target logs each migrated element as a write to one synthetic record, created by the first migration.
+            var firstSlot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(firstSet));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [firstSlot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            context.clusterTestUtils.WaitForSlotOwnership(1, targetId, [firstSlot, firstSlot]);
+
+            // Move that record out of the mutable region, so the next migration copy-updates it.
+            targetLog.FlushAndEvict(wait: true);
+
+            var secondSlot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(secondSet));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [secondSlot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            context.clusterTestUtils.WaitForSlotOwnership(1, targetId, [secondSlot, secondSlot]);
+
+            Assert.That(await target.ExecuteAsync("VCARD", firstSet), Is.EqualTo("4"));
+            Assert.That(await target.ExecuteAsync("VCARD", secondSet), Is.EqualTo("4"));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+        }
+
         Task CompactAsync()
         {
             var databaseManager = (IDatabaseManager)typeof(StoreWrapper)
