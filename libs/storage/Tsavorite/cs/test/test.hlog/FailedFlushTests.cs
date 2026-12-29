@@ -437,6 +437,35 @@ namespace Tsavorite.test
             VerifyKeys(nextKey);
         }
 
+        /// <summary>
+        /// A flush issued before a reset can complete after it, with an error if resetting the device aborts it. That failure belongs to the
+        /// discarded log: it is not reported, and waits for the new log's addresses succeed.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void AFlushOfTheDiscardedLogThatFailsAfterAResetIsIgnored()
+        {
+            CreateStore(memoryPages: 16);
+            UpsertUntil(store.Log.TailAddress + PageSize / 2);
+
+            gate.Gate = true;
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: false);
+            gate.WaitForPending(1, Timeout);
+            gate.Gate = false;
+
+            // The write completes with an error and without touching the device or its source page, which the reset has freed
+            store.Reset();
+            gate.Release(0, errorCode: uint.MaxValue);
+            Assert.That(failures, Is.Empty, "a failed write of the discarded log must not be reported");
+
+            nextKey = 0;
+            UpsertUntil(store.Log.TailAddress + 4L * PageSize);
+            var flush = Task.Run(() => store.Log.FlushAndEvict(wait: true));
+            Assert.That(flush.Wait(Timeout), Is.True, "FlushAndEvict did not finish");
+            Assert.That(store.Log.HeadAddress, Is.EqualTo(store.Log.TailAddress));
+            VerifyKeys(nextKey);
+        }
+
         /// <summary>Creates the store, over a device whose writes fail while <see cref="CallbackExceptionDevice.FailWrites"/> is set, and are
         /// held while <see cref="GatedCompletionDevice.Gate"/> is set on <see cref="gate"/>.</summary>
         /// <param name="memoryPages">The log's memory size, in pages.</param>

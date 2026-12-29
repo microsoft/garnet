@@ -127,6 +127,10 @@ namespace Tsavorite.core
         internal long fromAddress;
         internal long untilAddress;
 
+        /// <summary>The allocator's flush generation when this flush was issued; a completion from an earlier generation, one issued before the
+        /// log was reset, only releases its resources (see AllocatorBase.flushGeneration).</summary>
+        internal long generation;
+
         /// <summary>Identifes the operation that triggered the flush.</summary>
         internal FlushRequestState flushRequestState;
 

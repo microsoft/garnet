@@ -251,6 +251,14 @@ namespace Tsavorite.core
         /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation, and
         /// by <see cref="Dispose"/> to wait for a running truncation</summary>
         readonly object truncationLock = new();
+
+        /// <summary>
+        /// The generation of the log that a main-log flush writes. <see cref="ResetCore"/> starts a new one before it discards the log, and each
+        /// flush records the generation it was issued in (<see cref="PageAsyncFlushResult{TContext}.generation"/>). The device can complete a flush
+        /// of the discarded log after the reset, with an error if resetting the device aborts it, so <see cref="AsyncFlushPageCallback"/> only
+        /// releases the resources of a flush from an earlier generation: its outcome would otherwise be recorded against the new log.
+        /// </summary>
+        long flushGeneration;
         #endregion
 
         #region Private page metadata
@@ -468,6 +476,9 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void ResetCore()
         {
+            // Flushes issued before this belong to the log being discarded; see flushGeneration
+            _ = Interlocked.Increment(ref flushGeneration);
+
             var newBeginAddress = GetTailAddress();
 
             // To use BumpCurrentEpoch we must be epoch-protected; conversely to wait for the
@@ -2669,7 +2680,8 @@ namespace Tsavorite.core
                 count = 1,
                 partial = false,
                 fromAddress = pageStartAddress,
-                untilAddress = pageEndAddress
+                untilAddress = pageEndAddress,
+                generation = Volatile.Read(ref flushGeneration)
             };
 
             // If either fromAddress or untilAddress is in the middle of the page, this will be a partial page flush.
@@ -3239,6 +3251,17 @@ namespace Tsavorite.core
         {
             try
             {
+                var result = (PageAsyncFlushResult<Empty>)context;
+
+                // A flush of the log that a Reset discarded releases its resources, and records nothing against the new log (see flushGeneration)
+                if (result.generation != Volatile.Read(ref flushGeneration))
+                {
+                    logger?.LogDebug("Ignoring the completion, with error {errorCode}, of a flush of [{fromAddress}, {untilAddress}) issued before the log was reset",
+                        errorCode, result.fromAddress, result.untilAddress);
+                    _ = result.Release();
+                    return;
+                }
+
                 if (errorCode != 0)
                 {
                     if (ioException is null)
@@ -3248,8 +3271,6 @@ namespace Tsavorite.core
                 }
 
                 // Set the page status to flushed
-                var result = (PageAsyncFlushResult<Empty>)context;
-
                 if (result.Release() == 0)
                 {
                     if (errorCode != 0)
