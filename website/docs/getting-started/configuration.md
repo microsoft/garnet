@@ -61,7 +61,7 @@ Garnet supports the `redis.conf` file format as a configuration file. Note that 
 | `commandstats-tracking`   | `CommandStatsMonitor`        | |
 | `loglevel`   | `LogLevel`        | |
 | `io-threads`   | `ThreadPoolMinThreads`        | |
-| `repl-diskless-sync-delay`   | `ReplicaSyncDelayMs`        | |
+| `repl-diskless-sync-delay`   | `ReplicaDisklessSyncDelay`        | |
 | `unixsocket`   | `UnixSocketPath`        | |
 | `unixsocketperm`   | `UnixSocketPermission`        | |
 | `slowlog-log-slower-than`   | `SlowLogThreshold`        | |
