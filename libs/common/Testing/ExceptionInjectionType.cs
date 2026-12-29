@@ -75,6 +75,14 @@ namespace Garnet.common
         /// </summary>
         Migration_Hold_Ownership_Transfer,
         /// <summary>
+        /// Park a store compaction pass once it has entered (holding off pauses requested by slot migration), until released.
+        /// </summary>
+        Compaction_Hold_After_Enter,
+        /// <summary>
+        /// Throw from the MIGRATE SLOTS driver once the target is importing and the source is migrating the slots, before data moves.
+        /// </summary>
+        Migration_Throw_After_Slots_Prepared,
+        /// <summary>
         /// AOF on replica has diverged from stream coming from primary.
         /// </summary>
         Divergent_AOF_Stream,

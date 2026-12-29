@@ -152,6 +152,16 @@ namespace Garnet.server
         private IDatabaseManager databaseManager;
         SingleWriterMultiReaderLock databaseManagerLock;
 
+        /// <summary>
+        /// Held by a running log compaction; <see cref="PauseCompactionAsync"/> acquires it to wait for that compaction to finish.
+        /// </summary>
+        readonly SemaphoreSlim compactionLock = new(1, 1);
+
+        /// <summary>
+        /// Number of outstanding <see cref="PauseCompactionAsync"/> calls; compaction is skipped while it is positive.
+        /// </summary>
+        int compactionPauseCount;
+
         internal readonly CollectionItemBroker itemBroker;
         internal readonly CustomCommandManager customCommandManager;
         internal readonly GarnetServerMonitor monitor;
@@ -807,6 +817,63 @@ namespace Garnet.server
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool EnforceConsistentRead()
             => enforceConsistentRead && clusterProvider.IsReplica();
+
+        /// <summary>
+        /// Pause log compaction (including the log truncation it performs) and wait for a compaction already running to finish.
+        /// Every successful call must be paired with <see cref="ResumeCompaction"/>.
+        /// </summary>
+        /// <remarks>
+        /// Slot migration scans a fixed range of the log and relies on every record of a migrating key staying in that range.
+        /// Compaction copies live records past the end of the range and truncates the originals, so keys not scanned yet
+        /// would be skipped and left behind on the source.
+        /// </remarks>
+        /// <param name="timeout">Maximum time to wait for a running compaction to finish.</param>
+        /// <param name="token">Cancels the wait.</param>
+        /// <exception cref="TimeoutException">A running compaction did not finish within <paramref name="timeout"/>; compaction is not paused.</exception>
+        public async ValueTask PauseCompactionAsync(TimeSpan timeout, CancellationToken token)
+        {
+            // Publish the pause before waiting, so that a compaction that starts after the wait sees it and skips.
+            _ = Interlocked.Increment(ref compactionPauseCount);
+            try
+            {
+                if (!await compactionLock.WaitAsync(timeout, token).ConfigureAwait(false))
+                    throw new TimeoutException("Timed out waiting for log compaction to finish");
+                _ = compactionLock.Release();
+            }
+            catch
+            {
+                _ = Interlocked.Decrement(ref compactionPauseCount);
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Undo one <see cref="PauseCompactionAsync"/>. Compaction resumes once every pause is undone.
+        /// </summary>
+        public void ResumeCompaction()
+        {
+            var count = Interlocked.Decrement(ref compactionPauseCount);
+            Debug.Assert(count >= 0, "ResumeCompaction called without a matching PauseCompactionAsync");
+        }
+
+        /// <summary>
+        /// Enter a log compaction, waiting for any other compaction to finish. Returns false, without entering, while compaction
+        /// is paused by <see cref="PauseCompactionAsync"/>. Every successful call must be paired with <see cref="ExitCompaction"/>.
+        /// </summary>
+        internal async ValueTask<bool> TryEnterCompactionAsync()
+        {
+            await compactionLock.WaitAsync().ConfigureAwait(false);
+            // Checked under the lock: a pause published before this point waits for this compaction, or is seen here.
+            if (Volatile.Read(ref compactionPauseCount) == 0)
+                return true;
+            _ = compactionLock.Release();
+            return false;
+        }
+
+        /// <summary>
+        /// Exit a log compaction entered with <see cref="TryEnterCompactionAsync"/>.
+        /// </summary>
+        internal void ExitCompaction() => _ = compactionLock.Release();
 
         /// <summary>
         /// Dispose

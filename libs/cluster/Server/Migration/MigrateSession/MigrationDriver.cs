@@ -135,6 +135,12 @@ namespace Garnet.cluster
             await Task.Yield();
 
             var configResumed = true;
+            var revivificationPaused = false;
+            var compactionPaused = false;
+            // Set once the target may be importing the slots, and cleared once it owns them: in between, a failure must
+            // restore both nodes' slot states.
+            var slotsPrepared = false;
+            var recoveryAttempted = false;
             var enteredWorkers = 0;
             try
             {
@@ -142,13 +148,20 @@ namespace Garnet.cluster
                 for (; enteredWorkers < slotsParallelMigrateOperations.Length; enteredWorkers++)
                     slotsParallelMigrateOperations[enteredWorkers].EnterWorker();
 
+                // Throws, leaving revivification as it was, unless every session observes the pause within the timeout.
                 clusterProvider.storeWrapper.store.PauseRevivification(_timeout, migrationCancellationSource.Token);
+                revivificationPaused = true;
+
+                // The scan covers a fixed log range; compaction would move unscanned records past it and truncate them.
+                await clusterProvider.storeWrapper.PauseCompactionAsync(_timeout, migrationCancellationSource.Token).ConfigureAwait(false);
+                compactionPaused = true;
 
                 // Set target node to import state
+                slotsPrepared = true;
                 if (!await TrySetSlotRangesAsync(GetSourceNodeId, MigrateState.IMPORT).ConfigureAwait(false))
                 {
                     logger?.LogError("Failed to set remote slots {slots} to import state", ClusterManager.GetRange([.. GetSlots]));
-                    await TryRecoverFromFailureAsync().ConfigureAwait(false);
+                    await RecoverAsync().ConfigureAwait(false);
                     Status = MigrateState.FAIL;
                     return;
                 }
@@ -158,13 +171,21 @@ namespace Garnet.cluster
                 if (!TryPrepareLocalForMigration())
                 {
                     logger?.LogError("Failed to set local slots {slots} to migrate state", string.Join(',', GetSlots));
-                    await TryRecoverFromFailureAsync().ConfigureAwait(false);
+                    await RecoverAsync().ConfigureAwait(false);
                     Status = MigrateState.FAIL;
                     return;
                 }
 
-                if (!await clusterProvider.BumpAndWaitForEpochTransitionAsync().ConfigureAwait(false)) return;
+                if (!await clusterProvider.BumpAndWaitForEpochTransitionAsync().ConfigureAwait(false))
+                {
+                    logger?.LogError("Failed to wait for local sessions to observe slots {slots} migrating", string.Join(',', GetSlots));
+                    await RecoverAsync().ConfigureAwait(false);
+                    Status = MigrateState.FAIL;
+                    return;
+                }
                 #endregion
+
+                ExceptionInjectionHelper.TriggerException(ExceptionInjectionType.Migration_Throw_After_Slots_Prepared);
 
                 // Acquire namespaces at this point, after slots have been switch to migration
                 _namespaces = clusterProvider.storeWrapper.DefaultDatabase.VectorManager.GetNamespacesForHashSlots(_sslots);
@@ -174,7 +195,7 @@ namespace Garnet.cluster
                 if ((_namespaces?.Count ?? 0) > 0 && !await ReserveDestinationVectorSetsAsync().ConfigureAwait(false))
                 {
                     logger?.LogError("Failed to reserve destination vector sets, migration failed");
-                    await TryRecoverFromFailureAsync().ConfigureAwait(false);
+                    await RecoverAsync().ConfigureAwait(false);
                     Status = MigrateState.FAIL;
                     return;
                 }
@@ -184,7 +205,7 @@ namespace Garnet.cluster
                 if (!await MigrateSlotsDriverInlineAsync().ConfigureAwait(false))
                 {
                     logger?.LogError("MigrateSlotsDriver failed");
-                    await TryRecoverFromFailureAsync().ConfigureAwait(false);
+                    await RecoverAsync().ConfigureAwait(false);
                     Status = MigrateState.FAIL;
                     return;
                 }
@@ -201,10 +222,13 @@ namespace Garnet.cluster
                 if (!await TrySetSlotRangesAsync(GetTargetNodeId, MigrateState.NODE).ConfigureAwait(false))
                 {
                     logger?.LogError("Failed to assign ownership to target node:({tgtNodeId}) ({endpoint})", GetTargetNodeId, GetTargetEndpoint);
-                    await TryRecoverFromFailureAsync().ConfigureAwait(false);
+                    await RecoverAsync().ConfigureAwait(false);
                     Status = MigrateState.FAIL;
                     return;
                 }
+
+                // The target owns the slots now; an exception from here on must not hand them back.
+                slotsPrepared = false;
 
                 // Clear local migration set.
                 if (!RelinquishOwnership())
@@ -225,13 +249,27 @@ namespace Garnet.cluster
             catch (Exception ex)
             {
                 logger?.LogError(ex, "Exception thrown at BeginAsyncMigrationTask");
+                // SUCCESS is set as the last step, so reaching here means the migration did not complete.
+                Status = MigrateState.FAIL;
+                if (slotsPrepared && !recoveryAttempted)
+                {
+                    try
+                    {
+                        await RecoverAsync().ConfigureAwait(false);
+                    }
+                    catch (Exception recoveryException)
+                    {
+                        logger?.LogError(recoveryException, "Failed to restore slot states after a failed migration");
+                    }
+                }
             }
             finally
             {
                 try
                 {
                     if (!configResumed) clusterProvider.clusterManager.ResumeConfigMerge();
-                    clusterProvider.storeWrapper.store.ResumeRevivification();
+                    if (compactionPaused) clusterProvider.storeWrapper.ResumeCompaction();
+                    if (revivificationPaused) clusterProvider.storeWrapper.store.ResumeRevivification();
                 }
                 finally
                 {
@@ -245,6 +283,13 @@ namespace Garnet.cluster
                             slotsParallelMigrateOperations[i].ExitWorker();
                     }
                 }
+            }
+
+            // Restore both nodes' slot states, at most once.
+            Task<bool> RecoverAsync()
+            {
+                recoveryAttempted = true;
+                return TryRecoverFromFailureAsync();
             }
         }
     }

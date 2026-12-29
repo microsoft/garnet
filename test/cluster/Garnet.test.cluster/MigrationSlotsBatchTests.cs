@@ -53,6 +53,7 @@ namespace Garnet.test.cluster
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Compaction_Hold_After_Enter);
 #endif
             try
             {
@@ -76,9 +77,9 @@ namespace Garnet.test.cluster
 
         static string Key(int index) => $"{{slot-batch}}{index:D2}";
 
-        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false)
+        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false, string segmentSize = "1g")
         {
-            context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k",
+            context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k", segmentSize: segmentSize,
                 migrationSendBufferSize: "16k", migrationPipelineDepth: depth, enableRangeIndexPreview: enableRangeIndexPreview);
             context.CreateConnection();
             foreach (var options in context.nodeOptions)
@@ -327,6 +328,62 @@ namespace Garnet.test.cluster
             Assert.That(operation.State, Is.EqualTo(BatchState.Idle));
         }
 
+        [Test]
+        [CancelAfter(60000)]
+        public async Task MigrationFailsWhenRevivificationPauseIsNotObserved(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, keyCount: 1);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+
+            // A thread that holds the store epoch without refreshing it keeps the revivification pause from being observed.
+            var epoch = provider.storeWrapper.DefaultDatabase.Epoch;
+            using var held = new ManualResetEventSlim();
+            using var release = new ManualResetEventSlim();
+            var holder = new Thread(() =>
+            {
+                epoch.Resume();
+                try
+                {
+                    held.Set();
+                    release.Wait();
+                }
+                finally
+                {
+                    epoch.Suspend();
+                }
+            });
+            holder.Start();
+            held.Wait(cancellationToken);
+            try
+            {
+                var endpoint = context.clusterTestUtils.GetEndPoint(1);
+                Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                    endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                    null, null, false, false, 200, [slot], null, TransferOption.SLOTS, out session), Is.True);
+                Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+                Assert.That(() => session.Status, Is.EqualTo(MigrateState.FAIL).After(10000).PollEvery(10));
+            }
+            finally
+            {
+                release.Set();
+                holder.Join();
+            }
+
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(SlotState(0, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE));
+            Assert.That(SlotState(1, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("1"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The failed pause was undone: a later migration of the slot completes.
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("1"));
+        }
+
+        Garnet.cluster.SlotState SlotState(int node, int slot)
+            => ((ClusterProvider)context.nodes[node].Provider.StoreWrapper.clusterProvider).clusterManager.CurrentConfig.GetState((ushort)slot);
+
 #if DEBUG
         [TestCase(1024)]
         [TestCase(1025)]
@@ -541,6 +598,206 @@ namespace Garnet.test.cluster
             Assert.That(redirect.Message, Does.StartWith("ASK").Or.StartWith("MOVED"));
             Assert.That(await target.ExecuteAsync("VCARD", vectorSet), Is.EqualTo("1"));
             Assert.That(await target.ExecuteAsync("PTTL", vectorSet), Is.EqualTo("-1"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task CompactionDuringSlotMigrationDoesNotSkipUnscannedKeys(CancellationToken cancellationToken)
+        {
+            // Small segments, so that one compaction pass covers every record in the scan range.
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting, cancellationToken);
+
+            // The first batch is gathered; the remaining keys of the slot are below the scan bound but not scanned yet.
+            // Compacting them now would copy them past the scan bound and truncate their scanned copies.
+            var beginAddress = log.BeginAddress;
+            await CompactAsync();
+            var beginAddressDuringMigration = log.BeginAddress;
+
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
+            for (var i = 0; i < KeyCount; i++)
+                Assert.That(await TargetAsync("GET", Key(i)), Is.EqualTo($"value-{i}"));
+            Assert.That(beginAddressDuringMigration, Is.EqualTo(beginAddress), "Compaction must not run while a slot migration scans the log");
+
+            // Compaction runs again once the migration is over.
+            log.FlushAndEvict(wait: true);
+            await CompactAsync();
+            Assert.That(log.BeginAddress, Is.GreaterThan(beginAddress));
+
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task CompactionIsPausedDuringKeysNamespacePass(CancellationToken cancellationToken)
+        {
+            const string vectorSet = "{slot-batch}vector-set";
+            const int elementCount = 16;
+            // The other keys are not migrated; they fill the log so that compaction has work to do.
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            for (var i = 0; i < elementCount; i++)
+            {
+                Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", $"{i}", $"{i % 7}", $"{i % 11}", $"element-{i}")
+                    .WaitAsync(cancellationToken), Is.EqualTo("1"));
+            }
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(vectorSet));
+            var sourceId = context.clusterTestUtils.GetNodeIdFromNode(0, NullLogger.Instance);
+            var targetId = context.clusterTestUtils.GetNodeIdFromNode(1, NullLogger.Instance);
+            Assert.That(context.clusterTestUtils.SetSlot(1, slot, "IMPORTING", sourceId), Is.EqualTo("OK"));
+            Assert.That(context.clusterTestUtils.SetSlot(0, slot, "MIGRATING", targetId), Is.EqualTo("OK"));
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            var targetEndPoint = context.clusterTestUtils.GetEndPoint(1);
+            using var migrator = new GarnetClientSession(context.clusterTestUtils.GetEndPoint(0), new());
+            migrator.Connect();
+            var migrate = migrator.ExecuteAsync("MIGRATE", targetEndPoint.Address.ToString(), targetEndPoint.Port.ToString(),
+                "", "0", "-1", "KEYS", vectorSet);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting, cancellationToken);
+
+            // The pass scans a fixed log range for element records; compaction would move unscanned ones past it.
+            var beginAddress = log.BeginAddress;
+            await CompactAsync();
+            var beginAddressDuringMigration = log.BeginAddress;
+
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
+            Assert.That(await migrate.WaitAsync(cancellationToken), Is.EqualTo("OK"));
+            Assert.That(await TargetAsync("VCARD", vectorSet), Is.EqualTo(elementCount.ToString()));
+            Assert.That(beginAddressDuringMigration, Is.EqualTo(beginAddress), "Compaction must not run while the namespace pass scans the log");
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task MigrationFailsWhenCompactionCannotBePaused(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            // Hold a compaction pass after it has entered, so the migration cannot pause compaction.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Compaction_Hold_After_Enter);
+            var compaction = CompactAsync();
+            await WaitForPauseAsync(ExceptionInjectionType.Compaction_Hold_After_Enter, cancellationToken);
+
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var endpoint = context.clusterTestUtils.GetEndPoint(1);
+            Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                null, null, false, false, 200, [slot], null, TransferOption.SLOTS, out session), Is.True);
+            Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+
+            Assert.That(session.Status, Is.EqualTo(MigrateState.FAIL));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The held compaction finishes, and the failed pause left compaction resumable.
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Compaction_Hold_After_Enter);
+            await compaction.WaitAsync(cancellationToken);
+            var beginAddress = log.BeginAddress;
+            Assert.That(beginAddress, Is.GreaterThan(0L));
+            for (var i = 0; i < KeyCount; i++)
+                Assert.That(await source.ExecuteAsync("SET", Key(i), $"value-{i}-again"), Is.EqualTo("OK"));
+            log.FlushAndEvict(wait: true);
+            await CompactAsync().WaitAsync(cancellationToken);
+            Assert.That(log.BeginAddress, Is.GreaterThan(beginAddress));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task UnexpectedExceptionRestoresSlotStates(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, keyCount: 1);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var sourceId = context.clusterTestUtils.GetLocalNodeId(0);
+
+            // Throw once the target is importing and the source is migrating the slot.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Throw_After_Slots_Prepared);
+            try
+            {
+                var endpoint = context.clusterTestUtils.GetEndPoint(1);
+                Assert.That(provider.migrationManager.TryAddMigrationTask(null, sourceId,
+                    endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                    null, null, false, false, 10000, [slot], null, TransferOption.SLOTS, out session), Is.True);
+                Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+                context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            }
+            finally
+            {
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Throw_After_Slots_Prepared);
+            }
+
+            Assert.That(session.Status, Is.EqualTo(MigrateState.FAIL));
+            Assert.That(SlotState(0, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE), "The source must stop migrating the slot");
+            Assert.That(SlotState(1, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE), "The target must stop importing the slot");
+            Assert.That(((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).clusterManager.CurrentConfig
+                .GetNodeIdFromSlot((ushort)slot), Is.EqualTo(sourceId));
+            Assert.That(await source.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The slot can be migrated again.
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await TargetAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task TargetAppliesMigratedVectorSetsAfterItsReplicationRecordLeavesMemory(CancellationToken cancellationToken)
+        {
+            const string firstSet = "{vector-a}set", secondSet = "{vector-b}set";
+            await CreateOperationAsync(1, keyCount: 0, prepare: false);
+            foreach (var vectorSet in new[] { firstSet, secondSet })
+            {
+                for (var i = 0; i < 4; i++)
+                {
+                    Assert.That(await source.ExecuteAsync("VADD", vectorSet, "VALUES", "3", $"{i}", "1", "2", $"element-{i}")
+                        .WaitAsync(cancellationToken), Is.EqualTo("1"));
+                }
+            }
+            var targetId = context.clusterTestUtils.GetLocalNodeId(1);
+            var targetLog = ((ClusterProvider)context.nodes[1].Provider.StoreWrapper.clusterProvider).storeWrapper.store.Log;
+
+            // The target logs each migrated element as a write to one synthetic record, created by the first migration.
+            var firstSlot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(firstSet));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [firstSlot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            context.clusterTestUtils.WaitForSlotOwnership(1, targetId, [firstSlot, firstSlot]);
+
+            // Move that record out of the mutable region, so the next migration copy-updates it.
+            targetLog.FlushAndEvict(wait: true);
+
+            var secondSlot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(secondSet));
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [secondSlot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            context.clusterTestUtils.WaitForSlotOwnership(1, targetId, [secondSlot, secondSlot]);
+
+            Assert.That(await target.ExecuteAsync("VCARD", firstSet), Is.EqualTo("4"));
+            Assert.That(await target.ExecuteAsync("VCARD", secondSet), Is.EqualTo("4"));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+        }
+
+        Task CompactAsync()
+        {
+            var databaseManager = (IDatabaseManager)typeof(StoreWrapper)
+                .GetField("databaseManager", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(provider.storeWrapper);
+            return databaseManager.DoCompactionAsync().AsTask();
         }
 
         [Test]

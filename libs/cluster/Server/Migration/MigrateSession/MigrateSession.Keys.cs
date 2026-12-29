@@ -72,11 +72,20 @@ namespace Garnet.cluster
                 // Move Vector Sets over after individual keys are moved
                 if ((_namespaces?.Count ?? 0) > 0)
                 {
-                    // Actually move element data over
-                    if (!await migrateTask.TransmitKeysNamespacesAsync(logger).ConfigureAwait(false))
+                    // Actually move element data over. The pass scans a fixed log range for element records, so pause
+                    // compaction: it would move unscanned elements past the range and truncate them.
+                    await clusterProvider.storeWrapper.PauseCompactionAsync(_timeout, migrationCancellationToken).ConfigureAwait(false);
+                    try
                     {
-                        logger?.LogError("Failed to transmit vector set (namespaced) element data, migration failed");
-                        return false;
+                        if (!await migrateTask.TransmitKeysNamespacesAsync(logger).ConfigureAwait(false))
+                        {
+                            logger?.LogError("Failed to transmit vector set (namespaced) element data, migration failed");
+                            return false;
+                        }
+                    }
+                    finally
+                    {
+                        clusterProvider.storeWrapper.ResumeCompaction();
                     }
 
                     // Move the indexes over
