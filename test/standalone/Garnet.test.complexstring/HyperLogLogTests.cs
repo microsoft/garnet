@@ -1663,5 +1663,29 @@ namespace Garnet.test
                 ClassicAssert.AreEqual(0, db.HyperLogLogLength("aof-empty-hll"));
             }
         }
+
+        [Test]
+        public void HyperLogLogUpdateKeepsExpirationTest([Values("PFADD", "PFMERGE")] string cmd, [Values] bool dense)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            const string key = "hll";
+            const string srcKey = "src-hll";
+            var expireTime = DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds();
+
+            // A HyperLogLog with enough elements uses the dense representation
+            var elementCount = dense ? 4096 : 8;
+            ClassicAssert.IsTrue(db.HyperLogLogAdd(key, [.. Enumerable.Range(0, elementCount).Select(static i => (RedisValue)$"a{i}")]));
+            ClassicAssert.IsTrue(db.HyperLogLogAdd(srcKey, [.. Enumerable.Range(0, elementCount).Select(static i => (RedisValue)$"b{i}")]));
+            ClassicAssert.IsTrue((bool)db.Execute("PEXPIREAT", key, expireTime));
+
+            // The first call adds to the HyperLogLog, the second one finds nothing new
+            for (var i = 0; i < 2; i++)
+            {
+                _ = db.Execute(cmd, key, cmd == "PFADD" ? "new" : srcKey);
+                ClassicAssert.AreEqual(expireTime, (long)db.Execute("PEXPIRETIME", key));
+            }
+        }
     }
 }
