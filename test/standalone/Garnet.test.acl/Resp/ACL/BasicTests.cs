@@ -290,6 +290,88 @@ namespace Garnet.test.Resp.ACL
             ClassicAssert.AreEqual("EXECABORT Transaction discarded because of previous errors.", exc1.Message);
         }
 
+        [Test]
+        public async Task NoPassOverriddenBySetPassAsync()
+        {
+            const string NoPassUser = nameof(NoPassUser);
+            const string DefaultPasssword = nameof(DefaultPasssword);
+
+            using var c = TestUtils.GetGarnetClientSession();
+            await c.ConnectAsync().ConfigureAwait(false);
+
+            // Create nopass user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, "on", "nopass", "+@all").ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("SET", "foo", "bar").ConfigureAwait(false));
+
+            // Can auth without password
+            {
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, "").ConfigureAwait(false));
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
+            }
+
+            // Add password
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, $">{DefaultPasssword}").ConfigureAwait(false));
+
+            // Cannot auth without password
+            {
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                var exc = ClassicAssert.ThrowsAsync<Exception>(() => cInner.ExecuteAsync("AUTH", NoPassUser, ""));
+                ClassicAssert.AreEqual("WRONGPASS Invalid username/password combination", exc.Message);
+            }
+
+            // Can auth with new password
+            {
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, DefaultPasssword).ConfigureAwait(false));
+
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
+            }
+        }
+
+        [Test]
+        public async Task NoPassOverriddenResetPassAsync([Values("reset", "resetpass")] string resetType)
+        {
+            const string NoPassUser = nameof(NoPassUser);
+            const string DefaultPasssword = nameof(DefaultPasssword);
+
+            using var c = TestUtils.GetGarnetClientSession();
+            await c.ConnectAsync().ConfigureAwait(false);
+
+            // Create nopass user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, "on", "nopass", "+@all").ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("SET", "foo", "bar").ConfigureAwait(false));
+
+            // Can auth without password
+            {
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                ClassicAssert.AreEqual("OK", await cInner.ExecuteAsync("AUTH", NoPassUser, "").ConfigureAwait(false));
+                ClassicAssert.AreEqual("bar", await cInner.ExecuteAsync("GET", "foo").ConfigureAwait(false));
+            }
+
+            // Reset user
+            ClassicAssert.AreEqual("OK", await c.ExecuteAsync("ACL", "SETUSER", NoPassUser, resetType, "on").ConfigureAwait(false));
+
+            // Cannot auth without password
+            {
+                using var cInner = TestUtils.GetGarnetClientSession();
+                await cInner.ConnectAsync().ConfigureAwait(false);
+
+                var exc = ClassicAssert.ThrowsAsync<Exception>(() => cInner.ExecuteAsync("AUTH", NoPassUser, ""));
+                ClassicAssert.AreEqual("WRONGPASS Invalid username/password combination", exc.Message);
+            }
+        }
+
         private static ConfigurationOptions GetLimitedUserConfig()
             => TestUtils.GetConfig(disablePubSub: true, authUsername: TestUserA, authPassword: DummyPassword);
 
