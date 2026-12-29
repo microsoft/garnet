@@ -374,6 +374,44 @@ namespace Garnet.test
         }
 
         [Test]
+        public async Task ConcurrentConfigSetIndexRequestsGrowTheIndexOnce()
+        {
+            var storeWrapper = server.Provider.StoreWrapper;
+            var indexSizeBefore = storeWrapper.store.IndexSize;
+
+            // The index size is given in bytes; IndexSize counts 64-byte buckets.
+            var requestedSize = $"{indexSizeBefore * 2 * 64}";
+
+            // Separate connections, because the commands of one connection run one at a time
+            using var redis1 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+
+            using var release = new ManualResetEventSlim(false);
+            var blocking = new BlockingStateMachine(release);
+            ClassicAssert.IsTrue(storeWrapper.DefaultDatabase.StateMachineDriver.Register(blocking), "Could not occupy the state machine driver");
+
+            Task<RedisResult> first, second;
+            try
+            {
+                ClassicAssert.IsTrue(blocking.Entered.Wait(CheckpointTimeout), "Blocking state machine never started");
+
+                // Both requests ask for the same doubled size while another state machine runs
+                first = redis1.GetDatabase(0).ExecuteAsync("CONFIG", "SET", "index", requestedSize);
+                second = redis2.GetDatabase(0).ExecuteAsync("CONFIG", "SET", "index", requestedSize);
+                await Task.Delay(AbortBlockedGracePeriod);
+                ClassicAssert.IsFalse(first.IsCompleted || second.IsCompleted, "Both requests should wait while another state machine runs");
+            }
+            finally
+            {
+                release.Set();
+            }
+
+            ClassicAssert.AreEqual("OK", (await first.WaitAsync(CheckpointTimeout)).ToString());
+            ClassicAssert.AreEqual("OK", (await second.WaitAsync(CheckpointTimeout)).ToString());
+            ClassicAssert.AreEqual(indexSizeBefore * 2, storeWrapper.store.IndexSize, "The index should grow once, to the requested size");
+        }
+
+        [Test]
         public void FailedCheckpointFaultsCheckpointWaitersAndPublishesANewTask()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));

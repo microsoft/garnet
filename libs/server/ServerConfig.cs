@@ -287,29 +287,39 @@ namespace Garnet.server
                 return;
             }
 
-            var currIndexSize = storeWrapper.store.IndexSize;
-
             // Convert new index size to cache lines
-            // If the current index size is the same as the new index size, nothing to do
             adjNewIndexSize /= 64;
-            if (currIndexSize == adjNewIndexSize)
-                return;
 
-            // If the new index size is smaller than the current index size, return an error
-            if (currIndexSize > adjNewIndexSize)
+            // A request on another connection may wait for a running state machine and then grow the index; serialize the requests, so that
+            // each reads the index size and grows the index without another growing it in between, past the size that it requested.
+            await storeWrapper.indexResizeLock.WaitAsync().ConfigureAwait(false);
+            try
             {
-                AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeSmallerThanCurrent, CmdStrings.Index);
-                return;
-            }
+                // If the current index size is the same as the new index size, nothing to do
+                var currIndexSize = storeWrapper.store.IndexSize;
+                if (currIndexSize == adjNewIndexSize)
+                    return;
 
-            // Try to grow the index size by doubling it until it reaches the new size
-            for (; currIndexSize < adjNewIndexSize; currIndexSize *= 2)
-            {
-                if (!AsyncUtils.BlockingWait(GrowIndexAfterRunningStateMachineAsync()))
+                // If the new index size is smaller than the current index size, return an error
+                if (currIndexSize > adjNewIndexSize)
                 {
-                    AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeGrowFailed, CmdStrings.Index);
+                    AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeSmallerThanCurrent, CmdStrings.Index);
                     return;
                 }
+
+                // Grow the index by doubling it until it reaches the new size
+                while (storeWrapper.store.IndexSize < adjNewIndexSize)
+                {
+                    if (!await GrowIndexAfterRunningStateMachineAsync().ConfigureAwait(false))
+                    {
+                        AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeGrowFailed, CmdStrings.Index);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                _ = storeWrapper.indexResizeLock.Release();
             }
         }
 
