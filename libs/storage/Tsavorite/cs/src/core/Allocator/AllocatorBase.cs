@@ -3306,6 +3306,14 @@ namespace Tsavorite.core
         internal void ThrowIfFlushStoppedAtFailure() => ThrowIfFlushFailedBelow(FlushedUntilAddress + 1);
 
         /// <summary>
+        /// Whether FlushedUntilAddress has stopped at a failed range, so that an allocation that waits for a flush to free memory would wait
+        /// forever; <see cref="ThrowIfFlushStoppedAtFailure"/> throws in the same case.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal bool IsFlushStoppedAtFailure()
+            => failWaitsOnFlushFailure && !errorList.Empty && errorList.GetEarliestError().FromAddress <= FlushedUntilAddress;
+
+        /// <summary>
         /// Whether a page turn to <paramref name="pageIndex"/> that must first evict can never proceed, because FlushedUntilAddress has
         /// stopped at a failed flush and HeadAddress cannot pass it.
         /// </summary>

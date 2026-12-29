@@ -200,6 +200,40 @@ namespace Tsavorite.test
         }
 
         /// <summary>
+        /// A read that copies its record to the tail needs memory for the copy. Past a failed flush that keeps the log from freeing memory, the
+        /// copy is skipped and the read still returns its record, since the copy only keeps the record hot; an append still throws. The read
+        /// copies a record that it finds either in the immutable region of the log in memory or, as a pending read, on the device.
+        /// </summary>
+        /// <param name="fromDevice">Whether the reads that copy their records read them from the device, rather than from memory.</param>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void ReadsThatCopyToTheTailReturnTheirRecordPastAFailedFlush([Values] bool fromDevice)
+        {
+            const int memoryPages = 8;
+            CreateStore(memoryPages, readCopyOptions: new(fromDevice ? ReadCopyFrom.Device : ReadCopyFrom.AllImmutable, ReadCopyTo.MainLog));
+            var evictedUntilAddress = 0L;
+            if (fromDevice)
+            {
+                UpsertUntil(2L * PageSize);
+                store.Log.FlushAndEvict(wait: true);
+                evictedUntilAddress = store.Log.TailAddress;
+            }
+
+            device.FailWrites = true;
+            _ = ExpectFlushFailure(() => UpsertUntil(4L * memoryPages * PageSize), "Upsert");
+            var tailAddress = store.Log.TailAddress;
+            if (fromDevice)
+                Assert.That(store.Log.HeadAddress, Is.GreaterThanOrEqualTo(evictedUntilAddress), "the first records must be read from the device");
+            else
+                Assert.That(store.Log.ReadOnlyAddress, Is.GreaterThan(store.Log.HeadAddress), "some records must be immutable, so that reading them copies them");
+
+            VerifyKeys(nextKey);
+            Assert.That(store.Log.TailAddress, Is.EqualTo(tailAddress), "no read's copy can get memory");
+
+            _ = ExpectFlushFailure(() => UpsertUntil(store.Log.TailAddress + PageSize), "a later Upsert");
+        }
+
+        /// <summary>
         /// With a size tracker, as Garnet runs, an append over the memory budget waits for the tracker to evict. Past a failed flush, the
         /// tracker evicts what was flushed and the append throws, rather than both waiting forever.
         /// </summary>
@@ -339,7 +373,8 @@ namespace Tsavorite.test
         /// held while <see cref="GatedCompletionDevice.Gate"/> is set on <see cref="gate"/>.</summary>
         /// <param name="memoryPages">The log's memory size, in pages.</param>
         /// <param name="deleteOnClose">Whether disposing the device deletes the log file.</param>
-        void CreateStore(int memoryPages, bool deleteOnClose = true)
+        /// <param name="readCopyOptions">Which reads copy their record, and where; by default, none.</param>
+        void CreateStore(int memoryPages, bool deleteOnClose = true, ReadCopyOptions readCopyOptions = default)
         {
             gate = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlush.log"), deleteOnClose: deleteOnClose));
             device = new CallbackExceptionDevice(gate);
@@ -350,6 +385,7 @@ namespace Tsavorite.test
                 PageSize = PageSize,
                 LogMemorySize = memoryPages * (long)PageSize,
                 CheckpointDir = Path.Join(MethodTestDir, "checkpoints"),
+                ReadCopyOptions = readCopyOptions,
             }, StoreFunctions.Create(LongKeyComparer.Instance, new RecordingTriggers(failures, () => failureVisibleAtReport.Enqueue(IsFlushFailureVisible())))
              , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
         }
