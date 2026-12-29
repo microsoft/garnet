@@ -68,9 +68,6 @@ namespace Garnet.test.cluster
             Task<string[]> exec = null;
             try
             {
-                // The replica's own connections, such as the one that streams the AOF, are not clients and close at promotion
-                var baseline = Connections(context.nodes[replica]).Select(static session => session.StoreSessionID).ToHashSet();
-
                 // Connections to the replica, each with a session ID of its own
                 for (var i = 0; i < ReplicaConnections; i++)
                 {
@@ -79,7 +76,12 @@ namespace Garnet.test.cluster
                     _ = await connection.ExecuteAsync("PING").WaitAsync(Deadline);
                 }
 
-                var held = Connections(context.nodes[replica]).Select(static session => session.StoreSessionID).Where(id => !baseline.Contains(id)).ToHashSet();
+                // Pick the promotion test's session ID from its own connections only
+                var clientIds = new HashSet<long>();
+                foreach (var session in sessions)
+                    _ = clientIds.Add(long.Parse(await session.ExecuteAsync("CLIENT", "ID").WaitAsync(Deadline)));
+                var held = Connections(context.nodes[replica]).Where(session => clientIds.Contains(session.Id)).Select(static session => session.StoreSessionID).ToHashSet();
+                Assert.That(held, Has.Count.EqualTo(ReplicaConnections));
 
                 // A connection to the primary whose session ID one of those connections has too
                 GarnetClientSession incomplete = null;
