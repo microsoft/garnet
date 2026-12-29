@@ -230,6 +230,8 @@ namespace Garnet.cluster
             catch (Exception ex)
             {
                 logger?.LogError(ex, "Exception thrown at BeginAsyncMigrationTask");
+                // SUCCESS is set as the last step, so reaching here means the migration did not complete.
+                Status = MigrateState.FAIL;
             }
             finally
             {

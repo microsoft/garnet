@@ -600,6 +600,9 @@ namespace Garnet.server
 
             try
             {
+#if DEBUG
+                await ExceptionInjectionHelper.ResetAndWaitAsync(ExceptionInjectionType.Compaction_Hold_After_Enter).ConfigureAwait(false);
+#endif
                 await CompactAsync(db, mainStoreMaxSegments, numSegmentsToCompact, compactionType, compactionForceDelete).ConfigureAwait(false);
             }
             finally

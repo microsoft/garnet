@@ -53,6 +53,7 @@ namespace Garnet.test.cluster
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Migration_Keys_Namespaces_Transmitting);
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
             ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.RangeIndex_Migration_After_Deleting);
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Compaction_Hold_After_Enter);
 #endif
             try
             {
@@ -621,6 +622,45 @@ namespace Garnet.test.cluster
             Assert.That(await migrate.WaitAsync(cancellationToken), Is.EqualTo("OK"));
             Assert.That(await TargetAsync("VCARD", vectorSet), Is.EqualTo(elementCount.ToString()));
             Assert.That(beginAddressDuringMigration, Is.EqualTo(beginAddress), "Compaction must not run while the namespace pass scans the log");
+        }
+
+        [Test]
+        [CancelAfter(60000)]
+        public async Task MigrationFailsWhenCompactionCannotBePaused(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, segmentSize: "32k");
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-type", "Scan"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("CONFIG", "SET", "compaction-max-segments", "1"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+
+            // Hold a compaction pass after it has entered, so the migration cannot pause compaction.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Compaction_Hold_After_Enter);
+            var compaction = CompactAsync();
+            await WaitForPauseAsync(ExceptionInjectionType.Compaction_Hold_After_Enter, cancellationToken);
+
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var endpoint = context.clusterTestUtils.GetEndPoint(1);
+            Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                null, null, false, false, 200, [slot], null, TransferOption.SLOTS, out session), Is.True);
+            Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+
+            Assert.That(session.Status, Is.EqualTo(MigrateState.FAIL));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo(KeyCount.ToString()));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The held compaction finishes, and the failed pause left compaction resumable.
+            ExceptionInjectionHelper.ReleaseWaiters(ExceptionInjectionType.Compaction_Hold_After_Enter);
+            await compaction.WaitAsync(cancellationToken);
+            var beginAddress = log.BeginAddress;
+            Assert.That(beginAddress, Is.GreaterThan(0L));
+            for (var i = 0; i < KeyCount; i++)
+                Assert.That(await source.ExecuteAsync("SET", Key(i), $"value-{i}-again"), Is.EqualTo("OK"));
+            log.FlushAndEvict(wait: true);
+            await CompactAsync().WaitAsync(cancellationToken);
+            Assert.That(log.BeginAddress, Is.GreaterThan(beginAddress));
         }
 
         Task CompactAsync()
