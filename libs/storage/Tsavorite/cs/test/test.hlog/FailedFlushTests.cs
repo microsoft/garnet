@@ -14,6 +14,8 @@ using static Tsavorite.test.TestUtils;
 namespace Tsavorite.test
 {
     using FailedFlushAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparer, FailedFlushTests.RecordingTriggers>>;
+    using FailedFlushObjectAllocator = ObjectAllocator<StoreFunctions<TestObjectKey.Comparer, FailedFlushTests.RecordingTriggers>>;
+    using FailedFlushObjectStoreFunctions = StoreFunctions<TestObjectKey.Comparer, FailedFlushTests.RecordingTriggers>;
     using FailedFlushStoreFunctions = StoreFunctions<LongKeyComparer, FailedFlushTests.RecordingTriggers>;
 
     /// <summary>
@@ -346,6 +348,72 @@ namespace Tsavorite.test
             CreateStore(memoryPages: 16);
             _ = await store.RecoverAsync(default, token).AsTask().WaitAsync(Timeout).ConfigureAwait(false);
             VerifyKeys(nextKey);
+        }
+
+        /// <summary>
+        /// An ObjectAllocator issues each partial-page flush without waiting for the one before it, so a later part of a page can be written
+        /// after an earlier part failed. FlushedUntilAddress must still stop at the start of the failed part, whose records were never
+        /// written, so that a wait past it throws rather than reports them durable. Both parts start on a sector boundary, so the second
+        /// part's write does not first read back the sector before it, and writes only its own records.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        public void APartialPageWriteAfterAFailedOneDoesNotPassIt()
+        {
+            const int objectPageSize = 1 << 16;
+            using var objectLog = Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlush.obj.log"), deleteOnClose: true);
+            using var objectGate = new GatedCompletionDevice(Devices.CreateLogDevice(Path.Join(MethodTestDir, "FailedFlushObjects.log"), deleteOnClose: true));
+            using var objectStore = new TsavoriteKV<FailedFlushObjectStoreFunctions, FailedFlushObjectAllocator>(new()
+            {
+                IndexSize = 1L << 16,
+                LogDevice = objectGate,
+                ObjectLogDevice = objectLog,
+                PageSize = objectPageSize,
+                LogMemorySize = 16L * objectPageSize,
+            }, StoreFunctions.Create(new TestObjectKey.Comparer(), () => new TestObjectValue.Serializer(), new RecordingTriggers(failures, () => { }))
+             , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+            using var session = objectStore.NewSession<TestObjectKey, TestObjectInput, TestObjectOutput, int, TestObjectFunctionsDelete>(new TestObjectFunctionsDelete());
+            var bContext = session.BasicContext;
+            var key = 0;
+            void UpsertWhile(Func<bool> condition)
+            {
+                while (condition())
+                {
+                    _ = bContext.Upsert(new TestObjectKey { key = key }, new TestObjectValue { value = key }, 0);
+                    key++;
+                }
+            }
+
+            // Flush the first page, so that the parts below start at the second page's start and at a sector boundary within it
+            var pageStart = objectStore.hlogBase.GetLogicalAddressOfStartOfPage(1);
+            var sectorSize = (long)objectGate.SectorSize;
+            UpsertWhile(() => objectStore.Log.TailAddress < pageStart + sectorSize);
+            objectStore.Log.ShiftReadOnlyAddress(pageStart, wait: true);
+
+            UpsertWhile(() => objectStore.Log.TailAddress < pageStart + 2 * sectorSize || objectStore.Log.TailAddress % sectorSize != 0);
+            var failedUntilAddress = objectStore.Log.TailAddress;
+            objectGate.Gate = true;
+            objectStore.Log.ShiftReadOnlyAddress(failedUntilAddress, wait: false);
+            objectGate.WaitForPending(1, Timeout);
+
+            UpsertWhile(() => objectStore.Log.TailAddress < failedUntilAddress + sectorSize);
+            var writtenUntilAddress = objectStore.Log.TailAddress;
+            Assert.That(writtenUntilAddress, Is.LessThan(objectStore.hlogBase.GetLogicalAddressOfStartOfPage(2)), "both parts must be on the same page");
+            objectStore.Log.ShiftReadOnlyAddress(writtenUntilAddress, wait: false);
+            objectGate.WaitForPending(2, Timeout);
+
+            objectGate.Gate = false;
+            objectGate.Release(0, errorCode: uint.MaxValue);
+            objectGate.Release(1);
+
+            // The second part's write has completed once its page's LastFlushedUntilAddress reaches its end
+            var pageIndex = objectStore.hlogBase.GetPageIndexForPage(1);
+            Assert.That(SpinWait.SpinUntil(() => objectStore.hlogBase.PageStatusIndicator[pageIndex].LastFlushedUntilAddress >= writtenUntilAddress, Timeout),
+                Is.True, "the second part's write did not complete");
+
+            Assert.That(objectStore.Log.FlushedUntilAddress, Is.EqualTo(pageStart), "FlushedUntilAddress must stop at the start of the failed part");
+            var exception = ExpectFlushFailure(() => objectStore.Log.ShiftReadOnlyAddress(writtenUntilAddress, wait: true), "a wait for the second part");
+            Assert.That(exception.FromAddress, Is.EqualTo(pageStart));
         }
 
         /// <summary>A reset discards the log and its failed flushes, so waits for the new log's addresses succeed.</summary>

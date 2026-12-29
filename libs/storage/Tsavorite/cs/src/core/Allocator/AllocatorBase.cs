@@ -2368,8 +2368,12 @@ namespace Tsavorite.core
 
             if (update)
             {
-                // Anything here must be valid flushes because error flushes do not set LastFlushedUntilAddress, which
-                // prevents future ranges from being marked as flushed
+                // A failed flush does not set its page's LastFlushedUntilAddress, but a later successful flush of part of the same page does, past
+                // the failed range: the ObjectAllocator issues each partial-page flush without waiting for the one before it. Nothing retries a
+                // failed write, so FlushedUntilAddress stops at the start of the earliest failed range, whose records were never written.
+                if (!errorList.Empty)
+                    currentFlushedUntilAddress = Math.Min(currentFlushedUntilAddress, errorList.GetEarliestError().FromAddress);
+
                 if (MonotonicUpdate(ref FlushedUntilAddress, currentFlushedUntilAddress, out long oldFlushedUntilAddress))
                 {
                     FlushCallback?.Invoke(
