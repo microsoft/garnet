@@ -38,7 +38,8 @@ each key's expiration against the server's clock when it reaches the key. There 
   made before the key expired may still be on its way to the replica. A replica does drop an expired vector set: the checkpoint that follows the
   compaction removes that vector set's elements by the replica's own clock in any case.
 * A range index is copied even when it has expired, because dropping it would not release its tree and files. They are released when the key is
-  deleted, or when it expires while in memory (for example, through the background expired key deletion scan, `--expired-key-deletion-scan-freq`).
+  deleted while its record is in memory, or when the background expired key deletion scan (`--expired-key-deletion-scan-freq`) finds the record;
+  that scan covers only the newest, mutable part of the log in memory.
 
 :::note Why a replica does not drop expired keys
 A replica applies each write as its primary recorded it, including whether the key had expired when the primary made the write; it does not check
