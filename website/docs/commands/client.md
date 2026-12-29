@@ -156,7 +156,7 @@ Bulk string reply: information and statistics about client connections.
     CLIENT UNBLOCK <client-id> [TIMEOUT | ERROR]
 ```
 
-The command unblocks a client blocked by a blocking command such as BRPOP, XREAD, or BLPOP.
+The command unblocks a client blocked by a blocking command such as BRPOP, XREAD, BLPOP, or WAIT.
 
 The optional argument specifies how to unblock the client:
 * TIMEOUT - Unblock the client as if a timeout occurred (default)
