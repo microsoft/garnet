@@ -370,6 +370,54 @@ namespace Tsavorite.test
             }
         }
 
+        /// <summary>
+        /// A log that fills its device's last segment ends at the device's terminal address, 2^(SegmentSizeBits + 31), which no segment holds.
+        /// A truncation to that address removes every segment below the last one, and keeps the last one, rather than throwing.
+        /// </summary>
+        [Test]
+        [TestCase(DeviceKind.Native)]
+        [TestCase(DeviceKind.RandomAccess)]
+        [TestCase(DeviceKind.ManagedLocal)]
+        [TestCase(DeviceKind.Local)]
+        [Category("IDevice")]
+        public void IDevice_TruncationToTheTerminalAddressKeepsTheLastSegment(DeviceKind kind)
+        {
+            const int segmentSizeBits = 12;
+            const long segmentSize = 1L << segmentSizeBits;
+            const int size = 4096;
+            const long terminalAddress = 1L << (segmentSizeBits + 31);
+            var path = Path.Join(TestUtils.MethodTestDir, "test.log");
+            var epoch = new LightEpoch();
+            try
+            {
+                using var device = CreateDeviceForTest(kind, path, segmentSize, epoch: epoch);
+
+                var (wbuf, wptr) = AllocateAlignedBuffer(size, i => (byte)i);
+                foreach (var segment in new[] { int.MaxValue - 1, int.MaxValue })
+                {
+                    device.WriteAsync(wptr, segment, destinationAddress: 0, size, IOCallback, null);
+                    semaphore.Wait();
+                }
+
+                device.TruncateUntilAddress(terminalAddress);
+                ClassicAssert.AreEqual(int.MaxValue, device.StartSegment);
+                ClassicAssert.IsFalse(File.Exists($"{path}.{int.MaxValue - 1}"), $"{kind}: segment {int.MaxValue - 1} should be removed");
+                ClassicAssert.IsTrue(File.Exists($"{path}.{int.MaxValue}"), $"{kind}: the last segment should remain");
+
+                using var completed = new ManualResetEventSlim(false);
+                device.TruncateUntilAddressAsync(terminalAddress, _ => completed.Set(), null);
+                ClassicAssert.IsTrue(completed.Wait(TimeSpan.FromSeconds(10)), $"{kind}: the asynchronous truncation should complete");
+
+                // An address past the terminal one names no segment
+                _ = Assert.Throws<TsavoriteAddressSpaceFullException>(() => device.TruncateUntilAddress(terminalAddress + segmentSize));
+                GC.KeepAlive(wbuf);
+            }
+            finally
+            {
+                epoch.Dispose();
+            }
+        }
+
         [Test]
         [TestCase(DeviceKind.Native)]
         [TestCase(DeviceKind.RandomAccess)]

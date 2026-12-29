@@ -262,6 +262,17 @@ namespace Tsavorite.core
         private void ThrowSegmentIdOutOfRange(ulong address)
             => throw new TsavoriteAddressSpaceFullException($"Address {address} is beyond the 2^31 segments of {segmentSize} bytes that device {FileName} can name");
 
+        /// <summary>The segment below which a truncation to <paramref name="toAddress"/> removes segments: the segment that holds that address.
+        /// The device's terminal address, 2^(SegmentSizeBits + 31), which a log that fills its last segment reaches, is a valid end for a
+        /// truncation, but no segment holds it; a truncation to it keeps that last segment, whose id is the highest a segment can have.</summary>
+        /// <param name="toAddress">The truncation's exclusive end address.</param>
+        private int GetTruncationSegmentId(long toAddress)
+        {
+            if (segmentSizeBits < 64 && ((ulong)toAddress >> segmentSizeBits) == (ulong)int.MaxValue + 1 && ((ulong)toAddress & segmentSizeMask) == 0)
+                return int.MaxValue;
+            return GetSegmentId((ulong)toAddress);
+        }
+
         /// <summary>Treat the segments below the one that holds <paramref name="address"/> as truncated, without removing them, for a log that
         /// starts at that address; a later truncation then removes only segments from there on.</summary>
         /// <param name="address">The logical address at which the log starts; a segment id at or below the current start segment changes nothing.</param>
@@ -521,7 +532,7 @@ namespace Tsavorite.core
         /// <param name="result"></param>
         public virtual void TruncateUntilAddressAsync(long toAddress, AsyncCallback callback, IAsyncResult result)
         {
-            var toSegment = GetSegmentId((ulong)toAddress);
+            var toSegment = GetTruncationSegmentId(toAddress);
             if (toSegment <= startSegment)
             {
                 callback(result);
@@ -537,7 +548,7 @@ namespace Tsavorite.core
         /// <param name="toAddress"></param>
         public virtual void TruncateUntilAddress(long toAddress)
         {
-            if (GetSegmentId((ulong)toAddress) <= startSegment)
+            if (GetTruncationSegmentId(toAddress) <= startSegment)
                 return;
 
             using (ManualResetEventSlim completionEvent = new(false))
