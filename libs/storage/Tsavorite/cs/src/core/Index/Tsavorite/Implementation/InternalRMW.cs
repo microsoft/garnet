@@ -523,6 +523,9 @@ namespace Tsavorite.core
                     // Do not elide (restore the new record's previous address to its WriteNewRecordInfo value) if requested to preserve the source record.
                     if (rmwInfo.PreserveCopyUpdaterSourceRecord)
                     {
+                        // TryAllocateRecord places the new record above the chain's head, so this link is backward, as its expansion requires.
+                        Debug.Assert(LogAddress.IsReadCache(stackCtx.recSrc.LatestLogicalAddress) || newLogicalAddress > stackCtx.recSrc.LatestLogicalAddress,
+                            $"A preserved source must lie below its new record: new record {newLogicalAddress}, source {stackCtx.recSrc.LatestLogicalAddress}");
                         allocOptions.elideSourceRecord = false;
                         newLogRecord.InfoRef.SetPreviousAddress(stackCtx.recSrc.LatestLogicalAddress);
                     }
