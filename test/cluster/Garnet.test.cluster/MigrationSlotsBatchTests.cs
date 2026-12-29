@@ -721,6 +721,44 @@ namespace Garnet.test.cluster
 
         [Test]
         [CancelAfter(60000)]
+        public async Task UnexpectedExceptionRestoresSlotStates(CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(1, prepare: false, keyCount: 1);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var sourceId = context.clusterTestUtils.GetLocalNodeId(0);
+
+            // Throw once the target is importing and the source is migrating the slot.
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Throw_After_Slots_Prepared);
+            try
+            {
+                var endpoint = context.clusterTestUtils.GetEndPoint(1);
+                Assert.That(provider.migrationManager.TryAddMigrationTask(null, sourceId,
+                    endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                    null, null, false, false, 10000, [slot], null, TransferOption.SLOTS, out session), Is.True);
+                Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+                context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            }
+            finally
+            {
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Throw_After_Slots_Prepared);
+            }
+
+            Assert.That(session.Status, Is.EqualTo(MigrateState.FAIL));
+            Assert.That(SlotState(0, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE), "The source must stop migrating the slot");
+            Assert.That(SlotState(1, slot), Is.EqualTo(Garnet.cluster.SlotState.STABLE), "The target must stop importing the slot");
+            Assert.That(((ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider).clusterManager.CurrentConfig
+                .GetNodeIdFromSlot((ushort)slot), Is.EqualTo(sourceId));
+            Assert.That(await source.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+
+            // The slot can be migrated again.
+            context.clusterTestUtils.MigrateSlotsIndex(0, 1, [slot]);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(await TargetAsync("GET", Key(0)), Is.EqualTo("value-0"));
+        }
+
+        [Test]
+        [CancelAfter(60000)]
         public async Task TargetAppliesMigratedVectorSetsAfterItsReplicationRecordLeavesMemory(CancellationToken cancellationToken)
         {
             const string firstSet = "{vector-a}set", secondSet = "{vector-b}set";
