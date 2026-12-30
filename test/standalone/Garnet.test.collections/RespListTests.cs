@@ -1739,6 +1739,9 @@ namespace Garnet.test
         [TestCase("a,c,b,c,d", "a", "null", "rank,2")]
         [TestCase("a,c,b,c,d", "b", "2", "count,2")]
         [TestCase("a,c,b,c,d", "c", "1", "count,1")]
+        [TestCase("a,c,b,c,d", "c", "3", "Rank,2")]
+        [TestCase("a,c,b,c,d", "c", "1,3", "Count,2")]
+        [TestCase("a,c,b,c,d", "c", "null", "MaxLen,1")]
         [TestCase("a,c,b,c,d", "c", "1,3", "COUNT,2")]
         [TestCase("a,c,b,c,d", "c", "1,3", "count,3")]
         [TestCase("a,c,b,c,d", "c", "1,3", "count,0")]
@@ -1836,6 +1839,22 @@ namespace Garnet.test
             db.Execute("RPUSH", pushArguments);
 
             Assert.Throws<RedisServerException>(() => db.Execute("LPOS", lopsArguments));
+        }
+
+        [Test]
+        [TestCase("RANK")]
+        [TestCase("COUNT")]
+        [TestCase("MAXLEN")]
+        [TestCase("COUNT", "1", "RANK")]
+        public void LPOSWithMissingOptionValue(params string[] options)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "KeyA";
+            db.ListRightPush(key, "a");
+
+            var ex = Assert.Throws<RedisServerException>(() => db.Execute("LPOS", [key, "a", .. options]));
+            ClassicAssert.AreEqual("ERR syntax error", ex.Message);
         }
 
         private int? ToNullableInt(string s)

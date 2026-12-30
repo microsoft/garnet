@@ -97,7 +97,6 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> FORCEGC => "FORCEGC"u8;
         public static ReadOnlySpan<byte> MATCH => "MATCH"u8;
         public static ReadOnlySpan<byte> COUNT => "COUNT"u8;
-        public static ReadOnlySpan<byte> count => "count"u8;
         public static ReadOnlySpan<byte> NOVALUES => "NOVALUES"u8;
         public static ReadOnlySpan<byte> TYPE => "TYPE"u8;
         public static ReadOnlySpan<byte> type => "type"u8;
@@ -136,9 +135,7 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> UNSAFETRUNCATELOG => "UNSAFETRUNCATELOG"u8;
         public static ReadOnlySpan<byte> SAMPLES => "SAMPLES"u8;
         public static ReadOnlySpan<byte> RANK => "RANK"u8;
-        public static ReadOnlySpan<byte> rank => "rank"u8;
         public static ReadOnlySpan<byte> MAXLEN => "MAXLEN"u8;
-        public static ReadOnlySpan<byte> maxlen => "maxlen"u8;
         public static ReadOnlySpan<byte> PUBSUB => "PUBSUB"u8;
         public static ReadOnlySpan<byte> HCOLLECT => "HCOLLECT"u8;
         public static ReadOnlySpan<byte> ZCOLLECT => "ZCOLLECT"u8;
