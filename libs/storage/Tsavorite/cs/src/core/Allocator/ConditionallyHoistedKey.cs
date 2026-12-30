@@ -139,6 +139,13 @@ namespace Tsavorite.core
             this.keyLen = keyLen;
         }
 
+        /// <summary>
+        /// Wrap externally pinned key (and optional namespace) bytes as an <see cref="IKey"/>, with no copy and no allocation. The caller must keep
+        /// the memory pinned for the lifetime of the returned struct. Recovery Pass 1 uses this to hash an overflow key read from the object log.
+        /// </summary>
+        internal static ConditionallyHoistedKey CreatePinned(byte* keyPtr, int keyLen, byte* namespacePtr, int namespaceLen)
+            => namespaceLen > 0 ? new(keyPtr, keyLen, namespacePtr, namespaceLen) : new(keyPtr, keyLen);
+
         private ConditionallyHoistedKey(byte* keyPtr, int keyLen, byte* namespacePtr, int namespaceLen)
         {
             Debug.Assert(namespaceLen > 0, "Shouldn't use this constructor if namespace isn't set");

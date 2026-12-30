@@ -48,6 +48,12 @@ namespace Tsavorite.core
         /// <param name="snapshotObjectLogDevice">The object-log device for records at or above <paramref name="snapshotFromAddress"/></param>
         /// <param name="snapshotFromAddress">The lowest address whose record is the snapshot file's copy; long.MaxValue when no record is</param>
         internal virtual void LoadObjectsForRecoveryPass2(long page, long fromAddress, long untilAddress, IDevice snapshotObjectLogDevice, long snapshotFromAddress) { }
+        /// <summary>Compute the hash code of a record's overflow key during recovery Pass 1 (index build) by reading the key bytes from the object log,
+        /// since the objectIdMap is not yet populated so <see cref="LogRecord.Key"/> cannot resolve it. An overflow key is a key longer than the store's
+        /// <c>MaxInlineKeySize</c> (1,022 bytes by default): the record holds an object ID in place of the key, and the key bytes are in the object log.
+        /// Only implemented by the object allocator; other allocators always keep keys inline, so this is never called for them.</summary>
+        internal virtual long ComputeRecoveryOverflowKeyHash(in LogRecord logRecord, IDevice objectLogDevice)
+            => throw new TsavoriteException("Overflow keys are only supported by the object allocator");
     }
 
     /// <summary>

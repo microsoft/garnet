@@ -632,6 +632,25 @@ namespace Tsavorite.core
             objectLogTail = tail;
         }
 
+        /// <inheritdoc/>
+        internal override long ComputeRecoveryOverflowKeyHash(in LogRecord logRecord, IDevice objectLogDevice)
+        {
+            // The transient objectIdMap is not populated during recovery Pass 1 (index build), so LogRecord.Key cannot resolve an overflow key. Read just
+            // this record's key from the object log, and hash it. Overflow keys are rare and recovery is a rare startup operation, so the extra IO is acceptable.
+            var startPosition = new ObjectLogFilePositionInfo(logRecord.GetObjectLogRecordStartPositionAndLengths(out var keyLength, out _), objectLogTail.SegmentSizeBits);
+            using var readBuffers = CreateCircularReadBuffers(objectLogDevice, logger);
+            var logReader = new ObjectLogReader<TStoreFunctions>(readBuffers, storeFunctions);
+            logReader.OnBeginReadRecords(startPosition, (ulong)keyLength);
+            try
+            {
+                return logReader.ReadOverflowKeyHashCodeForRecovery(in logRecord, startPosition, keyLength);
+            }
+            finally
+            {
+                logReader.OnEndReadRecords();
+            }
+        }
+
         /// <summary>Object log segment size</summary>
         public override long GetObjectLogSegmentSize() => ObjectLogSegmentSize;
 

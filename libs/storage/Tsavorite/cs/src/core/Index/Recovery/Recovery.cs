@@ -26,6 +26,9 @@ namespace Tsavorite.core
         /// <summary>Object log recovery device, obtained from CheckpointManager.</summary>
         public IDevice objectLogRecoveryDevice;
 
+        /// <summary>The lowest address whose record is the snapshot file's copy, so its objects are in <see cref="objectLogRecoveryDevice"/>; long.MaxValue if none.</summary>
+        public long snapshotFromAddress = long.MaxValue;
+
         /// <summary>The current head address; updated as pages are evicted during recovery.</summary>
         public long headAddress;
 
@@ -1107,7 +1110,9 @@ namespace Tsavorite.core
             if (untilAddress < endLogicalAddressOfPage)
                 pageUntilAddressOffset = hlogBase.GetOffsetOnPage(untilAddress);
 
-            if (RecoverFromPage(recoverFromAddress, pageFromAddressOffset, pageUntilAddressOffset, startLogicalAddressOfPage, startPhysicalAddressOfPage, options))
+            // These pages come from the main log, so any overflow key is in the main object log.
+            if (RecoverFromPage(recoverFromAddress, pageFromAddressOffset, pageUntilAddressOffset, startLogicalAddressOfPage, startPhysicalAddressOfPage, options,
+                    snapshotObjectLogDevice: null, snapshotFromAddress: long.MaxValue))
             {
                 // The current page was modified due to undoFutureVersion; caller will flush it to storage and issue a read request if necessary.
                 recoveryStatus.readStatus[pageIndex] = ReadStatus.Pending;
@@ -1177,6 +1182,7 @@ namespace Tsavorite.core
             var snapshotFromAddress = !readsSnapshotPages ? long.MaxValue
                 : keepMainLogRecords ? scanFromAddress
                 : hlogBase.GetLogicalAddressOfStartOfPage(startPage);
+            recoveryStatus.snapshotFromAddress = snapshotFromAddress;
 
             // Notify application of checkpoint token before processing snapshot records
             if (storeFunctions.CallOnDiskRead)
@@ -1477,7 +1483,8 @@ namespace Tsavorite.core
                 if (endLogicalAddressOfPage > untilAddress)
                     pageUntilAddressOffset = hlogBase.GetOffsetOnPage(untilAddress);
 
-                _ = RecoverFromPage(recoverFromAddress, pageFromAddressOffset, pageUntilAddressOffset, startLogicalAddressOfPage, startPhysicalAddressOfPage, options);
+                _ = RecoverFromPage(recoverFromAddress, pageFromAddressOffset, pageUntilAddressOffset, startLogicalAddressOfPage, startPhysicalAddressOfPage, options,
+                    recoveryStatus.objectLogRecoveryDevice, recoveryStatus.snapshotFromAddress);
             }
 
             recoveryStatus.flushStatus[pageIndex] = FlushStatus.Done;
@@ -1546,7 +1553,7 @@ namespace Tsavorite.core
         /// <param name="options">Recovery options</param>
         /// <returns>True if we touched the page (and thus it needs to be flushed), else false</returns>
         private unsafe bool RecoverFromPage(long recoverFromAddress, long pageFromAddressOffset, long pageUntilAddressOffset,
-                                     long pageStartLogicalAddress, long pageStartPhysicalAddress, in RecoveryOptions options)
+                                     long pageStartLogicalAddress, long pageStartPhysicalAddress, in RecoveryOptions options, IDevice snapshotObjectLogDevice, long snapshotFromAddress)
         {
             Debug.Assert(pageFromAddressOffset >= hlogBase.pageHeaderSize, $"fromLogicalAddressInPage {pageFromAddressOffset} must be >= hlogBase.pageHeaderSize {hlogBase.pageHeaderSize} (which may be 0)");
             Debug.Assert(pageUntilAddressOffset <= hlogBase.GetPageSize(), $"pageSize {pageUntilAddressOffset} must be <= PageSize {hlogBase.GetPageSize()}");
@@ -1566,7 +1573,13 @@ namespace Tsavorite.core
 
                 if (!info.Invalid)
                 {
-                    HashEntryInfo hei = new(storeFunctions.GetKeyHashCode64(logRecord));
+                    // During Pass 1 the objectIdMap is not populated, so an overflow key cannot be read from the record; read it from the object log. Records at or
+                    // above snapshotFromAddress have their objects in the snapshot object log, and the others in the main one (the boundary page can hold both).
+                    var recordAddress = pageStartLogicalAddress + recordOffset;
+                    var keyHashCode = logRecord.DataHeader.KeyIsInline
+                        ? storeFunctions.GetKeyHashCode64(logRecord)
+                        : hlogBase.ComputeRecoveryOverflowKeyHash(in logRecord, recordAddress >= snapshotFromAddress ? snapshotObjectLogDevice : null);
+                    HashEntryInfo hei = new(keyHashCode);
                     FindOrCreateTag(ref hei, hlogBase.BeginAddress);
 
                     if ((pageStartLogicalAddress + recordOffset) < options.fuzzyRegionStartAddress || !info.IsInNewVersion || !options.undoNextVersion)
