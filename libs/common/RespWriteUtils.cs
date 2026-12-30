@@ -5,6 +5,7 @@ using System;
 using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -613,7 +614,7 @@ namespace Garnet.common
             }
 
             Span<byte> buffer = stackalloc byte[32];
-            if (!value.TryFormat(buffer, out var bytesWritten))
+            if (!value.TryFormat(buffer, out var bytesWritten, provider: CultureInfo.InvariantCulture))
                 return false;
 
             var itemDigits = NumUtils.CountDigits(bytesWritten);
@@ -647,7 +648,7 @@ namespace Garnet.common
             }
 
             Span<byte> buffer = stackalloc byte[32];
-            if (!value.TryFormat(buffer, out var bytesWritten))
+            if (!value.TryFormat(buffer, out var bytesWritten, provider: CultureInfo.InvariantCulture))
                 return false;
 
             int totalLen = 1 + bytesWritten + 2;

@@ -158,7 +158,9 @@ namespace Tsavorite.core
                         LogRecord logRecord = default;
                         if (entry.IsReadCache)
                         {
-                            if (entry.Address >= readcacheBase.HeadAddress)
+                            // An index grow evicts the read cache and keeps the read cache empty until the split ends; see SuspendReadCacheInsertionsAndEvict.
+                            Debug.Fail("Read-cache address in the hash index while splitting it");
+                            if (AbsoluteAddress(entry.Address) >= readcacheBase.HeadAddress)
                                 logRecord = readcache.CreateLogRecord(entry.Address);
                         }
                         else if (entry.Address >= hlogBase.HeadAddress)
@@ -208,7 +210,7 @@ namespace Tsavorite.core
                 LogRecord logRecord;
                 if (IsReadCache(logicalAddress))
                 {
-                    if (logicalAddress < readcacheBase.HeadAddress)
+                    if (AbsoluteAddress(logicalAddress) < readcacheBase.HeadAddress)
                         break;
                     logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(logicalAddress));
                 }

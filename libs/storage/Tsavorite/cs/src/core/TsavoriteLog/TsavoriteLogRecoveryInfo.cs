@@ -121,8 +121,9 @@ namespace Tsavorite.core
 
             long computedChecksum = beginAddress ^ untilAddress ^ commitNum ^ cookieLength ^ cookieChecksum;
 
-            // Handle case where all fields are zero
-            if (version == 0 && beginAddress == 0 && untilAddress == 0)
+            // A real commit never has both addresses zero. A record cut short by a crash is followed by zeros, so with any
+            // version its missing fields read as zero and the checksum, their XOR, matches.
+            if (beginAddress == 0 && untilAddress == 0)
                 throw new TsavoriteException("Invalid all-fields-zero found during commit recovery");
 
             if (checkSum != computedChecksum)

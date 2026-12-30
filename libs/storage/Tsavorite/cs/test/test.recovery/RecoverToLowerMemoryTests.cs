@@ -207,6 +207,69 @@ namespace Tsavorite.test.recovery
             Assert.That(uncleared, Is.Empty, $"Slots holding no recovered data (HeadAddress is on page {headPage}) still hold an old page's bytes");
         }
 
+        /// <summary>
+        /// A recovery after <see cref="TsavoriteKV{TStoreFunctions, TAllocator}.Reset"/> must restore the index from the index checkpoint, as the first
+        /// recovery does. Reset empties the index; a recovery that took it as already recovered would ignore the index checkpoint and replay the whole log
+        /// from BeginAddress, reading every page below HeadAddress.
+        /// </summary>
+        [Test]
+        [Category("TsavoriteKV"), Category("CheckpointRestore")]
+        public async Task RecoveryAfterResetRestoresIndexCheckpoint([Values(CheckpointType.FoldOver, CheckpointType.Snapshot)] CheckpointType checkpointType)
+        {
+            const int numRecords = 2000;
+            var keyArray = new byte[sizeof(long)];
+            var checkpointDir = Path.Combine(MethodTestDir, "checkpoints");
+            using var log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "hlog.log"), deleteOnClose: false);
+            using var objlog = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "hlog.obj.log"), deleteOnClose: false);
+            var memorySize = MinKvLogPageSize * 5;
+
+            Guid token;
+            using (var store1 = CreateStore(log, objlog, checkpointDir, memorySize))
+            {
+                using (var session = store1.NewSession<TestSpanByteKey, long, long, Empty, MyFunctions>(new MyFunctions()))
+                {
+                    var bContext = session.BasicContext;
+                    for (long key = 0; key < numRecords; key++)
+                    {
+                        var keySpan = new Span<byte>(keyArray);
+                        keySpan.AsRef<long>() = key;
+                        _ = bContext.Upsert(TestSpanByteKey.FromArray(keyArray), keySpan);
+                    }
+                }
+                var (success, checkpointToken) = await store1.TakeFullCheckpointAsync(checkpointType).ConfigureAwait(false);
+                ClassicAssert.IsTrue(success);
+                token = checkpointToken;
+            }
+
+            // The wrapper counts the main-log reads; disposing log disposes the device it wraps.
+            var countingLog = new ThrowOnNthReadDevice(log);
+            using var store2 = CreateStore(countingLog, objlog, checkpointDir, memorySize);
+            _ = await store2.RecoverAsync(token).ConfigureAwait(false);
+            var firstRecoveryReads = countingLog.ForwardedReadCount;
+
+            store2.Reset();
+            _ = await store2.RecoverAsync(token).ConfigureAwait(false);
+            var secondRecoveryReads = countingLog.ForwardedReadCount - firstRecoveryReads;
+            Assert.That(secondRecoveryReads, Is.EqualTo(firstRecoveryReads), "The recovery after Reset must read only what the first recovery read");
+
+            using var readSession = store2.NewSession<TestSpanByteKey, long, long, Empty, MyFunctions>(new MyFunctions());
+            var readContext = readSession.BasicContext;
+            for (long key = 0; key < numRecords; key++)
+            {
+                var keySpan = new Span<byte>(keyArray);
+                keySpan.AsRef<long>() = key;
+                long output = -1;
+                var status = readContext.Read(TestSpanByteKey.FromArray(keyArray), ref output);
+                if (status.IsPending)
+                {
+                    Assert.That(readContext.CompletePendingWithOutputs(out var completedOutputs, wait: true), Is.True);
+                    (status, output) = GetSinglePendingResult(completedOutputs);
+                }
+                ClassicAssert.IsTrue(status.Found, $"key {key} not found");
+                ClassicAssert.AreEqual(key, output, $"key {key} wrong value {output}");
+            }
+        }
+
         static TsavoriteKV<LargeObjStoreFunctions, LargeObjAllocator> CreateObjectStore(IDevice log, IDevice objlog, string checkpointDir, long memorySize,
                 bool heapSizedValues = false)
             => new(new()

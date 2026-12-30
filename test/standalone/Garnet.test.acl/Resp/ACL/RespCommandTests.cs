@@ -109,7 +109,8 @@ namespace Garnet.test.Resp.ACL
                 IEnumerable<RespCommand> allValues = Enum.GetValues<RespCommand>().Select(static x => x.NormalizeForACLs()).Distinct();
                 IEnumerable<RespCommand> testableValues =
                     allValues
-                    .Except([RespCommand.NONE, RespCommand.INVALID, RespCommand.DELIFEXPIM, RespCommand.RIPROMOTE, RespCommand.RIRESTORE])
+                    .Except([RespCommand.NONE, RespCommand.INVALID, RespCommand.DELIFEXPIM, RespCommand.RIPROMOTE, RespCommand.RIRESTORE,
+                        RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT, RespCommand.CLUSTER_SEND_CKPT_METADATA])
                     .Where(cmd => !withOnlySubCommands.Contains(cmd.ToString().Replace("_", ""), StringComparer.OrdinalIgnoreCase))
                     .Where(cmd => !notCoveredByACLs.Contains(cmd.ToString().Replace("_", ""), StringComparer.OrdinalIgnoreCase));
                 IEnumerable<RespCommand> notCovered = testableValues.Where(cmd => !covered.Contains(cmd.ToString().Replace("_", ""), StringComparer.OrdinalIgnoreCase));
@@ -2097,64 +2098,6 @@ namespace Garnet.test.Resp.ACL
                 try
                 {
                     await client.ExecuteForStringResultAsync("CLUSTER", ["RESET", "HARD"]).ConfigureAwait(false);
-                    Assert.Fail("Shouldn't be reachable, cluster isn't enabled");
-                }
-                catch (Exception e)
-                {
-                    if (e.Message == "ERR This instance has cluster support disabled")
-                    {
-                        return;
-                    }
-
-                    throw;
-                }
-            }
-        }
-
-        [Test]
-        public async Task ClusterSendCkptFileSegmentACLsAsync()
-        {
-            // All cluster command "success" is a thrown exception, because clustering is disabled
-
-            await CheckCommandsAsync(
-                "CLUSTER SEND_CKPT_FILE_SEGMENT",
-                [DoClusterSendCkptFileSegmentAsync]
-            ).ConfigureAwait(false);
-
-            static async Task DoClusterSendCkptFileSegmentAsync(GarnetClient client)
-            {
-                try
-                {
-                    await client.ExecuteForStringResultAsync("CLUSTER", ["SEND_CKPT_FILE_SEGMENT", "1", "2", "3", "4", "5"]).ConfigureAwait(false);
-                    Assert.Fail("Shouldn't be reachable, cluster isn't enabled");
-                }
-                catch (Exception e)
-                {
-                    if (e.Message == "ERR This instance has cluster support disabled")
-                    {
-                        return;
-                    }
-
-                    throw;
-                }
-            }
-        }
-
-        [Test]
-        public async Task ClusterSendCkptMetadataACLsAsync()
-        {
-            // All cluster command "success" is a thrown exception, because clustering is disabled
-
-            await CheckCommandsAsync(
-                "CLUSTER SEND_CKPT_METADATA",
-                [DoClusterSendCkptMetadataAsync]
-            ).ConfigureAwait(false);
-
-            static async Task DoClusterSendCkptMetadataAsync(GarnetClient client)
-            {
-                try
-                {
-                    await client.ExecuteForStringResultAsync("CLUSTER", ["SEND_CKPT_METADATA", "1", "2", "3", "4", "5"]).ConfigureAwait(false);
                     Assert.Fail("Shouldn't be reachable, cluster isn't enabled");
                 }
                 catch (Exception e)

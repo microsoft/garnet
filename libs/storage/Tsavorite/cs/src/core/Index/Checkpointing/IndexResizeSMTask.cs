@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Diagnostics;
 
 namespace Tsavorite.core
@@ -27,6 +28,12 @@ namespace Tsavorite.core
             {
                 case Phase.PREPARE_GROW:
                     lastVersion = next.Version;
+
+                    // A split can leave a read-cache record linked from two hash entries, or from an entry that the record's key no longer hashes to,
+                    // but eviction finds a record only through the entry of the record's own key. So empty the read cache, and keep the read cache
+                    // empty until the grow ends.
+                    if (store.UseReadCache)
+                        store.SuspendReadCacheInsertionsAndEvict();
                     break;
 
                 case Phase.IN_PROGRESS_GROW:
@@ -64,7 +71,8 @@ namespace Tsavorite.core
                     break;
 
                 case Phase.REST:
-                    // nothing to do
+                    if (store.UseReadCache)
+                        store.ResumeReadCacheInsertions();
                     break;
 
                 default:
@@ -87,6 +95,14 @@ namespace Tsavorite.core
                     store.SplitAllBuckets();
                     break;
             }
+        }
+
+        /// <inheritdoc />
+        public void OnAbort(StateMachineDriver stateMachineDriver, Exception exception)
+        {
+            // Mirrors the Phase.REST handling above, which an aborted state machine never reaches.
+            if (store.UseReadCache)
+                store.ResumeReadCacheInsertions();
         }
     }
 }

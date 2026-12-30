@@ -382,6 +382,9 @@ namespace Tsavorite.core
                 : hybridLogObjectFileStartAddress;
             var emptySnapshotObjectLogEnd = isDownlevel ? 0 : LogAddress.FirstValidAddress;
             var snapshotObjectFileEndAddress = info.snapshotEndObjectLogTail > emptySnapshotObjectLogEnd ? info.snapshotEndObjectLogTail : 0;
+            var hybridLogFileStartAddress = hlogBase.GetLogicalAddressOfStartOfPage(hlogBase.GetPage(info.beginAddress));
+            // Advancing BeginAddress can retire an unwritten prefix without flushing it to the main log.
+            var hybridLogFileEndAddress = info.beginAddress < info.mainLogRecoveryEndAddress ? info.mainLogRecoveryEndAddress : hybridLogFileStartAddress;
 
             return new LogFileInfo
             {
@@ -394,8 +397,8 @@ namespace Tsavorite.core
                 //     - TailAddress taken at the start of WAIT_FLUSH minus the start offset. This TailAddress is the maximum logical address that will be written to the snapshot.
                 // The overlap between the FlushedUntilAddress for the main log being recorded after the flush completes and the FlushedUntilAddress for the snapshot 
                 // being recorded before the flush starts ensures there is no gap.
-                hybridLogFileStartAddress = hlogBase.GetLogicalAddressOfStartOfPage(hlogBase.GetPage(info.beginAddress)),
-                hybridLogFileEndAddress = info.mainLogRecoveryEndAddress,
+                hybridLogFileStartAddress = hybridLogFileStartAddress,
+                hybridLogFileEndAddress = hybridLogFileEndAddress,
                 snapshotFileStartAddress = 0,
                 snapshotFileEndAddress = info.recoveredTailAddress - snapshotDeviceOffset,
 
@@ -635,6 +638,10 @@ namespace Tsavorite.core
                 }
             overflowBucketsAllocator.Dispose();
             overflowBucketsAllocator = NewOverflowBucketsAllocator(state[resizeInfo.version].size);
+
+            // The index is now empty, so the next recovery must restore it from its checkpoint. GetInitialRecoveryAddress ignores an index checkpoint
+            // while recoveryCountdown is set, taking that to mean the index was already recovered, and would replay the whole log from BeginAddress.
+            recoveryCountdown = null;
 
             // Reset the hybrid log
             hlogBase.Reset();
@@ -1795,7 +1802,7 @@ namespace Tsavorite.core
             var endLogicalAddress = hlogBase.GetLogicalAddressOfStartOfPage(page + 1);
             var physicalAddress = hlogBase.GetPhysicalAddress(startLogicalAddress);
 
-            // no need to clear locks for records that will not end up in main memory
+            // No need to clear bits for records that will not end up in main memory
             if (headAddress >= endLogicalAddress)
                 return;
 

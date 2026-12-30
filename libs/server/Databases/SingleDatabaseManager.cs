@@ -220,6 +220,10 @@ namespace Garnet.server
             {
                 try
                 {
+                    // A background request must return before waiting for its caller's flush exclusion.
+                    if (background)
+                        await Task.Yield();
+
                     var result = await TakeCheckpointAsync(defaultDatabase, logger: logger, token: token).ConfigureAwait(false);
                     RecordCheckpointOutcome(defaultDatabase, result);
                     return result.IsSuccessful;
@@ -404,29 +408,29 @@ namespace Garnet.server
         {
             ArgumentOutOfRangeException.ThrowIfNotEqual(dbId, 0);
 
-            var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
-
-            FlushDatabase(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
-
-            if (safeTruncateAof)
-                SafeFlushAOF(AofEntryType.FlushDb, unsafeTruncateLog);
-            else
-                EnqueueDatabaseFlush(defaultDatabase, unsafeTruncateLog);
+            defaultDatabase.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseWithAof(defaultDatabase, unsafeTruncateLog, AofEntryType.FlushDb);
+            }
+            finally
+            {
+                defaultDatabase.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
         public override void FlushAllDatabases(bool unsafeTruncateLog)
         {
-            var safeTruncateAof = StoreWrapper.serverOptions.EnableCluster && StoreWrapper.serverOptions.EnableAOF;
-
-            FlushDatabase(defaultDatabase, unsafeTruncateLog, !safeTruncateAof);
-
-            // We truncate AOF safely only in the cluster case.
-            // For standalone FlushDatabase will take care of the AOF truncation
-            if (safeTruncateAof)
-                SafeFlushAOF(AofEntryType.FlushAll, unsafeTruncateLog);
-            else
-                EnqueueDatabaseFlush(defaultDatabase, unsafeTruncateLog);
+            defaultDatabase.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseWithAof(defaultDatabase, unsafeTruncateLog, AofEntryType.FlushAll);
+            }
+            finally
+            {
+                defaultDatabase.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
@@ -465,32 +469,13 @@ namespace Garnet.server
             return StoreExpiredKeyDeletionScan(DefaultDatabase);
         }
 
-        public override (long keyCount, long expireCount) GetKeyspaceStats(int dbId)
+        public override (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction)
         {
             ArgumentOutOfRangeException.ThrowIfNotEqual(dbId, 0);
-            return GetDatabaseKeyspaceStats(DefaultDatabase);
+            return GetDatabaseKeyspaceStats(DefaultDatabase, inTransaction);
         }
 
         public override (HybridLogScanMetrics mainStore, HybridLogScanMetrics objectStore)[] CollectHybridLogStats() => [CollectHybridLogStatsForDb(defaultDatabase)];
-
-        private void SafeFlushAOF(AofEntryType entryType, bool unsafeTruncateLog)
-        {
-            // AOF replay runs against a clone of this manager whose databases carry no AppendOnlyFile,
-            // while StoreWrapper still refers to the live one. Truncation must still run against the live
-            // AOF, but the record must not be appended again: a primary replaying its own AOF reaches here
-            // with IsPrimary() true and would re-enqueue the flush, growing the log on every recovery.
-            var replaying = AppendOnlyFile == null;
-            var liveAof = replaying ? StoreWrapper.appendOnlyFile : AppendOnlyFile;
-            if (liveAof == null)
-                return;
-
-            // Safe truncate up to tail for both primary and replica
-            StoreWrapper.clusterProvider.SafeTruncateAOF(liveAof.Log.TailAddress);
-
-            // Only enqueue operation if this is a primary
-            if (!replaying && StoreWrapper.clusterProvider.IsPrimary())
-                liveAof.Log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog);
-        }
 
         /// <inheritdoc/>
         public override void RecoverVectorSets()

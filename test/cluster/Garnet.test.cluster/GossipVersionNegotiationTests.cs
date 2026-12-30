@@ -1,11 +1,16 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Threading.Tasks;
 using Garnet.cluster;
 using Garnet.common;
+using Garnet.server;
 using NUnit.Framework;
 using StackExchange.Redis;
 
@@ -167,6 +172,79 @@ namespace Garnet.test.cluster
             var config = CreatePeerConfig().Merge(CreatePeerConfig(separateEndpoints: true), []);
             Assert.That(config.CanUseGossipVersion(1), Is.False);
             Assert.Throws<InvalidDataException>(() => config.ToGossipByteArray(1));
+        }
+
+        [TestCase(false, false)]
+        [TestCase(false, true)]
+        [TestCase(true, false)]
+        [TestCase(true, true)]
+        public async Task GossipPreservesBufferedWriteCommitWait(bool smallBuffer, bool pipelinedWrite)
+        {
+            context.CreateInstances(1, enableAOF: true, CommitFrequencyMs: 100);
+            context.ShutdownNode(0);
+            var options = context.nodeOptions[0];
+            options.WaitForCommit = true;
+            options.NetworkBufferSize = smallBuffer ? "1k" : "128k";
+            options.NetworkBufferMemoryBudget = "0";
+            context.RestartNode(0);
+            context.CreateConnection();
+            var provider = (ClusterProvider)context.nodes[0].Provider.StoreWrapper.clusterProvider;
+            var slots = Enumerable.Range(0, 16384).Where(slot => (slot & 1) == 0).ToHashSet();
+            _ = slots.Add(HashSlotUtils.HashSlot("k"u8));
+            Assert.That(provider.clusterManager.TryAddSlots(slots, out _), Is.True);
+            var wrapper = provider.storeWrapper;
+            await wrapper.TaskManager.CancelAsync(TaskType.CommitTask);
+            _ = await wrapper.CommitAOFAsync();
+            var config = provider.clusterManager.CurrentConfig.ToGossipByteArray(1);
+            Assert.That(config.Length > options.GetNetworkBufferSettings().sendBufferSize, Is.EqualTo(smallBuffer));
+            var log = wrapper.appendOnlyFile.Log;
+            var committed = log.CommittedUntilAddress;
+            var tail = log.TailAddress;
+            using var writer = new TcpClient();
+            using var reader = new TcpClient();
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            var token = context.cts.Token;
+            await writer.ConnectAsync(endpoint, token);
+            await reader.ConnectAsync(endpoint, token);
+            const string Write = "*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n";
+            const string Gossip = "*3\r\n$7\r\nCLUSTER\r\n$6\r\nGOSSIP\r\n$0\r\n\r\n";
+            var batch = Encoding.ASCII.GetBytes(pipelinedWrite ? Write + Gossip : Write);
+            var stream = pipelinedWrite ? writer.GetStream() : reader.GetStream();
+            byte[] expected = [.. Encoding.ASCII.GetBytes($"${config.Length}\r\n"), .. config, 13, 10];
+            var response = new byte[expected.Length];
+            var acknowledgement = new byte[5];
+            Task receive = null;
+            try
+            {
+                await writer.GetStream().WriteAsync(batch, token);
+                Assert.That(() => log.TailAddress.EqualsAll(tail), Is.False.After(5_000, 10));
+                if (!pipelinedWrite)
+                    await stream.WriteAsync(Encoding.ASCII.GetBytes(Gossip), token);
+                receive = stream.ReadExactlyAsync(pipelinedWrite ? acknowledgement : response, token).AsTask();
+
+                if (pipelinedWrite)
+                    Assert.That(() => receive.IsCompleted, Is.False.After(100),
+                        "Gossip must not send a buffered write acknowledgement before its AOF commit.");
+                else
+                {
+                    await receive.WaitAsync(TimeSpan.FromSeconds(5));
+                    Assert.That(response, Is.EqualTo(expected),
+                        "Gossip must complete while an unrelated write remains uncommitted.");
+                    Assert.That(log.CommittedUntilAddress.EqualsAll(committed), Is.True);
+                }
+            }
+            finally
+            {
+                _ = await wrapper.CommitAOFAsync();
+            }
+
+            await receive.WaitAsync(TimeSpan.FromSeconds(5));
+            if (pipelinedWrite)
+            {
+                Assert.That(acknowledgement, Is.EqualTo("+OK\r\n"u8.ToArray()));
+                await stream.ReadExactlyAsync(response, token).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            Assert.That(response, Is.EqualTo(expected));
         }
 
         private void CreateServer(bool separateEndpoints)

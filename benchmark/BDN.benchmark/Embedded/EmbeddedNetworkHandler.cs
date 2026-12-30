@@ -36,16 +36,17 @@ namespace Embedded.server
 
         public async ValueTask Send(Request request)
         {
-            networkReceiveBuffer = request.buffer;
-            unsafe { networkReceiveBufferPtr = request.bufferPtr; }
+            networkReceiveBuffer.array = request.buffer;
+            networkReceiveBuffer.length = request.buffer.Length;
+            unsafe { networkReceiveBuffer.ptr = request.bufferPtr; }
 
             if (useTLS)
                 await OnNetworkReceiveWithTLSAsync(request.buffer.Length);
             else
                 OnNetworkReceiveWithoutTLS(request.buffer.Length);
 
-            Debug.Assert(networkBytesRead == 0);
-            Debug.Assert(networkReadHead == 0);
+            Debug.Assert(networkReceiveBuffer.bytesRead == 0);
+            Debug.Assert(networkReceiveBuffer.readHead == 0);
         }
     }
 }

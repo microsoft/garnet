@@ -781,8 +781,9 @@ record loses its object bytes. The first two main-log pages and an unstamped flo
 - **A completion may submit, but never waits for capacity.** The queued partial-page object-log write above is submitted
   by the completion of the write before it. On the Linux native device that completion runs on a drainer, the thread
   that reaps its rings' completions, so the submission must not wait for a completion slot or ring room that only its
-  reaping frees: the device submits it inline only when it can proceed at once, and otherwise hands it to a ThreadPool
-  thread (see [Native storage device tuning](../device-tuning.md)). A record read's completion is notification-only too (section 9.2).
+  reaping frees: the device gives it a single attempt, and when it cannot proceed at once the drainer keeps it and retries
+  it after its next reap pass (see [Native Storage Device on Linux](native-device.md#a-drainer-never-waits-on-its-own-device)).
+  A record read's completion is notification-only too (section 9.2).
 
 ### 5.6 Live-page writes and partial sectors
 

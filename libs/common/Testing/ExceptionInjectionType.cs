@@ -103,6 +103,10 @@ namespace Garnet.common
         /// </summary>
         Replication_Diskless_Sync_Reset_Cts,
         /// <summary>
+        /// Pause diskless snapshot iteration after reporting record progress.
+        /// </summary>
+        Replication_Diskless_Sync_Slow_Record_Iteration,
+        /// <summary>
         /// Fail TakeOverAsPrimary during failover by throwing before BeginRecovery is called.
         /// </summary>
         Failover_Fail_TakeOverAsPrimary,
@@ -216,10 +220,18 @@ namespace Garnet.common
         /// </summary>
         Aof_Pause_Before_Periodic_Commit,
         /// <summary>
+        /// Pause a transaction after its start marker is appended to the AOF.
+        /// </summary>
+        Aof_Pause_After_TxnStart,
+        /// <summary>
         /// Server network sender: pause a send completion that frees a slot for a waiting send, after it has
         /// decremented the send count and before it releases the waiter.
         /// </summary>
         Sender_Pause_Before_Slot_Release,
+        /// <summary>
+        /// Server network sender: signal that a send is waiting for an earlier send's slot.
+        /// </summary>
+        Sender_Signal_Before_Slot_Wait,
         /// <summary>
         /// Server network sender: pause after a send timeout closes the socket, before waiting for its send slot.
         /// </summary>
@@ -241,8 +253,91 @@ namespace Garnet.common
         /// </summary>
         Failover_Pause_Waiting_For_Sync,
         /// <summary>
+        /// ROLE: pause after selecting a replica response, before writing it.
+        /// </summary>
+        Role_Pause_After_Role_Check,
+        /// <summary>
+        /// SLOWLOG GET: pause after deserializing argument pointers, before reading them.
+        /// </summary>
+        SlowLog_Pause_After_Deserialize,
+        /// <summary>
         /// SET over a non-string key: pause while holding the key's lock, before rechecking its type.
         /// </summary>
         Set_Pause_Before_NonString_Recheck,
+        /// <summary>
+        /// Pause a queued ASYNC flush before it executes.
+        /// </summary>
+        Flush_Pause_Before_Async_Execution,
+        /// <summary>
+        /// Pause diskless sync after provisional AOF drivers are registered, before preparing the snapshot.
+        /// </summary>
+        Replication_Pause_After_Diskless_Driver_Registration,
+        // Not prefixed "Network": NetworkTests.NetworkExceptions enables every such point and expects it to fail the connection.
+        /// <summary>
+        /// Network handler: hold a receive buffer replacement until cleared, after the new buffer is allocated and filled and before it is
+        /// installed. Unlike a parked injection point, server shutdown does not release it.
+        /// </summary>
+        ReceiveBuffer_Hold_Before_Swap,
+        /// <summary>
+        /// Network handler: signal that receive-side resource cleanup has finished, for any handler.
+        /// </summary>
+        Handler_Signal_After_Dispose,
+        /// <summary>
+        /// Pause disk-based replica recovery after checkpoint recovery, before local AOF replay.
+        /// </summary>
+        Replication_Pause_Before_Diskbased_Aof_Replay,
+        /// <summary>
+        /// Pause disk-based attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskbased_Attach_Cleanup,
+        /// <summary>
+        /// Pause BEGIN_RECOVERY after request admission, before parsing and storage recovery.
+        /// </summary>
+        Replication_Pause_At_Begin_Recovery,
+        /// <summary>
+        /// Signal that the replica's own disk-based attach timeout has expired.
+        /// </summary>
+        Replication_Signal_Replica_Attach_Timeout,
+        /// <summary>
+        /// Signal that the BEGIN_RECOVERY handler has finished writing its response.
+        /// </summary>
+        Replication_Signal_After_Begin_Recovery,
+        /// <summary>
+        /// Pause diskless attach cleanup after its request has completed or timed out.
+        /// </summary>
+        Replication_Pause_Diskless_Attach_Cleanup,
+        /// <summary>
+        /// Signal that attach cleanup has closed replica recovery admission and is draining active operations.
+        /// </summary>
+        Replication_Signal_Replica_Recovery_Draining,
+        /// <summary>
+        /// Signal that a primary has finished a sync attempt before writing its attach response.
+        /// </summary>
+        Replication_Signal_After_Primary_Sync,
+        /// <summary>
+        /// Signal that a primary is about to start streaming AOF after recovery.
+        /// </summary>
+        Replication_Signal_Before_Aof_Stream_Start,
+        /// <summary>
+        /// Signal that recovery rejects its success reply because the replica's attach has ended.
+        /// </summary>
+        Replication_Signal_Ended_Attach_Reply,
+        /// <summary>
+        /// Pause an admitted replica attach transfer before it executes.
+        /// </summary>
+        Replication_Pause_Attach_Transfer,
+        /// <summary>
+        /// Hold an AOF sync driver in its shutdown finally block before removing itself from the store.
+        /// Unlike a parked injection point, server shutdown does not release it.
+        /// </summary>
+        Replication_Hold_Before_AofSyncDriver_Removal,
+        /// <summary>
+        /// Signal that an AOF sync driver has reached its shutdown finally block before removing itself from the store.
+        /// </summary>
+        Replication_Signal_Before_AofSyncDriver_Removal,
+        /// <summary>
+        /// Signal after an AOF sync driver finishes attempting to remove itself from the store.
+        /// </summary>
+        Replication_Signal_After_AofSyncDriver_Removal,
     }
 }

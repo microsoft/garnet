@@ -92,6 +92,7 @@ namespace Garnet.cluster
             /// <param name="localNodeId"></param>
             /// <param name="remoteNodeId"></param>
             /// <param name="cts"></param>
+            /// <param name="attachId">Attach identity tagged onto the connection name, or null for an untagged connection.</param>
             /// <param name="logger"></param>
             public AofSyncTask(
                 ClusterProvider clusterProvider,
@@ -102,6 +103,7 @@ namespace Garnet.cluster
                 string localNodeId,
                 string remoteNodeId,
                 CancellationTokenSource cts,
+                Guid? attachId,
                 ILogger logger)
             {
                 var currentConfig = clusterProvider.clusterManager.CurrentConfig;
@@ -141,7 +143,7 @@ namespace Garnet.cluster
                             tlsOptions: this.clusterProvider.serverOptions.TlsOptions?.TlsClientOptions,
                             authUsername: this.clusterProvider.ClusterUsername,
                             authPassword: this.clusterProvider.ClusterPassword,
-                            clientName: $"AofSyncTask-{physicalSublogIdx}:({currentConfig.LocalNodeEndpoint})",
+                            clientName: ReplicaAttachConnectionName.Create($"AofSyncTask-{physicalSublogIdx}:({currentConfig.LocalNodeEndpoint})", attachId),
                             logger: logger);
                 this.logger = logger;
             }

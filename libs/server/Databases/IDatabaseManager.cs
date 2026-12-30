@@ -237,6 +237,12 @@ namespace Garnet.server
         public void FlushAllDatabases(bool unsafeTruncateLog);
 
         /// <summary>
+        /// Flush a database while the caller owns its flush lock.
+        /// </summary>
+        internal void FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
+            => throw new NotSupportedException("The database manager does not support caller-locked flushes.");
+
+        /// <summary>
         /// Try to swap between two database instances
         /// </summary>
         /// <param name="dbId1">First database ID</param>
@@ -270,7 +276,7 @@ namespace Garnet.server
         /// </summary>
         /// <param name="dbId">Database ID</param>
         /// <returns>A tuple of (live keys, live keys with an expiration set).</returns>
-        public (long keyCount, long expireCount) GetKeyspaceStats(int dbId);
+        public (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction);
 
         /// <summary>
         /// Collect and return an array mapping db Id to its stats

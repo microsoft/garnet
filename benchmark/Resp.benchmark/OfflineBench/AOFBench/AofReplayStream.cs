@@ -90,8 +90,9 @@ namespace Resp.benchmark
                 // Direct mode: initialize ReplicaReplayDriver without going through RESP
                 var clusterProvider = (ClusterProvider)instance.server.StoreWrapper.clusterProvider;
                 var networkSender = new EmbeddedNetworkSender();
-                clusterProvider.replicationManager.InitializeReplicaReplayDriver(threadId, networkSender);
-                replayDriver = clusterProvider.replicationManager.ReplicaReplayDriverStore.GetReplayDriver(threadId);
+                if (!clusterProvider.replicationManager.InitializeReplicaReplayDriver(threadId, networkSender, out var replayDriverStore))
+                    throw new InvalidOperationException($"Failed to initialize AOF replay stream for physical sublog {threadId}.");
+                replayDriver = replayDriverStore.GetReplayDriver(threadId);
                 replayDriver.ResumeReplay();
             }
             else

@@ -56,7 +56,7 @@ namespace Garnet.server
         public bool RunCustomTxnProcAtReplica(byte id, ref CustomProcedureInput procInput, ref MemoryResult<byte> output, bool isRecovering = false, CustomProcedureKeyHashCollection customProcTimestampBitmap = null)
         {
             var proc = customCommandManagerSession
-                .GetCustomTransactionProcedure(id, this, txnManager, scratchBufferAllocator, out _);
+                .GetCustomTransactionProcedure(id, this, txnManager, scratchBufferAllocator, out _, out _);
             proc.customProcKeyHashCollection = customProcTimestampBitmap;
             return txnManager.RunTransactionProc(id, ref procInput, proc, ref output, isRecovering);
         }

@@ -754,7 +754,7 @@ if (storeWrapper.serverOptions.EnableMyFeature == ConnectionProtectionOption.No)
 
 ### 5. Add config tests
 
-**File:** `test/Garnet.test/GarnetServerConfigTests.cs`
+**File:** `test/standalone/Garnet.test/GarnetServerConfigTests.cs`
 
 Test that the setting is parsed correctly from CLI args and config files.
 

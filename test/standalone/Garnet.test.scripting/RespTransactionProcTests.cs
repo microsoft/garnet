@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System.Threading;
+using System.Threading.Tasks;
 using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -18,7 +19,7 @@ namespace Garnet.test
         public void Setup()
         {
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
-            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, disablePubSub: true);
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, disablePubSub: true, useAcl: true);
             server.Start();
         }
 
@@ -563,6 +564,46 @@ namespace Garnet.test
             // Verify that keys have the correct prefix
             for (int i = 0; i < expectedCount; i++)
                 ClassicAssert.AreEqual(prefix, result2[2 * i + 1].Substring(0, prefix.Length));
+        }
+
+        [Test]
+        public async Task ACLCanDenyRUNTXPRunByIdAsync()
+        {
+            const string ReadKey = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Read";
+            const string Write1Key = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Write1";
+            const string Write2Key = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Write2";
+            const string Value = nameof(ACLCanDenyRUNTXPRunByIdAsync) + "_Value";
+
+            const string LimittedUser = nameof(LimittedUser);
+
+            // Register sample custom command (SETIFPM = "set if prefix match")
+            var numParams = 3;
+            var id = server.Register.NewTransactionProc("READWRITETX", () => new ReadWriteTxn(), new RespCommandsInfo { Arity = numParams + 1 });
+
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false);
+
+            var db = redis.GetDatabase();
+
+            ClassicAssert.IsTrue(await db.StringSetAsync(ReadKey, Value).ConfigureAwait(false));
+
+            // With permissions
+            {
+                var result = await db.ExecuteAsync("RUNTXP", id, ReadKey, Write1Key, Write2Key).ConfigureAwait(false);
+                ClassicAssert.AreEqual("SUCCESS", (string)result);
+            }
+
+            // New user without permissions
+            var aclRes = await db.ExecuteAsync("ACL", ["SETUSER", LimittedUser, "on", "nopass", "+@all", "-READWRITETX"]).ConfigureAwait(false);
+            ClassicAssert.AreEqual("OK", (string)aclRes);
+
+            // Without permissions
+            {
+                await using var limittedRedis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(authUsername: LimittedUser)).ConfigureAwait(false);
+                var limittedDb = limittedRedis.GetDatabase();
+
+                var exc = ClassicAssert.ThrowsAsync<RedisServerException>(() => limittedDb.ExecuteAsync("RUNTXP", id, ReadKey, Write1Key, Write2Key));
+                ClassicAssert.AreEqual("NOPERM this user has no permissions to run the command", exc.Message);
+            }
         }
     }
 }

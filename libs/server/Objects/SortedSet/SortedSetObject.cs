@@ -509,8 +509,13 @@ namespace Garnet.server
 
                 if (addToList)
                 {
+                    // Infinite scores use the Redis spelling, since Utf8Formatter writes "Infinity" and "-Infinity"
+                    if (double.IsPositiveInfinity(item.Value))
+                        items.Add("inf"u8.ToArray());
+                    else if (double.IsNegativeInfinity(item.Value))
+                        items.Add("-inf"u8.ToArray());
                     // Double.TryFormat was prefered to convert the value to UTF8 byte array, but is not available before .net 8
-                    if (Utf8Formatter.TryFormat(item.Value, doubleValueToByteSpan, out var bytesWritten, default))
+                    else if (Utf8Formatter.TryFormat(item.Value, doubleValueToByteSpan, out var bytesWritten, default))
                         items.Add(doubleValueToByteSpan.Slice(0, bytesWritten).ToArray());
                     else
                         items.Add(null);
@@ -715,6 +720,11 @@ namespace Garnet.server
             if (!sortedSetDict.ContainsKey(key))
                 return (int)SortedSetExpireResult.KeyNotFound;
 
+            var currentExpiration = 0L;
+            var hasExpiration = expirationTimes is not null && expirationTimes.TryGetValue(key, out currentExpiration);
+            if (!IsExpireConditionMet(expireOption, hasExpiration, currentExpiration, expiration))
+                return (int)SortedSetExpireResult.ExpireConditionNotMet;
+
             if (expiration <= DateTimeOffset.UtcNow.Ticks)
             {
                 _ = sortedSetDict.Remove(key, out var value);
@@ -725,29 +735,17 @@ namespace Garnet.server
 
             InitializeExpirationStructures();
 
-            if (expirationTimes.TryGetValue(key, out var currentExpiration))
+            expirationTimes[key] = expiration;
+            expirationQueue.Enqueue(key, expiration);
+
+            if (hasExpiration)
             {
-                if (expireOption.HasFlag(ExpireOption.NX) ||
-                    (expireOption.HasFlag(ExpireOption.GT) && expiration <= currentExpiration) ||
-                    (expireOption.HasFlag(ExpireOption.LT) && expiration >= currentExpiration))
-                {
-                    return (int)SortedSetExpireResult.ExpireConditionNotMet;
-                }
-
-                expirationTimes[key] = expiration;
-                expirationQueue.Enqueue(key, expiration);
-
                 // LogMemorySize of dictionary entry already accounted for as the key already exists.
                 // DiskSize of expiration already accounted for as the key already exists in expirationTimes.
                 HeapMemorySize += IntPtr.Size + sizeof(long) + MemoryUtils.PriorityQueueEntryOverhead;
             }
             else
             {
-                if ((expireOption & ExpireOption.XX) == ExpireOption.XX || (expireOption & ExpireOption.GT) == ExpireOption.GT)
-                    return (int)SortedSetExpireResult.ExpireConditionNotMet;
-
-                expirationTimes[key] = expiration;
-                expirationQueue.Enqueue(key, expiration);
                 UpdateExpirationSize(add: true);
             }
 

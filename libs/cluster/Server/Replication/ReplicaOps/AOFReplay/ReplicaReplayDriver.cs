@@ -86,8 +86,23 @@ namespace Garnet.cluster
                 // Leader participates in the barrier alongside every replay task, hence + 1.
                 barrier = new DoubleTurnstileBarrier(replayTaskCount + 1);
                 replayTasks = [.. Enumerable.Range(0, replayTaskCount).Select(i => new ReplicaReplayTask(i, this, clusterProvider, cts, logger))];
+                // Disposal drains worker lifetimes before replay state can be reset.
+                if (!activeWorkerMonitor.TryEnter(replayTaskCount, out _))
+                    ExceptionUtils.ThrowException(new InvalidOperationException("Replay driver closed before workers were started."));
                 foreach (var replayTask in replayTasks)
-                    _ = Task.Run(() => replayTask.FullPageBasedBackgroundReplayAsync());
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        try
+                        {
+                            await replayTask.FullPageBasedBackgroundReplayAsync().ConfigureAwait(false);
+                        }
+                        finally
+                        {
+                            SuspendReplay();
+                        }
+                    });
+                }
             }
         }
 
@@ -188,6 +203,8 @@ namespace Garnet.cluster
                     }
                     else if (payloadLength < 0)
                     {
+                        // Committing metadata can release a protected chunk, so the commit must end it
+                        GarnetAsserts.Assert(!isProtected || ptr + entryLength + TsavoriteLog.UnsafeAlign(-payloadLength) == record + recordLength, "Commit metadata must end an epoch-protected replay chunk");
                         TsavoriteLogRecoveryInfo info = new();
                         info.Initialize(new ReadOnlySpan<byte>(ptr + entryLength, -payloadLength));
                         physicalSublog.UnsafeCommitMetadataOnly(info, isProtected);
@@ -311,9 +328,10 @@ namespace Garnet.cluster
 
                     await replayIterator.BulkConsumeAllAsync(
                         this,
-                        runtimeConfig.GetInt(ServerConfigType.REPLICA_SYNC_DELAY),
+                        stopAtCommitRecord: true,
+                        throttleMs: runtimeConfig.GetInt(ServerConfigType.REPLICA_SYNC_DELAY),
                         maxChunkSize: 1 << 20,
-                        cts.Token).ConfigureAwait(false);
+                        token: cts.Token).ConfigureAwait(false);
                 }
                 catch (Exception ex)
                 {

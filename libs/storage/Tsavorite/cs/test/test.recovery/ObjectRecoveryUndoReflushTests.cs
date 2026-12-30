@@ -537,7 +537,7 @@ namespace Tsavorite.test.recovery.objects
             }
         }
 
-        private static bool TryReadValue(BasicContext<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions, ClassStoreFunctions, ClassAllocator> bContext, int key, out int value)
+        private static bool TryReadValue(BasicContext<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions, ClassStoreFunctions, ClassAllocator, BasicSessionLocker<ClassStoreFunctions, ClassAllocator>> bContext, int key, out int value)
         {
             TestObjectInput input = default;
             TestObjectOutput output = new();

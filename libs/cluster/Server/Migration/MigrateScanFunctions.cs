@@ -9,9 +9,9 @@ using Tsavorite.core;
 
 namespace Garnet.cluster
 {
-    internal sealed unsafe partial class MigrateSession
+    internal sealed partial class MigrateSession
     {
-        internal sealed unsafe class StoreScan<TFilter> : IScanIteratorFunctions
+        internal sealed class StoreScan<TFilter> : IScanIteratorFunctions
             where TFilter : struct, IBloomFilter
         {
             readonly MigrateOperation<TFilter> migrateOperation;

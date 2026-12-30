@@ -77,7 +77,7 @@ namespace Garnet.server
         /// Optionally truncate log on disk. This is a destructive operation. Instead take a checkpoint if you are using checkpointing, as
         /// that will safely truncate the log on disk after the checkpoint.
         /// </summary>
-        /// <returns>false if the commit was ignored due to node state or config</returns>
+        /// <returns>false if the flush was rejected due to node state</returns>
         public bool FlushDB(int dbId = 0, bool unsafeTruncateLog = false)
         {
             using (PreventRoleChange(out var acquired))

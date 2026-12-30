@@ -93,6 +93,12 @@ sets its `PreviousAddress` to the current chain head, and **CAS's it into the ha
 population is best-effort). Read promotion is *value-preserving*: it caches the
 current committed value.
 
+Promotion is skipped while an index grow keeps the read cache empty (see [Index growth](#index-growth)), when the hash entry's address is below the main log's `BeginAddress`, or when the main-log source has fallen below `BeginAddress`. The head and source checks run before allocation and again immediately before publication: a colliding key can keep the head in range even after the requested source is truncated. A read that has already fetched the value can still return the value, but must not cache that retired source for subsequent reads. Read-cache second-chance sources use a separate address space and are not compared with the main log's `BeginAddress`.
+
+The head check also rejects a newly created tag whose entry holds `LogAddress.kTempInvalidAddress` until the entry's creator links a record. `ReadCacheEvict` treats a read-cache record whose `RecordInfo.PreviousAddress` is that sentinel as one that is not linked, so eviction would never unlink a record promoted into such an entry.
+
+These checks suppress new copies of already-retired main-log sources. Advancing the main log's `BeginAddress` does not itself invalidate records already in the read cache; invalidation of existing cached values after a direct logical truncation is a separate requirement.
+
 ### Second chance on read-cache hits
 
 A successful read of a cached record below the read cache's `SafeReadOnlyAddress`,
@@ -174,16 +180,18 @@ safe lock-free for two reasons:
    (`OnPagesClosedWorker`), and `readcache.HeadAddress` is published *before* that
    action is queued. So a walker either (a) reaches a record below `HeadAddress` and is
    sent to wait + restart by `ReadCacheNeedToWaitForEviction`
-   (`SpinWaitUntilRecordIsClosed`), or (b) holds an epoch that gates the eviction action
-   until it drains — so a record it is currently examining is not unlinked underneath
-   it, and epoch protection keeps the page alive while it reads. A walker therefore
-   never observes a half-unlinked record. (`SkipReadCache` walks the same chain
+   (`SpinWaitUntilRecordIsClosed`), or (b) reaches a record at or above `HeadAddress`.
+   In case (b), the record's close can be queued only after the walker's check, so that
+   close cannot run until the walker refreshes or releases its epoch; the record the
+   walker is examining is therefore not unlinked while the walker reads the record, and
+   epoch protection keeps the record's page alive. A walker therefore never observes a
+   half-unlinked record. (`SkipReadCache` walks the same chain
    *without* any `kTempInvalidAddress` check and is correct, which confirms the stamp is
    not part of walker coordination.)
 
-Eviction keeps the head untouched except to advance it monotonically toward the main
-log when the head record itself is evicted — so it never restores a superseded head
-and cannot cause the A-B-A.
+   The check in (a) is required before *every* record a walker reads, not just the first. The epoch does not protect a record that was already below `HeadAddress` when the walker last acquired or refreshed the epoch: that record's close may have been queued earlier, and the close can then unlink the record, stamp the record, and free the record's page while the walker holds the epoch. A chain can reach such a record from the hash entry, or through the `PreviousAddress` of a higher record in the same chain.
+
+Eviction moves the chain head only when eviction removes the head record, and then only toward the main log, to the removed record's `PreviousAddress`. That `PreviousAddress` can be a lower read-cache record in the same eviction range, which was itself the head before the removed record was inserted, so eviction briefly republishes that lower record as the head before evicting the lower record in turn. A stale head CAS that expects the lower record can succeed during that window. The window is harmless: while the removed record was still in the chain, no update can have detached the prefix, so the main-log head is the same as when the lower record was last the head; eviction's next CAS then fails, and eviction continues from the new head. Eviction never republishes a head that an update superseded, so eviction cannot cause the A-B-A.
 
 ### The value-changing vs value-preserving dividing line
 
@@ -225,6 +233,22 @@ Note that a single atomic `PreviousAddress` transition between two valid chains 
 safe for a concurrent reader **without** epoch protection (the reader observes either
 the old or the new successor, both valid); epoch is needed so eviction does not *free*
 a page a reader or in-flight operation still references.
+
+That protection covers only records that the thread found at or above `HeadAddress` after the thread last acquired or refreshed the epoch; a close queued before then can complete while the thread holds the epoch. This is why every walker checks `HeadAddress` before reading a record (see [Eviction](#eviction-value-preserving-keep-survivors-via-interior-cas)).
+
+## Index checkpoints
+
+An index checkpoint does not save read-cache records. `BeginMainIndexCheckpoint` and the overflow-bucket checkpoint copy a chunk of the hash table under the epoch, then `SkipReadCacheBucket` rewrites each read-cache entry in the copy with the first main-log address of its chain.
+
+The copy can hold read-cache addresses whose close was queued before the checkpoint thread acquired the epoch, so `SkipReadCacheBucket` follows the walker rule: `SkipReadCacheBucket` checks each address against `HeadAddress` before reading the address's record. For an address below `HeadAddress`, `SkipReadCacheBucket` waits for that record's close, then restarts the entry from the live bucket, which eviction has updated by then. The restarted entry reflects a later state of the table than the rest of the copy, which a fuzzy index checkpoint allows.
+
+Eviction unlinks the records of a range before `ClosedUntilAddress` passes the range, so after the wait the live entry cannot reach a record below the `ClosedUntilAddress` value read before re-reading the live entry. A restarted chain that does reach such a record means eviction left a dangling read-cache address in the index, and the checkpoint fails rather than write an address that cannot be resolved.
+
+## Index growth
+
+Growing the index splits each bucket of the old table into two buckets of the new table. `SplitChunk` copies each old entry into the half that the entry's head record hashes to, and starts the other half's chain at the first record in the chain that belongs to the other half. With a read-cache prefix, that first record can be inside the prefix, so the two new entries would share the rest of the prefix, and one new entry would reach read-cache records whose keys hash to the other half. Eviction finds a record only through the entry of the record's own key, so eviction would unlink a shared record through one entry, stamp the record, and free the record's page while the other entry still links the record.
+
+So a grow keeps the read cache empty. Before `PREPARE_GROW`, `SuspendReadCacheInsertionsAndEvict` sets a flag that `TryCopyToReadCache` checks immediately before its hash-entry CAS, waits for an epoch drain so that no promotion that missed the flag can still link a record, and evicts the read cache a page at a time. Promotions resume when the grow reaches `REST`, or if the grow aborts, and later reads refill the read cache.
 
 ## Heap-size tracking parity
 

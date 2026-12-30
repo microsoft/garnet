@@ -105,4 +105,32 @@ namespace Garnet
             throw new NotImplementedException();
         }
     }
+
+    /// <summary>
+    /// Transforms a duration in milliseconds to a duration in whole seconds, rounding up so that a positive duration never becomes 0
+    /// Non-positive values are left as they are, for the validation of the Options property to accept or reject
+    /// </summary>
+    internal class MillisecondsToSecondsTransformer : IGarnetCustomTransformer<int, int>
+    {
+        public bool Transform(int input, out int output, out string errorMessage)
+        {
+            errorMessage = null;
+            output = input <= 0 ? input : (int)((input + 999L) / 1000);
+            return true;
+        }
+
+        public bool TransformBack(int input, out int output, out string errorMessage)
+        {
+            if (input > int.MaxValue / 1000)
+            {
+                errorMessage = $"Unable to convert {input} seconds to milliseconds. The maximum value is {int.MaxValue / 1000} seconds.";
+                output = default;
+                return false;
+            }
+
+            errorMessage = null;
+            output = input <= 0 ? input : input * 1000;
+            return true;
+        }
+    }
 }

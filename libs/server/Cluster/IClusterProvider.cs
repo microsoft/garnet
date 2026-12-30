@@ -63,6 +63,13 @@ namespace Garnet.server
         RoleInfo GetReplicaInfo();
 
         /// <summary>
+        /// Reads the replica role and its primary information from one configuration snapshot.
+        /// </summary>
+        /// <param name="info">Replica information when the captured role is a replica.</param>
+        /// <returns>True for a replica snapshot; false for a primary.</returns>
+        bool TryGetReplicaInfo(out RoleInfo info);
+
+        /// <summary>
         /// Purger buffer pool for provided manager
         /// </summary>
         /// <param name="managerType"></param>
@@ -131,6 +138,16 @@ namespace Garnet.server
         /// </summary>
         /// <param name="truncateUntil"></param>
         void SafeTruncateAOF(in AofAddress truncateUntil);
+
+        /// <summary>
+        /// Safely truncate the primary AOF and return its published logical truncation frontier.
+        /// </summary>
+        /// <param name="truncateUntil">Requested truncation boundary.</param>
+        /// <param name="truncatedUntil">Monotonic frontier captured under the sync-driver writer lock.
+        /// This does not imply completion of physical log reclamation.</param>
+        /// <exception cref="InvalidOperationException">The local node is not a primary.</exception>
+        /// <exception cref="ObjectDisposedException">The AOF sync-driver store has been disposed.</exception>
+        void SafeTruncateAOF(in AofAddress truncateUntil, out AofAddress truncatedUntil);
 
         /// <summary>
         /// Start cluster operations

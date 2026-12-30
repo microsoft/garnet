@@ -1474,8 +1474,15 @@ namespace Garnet.server
             if (!success)
                 throw new GarnetException($"Database with ID {dbId} was not found.");
 
-            FlushDatabase(db, unsafeTruncateLog);
-            EnqueueDatabaseFlush(db, unsafeTruncateLog);
+            db.FlushLock.WriteLock();
+            try
+            {
+                FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushDb);
+            }
+            finally
+            {
+                db.FlushLock.WriteUnlock();
+            }
         }
 
         /// <inheritdoc/>
@@ -1485,15 +1492,22 @@ namespace Garnet.server
             var activeDbIdsMapSnapshot = activeDbIds.Map;
             var databaseMapSnapshot = databases.Map;
 
-            // Journalled as a per-database flush into each database's own AOF rather than as one
-            // flush-all record: every log then describes only its own database, so replaying one
+            // Each database's own AOF gets a flush-all marker with that AOF's truncation boundary, and replaying
+            // a marker with a boundary flushes only the database whose log carries it, so replaying one log
             // cannot flush a database whose log has already been replayed.
             for (var i = 0; i < activeDbIdsMapSize; i++)
             {
                 var dbId = activeDbIdsMapSnapshot[i];
                 var db = databaseMapSnapshot[dbId];
-                FlushDatabase(db, unsafeTruncateLog);
-                EnqueueDatabaseFlush(db, unsafeTruncateLog);
+                db.FlushLock.WriteLock();
+                try
+                {
+                    FlushDatabaseWithAof(db, unsafeTruncateLog, AofEntryType.FlushAll);
+                }
+                finally
+                {
+                    db.FlushLock.WriteUnlock();
+                }
             }
         }
 
@@ -1786,8 +1800,8 @@ namespace Garnet.server
         public override (long numExpiredKeysFound, long totalRecordsScanned) ExpiredKeyDeletionScan(int dbId)
             => StoreExpiredKeyDeletionScan(GetDbById(dbId));
 
-        public override (long keyCount, long expireCount) GetKeyspaceStats(int dbId)
-            => GetDatabaseKeyspaceStats(GetDbById(dbId));
+        public override (long KeyCount, long ExpireCount) GetKeyspaceStats(int dbId, bool inTransaction)
+            => GetDatabaseKeyspaceStats(GetDbById(dbId), inTransaction);
 
         private GarnetDatabase GetDbById(int dbId)
         {

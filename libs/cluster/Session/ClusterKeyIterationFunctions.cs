@@ -24,6 +24,8 @@ namespace Garnet.cluster
 
             internal sealed class CountKeys : IScanIteratorFunctions
             {
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 private readonly KeyIterationInfo info;
                 // This must be a class as it is passed through pending IO operations
 
@@ -48,6 +50,8 @@ namespace Garnet.cluster
 
             internal readonly struct GetKeysInSlot : IScanIteratorFunctions
             {
+                bool IScanIteratorFunctions.IncludeValues => false;
+
                 readonly List<byte[]> keys;
                 readonly int slot, maxKeyCount;
 

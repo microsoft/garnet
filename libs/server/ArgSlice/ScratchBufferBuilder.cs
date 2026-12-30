@@ -303,11 +303,34 @@ namespace Garnet.server
         /// Does NOT move the offset forward. The returned value is an immediate-use view
         /// that may be invalidated by any subsequent allocation or expansion — do not store
         /// or return it. Use <see cref="MoveOffset"/> to claim space after writing.
+        /// 
+        /// Can fail if growth would cause the underlying buffer to exceed int.MaxValue.
+        /// </summary>
+        public PinnedSpanByte TryViewRemainingArgSlice(out bool success, int minLength = 0)
+        {
+            if (!TryExpandScratchBufferIfNeeded(minLength))
+            {
+                success = false;
+                return default;
+            }
+
+            success = true;
+            return PinnedSpanByte.FromPinnedPointer(scratchBufferHead + scratchBufferOffset, scratchBuffer.Length - scratchBufferOffset);
+        }
+
+        /// <summary>
+        /// Version of <see cref="TryViewRemainingArgSlice(out bool, int)"/> which throws on failure.
         /// </summary>
         public PinnedSpanByte ViewRemainingArgSlice(int minLength = 0)
         {
-            ExpandScratchBufferIfNeeded(minLength);
-            return PinnedSpanByte.FromPinnedPointer(scratchBufferHead + scratchBufferOffset, scratchBuffer.Length - scratchBufferOffset);
+            var ret = TryViewRemainingArgSlice(out var success, minLength);
+
+            if (!success)
+            {
+                throw new GarnetException("Failed to grow scratch buffer");
+            }
+
+            return ret;
         }
 
         /// <summary>
@@ -423,6 +446,23 @@ namespace Garnet.server
                 ExpandScratchBuffer(scratchBufferOffset + newLength);
         }
 
+        bool TryExpandScratchBufferIfNeeded(int newLength)
+        {
+            if (scratchBuffer == null || newLength > scratchBuffer.Length - scratchBufferOffset)
+            {
+                // Check for overflow
+                var targetLenth = scratchBufferOffset + newLength;
+                if (CapacityFor(targetLenth) < scratchBufferOffset)
+                {
+                    return false;
+                }
+
+                ExpandScratchBuffer(targetLenth);
+            }
+
+            return true;
+        }
+
         void ExpandScratchBuffer(int newLength, int? copyLengthOverride = null)
         {
 #if DEBUG
@@ -432,6 +472,8 @@ namespace Garnet.server
                 "Use ScratchBufferAllocator for slices that must remain valid across allocations, " +
                 "or use a single CreateArgSlice and partition the buffer manually.");
 #endif
+            Debug.Assert(newLength > 0, "Expansion should never by <= 0");
+
             newLength = CapacityFor(newLength);
 
             var _scratchBuffer = GC.AllocateArray<byte>(newLength, true);

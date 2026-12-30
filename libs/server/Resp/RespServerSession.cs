@@ -239,7 +239,18 @@ namespace Garnet.server
         /// <summary>
         /// Client name for the session
         /// </summary>
-        string clientName = null;
+        string clientName
+        {
+            get => clientNameValue;
+            set
+            {
+                clientNameValue = value;
+                if (clusterSession != null)
+                    clusterSession.ClientName = value;
+            }
+        }
+
+        string clientNameValue = null;
 
         /// <summary>
         /// Name of the client library.
@@ -558,6 +569,17 @@ namespace Garnet.server
         bool txnSkip = false;
         bool consistentReadActive = false;
 
+        /// <inheritdoc />
+        public override long GetRequiredReceiveBufferSize(byte* buffer, int bytes)
+        {
+            // While a transaction is queued its commands stay at the head of the buffer, parsed up to readHead; scanning
+            // them on every receive would be quadratic in the size of the transaction.
+            var parsed = txnSkip ? readHead : 0;
+            Debug.Assert(parsed <= bytes);
+            var required = RespReceiveSize.GetRequiredBytes(buffer + parsed, bytes - parsed);
+            return required == 0 ? 0 : parsed + required;
+        }
+
         public override int TryConsumeMessages(byte* reqBuffer, int bytesReceived)
         {
             bytesRead = bytesReceived;
@@ -768,7 +790,15 @@ namespace Garnet.server
                         {
                             if (txnManager.state == TxnState.Running)
                             {
-                                _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                try
+                                {
+                                    _ = ProcessBasicCommands(cmd, ref transactionalApi);
+                                }
+                                catch when (txnManager.HasDatabaseFlushLocks)
+                                {
+                                    txnManager.Reset(true);
+                                    throw;
+                                }
                             }
                             else _ = cmd switch
                             {
@@ -818,6 +848,12 @@ namespace Garnet.server
 
                         // Track rejected command (ACL or script permission failure)
                         commandStats?.IncrementRejected(cmd);
+
+                        // If we're queuing up a transaction, abort it on error
+                        if (txnManager.state == TxnState.Started)
+                        {
+                            txnManager.Abort();
+                        }
                     }
                 }
                 else
@@ -867,8 +903,14 @@ namespace Garnet.server
             //
             // Note that _all_ of these bytes are <= 95 in the common case
             // and there's no need to scan the whole string in those cases.
+            //
+            // These offsets only hold when the array length and the command length
+            // are both a single digit, so check that '$' and '\r' surround the
+            // command length first. For a request like *10002\r\n$5\r\nhmget\r\n,
+            // byte 5 is a digit of the array length and the check would look at the
+            // wrong bytes.
 
-            if (len >= 12)
+            if (len >= 12 && *(ptr + 4) == (byte)'$' && *(ptr + 6) == (byte)'\r')
             {
                 var cmdLen = (uint)(*(ptr + 5) - '2');
                 if (cmdLen <= 6 && (ptr + 4 + cmdLen + sizeof(ulong)) <= (ptr + len))
@@ -1274,7 +1316,7 @@ namespace Garnet.server
                 TryTransactionProc(currentCustomTransaction.id,
                     customCommandManagerSession
                         .GetCustomTransactionProcedure(currentCustomTransaction.id, this, txnManager,
-                            scratchBufferAllocator, out _));
+                            scratchBufferAllocator, out _, out _));
                 currentCustomTransaction = null;
                 return true;
             }

@@ -163,7 +163,7 @@ namespace Tsavorite.test.recovery
         }, StoreFunctions.Create(LongKeyComparer.Instance, SpanByteRecordTriggers.Instance)
             , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
 
-        static void Upsert(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> bContext, long key, long value)
+        static void Upsert(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator, BasicSessionLocker<LongStoreFunctions, LongAllocator>> bContext, long key, long value)
         {
             var keyArray = new byte[sizeof(long)];
             var valueArray = new byte[sizeof(long)];
@@ -172,7 +172,7 @@ namespace Tsavorite.test.recovery
             _ = bContext.Upsert(TestSpanByteKey.FromArray(keyArray), new Span<byte>(valueArray));
         }
 
-        static bool TryRead(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator> bContext, long key, out long value)
+        static bool TryRead(BasicContext<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongStoreFunctions, LongAllocator, BasicSessionLocker<LongStoreFunctions, LongAllocator>> bContext, long key, out long value)
         {
             var keyArray = new byte[sizeof(long)];
             new Span<byte>(keyArray).AsRef<long>() = key;

@@ -463,5 +463,47 @@ namespace Tsavorite.test
             ClassicAssert.AreEqual(TaskStatus.RanToCompletion, consumer.Status, "scanUncommitted iterator did not terminate after CompleteLog");
             ClassicAssert.AreEqual(producedEntries, await consumer.ConfigureAwait(false));
         }
+
+        // Regression test: TsavoriteLog.Initialize rewinds the log, so it must also rewind the cached SafeTailAddress. A replica that
+        // re-attaches to a primary rewinds its AOF this way. If SafeTailAddress stays at its pre-rewind (higher) value, a
+        // scanUncommitted iterator that has caught up to the real tail believes the unwritten space below the stale SafeTailAddress is
+        // readable, reads a zero length there, treats it as end-of-page padding, and skips to the next page, permanently missing
+        // every entry that is subsequently appended to the current page.
+        [Test]
+        [Category("TsavoriteLog")]
+        [Category("Smoke")]
+        public void ScanUncommittedAfterInitializeDoesNotSkipPageTest()
+        {
+            string filename = Path.Join(TestUtils.MethodTestDir, "LogScanInitialize.log");
+            device = TestUtils.CreateTestDevice(TestUtils.TestDeviceType.LocalMemory, filename);
+            log = new TsavoriteLog(new TsavoriteLogSettings { LogDevice = device, PageSizeBits = 12, MemorySizeBits = 14, SegmentSizeBits = 22, LogCommitDir = TestUtils.MethodTestDir });
+            const int pageSize = 1 << 12;
+            var buffer = new byte[entryLength];
+
+            // Fill part of the first page and publish the safe tail, as recovery (or earlier use) of a log does.
+            for (var i = 0; i < 10; i++)
+                _ = log.Enqueue(buffer);
+            var staleSafeTail = log.RefreshSafeTailAddress();
+            ClassicAssert.Greater(staleSafeTail, log.BeginAddress + 2 * entryLength);
+
+            // Rewind the log to its beginning, as a replica does when it (re-)attaches.
+            var begin = log.BeginAddress;
+            log.Initialize(begin, begin);
+            ClassicAssert.AreEqual(begin, log.TailAddress);
+            ClassicAssert.LessOrEqual(log.SafeTailAddress, log.TailAddress, "SafeTailAddress must not be ahead of the log's tail after Initialize");
+
+            using var iter = log.Scan(begin, LogAddress.MaxValidAddress, scanUncommitted: true);
+
+            // Append one entry and consume it, so the iterator is at the tail, still below the stale SafeTailAddress.
+            _ = log.Enqueue(buffer);
+            ClassicAssert.IsTrue(iter.GetNext(out _, out _, out var firstAddress));
+            ClassicAssert.Less(firstAddress, pageSize);
+            ClassicAssert.IsFalse(iter.GetNext(out _, out _, out _), "no entry has been appended after the first");
+
+            // The next entry is appended on the same page; the iterator must return it rather than having skipped to the next page.
+            _ = log.Enqueue(buffer);
+            ClassicAssert.IsTrue(iter.GetNext(out _, out _, out var secondAddress), "iterator skipped entries on the current page");
+            ClassicAssert.Less(secondAddress, pageSize);
+        }
     }
 }

@@ -159,7 +159,7 @@ Full guide: https://microsoft.github.io/garnet/docs/dev/garnet-api
    - **Object (collection) commands**: Add to `libs/server/Storage/Session/ObjectStore/[ObjectName]Ops.cs`. Call `ReadObjectStoreOperation` or `RMWObjectStoreOperation` via the object context, then implement the case in `libs/server/Objects/[ObjectName]/[ObjectName]ObjectImpl.cs`.
    - **Type-agnostic commands** (EXISTS, DELETE, TTL, EXPIRE, TYPE, etc.): Add to `libs/server/Storage/Session/UnifiedStore/UnifiedStoreOps.cs`. Use the unified context. Implement callbacks in `libs/server/Storage/Functions/UnifiedStore/RMWMethods.cs`.
 7. **Transaction support**: For standard commands, define `KeySpecs` in the command's metadata — the framework automatically handles key locking via `TxnKeyManager.LockKeys()`. For custom multi-key operations, manually call `txnManager.SaveKeyEntryToLock(key, lockType)` in `libs/server/Transaction/TxnKeyManager.cs`; the key is a `PinnedSpanByte` in the unified key-space, so object-vs-string handling is managed internally by the transaction layer.
-8. **Tests**: Add tests using both `StackExchange.Redis` and `LightClient` where applicable. Object command tests go in `test/Garnet.test/Resp[ObjectName]Tests.cs`, others in `test/Garnet.test/RespTests.cs` or similar.
+8. **Tests**: Add tests using both `StackExchange.Redis` and `LightClient` where applicable. Object command tests go in `test/standalone/Garnet.test.collections/Resp[ObjectName]Tests.cs`, others in `test/standalone/Garnet.test/RespTests.cs` or similar.
 9. **Documentation**: Update the appropriate markdown file under `website/docs/commands/` and mark the command as supported in `website/docs/commands/api-compatibility.md`.
 10. **Command info metadata**: Add the command to `playground/CommandInfoUpdater/SupportedCommand.cs`, then run the updater tool:
     ```bash
@@ -196,7 +196,7 @@ This same header is used throughout the entire codebase, including Tsavorite fil
 ### Test Structure
 
 - **Framework**: NUnit with `[TestFixture]`, `[Test]`, `[SetUp]`, `[TearDown]`
-- **Test base class**: All test fixtures must inherit from `TestBase` (defined in `test/standalone/Garnet.test/TestBase.cs`). This tracks currently running tests for diagnostics.
+- **Test base class**: All test fixtures must inherit from `TestBase` (defined in `libs/storage/Tsavorite/cs/test/TestBase.cs`). This tracks currently running tests for diagnostics.
 - **Server lifecycle**: Create in `[SetUp]` via `TestUtils.CreateGarnetServer(TestUtils.MethodTestDir)`, call `.Start()`, then `.Dispose()` in `[TearDown]`. Common optional parameters include `enableAOF`, `lowMemory`, `enableTLS`, `enableCluster`, `tryRecover`, `disableObjects`, `useAcl`, and `defaultPassword`.
 - **Teardown**: Always call `TestUtils.OnTearDown()` (checks for leaked `LightEpoch` instances)
 - **Test directory cleanup**: `TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true)` at the start of `[SetUp]`
@@ -240,7 +240,7 @@ To add a new Garnet server setting:
 1. Add property to `Options` class in `libs/host/Configuration/Options.cs` with `[Option]` attribute
 2. Add default value in `libs/host/defaults.conf`
 3. If needed in core code, add matching property to `GarnetServerOptions` (`libs/server/Servers/GarnetServerOptions.cs`) and map it in `Options.GetServerOptions()`
-4. Add tests in `test/Garnet.test/GarnetServerConfigTests.cs`
+4. Add tests in `test/standalone/Garnet.test/GarnetServerConfigTests.cs`
 
 ### Coding Style
 
@@ -325,15 +325,15 @@ Other cascades:
 6. **Page pointers**: after `OnPagesClosed` → `FreePage`, `pagePointers[idx] = 0`. Iterators must not dereference a page pointer outside the epoch protection that observed `addr >= HeadAddress`.
 7. **Scan iterators and `BufferAndLoad`**: `ScanIteratorBase.BufferAndLoad` may internally call `BumpCurrentEpoch`, `ProtectAndDrain`, or `Suspend`+`Resume` on IO, any of which advances the iterator thread's `localCurrentEpoch` and may synchronously fire deferred drain-list actions. Reads stay safe because the IO frame is iterator-owned (allocated in the iterator's constructor) and `headAddress` advances monotonically — `LoadPageIfNeeded` only routes a record to the in-log path when it was `>= HeadAddress` at the time of sampling, so the snapshot's routing decision is always conservative.
 8. **Flush completion callbacks are notification-only**: a device completion or flush callback (`AsyncFlushPageCallback`, the Snapshot and recovery flush callbacks, `ObjectLog.OnAllocatorFlush` and the page joins it completes) publishes addresses, wakes waiters and queues work. It never takes the store epoch and never waits: taking the epoch runs eligible drain-list actions on that thread, including the start of a ReadOnly flush, which can wait for a completion that this thread, or work queued behind it, must deliver. Hand such work to a worker, as `TsavoriteLog`'s commit worker and the object allocator's deferred-disposal drain worker (`DeferredDisposeDrainWorker`) do. A record read's completion (`AsyncGetFromDiskCallback`) follows the same rule: it records the device's result and queues or wakes the waiting operation, whose own thread verifies the record, reads its object-log components and walks the hash chain. Debug builds assert this (`FlushCompletionScope`), and count each violation, because a completion path may catch the assertion; `TestUtils.OnTearDown` (Tsavorite and Garnet) fails a test that recorded one.
-9. **A completion may submit, but never wait for capacity**: a flush completion submits the fragment of its page queued behind it (`PendingFlush`). On the Linux native device completions run on drainer threads, which reap their own rings, so a drainer must not wait for a completion slot or ring room that only its reaping frees. `NativeStorageDevice` submits a drainer's IO inline only when its shard has a free slot and the device has fewer IOs in flight than half a ring's depth, and otherwise hands it to a ThreadPool thread.
+9. **A completion may submit, but never wait for capacity**: a flush completion submits the fragment of its page queued behind it (`PendingFlush`). On the Linux native device completions run on drainer threads, which reap their own rings, so a drainer must not wait for a completion slot or ring room that only its reaping frees. `NativeStorageDevice` gives a drainer's submission to its own device a slot from the drainer's own shard and a single native attempt; when that shard has no free slot or the ring is full, the drainer keeps the operation, in order, and retries it after each reap pass. No other thread takes part.
 
 #### Tests that exercise these paths
 
 - `BasicLockTests.FunctionsLockTest` (in `libs/storage/Tsavorite/cs/test/BasicLockTests.cs`) — multi-threaded RMW/Upsert under contention; exercises Resume/Suspend balance and `ProtectAndDrain`.
 - `DeferredDisposeDrainTests` (in `libs/storage/Tsavorite/cs/test/test.recordops/DeferredDisposeDrainTests.cs`) — flush completions delivered on a chosen thread through gated devices; checks that no completion takes the epoch or waits, including the cycles that do deadlock when one does.
 - `KeyVersionScanCompletionTests` (in `libs/storage/Tsavorite/cs/test/test.recordops/KeyVersionScanCompletionTests.cs`) — a synchronous key-version scan over gated devices; checks that the scan's thread issues every read and that a read's completion returns while an object-log read is held.
-- `NativeDrainerSubmissionTests` (in `libs/storage/Tsavorite/cs/test/test.recordops/NativeDrainerSubmissionTests.cs`, Linux only) — a drainer's chained flush submission while its shard's slots or a shallow ring are full; checks that it returns, handed off, and that one that can proceed stays on the drainer.
-- Cluster checkpoint/flush tests under `test/Garnet.test.cluster/` — exercise the full address cascade with live clients.
+- `NativeDrainerSubmissionTests` (in `libs/storage/Tsavorite/cs/test/test.recordops/NativeDrainerSubmissionTests.cs`) and `TsavoriteLogDrainerSubmissionTests` (in `libs/storage/Tsavorite/cs/test/test.hlog/TsavoriteLogDrainerSubmissionTests.cs`), both Linux only — a drainer's chained flush submission while the device's ordinary shards or a shallow ring are full, through an object log and through a `TsavoriteLog`; checks that it returns, with the drainer keeping the submission to retry after reaping, and that one that can proceed is submitted inline.
+- Cluster checkpoint/flush tests under `test/cluster/Garnet.test.cluster/` — exercise the full address cascade with live clients.
 
 ### Scratch Buffer Conventions
 

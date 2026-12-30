@@ -35,7 +35,7 @@ namespace Tsavorite.test
     /// </para>
     /// </remarks>
     [TestFixture]
-    [Ignore("Disabled until main's fix for a drainer's submission (a native single-attempt submit) is merged into this branch; it replaces the ThreadPool hand-off these tests expect, so their expectations must be updated to it.")]
+    [Ignore("Main's single-attempt drainer submission is now merged, but these tests still expect the ThreadPool hand-off it replaced. Their expectations must be rewritten for it (a drainer keeps a submission it cannot make at once and retries it after reaping) and validated on Linux; until then the TsavoriteLog-based TsavoriteLogDrainerSubmissionTests cover the drainer's submission.")]
     internal class NativeDrainerSubmissionTests : TestBase
     {
         /// <summary>Bytes in each flushed fragment; both fragments are on the object log's first page.</summary>
