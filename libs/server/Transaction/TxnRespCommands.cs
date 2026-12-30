@@ -93,6 +93,7 @@ namespace Garnet.server
 
                 if (startTxn)
                 {
+                    suppressExecReply = replySender.IsSuppressing;
                     while (!RespWriteUtils.TryWriteArrayLength(txnManager.operationCntTxn, ref dcurr, dend))
                         SendAndReset();
                 }

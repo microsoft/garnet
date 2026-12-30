@@ -1,4 +1,4 @@
-﻿[
+[
   {
     "Command": "EXPDELSCAN",
     "Name": "EXPDELSCAN",
@@ -11,6 +11,21 @@
     "Tips": null,
     "KeySpecifications": null,
     "SubCommands": null
+  },
+  {
+    "Command": "CLIENT",
+    "Name": "CLIENT",
+    "Arity": -2,
+    "AclCategories": "Slow",
+    "SubCommands": [
+      {
+        "Command": "CLIENT_REPLY",
+        "Name": "CLIENT|REPLY",
+        "Arity": 3,
+        "Flags": "Loading, NoScript, Stale",
+        "AclCategories": "Connection, Slow"
+      }
+    ]
   },
   {
     "Command": "CLUSTER",
