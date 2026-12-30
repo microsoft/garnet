@@ -66,6 +66,9 @@ namespace Garnet.cluster
                 case SlotVerifiedState.TRYAGAIN:
                     errorMessage = CmdStrings.RESP_ERR_TRYAGAIN;
                     break;
+                case SlotVerifiedState.TIMEOUT:
+                    errorMessage = CmdStrings.RESP_ERR_TRYAGAIN_MIGRATING;
+                    break;
                 default:
                     throw new Exception($"Unknown SlotVerifiedState {state}");
             }

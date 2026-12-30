@@ -58,10 +58,6 @@ namespace Garnet.common
         /// </summary>
         Migration_Slot_End_Scan_Range_Acquisition,
         /// <summary>
-        /// Pause after gathering the next slot-migration batch, before protecting or reading its values.
-        /// </summary>
-        Migration_Slot_After_Scan_Ahead,
-        /// <summary>
         /// Pause after processing a migration batch, before returning its acknowledgment.
         /// </summary>
         Migration_Before_Batch_Response,
@@ -69,6 +65,10 @@ namespace Garnet.common
         /// Wait at migration slot driver right after the keys of a scanned batch become inaccessible to writers
         /// </summary>
         Migration_Slot_Keys_Transmitting,
+        /// <summary>
+        /// Wait in MIGRATE ... KEYS before transmitting a batch of vector set element records gathered by the namespace pass
+        /// </summary>
+        Migration_Keys_Namespaces_Transmitting,
         /// <summary>
         /// Hold the migration slot driver, until cleared, once it has suspended config merges to hand the slots over.
         /// A node shutting down does not release the hold.

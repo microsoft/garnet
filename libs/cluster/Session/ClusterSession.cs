@@ -37,6 +37,10 @@ namespace Garnet.cluster
         // Session whose epoch is released while waiting for a key; null when this session's own epoch is
         ClusterSession epochOwner;
 
+        // Cancels a wait for a key protected by an in-flight migration batch, after the configured timeout or at server shutdown.
+        // Created on the session's first wait and reused across requests; replaced only once it has been canceled.
+        CancellationTokenSource migrationKeyWaitCancellation;
+
         public long LocalCurrentEpoch => Volatile.Read(ref localCurrentEpoch);
 
         bool readOnlySession;
@@ -282,17 +286,44 @@ namespace Garnet.cluster
         /// Releases the epoch that this session's progress is gated on, before a wait that depends on other sessions
         /// moving past a configuration change.
         /// </summary>
-        void ReleaseEpochForWait() => (epochOwner ?? this).ReleaseCurrentEpoch();
+        internal void ReleaseEpochForWait() => (epochOwner ?? this).ReleaseCurrentEpoch();
 
         /// <summary>
         /// Re-acquires the epoch released by <see cref="ReleaseEpochForWait"/>.
         /// </summary>
-        void AcquireEpochAfterWait() => (epochOwner ?? this).AcquireCurrentEpoch();
+        internal void AcquireEpochAfterWait() => (epochOwner ?? this).AcquireCurrentEpoch();
 
         /// <summary>
         /// The epoch announced by the session that <see cref="ReleaseEpochForWait"/> and <see cref="AcquireEpochAfterWait"/> act on.
         /// </summary>
-        long EpochForWait => (epochOwner ?? this).LocalCurrentEpoch;
+        internal long EpochForWait => (epochOwner ?? this).LocalCurrentEpoch;
+
+        /// <summary>
+        /// Start a wait for a key protected by an in-flight migration batch. The returned token is canceled once
+        /// <paramref name="timeout"/> elapses (never, for <see cref="Timeout.InfiniteTimeSpan"/>) or <paramref name="shutdownToken"/>
+        /// is canceled. Every call must be paired with <see cref="EndKeyMigrationWait"/>.
+        /// </summary>
+        /// <param name="timeout">Longest the request may wait.</param>
+        /// <param name="shutdownToken">Canceled when the server shuts down.</param>
+        internal CancellationToken BeginKeyMigrationWait(TimeSpan timeout, CancellationToken shutdownToken)
+        {
+            var cancellation = migrationKeyWaitCancellation;
+            // A source that was canceled cannot be reset, so replace it; otherwise reuse it without allocating.
+            if (cancellation == null || !cancellation.TryReset())
+            {
+                cancellation?.Dispose();
+                migrationKeyWaitCancellation = cancellation = CancellationTokenSource.CreateLinkedTokenSource(shutdownToken);
+            }
+
+            if (timeout != Timeout.InfiniteTimeSpan)
+                cancellation.CancelAfter(timeout);
+            return cancellation.Token;
+        }
+
+        /// <summary>
+        /// End a wait started by <see cref="BeginKeyMigrationWait"/>, stopping its timeout so that it cannot cancel a later wait.
+        /// </summary>
+        internal void EndKeyMigrationWait() => _ = migrationKeyWaitCancellation?.TryReset();
 
         /// <summary>
         /// Release epoch, wait for config transition and re-acquire the epoch
@@ -327,6 +358,7 @@ namespace Garnet.cluster
 
         public void Dispose()
         {
+            migrationKeyWaitCancellation?.Dispose();
             rangeIndexMigrationState?.Dispose();
 
             // A record whose chunks were still arriving when the connection went away holds pooled buffers that no Reset

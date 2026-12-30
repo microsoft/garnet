@@ -35,7 +35,7 @@ namespace Garnet.cluster
 
             try
             {
-                var client = transferOption == TransferOption.SLOTS ? migrateOperation[0].Client : keysMigrateOperation[0].Client;
+                var client = transferOption == TransferOption.SLOTS ? slotsParallelMigrateOperations[0].Client : keysMigrateOperations[0].Client;
                 var reservedCtxs = await client.ExecuteForArrayAsync("CLUSTER", "RESERVE", "VECTOR_SET_CONTEXTS", neededContexts.ToString());
 
                 var rootNamespacesMigrating = _namespaces.Where(static x => (x % VectorManager.ContextStep) == 0);
@@ -116,20 +116,20 @@ namespace Garnet.cluster
                     }
 
                     // Protect each RangeIndex batch before taking its snapshots.
-                    var rangeIndexKeys = new HashSet<byte[]>(migrateOperation.SelectMany(static mo => mo.RangeIndexKeys), ByteArrayComparer.Instance);
+                    var rangeIndexKeys = new HashSet<byte[]>(slotsParallelMigrateOperations.SelectMany(static mo => mo.RangeIndexKeys), ByteArrayComparer.Instance);
 
-                    foreach (var batch in rangeIndexKeys.Chunk(migrateOperation[0].KeySendBatchSize))
+                    foreach (var batch in rangeIndexKeys.Chunk(slotsParallelMigrateOperations[0].KeySendBatchSize))
                     {
-                        if (!await MigrateRangeIndexKeysAsync(migrateOperation[0], batch, migrationCancellationSource.Token).ConfigureAwait(false))
+                        if (!await MigrateRangeIndexKeysAsync(slotsParallelMigrateOperations[0], batch, migrationCancellationSource.Token).ConfigureAwait(false))
                             return false;
                     }
 
                     // Handle migration of discovered Vector Set keys now that they're namespaces have been moved
-                    var vectorSets = migrateOperation.SelectMany(static mo => mo.VectorSets).GroupBy(static g => g.Key, ByteArrayComparer.Instance).ToDictionary(static g => g.Key, g => g.First().Value, ByteArrayComparer.Instance);
+                    var vectorSets = slotsParallelMigrateOperations.SelectMany(static mo => mo.VectorSets).GroupBy(static g => g.Key, ByteArrayComparer.Instance).ToDictionary(static g => g.Key, g => g.First().Value, ByteArrayComparer.Instance);
 
                     if (vectorSets.Count > 0)
                     {
-                        var gcs = migrateOperation[0].Client;
+                        var gcs = slotsParallelMigrateOperations[0].Client;
 
                         var serializeBufferArr = ArrayPool<byte>.Shared.Rent(128);
                         try
@@ -158,7 +158,7 @@ namespace Garnet.cluster
 
                                 while (!gcs.TryWriteRecordSpan(serializeBufferArr.AsSpan()[..neededSpace], MigrationRecordSpanType.VectorSetIndex, out var task))
                                 {
-                                    if (!await migrateOperation[0].HandleMigrateTaskResponseAsync(task).ConfigureAwait(false))
+                                    if (!await slotsParallelMigrateOperations[0].HandleMigrateTaskResponseAsync(task).ConfigureAwait(false))
                                     {
                                         logger?.LogCritical("Failed to migrate Vector Set key {key} during migration", SpanByte.ToShortString(key));
                                         return false;
@@ -168,20 +168,10 @@ namespace Garnet.cluster
                                 }
 
                                 // Force a flush before doing the delete, in case that fails
-                                if (!await migrateOperation[0].HandleMigrateTaskResponseAsync(gcs.SendAndResetIterationBuffer(), drain: true).ConfigureAwait(false))
+                                if (!await slotsParallelMigrateOperations[0].HandleMigrateTaskResponseAsync(gcs.SendAndResetIterationBuffer(), drain: true).ConfigureAwait(false))
                                 {
                                     logger?.LogCritical("Flush failed before deletion of Vector Set {key} duration migration", SpanByte.ToShortString(key));
                                     return false;
-                                }
-
-                                // Delete the index on this node now that it's moved over to the destination node
-                                unsafe
-                                {
-                                    fixed (byte* keyPtr = key)
-                                    {
-                                        var pinnedKeySpan = PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length);
-                                        migrateOperation[0].DeleteVectorSet(pinnedKeySpan);
-                                    }
                                 }
                             }
                         }
@@ -189,6 +179,27 @@ namespace Garnet.cluster
                         {
                             ArrayPool<byte>.Shared.Return(serializeBufferArr);
                         }
+
+                        // Every vector set is on the destination node: block reads as well before deleting the indexes here
+                        deferredKeysProtection.PublishStateTransition(BatchState.Deleting);
+                        if (!await WaitForConfigPropagationAsync().ConfigureAwait(false))
+                        {
+                            logger?.LogError("Failed to protect vector set deletion");
+                            return false;
+                        }
+
+                        foreach (var key in vectorSets.Keys)
+                        {
+                            unsafe
+                            {
+                                fixed (byte* keyPtr = key)
+                                {
+                                    var pinnedKeySpan = PinnedSpanByte.FromPinnedPointer(keyPtr, key.Length);
+                                    slotsParallelMigrateOperations[0].DeleteVectorSet(pinnedKeySpan);
+                                }
+                            }
+                        }
+                        deferredKeysProtection.PublishStateTransition(BatchState.Idle);
                     }
                 }
                 catch (Exception ex)
@@ -218,8 +229,8 @@ namespace Garnet.cluster
                 // Force async
                 await Task.Yield();
 
-                var migrateOperation = this.migrateOperation[taskId];
-                var taskCount = this.migrateOperation.Length;
+                var migrateOperation = this.slotsParallelMigrateOperations[taskId];
+                var taskCount = this.slotsParallelMigrateOperations.Length;
                 var range = (tailAddress - beginAddress) / taskCount;
                 var pageMask = ~((long)pageSize - 1);
                 // Disjoint page-aligned ranges begin at valid records and avoid concurrent copies of the same record.

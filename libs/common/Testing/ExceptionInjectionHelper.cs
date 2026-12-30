@@ -35,6 +35,11 @@ namespace Garnet.common
         static readonly int[] WaitingOnClearCounts = new int[ExceptionInjectionTypes.Length];
 
         /// <summary>
+        /// Bumped by <see cref="ReleaseWaiters"/> to release the callers parked at an injection point without re-arming it
+        /// </summary>
+        static readonly int[] ReleaseGenerations = new int[ExceptionInjectionTypes.Length];
+
+        /// <summary>
         /// Check if exception is enabled
         /// </summary>
         /// <param name="exceptionType"></param>
@@ -185,7 +190,10 @@ namespace Garnet.common
         }
 
         /// <summary>
-        /// Wait on set condition
+        /// Park at an armed injection point: clear the condition to signal arrival, then wait until a test either re-arms
+        /// it with <see cref="EnableException"/> (this caller continues and the next arrival parks again, for stepping
+        /// through a sequence) or calls <see cref="ReleaseWaiters"/> (this caller continues and later arrivals pass through).
+        /// Returns immediately when the point is not armed.
         /// </summary>
         /// <param name="exceptionType"></param>
         /// <returns></returns>
@@ -198,6 +206,10 @@ namespace Garnet.common
 
             if (IsEnabled(exceptionType))
             {
+                int releaseGeneration;
+                lock (@lock)
+                    releaseGeneration = ReleaseGenerations[(int)exceptionType];
+
                 // Reset and wait to be signaled to go forward
                 DisableException(exceptionType);
                 while (!IsEnabled(exceptionType))
@@ -208,13 +220,35 @@ namespace Garnet.common
                         // Parking is suspended while a server is shutting down, because whoever armed this
                         // injection point is gone and will never re-enable it. Reading it under the lock is
                         // what makes a suspension raised at any point before here take effect.
-                        if (IsEnabled(exceptionType) || parkingSuspensions > 0)
+                        if (IsEnabled(exceptionType) || parkingSuspensions > 0 ||
+                            ReleaseGenerations[(int)exceptionType] != releaseGeneration)
                             break;
                         task = update.Task;
                     }
                     await task.ConfigureAwait(false);
                 }
             }
+        }
+
+        /// <summary>
+        /// Release the callers parked at <paramref name="exceptionType"/> in <see cref="ResetAndWaitAsync"/> without re-arming it,
+        /// so later arrivals pass through. Use <see cref="EnableException"/> instead to release and pause at the next arrival.
+        /// </summary>
+        /// <param name="exceptionType"></param>
+        [Conditional("DEBUG")]
+        public static void ReleaseWaiters(ExceptionInjectionType exceptionType)
+        {
+            TaskCompletionSource<bool> release;
+
+            lock (@lock)
+            {
+                ExceptionInjectionTypes[(int)exceptionType] = false;
+                ReleaseGenerations[(int)exceptionType]++;
+                release = update;
+                update = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+
+            _ = release.TrySetResult(true);
         }
 
         /// <summary>

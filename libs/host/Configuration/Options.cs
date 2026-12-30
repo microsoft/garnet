@@ -176,10 +176,6 @@ namespace Garnet
         [Option("migrate-key-send-batch-size", Required = false, HelpText = "Maximum keys collected per slot migration batch (1024-262143). Network buffers may split a batch into smaller sends.")]
         public int MigrateKeySendBatchSize { get; set; }
 
-        [OptionValidation]
-        [Option("use-scan-ahead-migration", Required = false, HelpText = "Gather the next slot-migration key batch while the active batch is shipped (default: false). When false, scan only after shipping and deletion complete.")]
-        public bool? UseScanAheadMigration { get; set; }
-
         [MemorySizeValidation(isRequired: false)]
         [Option("migrate-send-buffer-size", Required = false, HelpText = "Migration client send-buffer size, independent of log page size (rounds down to a power of 2; at least 1k and below 2g). Defaults to log page size. Larger records are chunked.")]
         public string MigrationSendBufferSize { get; set; }
@@ -191,6 +187,13 @@ namespace Garnet
         [IntRangeValidation(1, int.MaxValue)]
         [Option("migrate-delete-batch-size", Required = false, HelpText = "Maximum eligible source keys deleted per epoch-protected migration scope (positive integer, default: 256). Larger values hold epoch protection longer.")]
         public int MigrationDeleteBatchSize { get; set; }
+
+        [Option("migrate-protection", Required = false, HelpText = "How slot migration protects keys of in-flight batches from concurrent requests. Value options: CollectionBased")]
+        public MigrationProtectionType MigrationProtection { get; set; }
+
+        [IntRangeValidation(0, int.MaxValue)]
+        [Option("migrate-key-operation-wait-timeout-seconds", Required = false, HelpText = "Seconds a client operation waits for a key protected by an in-flight migration batch before failing with TRYAGAIN (0 = wait indefinitely, default: 15).")]
+        public int MigrationKeyOperationWaitTimeoutSeconds { get; set; }
 
         [Option("auth", Required = false, HelpText = "Authentication mode of Garnet. This impacts how AUTH command is processed and how clients are authenticated against Garnet. Value options: NoAuth, Password, Aad, ACL")]
         public GarnetAuthenticationMode AuthenticationMode { get; set; }
@@ -998,10 +1001,11 @@ namespace Garnet
                 CleanClusterConfig = CleanClusterConfig.GetValueOrDefault(),
                 ParallelMigrateTaskCount = ParallelMigrateTaskCount,
                 MigrateKeySendBatchSize = MigrateKeySendBatchSize,
-                UseScanAheadMigration = UseScanAheadMigration.GetValueOrDefault(),
                 MigrationSendBufferSize = MigrationSendBufferSize,
                 MigrationPipelineDepth = MigrationPipelineDepth,
                 MigrationDeleteBatchSize = MigrationDeleteBatchSize,
+                MigrationProtection = MigrationProtection,
+                MigrationKeyOperationWaitTimeout = MigrationKeyOperationWaitTimeoutSeconds == 0 ? Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(MigrationKeyOperationWaitTimeoutSeconds),
                 AuthSettings = GetAuthenticationSettings(logger),
                 AclStrictCustomCommands = AclStrictCustomCommands.GetValueOrDefault(true),
                 EnableAOF = EnableAOF.GetValueOrDefault(),

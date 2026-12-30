@@ -18,7 +18,7 @@ namespace Garnet.cluster
         /// <returns></returns>
         public async Task<bool> TrySetSlotRangesAsync(string nodeid, MigrateState state)
         {
-            var client = migrateOperation[0].Client;
+            var client = slotsParallelMigrateOperations[0].Client;
             try
             {
                 if (!await CheckConnectionAsync(client).ConfigureAwait(false))
@@ -139,8 +139,8 @@ namespace Garnet.cluster
             try
             {
                 // Each operation has one owner; child scans join before the driver releases these lifetimes.
-                for (; enteredWorkers < migrateOperation.Length; enteredWorkers++)
-                    migrateOperation[enteredWorkers].EnterWorker();
+                for (; enteredWorkers < slotsParallelMigrateOperations.Length; enteredWorkers++)
+                    slotsParallelMigrateOperations[enteredWorkers].EnterWorker();
 
                 clusterProvider.storeWrapper.store.PauseRevivification(_timeout, migrationCancellationSource.Token);
 
@@ -242,7 +242,7 @@ namespace Garnet.cluster
                     finally
                     {
                         for (var i = 0; i < enteredWorkers; i++)
-                            migrateOperation[i].ExitWorker();
+                            slotsParallelMigrateOperations[i].ExitWorker();
                     }
                 }
             }

@@ -1204,7 +1204,7 @@ namespace Garnet.test.cluster
         /// <summary>
         /// Pause migration during TRANSMITTING state via fault injection,
         /// fire RI.SET and RI.GET while migration is paused, then resume.
-        /// Writes should be blocked by sketch during TRANSMITTING.
+        /// Writes should wait on the batch protection during Transmitting.
         /// </summary>
         [Test]
         [Category("CLUSTER")]
@@ -1255,7 +1255,7 @@ namespace Garnet.test.cluster
                     try
                     {
                         var result = (string)context.clusterTestUtils.Execute(primary0, "RI.GET", [riKey, field], flags: CommandFlags.NoRedirect);
-                        // Read may succeed or fail depending on exact sketch gating behavior
+                        // Read may succeed or fail depending on exact batch protection timing
                         context.logger?.LogInformation("RI.GET during TRANSMITTING: {field} = {result}", field, result);
                     }
                     catch (Exception ex)
@@ -1360,7 +1360,7 @@ namespace Garnet.test.cluster
 
         /// <summary>
         /// Inject an exception during the transmit phase. Verifies that on failure:
-        /// - MigrationBatch is cleared (operations unblocked)
+        /// - The batch protection is released (operations unblocked)
         /// - Source data remains intact
         /// </summary>
         [Test]
@@ -1404,7 +1404,7 @@ namespace Garnet.test.cluster
                 // Source data should be intact
                 VerifyFieldsOnEndpoint(primary0, riKey, fields);
 
-                // RI.SET should work (sketch must have been cleared)
+                // RI.SET should work (the batch protection must have been released)
                 var setResult = (string)context.clusterTestUtils.Execute(primary0, "RI.SET", [riKey, "after_failure", "works"], flags: CommandFlags.NoRedirect);
                 ClassicAssert.AreEqual("OK", setResult, "RI.SET should succeed after failed migration");
             }

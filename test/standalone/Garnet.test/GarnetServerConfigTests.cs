@@ -416,25 +416,6 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
-        [TestCase(null)]
-        [TestCase(true)]
-        [TestCase(false)]
-        public void ScanAheadMigrationOptions(bool? enabled)
-        {
-            string[] args = enabled.HasValue ? ["--use-scan-ahead-migration", enabled.Value.ToString()] : [];
-            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(args, out var options, out _, out _, out _, silentMode: true), Is.True);
-            Assert.That(options.GetServerOptions().UseScanAheadMigration, Is.EqualTo(enabled.GetValueOrDefault()));
-        }
-
-        [TestCase(true)]
-        [TestCase(false)]
-        public void ScanAheadMigrationConfiguration(bool enabled)
-        {
-            var json = JsonSerializer.Serialize(new { UseScanAheadMigration = enabled });
-            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.True);
-            Assert.That(options.GetServerOptions().UseScanAheadMigration, Is.EqualTo(enabled));
-        }
-
         [TestCase(1, true)]
         [TestCase(4, true)]
         [TestCase(64, true)]
@@ -460,6 +441,70 @@ namespace Garnet.test
             Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
         }
 
+        [Test]
+        public void MigrationProtectionOptions()
+        {
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments([], out var defaults, out _, out _, out _, silentMode: true), Is.True);
+            Assert.That(defaults.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            foreach (var protection in new[] { "CollectionBased", "collectionbased" })
+            {
+                Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", protection], out var options, out _, out _, out _, silentMode: true), Is.True);
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+            }
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(["--migrate-protection", "Unknown"], out _, out _, out _, out _, silentMode: true), Is.False);
+        }
+
+        [TestCase("CollectionBased", true)]
+        [TestCase("Unknown", false)]
+        public void MigrationProtectionConfiguration(string protection, bool valid)
+        {
+            var json = JsonSerializer.Serialize(new { MigrationProtection = protection });
+            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.EqualTo(valid));
+            if (valid)
+                Assert.That(options.GetServerOptions().MigrationProtection, Is.EqualTo(MigrationProtectionType.CollectionBased));
+        }
+
+        [Test]
+        public void MigrationProtectionRejectsUndefinedServerValue()
+        {
+            var options = new GarnetServerOptions { MigrationProtection = (MigrationProtectionType)byte.MaxValue };
+            Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(options));
+        }
+
+        [TestCase(null, 15)]
+        [TestCase("2", 2)]
+        [TestCase("0", 0)]
+        [TestCase("-1", null)]
+        public void MigrationKeyOperationWaitTimeoutOptions(string timeoutSeconds, int? expectedSeconds)
+        {
+            string[] args = timeoutSeconds == null ? [] : ["--migrate-key-operation-wait-timeout-seconds", timeoutSeconds];
+            Assert.That(ServerSettingsManager.TryParseCommandLineArguments(args, out var options, out _, out _, out _, silentMode: true),
+                Is.EqualTo(expectedSeconds.HasValue));
+            if (expectedSeconds.HasValue)
+                Assert.That(options.GetServerOptions().MigrationKeyOperationWaitTimeout, Is.EqualTo(Expected(expectedSeconds.Value)));
+        }
+
+        [TestCase(2, true)]
+        [TestCase(0, true)]
+        [TestCase(-1, false)]
+        public void MigrationKeyOperationWaitTimeoutConfiguration(int timeoutSeconds, bool valid)
+        {
+            var json = JsonSerializer.Serialize(new { MigrationKeyOperationWaitTimeoutSeconds = timeoutSeconds });
+            Assert.That(TryParseGarnetConfOptions(json, out var options, out _, out _), Is.EqualTo(valid));
+            if (valid)
+                Assert.That(options.GetServerOptions().MigrationKeyOperationWaitTimeout, Is.EqualTo(Expected(timeoutSeconds)));
+        }
+
+        // 0 seconds means wait indefinitely
+        static TimeSpan Expected(int seconds)
+            => seconds == 0 ? System.Threading.Timeout.InfiniteTimeSpan : TimeSpan.FromSeconds(seconds);
+
+        [Test]
+        public void MigrationKeyOperationWaitTimeoutRejectsNonPositiveServerValue()
+        {
+            Assert.Throws<ArgumentOutOfRangeException>(() => new GarnetServer(new GarnetServerOptions { MigrationKeyOperationWaitTimeout = TimeSpan.Zero }));
+        }
+
         [TestCase("0", true)]
         [TestCase("1", true)]
         [TestCase("16", true)]
@@ -475,6 +520,7 @@ namespace Garnet.test
 
         [TestCase("--pmt", "16")]
         [TestCase("--fast-migrate", "true")]
+        [TestCase("--use-scan-ahead-migration", "true")]
         public void RemovedMigrationOptionsAreRejected(string option, string value)
         {
             Assert.That(ServerSettingsManager.TryParseCommandLineArguments([option, value], out _, out _, out _, out _, silentMode: true), Is.False);

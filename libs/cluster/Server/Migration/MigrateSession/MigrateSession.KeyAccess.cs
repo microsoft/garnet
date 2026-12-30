@@ -25,13 +25,12 @@ namespace Garnet.cluster
         }
 
         /// <summary>
-        /// Check if it is safe to operate on the provided key when a slot state is set to MIGRATING
+        /// Whether this session's published batches let a request on <paramref name="key"/> proceed, without the existence check.
+        /// Always true for a slot this session does not migrate. <see cref="CollectionBasedKeyProtectionPolicy"/> adds the existence check.
         /// </summary>
-        /// <param name="key"></param>
-        /// <param name="slot"></param>
-        /// <param name="readOnly"></param>
-        /// <returns></returns>
-        /// <exception cref="GarnetException"></exception>
+        /// <param name="key">The requested key.</param>
+        /// <param name="slot">Slot of <paramref name="key"/>.</param>
+        /// <param name="readOnly">Whether the request only reads the key.</param>
         public bool CanAccessKey(PinnedSpanByte key, int slot, bool readOnly)
         {
             // Skip operation check since this session is not responsible for migrating the associated slot
@@ -40,36 +39,21 @@ namespace Garnet.cluster
 
             var keyHash = HashUtils.MurmurHash2x64A(key.ToPointer(), key.Length);
             return transferOption == TransferOption.SLOTS
-                ? CanAccessKey(migrateOperation, keyHash, readOnly)
-                : CanAccessKey(keysMigrateOperation, keyHash, readOnly);
+                ? CollectionBasedBatchProtection<BucketedBloomFilter>.CanAccess(slotsParallelMigrateOperations, keyHash, readOnly) &&
+                    deferredKeysProtection.CanAccess(keyHash, readOnly)
+                : CollectionBasedBatchProtection<KeysMigrationFilter>.CanAccess(keysMigrateOperations, keyHash, readOnly);
         }
 
-        static bool CanAccessKey<TFilter>(MigrateOperation<TFilter>[] operations, ulong keyHash, bool readOnly)
-            where TFilter : struct, IBloomFilter
+        /// <summary>
+        /// Keep a key that its batch transmits later, after the last batch, protected from writes until it is deleted.
+        /// Called while the key's batch is still <see cref="BatchState.Transmitting"/>, so the epoch barrier of the batch's
+        /// next transition publishes the addition before the batch stops protecting the key.
+        /// </summary>
+        /// <param name="key">The deferred key.</param>
+        void ProtectDeferredKey(ReadOnlySpan<byte> key)
         {
-            foreach (var migrateTask in operations)
-            {
-                if (!migrateTask.sketch.Probe(keyHash, out var state))
-                    continue;
-
-                // A permissive Bloom-filter match must not mask another worker's protected batch.
-                switch (state)
-                {
-                    case SketchStatus.INITIALIZING:
-                    case SketchStatus.MIGRATED:
-                        break;
-                    case SketchStatus.TRANSMITTING:
-                        if (!readOnly)
-                            return false;
-                        break;
-                    case SketchStatus.DELETING:
-                        return false;
-                    default:
-                        throw new GarnetException($"Invalid KeyMigrationStatus: {state}");
-                }
-            }
-
-            return true;
+            lock (deferredKeysLock)
+                deferredKeysProtection.Protect(key);
         }
     }
 }

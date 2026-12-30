@@ -24,11 +24,10 @@ accommodates the small-value dataset.
 
 These are opt-in experimental workflows, not the default ClusterBench workload.
 `run.ps1` targets the older server contract with `MigrateBatchSize` and
-`FastMigrate`. For servers using native `MigrationDeleteBatchSize` and
-`UseScanAheadMigration`, use `throughput.ps1` with an explicit positive
-`-DeleteBatchSize` and `-ScanAhead` value. Its default parameters still select
-the older contract. Neither runner adds these capabilities to the deployed server.
-The benchmark-only scan-ahead toggle and wire counters described below require
+`FastMigrate`. For servers using native `MigrationDeleteBatchSize`, use
+`throughput.ps1` with an explicit positive `-DeleteBatchSize`. Its default
+parameters still select the older contract. Neither runner adds these
+capabilities to the deployed server. The wire counters described below require
 separately instrumented builds.
 
 ## Faster pipelining comparison
@@ -64,18 +63,11 @@ separate from the number of collected keys.
 Network-saturation runs can select 16 workers, 16-KiB values, a 1-MiB send
 buffer and `-LogPageBytes 16777216` for the default 16-MiB log pages.
 Matched comparisons also support 32 workers, 2-KiB values and pipeline depth 2.
-`-ScanAhead $false` or `$true` requires a benchmark-instrumented server honoring
-`GARNET_BENCHMARK_SCAN_AHEAD` and logging `MigrationScanAhead:Disabled` or
-`MigrationScanAhead:Enabled` on both primaries. This is not a production server
-configuration option. Both modes use the same binary and batching/pipeline logic;
-disabled mode collects the next batch only after transmitting and deleting the
-current batch. Omit the parameter to retain the deployed server's normal behavior.
 `-MinimumPasses` defaults to 2; `-LoadThreads 16` keeps insertion parallelism fixed
 when comparing different migration worker counts (the default follows workers).
-For newer servers with native `UseScanAheadMigration` and
-`MigrationDeleteBatchSize` settings, use `-DeleteBatchSize 256 -ScanAhead $false`.
-This omits the removed `FastMigrate` configuration and verifies both native
-settings in startup logs instead of using the benchmark environment toggle.
+For newer servers with the native `MigrationDeleteBatchSize` setting, use
+`-DeleteBatchSize 256`. This omits the removed `FastMigrate` configuration and
+verifies the native setting in the startup logs.
 Zero (the default) selects the older server contract, not a zero-sized delete
 batch. Use `key-counts.csv` to audit actual `DBSIZE` results after loading and
 after each transfer.
@@ -111,12 +103,12 @@ NIC means use duration-weighted 100 ms samples wholly inside the precise
 forward-transfer windows; setup, counts, return transfers and gaps are excluded.
 These are repeated transfers in one session, not independent statistical trials.
 
-For scan/send overlap experiments, scale key count with workers rather than
+For multi-batch experiments, scale key count with workers rather than
 only increasing value size. The native collection limit is measured in keys.
 Use 2,097,152 keys with one worker, 8,388,608 with eight workers, and 67,108,864
 with 64 workers, giving approximately eight/four/four batches per worker.
 Run each worker count separately with `-KeyCount`, `-LogMemoryGiB 128`, and
-`-IndexMemoryGiB 4`, on both the baseline and scan-ahead revisions. Keep those
+`-IndexMemoryGiB 4`, on every revision being compared. Keep those
 memory settings identical across the matched runs; these larger-memory results
 must not be compared directly with the default matrix.
 The largest dataset occupies about 66 GiB of log records at 1,024-byte values.
