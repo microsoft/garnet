@@ -251,7 +251,13 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // If the elision removed our tag's entry, the slot may already belong to another tag; unlock and retry so we find (or create) our tag again.
+            if (!stackCtx.hei.SetToCurrent())
+            {
+                EphemeralXUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
+                internalStatus = OperationStatus.RETRY_LATER;
+                return false;
+            }
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -268,7 +274,13 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // If the elision removed our tag's entry, the slot may already belong to another tag; unlock and retry so we find (or create) our tag again.
+            if (!stackCtx.hei.SetToCurrent())
+            {
+                EphemeralXUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
+                internalStatus = OperationStatus.RETRY_LATER;
+                return false;
+            }
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }
@@ -285,7 +297,13 @@ namespace Tsavorite.core
                 return false;
 
             // Between the time we found the tag and the time we locked the bucket the record in hei.entry may have been elided, so make sure we don't have a stale address in hei.entry.
-            stackCtx.hei.SetToCurrent();
+            // If the elision removed our tag's entry, the slot may already belong to another tag; unlock and retry so we find (or create) our tag again.
+            if (!stackCtx.hei.SetToCurrent())
+            {
+                EphemeralSUnlock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx);
+                internalStatus = OperationStatus.RETRY_LATER;
+                return false;
+            }
             stackCtx.SetRecordSourceToHashEntry(hlogBase);
             return true;
         }

@@ -34,7 +34,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         internal void UpdateRecordSourceToCurrentHashEntry(AllocatorBase<TStoreFunctions, TAllocator> hlog)
         {
-            hei.SetToCurrent();
+            _ = hei.SetToCurrent();
             SetRecordSourceToHashEntry(hlog);
         }
 
