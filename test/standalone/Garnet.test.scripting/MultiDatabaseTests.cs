@@ -228,6 +228,50 @@ namespace Garnet.test
             ClassicAssert.IsFalse(db0.KeyExists("db2:key2"));
         }
 
+        /// <summary>
+        /// WATCH in database 0 notices a change by a client that connects after the first use of another database.
+        /// </summary>
+        [Test]
+        public void WatchNoticesChangeAfterFirstUseOfAnotherDatabase()
+        {
+            using var watcher = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("SET key1 value1"));
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("WATCH key1"));
+
+            using var other = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", other.SendCommand("SELECT 1"));
+
+            using var writer = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", writer.SendCommand("SET key1 value2"));
+
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("MULTI"));
+            TestUtils.AssertEqualUpToExpectedLength("+QUEUED\r\n", watcher.SendCommand("SET key1 value3"));
+            TestUtils.AssertEqualUpToExpectedLength("*-1\r\n", watcher.SendCommand("EXEC"));
+            TestUtils.AssertEqualUpToExpectedLength("$6\r\nvalue2\r\n", writer.SendCommand("GET key1"));
+        }
+
+        /// <summary>
+        /// WATCH after SWAPDB notices a change by a client that connects after the swap.
+        /// </summary>
+        [Test]
+        public void WatchNoticesChangeAfterSwapDb()
+        {
+            using var watcher = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("SELECT 1"));
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("SET key1 value1"));
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("SWAPDB 0 1"));
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("SELECT 0"));
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("WATCH key1"));
+
+            using var writer = TestUtils.CreateRequest();
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", writer.SendCommand("SET key1 value2"));
+
+            TestUtils.AssertEqualUpToExpectedLength("+OK\r\n", watcher.SendCommand("MULTI"));
+            TestUtils.AssertEqualUpToExpectedLength("+QUEUED\r\n", watcher.SendCommand("SET key1 value3"));
+            TestUtils.AssertEqualUpToExpectedLength("*-1\r\n", watcher.SendCommand("EXEC"));
+            TestUtils.AssertEqualUpToExpectedLength("$6\r\nvalue2\r\n", writer.SendCommand("GET key1"));
+        }
+
         [Test]
         public void MultiDatabaseCustomCommandRegistrationTest()
         {
