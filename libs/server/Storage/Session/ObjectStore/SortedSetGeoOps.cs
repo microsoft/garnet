@@ -179,6 +179,13 @@ namespace Garnet.server
 
                     _ = RespReadUtils.TryReadUnsignedArrayLength(out var foundItems, ref currOutPtr, endOutPtr);
 
+                    // Nothing to add, and ZADD expects at least one score-member pair
+                    if (foundItems == 0)
+                    {
+                        writer.WriteInt32(0);
+                        return GarnetStatus.OK;
+                    }
+
                     // Prepare the parse state for sorted set add
                     parseState.Initialize(foundItems * 2);
 

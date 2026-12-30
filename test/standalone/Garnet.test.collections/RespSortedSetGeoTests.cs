@@ -431,6 +431,20 @@ namespace Garnet.test
         }
 
         [Test]
+        public void GeoSearchStoreDeletesDestinationWhenNothingIsFound()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.GeoAdd("source", -77.0368707, 38.9071923, "Washington");
+            db.StringSet("destination", "OldValue");
+
+            var actualCount = db.GeoSearchAndStore("source", "destination", 0, 0, new GeoSearchCircle(1));
+            ClassicAssert.AreEqual(0, actualCount);
+            ClassicAssert.IsFalse(db.KeyExists("destination"));
+        }
+
+        [Test]
         public void CanUseGeoSearchStoreWithDeleteKeyWhenSourceNotFound()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
