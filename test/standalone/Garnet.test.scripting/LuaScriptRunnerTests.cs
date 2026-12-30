@@ -631,7 +631,7 @@ namespace Garnet.test
                 new Dictionary<string, List<string>>
                 {
                     ["bit"] = ["tobit", "tohex", "bnot", "bor", "band", "bxor", "lshift", "rshift", "arshift", "rol", "ror", "bswap"],
-                    ["cjson"] = ["encode", "decode"],
+                    ["cjson"] = ["encode", "decode", "encode_number_precision", "encode_keep_buffer", "null", "_NAME", "_VERSION"],
                     ["cmsgpack"] = ["pack", "unpack"],
                     ["math"] = ["abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "cosh", "deg", "exp", "floor", "fmod", "frexp", "huge", "ldexp", "log", "log10", "max", "min", "modf", "pi", "pow", "rad", "random", "randomseed", "sin", "sinh", "sqrt", "tan", "tanh"],
                     ["os"] = ["clock"],

@@ -1156,6 +1156,9 @@ namespace Garnet.server
                         return EncodeString(self);
                     case LuaType.Table:
                         return EncodeTable(self, depth);
+                    case LuaType.LightUserData when self.state.ToUserData(self.state.StackTop) == 0:
+                        // cjson.null, a light userdata wrapping NULL, as in Redis
+                        return EncodeNull(self);
                     case LuaType.Function:
                     case LuaType.LightUserData:
                     case LuaType.None:
@@ -1192,7 +1195,7 @@ namespace Garnet.server
             // Encode the nil on the top of the stack and remove it
             static int EncodeNull(LuaRunner self)
             {
-                Debug.Assert(self.state.Type(self.state.StackTop) == LuaType.Nil, "Expected nil on top of stack");
+                Debug.Assert(self.state.Type(self.state.StackTop) is LuaType.Nil or LuaType.LightUserData, "Expected nil or cjson.null on top of stack");
 
                 var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, 4).Span;
                 if (!allocSuccess)
@@ -1217,7 +1220,9 @@ namespace Garnet.server
 
                 Span<byte> space = stackalloc byte[64];
 
-                if (!number.TryFormat(space, out var written, "G", CultureInfo.InvariantCulture))
+                // Same as %.{precision}g in C, which is what lua-cjson (and so Redis) uses
+                var format = CJsonNumberFormats[self.cjsonEncodeNumberPrecision];
+                if (!number.TryFormat(space, out var written, format, CultureInfo.InvariantCulture))
                 {
                     return self.LuaWrappedError(1, self.constStrs.UnableToFormatNumber);
                 }
@@ -1523,6 +1528,85 @@ namespace Garnet.server
 
                 return 1;
             }
+        }
+
+        /// <summary>
+        /// Default for cjson.encode_number_precision, as in lua-cjson and Redis.
+        /// </summary>
+        private const int DefaultCJsonEncodeNumberPrecision = 14;
+
+        /// <summary>
+        /// Largest precision cjson.encode_number_precision accepts, as in lua-cjson and Redis.
+        /// </summary>
+        private const int MaxCJsonEncodeNumberPrecision = 14;
+
+        /// <summary>
+        /// Format strings for each precision, indexed by precision.
+        /// </summary>
+        private static readonly string[] CJsonNumberFormats = [.. Enumerable.Range(0, MaxCJsonEncodeNumberPrecision + 1).Select(static p => $"g{p}")];
+
+        /// <summary>
+        /// Significant digits cjson.encode writes for numbers.
+        /// 
+        /// Reset to the default at the start of every invocation. Redis keeps it for the lifetime of its
+        /// single Lua VM, so one script's setting leaks into others; Garnet has a VM per script, so a
+        /// script-local setting is the closest match that does not depend on which VM ran before.
+        /// </summary>
+        private int cjsonEncodeNumberPrecision = DefaultCJsonEncodeNumberPrecision;
+
+        /// <summary>
+        /// Entry point for cjson.encode_number_precision from a Lua script.
+        /// 
+        /// With a number (or a string holding one), sets the precision; always returns the current precision.
+        /// </summary>
+        internal int CJsonEncodeNumberPrecision(nint luaStatePtr)
+        {
+            state.CallFromLuaEntered(luaStatePtr);
+
+            var luaArgCount = state.StackTop;
+            if (luaArgCount > 1)
+            {
+                return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecision);
+            }
+
+            if (luaArgCount == 1)
+            {
+                var argType = state.Type(1);
+                if (argType != LuaType.Nil)
+                {
+                    double precision;
+                    if (argType == LuaType.Number)
+                    {
+                        precision = state.CheckNumber(1);
+                    }
+                    else if (argType == LuaType.String)
+                    {
+                        state.KnownStringToBuffer(1, out var str);
+                        if (!double.TryParse(Encoding.UTF8.GetString(str).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out precision))
+                        {
+                            return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecision);
+                        }
+                    }
+                    else
+                    {
+                        return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecision);
+                    }
+
+                    // Redis truncates, so 5.7 means 5
+                    precision = Math.Truncate(precision);
+                    if (!(precision >= 1 && precision <= MaxCJsonEncodeNumberPrecision))
+                    {
+                        return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecisionRange);
+                    }
+
+                    cjsonEncodeNumberPrecision = (int)precision;
+                }
+
+                state.Pop(1);
+            }
+
+            state.PushInteger(cjsonEncodeNumberPrecision);
+            return 1;
         }
 
         /// <summary>
@@ -4325,6 +4409,22 @@ namespace Garnet.server
             try
             {
                 return CallbackContext.CJsonEncode(luaState);
+            }
+            catch (Exception e)
+            {
+                return FailOnException(e);
+            }
+        }
+
+        /// <summary>
+        /// Entry point for calls to cjson.encode_number_precision.
+        /// </summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        internal static int CJsonEncodeNumberPrecision(nint luaState)
+        {
+            try
+            {
+                return CallbackContext.CJsonEncodeNumberPrecision(luaState);
             }
             catch (Exception e)
             {

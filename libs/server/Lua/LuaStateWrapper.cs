@@ -260,6 +260,18 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// This should be used for all PushLightUserData calls into Lua.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void PushLightUserData(nint p)
+        {
+            AssertLuaStackNotFull();
+
+            NativeMethods.PushLightUserData(state, p);
+            UpdateStackTop(1);
+        }
+
+        /// <summary>
         /// This should be used for all Pop calls into Lua.
         /// 
         /// Maintains <see cref="curStackSize"/> to minimize p/invoke calls.
@@ -548,6 +560,17 @@ namespace Garnet.server
             AssertLuaStackIndexInBounds(stackIndex);
 
             return NativeMethods.CheckNumber(state, stackIndex);
+        }
+
+        /// <summary>
+        /// This should be used for all ToUserDatas into Lua.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly nint ToUserData(int stackIndex)
+        {
+            AssertLuaStackIndexInBounds(stackIndex);
+
+            return NativeMethods.ToUserData(state, stackIndex);
         }
 
         /// <summary>

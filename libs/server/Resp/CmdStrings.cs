@@ -535,6 +535,8 @@ namespace Garnet.server
         public static ReadOnlySpan<byte> LUA_bad_arg_bnot => "bad argument to bnot"u8;
         public static ReadOnlySpan<byte> LUA_bad_arg_encode => "bad argument to encode"u8;
         public static ReadOnlySpan<byte> LUA_bad_arg_decode => "bad argument to decode"u8;
+        public static ReadOnlySpan<byte> LUA_bad_arg_encode_number_precision => "bad argument to encode_number_precision"u8;
+        public static ReadOnlySpan<byte> LUA_bad_arg_encode_number_precision_range => "bad argument to encode_number_precision, expected integer between 1 and 14"u8;
         public static ReadOnlySpan<byte> LUA_bad_arg_pack => "bad argument to pack"u8;
         public static ReadOnlySpan<byte> LUA_bad_arg_unpack => "bad argument to unpack"u8;
         public static ReadOnlySpan<byte> LUA_bad_arg_format => "bad argument to format"u8;

@@ -97,6 +97,24 @@ os = {
 local cjson = {
     encode = chain_func(error_wrapper_r1, garnet_cjson_encode);
     decode = chain_func(error_wrapper_r1, garnet_cjson_decode);
+    encode_number_precision = chain_func(error_wrapper_r1, garnet_cjson_encode_number_precision);
+    -- lua-cjson reuses its encode buffer when this is on; Garnet has no such buffer, so the
+    -- argument is only validated and echoed back
+    encode_keep_buffer = function(...)
+        if select('#', ...) > 1 then
+            error('bad argument to encode_keep_buffer', 0)
+        end
+        local setting = ...
+        if setting == nil or setting == true or setting == 'on' then
+            return true
+        elseif setting == false or setting == 'off' then
+            return false
+        end
+        error('bad argument to encode_keep_buffer, invalid option', 0)
+    end;
+    null = garnet_cjson_null;
+    _NAME = 'cjson';
+    _VERSION = '2.1.0';
 }
 
 -- define bit for (optional) inclusion into sandbox_env

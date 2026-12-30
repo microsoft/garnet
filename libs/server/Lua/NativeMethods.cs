@@ -251,6 +251,26 @@ namespace Garnet.server
         private static partial void lua_pushboolean(lua_State L, int b);
 
         /// <summary>
+        /// see: https://www.lua.org/manual/5.4/manual.html#lua_pushlightuserdata
+        /// 
+        /// Does some very small writes, and stack size is pre-validated, so suppressing GC transition.
+        /// see: https://www.lua.org/source/5.4/lapi.c.html#lua_pushlightuserdata
+        /// </summary>
+        [LibraryImport(LuaLibraryName)]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl), typeof(CallConvSuppressGCTransition)])]
+        private static partial void lua_pushlightuserdata(lua_State L, nint p);
+
+        /// <summary>
+        /// see: https://www.lua.org/manual/5.4/manual.html#lua_touserdata
+        /// 
+        /// Does some very basic ifs and then returns a pointer, so suppressing GC transition.
+        /// see: https://www.lua.org/source/5.4/lapi.c.html#lua_touserdata
+        /// </summary>
+        [LibraryImport(LuaLibraryName)]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl), typeof(CallConvSuppressGCTransition)])]
+        private static partial nint lua_touserdata(lua_State L, int ix);
+
+        /// <summary>
         /// see: https://www.lua.org/manual/5.4/manual.html#lua_toboolean
         /// 
         /// Does some very basic ifs and then returns an int, so suppressing GC transition.
@@ -461,6 +481,22 @@ namespace Garnet.server
         /// </summary>
         internal static void PushBoolean(lua_State luaState, bool b)
         => lua_pushboolean(luaState, b ? 1 : 0);
+
+        /// <summary>
+        /// Push a light userdata (a bare pointer) onto the stack.
+        /// 
+        /// Suppresses GC transition.
+        /// </summary>
+        internal static void PushLightUserData(lua_State luaState, nint p)
+        => lua_pushlightuserdata(luaState, p);
+
+        /// <summary>
+        /// Read the pointer of a userdata or light userdata off the stack, or 0 for other types.
+        /// 
+        /// Suppresses GC transition.
+        /// </summary>
+        internal static nint ToUserData(lua_State luaState, int index)
+        => lua_touserdata(luaState, index);
 
         /// <summary>
         /// Read a boolean off the stack
