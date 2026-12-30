@@ -37,6 +37,58 @@ namespace Garnet.test.cluster
             context.TearDown();
         }
 
+        [TestCase(false)]
+        [TestCase(true)]
+        [Category("CLUSTER-CONFIG"), CancelAfter(10_000)]
+        public void ConfigPropagationRefreshesSourceSnapshot(bool membershipChanged)
+        {
+            context.CreateInstances(2);
+            context.CreateConnection();
+            var utils = context.clusterTestUtils;
+            var initial = utils.ClusterNodes(0);
+            utils.Meet(0, 1);
+            utils.WaitUntilNodeIsKnown(0, 1);
+            utils.WaitUntilNodeIsKnown(1, 0);
+
+            if (!membershipChanged)
+            {
+                initial = utils.ClusterNodes(0);
+                utils.AddSlotsRange(0, [(0, 16383)], context.logger);
+                utils.WaitForSlotOwnership(1, utils.GetNodeIdFromNode(0, context.logger), [0, 16383]);
+            }
+
+            var current = utils.ClusterNodes(0);
+            var peer = utils.ClusterNodes(1);
+            var sourceReads = 0;
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+
+            // Replay a transient source snapshot after the live cluster has already converged.
+            ClusterTestUtils.WaitForConfigPropagation(0, [1],
+                node => node == 0 ? (sourceReads++ == 0 ? initial : current) : peer, timeout.Token);
+
+            Assert.That(sourceReads, Is.GreaterThan(1),
+                "A source snapshot with incomplete membership must not count as convergence.");
+        }
+
+        [Test]
+        [Category("CLUSTER-CONFIG"), CancelAfter(10_000)]
+        public void ConfigPropagationReportsMismatchOnCancellation()
+        {
+            context.CreateInstances(2);
+            context.CreateConnection();
+            var source = context.clusterTestUtils.ClusterNodes(0);
+            var peer = context.clusterTestUtils.ClusterNodes(1);
+            using var timeout = new CancellationTokenSource();
+            timeout.Cancel();
+
+            var exception = Assert.Throws<AssertionException>(() =>
+                ClusterTestUtils.WaitForConfigPropagation(0, [0, 1],
+                    node => node == 0 ? source : peer, timeout.Token));
+
+            Assert.That(exception.Message, Does.Contain("from node 0 to node 1")
+                .And.Contain(source.Nodes.Single().NodeId).And.Contain(peer.Nodes.Single().NodeId));
+        }
+
         [Test, Order(1)]
         [Category("CLUSTER-CONFIG"), CancelAfter(1000)]
         public void ClusterConfigInitializesUnassignedWorkerTest()

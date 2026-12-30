@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using System.Text;
 using System.Threading;
@@ -11,11 +13,7 @@ using Garnet.cluster;
 using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
-
-#if DEBUG
-using System.Linq;
 using Tsavorite.core;
-#endif
 
 namespace Garnet.test.cluster
 {
@@ -46,6 +44,8 @@ namespace Garnet.test.cluster
             operation?.Dispose();
             session?.Dispose();
 #if DEBUG
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Before_Batch_Response);
             ExceptionInjectionHelper.EnableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
@@ -69,6 +69,8 @@ namespace Garnet.test.cluster
             {
                 context.TearDown();
 #if DEBUG
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+                ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Slot_After_Scan_Ahead);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.Migration_Before_Batch_Response);
                 ExceptionInjectionHelper.DisableException(ExceptionInjectionType.RangeIndex_Migration_After_Transmitting);
@@ -79,10 +81,18 @@ namespace Garnet.test.cluster
 
         static string Key(int index) => $"{{scan-ahead}}{index:D2}";
 
-        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, bool useScanAheadMigration = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false)
+        async Task CreateOperationAsync(int depth, bool copy = false, int keyCount = KeyCount, bool prepare = true, bool useScanAheadMigration = true, int keySendBatchSize = KeySendBatchSize, int deleteBatchSize = 256, bool enableRangeIndexPreview = false, bool useRevivBins = false)
         {
             context.CreateInstances(2, lowMemory: true, memorySize: "32m", pageSize: "16k",
                 migrationSendBufferSize: "16k", migrationPipelineDepth: depth, enableRangeIndexPreview: enableRangeIndexPreview);
+            if (useRevivBins)
+            {
+                context.nodes[0].Dispose();
+                context.nodeOptions[0].UseRevivBinsPowerOf2 = true;
+                context.nodeOptions[0].RevivifiableFraction = 1;
+                context.nodes[0] = new GarnetServer(context.nodeOptions[0], context.loggerFactory);
+                context.nodes[0].Start();
+            }
             context.CreateConnection();
             foreach (var options in context.nodeOptions)
             {
@@ -147,6 +157,86 @@ namespace Garnet.test.cluster
         {
             Assert.That(await target.ExecuteAsync("ASKING"), Is.EqualTo("OK"));
             return await target.ExecuteAsync(command);
+        }
+
+        async Task<(long Begin, long End)> CreateCapturedRangeAsync()
+        {
+            Assert.That(await source.ExecuteAsync("SET", Key(3), "deleted-value"), Is.EqualTo("OK"));
+            var log = provider.storeWrapper.store.Log;
+            log.Flush(wait: true);
+            var begin = log.TailAddress;
+            // Keep a read-only predecessor so deleting the mutable version cannot elide the tombstone.
+            Assert.That(await source.ExecuteAsync("SET", Key(3), "deleted-value"), Is.EqualTo("OK"));
+            Assert.That(await source.ExecuteAsync("DEL", Key(3)), Is.EqualTo("1"));
+            foreach (var index in new[] { 0, 1, 2, 4 })
+                Assert.That(await source.ExecuteAsync("SET", Key(index), $"value-{index}"), Is.EqualTo("OK"));
+            return (begin, log.TailAddress);
+        }
+
+        async Task<string[]> ExpandCapturedRecordsAsync()
+        {
+            var firstAppend = new string('x', 128);
+            var secondAppend = new string('y', 512);
+            Assert.That(await source.ExecuteAsync("APPEND", Key(1), firstAppend), Is.EqualTo("135"));
+            Assert.That(await source.ExecuteAsync("APPEND", Key(2), firstAppend), Is.EqualTo("135"));
+            Assert.That(await source.ExecuteAsync("APPEND", Key(2), secondAppend), Is.EqualTo("647"));
+            return ["value-0", "value-1" + firstAppend, "value-2" + firstAppend + secondAppend];
+        }
+
+        List<(string Key, long Address, RecordInfo Info)> ReadLogRecords(long begin, long end)
+        {
+            var records = new List<(string Key, long Address, RecordInfo Info)>();
+            using var iterator = provider.storeWrapper.store.Log.Scan(begin, end, includeClosedRecords: true);
+            while (iterator.GetNext())
+                records.Add((Encoding.ASCII.GetString(iterator.Key), iterator.CurrentAddress, iterator.Info));
+            return records;
+        }
+
+        void AssertCapturedRecordStates(long begin, long end)
+        {
+            var captured = ReadLogRecords(begin, end);
+            Assert.That(captured.Select(record => record.Key),
+                Is.EquivalentTo(Enumerable.Range(0, 5).Select(Key)));
+            foreach (var index in new[] { 0, 1, 2, 3, 4 })
+            {
+                var record = captured.Single(record => record.Key == Key(index));
+                Assert.That(record.Address, Is.InRange(begin, end - 1));
+                Assert.That(record.Info.IsSealed, Is.EqualTo(index is 1 or 2), $"Sealed state of {record.Key}");
+                Assert.That(record.Info.Tombstone, Is.EqualTo(index == 3), $"Tombstone state of {record.Key}");
+            }
+
+            var newer = ReadLogRecords(end, provider.storeWrapper.store.Log.TailAddress);
+            Assert.That(newer.Select(record => record.Key), Is.EqualTo([Key(1), Key(2), Key(2)]),
+                "Each value expansion must copy-update beyond the captured tail.");
+            Assert.That(newer[1].Info.IsSealed, Is.True, "The intermediate version must also be sealed.");
+            Assert.That(newer[0].Info.IsClosed, Is.False);
+            Assert.That(newer[2].Info.IsClosed, Is.False);
+        }
+
+        [Test]
+        public async Task BoundedScanGathersSealedAndTombstonedKeysAndReadsCurrentValues()
+        {
+            await CreateOperationAsync(3, keyCount: 5);
+            var (begin, end) = await CreateCapturedRangeAsync();
+            var expected = await ExpandCapturedRecordsAsync();
+            AssertCapturedRecordStates(begin, end);
+
+            var cursor = begin;
+            operation.Scan(ref cursor, end, end);
+            Assert.That(operation.sketch.argSliceVector.Select(item => Encoding.ASCII.GetString(item.Item2.ReadOnlySpan)),
+                Is.EquivalentTo(Enumerable.Range(0, 5).Select(Key)),
+                "The bounded migration key set must include sealed records and the tombstone exactly once.");
+
+            Assert.That(await source.ExecuteAsync("DEL", Key(4)), Is.EqualTo("1"));
+            Assert.That(await operation.TransmitSlotsAsync().WaitAsync(TimeSpan.FromSeconds(10)), Is.True);
+            operation.DeleteKeys();
+
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("3"));
+            for (var i = 0; i < expected.Length; i++)
+                Assert.That(await TargetAsync("GET", Key(i)), Is.EqualTo(expected[i]));
+            Assert.That(await TargetAsync("GET", Key(3)), Is.Null, "An in-range tombstone must not resurrect its old value.");
+            Assert.That(await TargetAsync("GET", Key(4)), Is.Null, "A key deleted after gathering must not be sent.");
         }
 
         [Test]
@@ -332,6 +422,101 @@ namespace Garnet.test.cluster
         }
 
 #if DEBUG
+        [TestCase(false)]
+        [TestCase(true)]
+        [CancelAfter(30000)]
+        public async Task RegisteredMigrationPreservesOverflowKeyAfterCopyUpdate(bool useRevivBins, CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(3, keyCount: 1, prepare: false, useRevivBins: useRevivBins);
+            var key = Key(1) + new string('k', context.nodeOptions[0].MaxInlineKeySizeBytes() + 1);
+            var log = provider.storeWrapper.store.Log;
+            var originalAddress = log.TailAddress;
+            Assert.That(await source.ExecuteAsync("SET", key, "value"), Is.EqualTo("OK"));
+            var capturedTail = log.TailAddress;
+            using (var iterator = log.Scan(originalAddress, capturedTail))
+            {
+                Assert.That(iterator.GetNext(), Is.True);
+                Assert.That(iterator.DataHeader.KeyIsOverflow, Is.True);
+                Assert.That(iterator.Info.PreviousAddress, Is.LessThan(log.BeginAddress),
+                    "The overflow-key record must be eligible for elision before the migration pause.");
+            }
+
+            using var capturePause = ExceptionInjectionHelper.EnabledScope(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(key));
+            var endpoint = context.clusterTestUtils.GetEndPoint(1);
+            Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                null, null, false, false, 10000, [slot], null, TransferOption.SLOTS, out session), Is.True);
+            Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition, cancellationToken);
+            Assert.That(log.TailAddress, Is.EqualTo(capturedTail));
+
+            var appended = new string('x', 128);
+            var expected = "value" + appended;
+            Assert.That(await source.ExecuteAsync("APPEND", key, appended), Is.EqualTo(expected.Length.ToString()));
+            Assert.That(await source.ExecuteAsync("GET", key), Is.EqualTo(expected));
+            var updatedRecords = ReadLogRecords(capturedTail, log.TailAddress);
+            Assert.That(updatedRecords.Select(record => record.Key), Is.EqualTo([key]),
+                "The value expansion must copy-update beyond the migration's captured tail.");
+            Assert.That(updatedRecords.Single().Info.PreviousAddress, Is.EqualTo(originalAddress),
+                "The copy update must keep the captured record in the chain.");
+            var original = ReadLogRecords(originalAddress, capturedTail).Single();
+            Assert.That(original.Key, Is.EqualTo(key), "The captured record must retain its overflow key.");
+            Assert.That(original.Info.Valid, Is.True);
+            Assert.That(original.Info.IsSealed, Is.True);
+            Assert.That(log.HeadAddress, Is.LessThanOrEqualTo(originalAddress), "The overflow key must remain in memory.");
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            Assert.That(session.Status, Is.EqualTo(MigrateState.SUCCESS));
+            context.clusterTestUtils.WaitForSlotOwnership(1, context.clusterTestUtils.GetLocalNodeId(1), [slot, slot]);
+            Assert.That(await target.ExecuteAsync("GET", key), Is.EqualTo(expected));
+            Assert.That(await target.ExecuteAsync("GET", Key(0)), Is.EqualTo("value-0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("2"));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+        }
+
+        [Test]
+        [CancelAfter(30000)]
+        public async Task RegisteredMigrationIncludesRecordsSealedAfterRangeCapture([Values] bool useScanAheadMigration, CancellationToken cancellationToken)
+        {
+            await CreateOperationAsync(3, keyCount: 5, prepare: false, useScanAheadMigration: useScanAheadMigration);
+            var (begin, end) = await CreateCapturedRangeAsync();
+            using var capturePause = ExceptionInjectionHelper.EnabledScope(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+            using var transmissionPause = ExceptionInjectionHelper.EnabledScope(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            var slot = HashSlotUtils.HashSlot(Encoding.ASCII.GetBytes(Key(0)));
+            var endpoint = context.clusterTestUtils.GetEndPoint(1);
+            Assert.That(provider.migrationManager.TryAddMigrationTask(null, context.clusterTestUtils.GetLocalNodeId(0),
+                endpoint.Address.ToString(), endpoint.Port, context.clusterTestUtils.GetLocalNodeId(1),
+                null, null, false, false, 10000, [slot], null, TransferOption.SLOTS, out session), Is.True);
+            operation = ((MigrateSession.MigrateOperation<BucketedBloomFilter>[])typeof(MigrateSession)
+                .GetField("migrateOperation", BindingFlags.Instance | BindingFlags.NonPublic).GetValue(session))[0];
+            Assert.That((await session.TryStartMigrationTaskAsync()).Success, Is.True);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition, cancellationToken);
+            Assert.That(provider.storeWrapper.store.Log.TailAddress, Is.EqualTo(end));
+            Assert.That(CanAccessKey(1, readOnly: false), Is.True);
+            Assert.That(CanAccessKey(2, readOnly: false), Is.True);
+
+            var expected = await ExpandCapturedRecordsAsync();
+            AssertCapturedRecordStates(begin, end);
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_End_Scan_Range_Acquisition);
+            await WaitForPauseAsync(ExceptionInjectionType.Migration_Slot_Keys_Transmitting, cancellationToken);
+            Assert.That(operation.sketch.argSliceVector.Select(item => Encoding.ASCII.GetString(item.Item2.ReadOnlySpan)),
+                Is.EquivalentTo(Enumerable.Range(0, 5).Select(Key)));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("0"), "No batch may be sent before the transmission barrier.");
+
+            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.Migration_Slot_Keys_Transmitting);
+            context.clusterTestUtils.WaitForMigrationCleanup(0, cancellationToken);
+            context.clusterTestUtils.WaitForSlotOwnership(1, context.clusterTestUtils.GetLocalNodeId(1), [slot, slot]);
+            Assert.That(session.Status, Is.EqualTo(MigrateState.SUCCESS));
+            Assert.That(await source.ExecuteAsync("DBSIZE"), Is.EqualTo("0"));
+            Assert.That(await target.ExecuteAsync("DBSIZE"), Is.EqualTo("4"));
+            for (var i = 0; i < expected.Length; i++)
+                Assert.That(await target.ExecuteAsync("GET", Key(i)), Is.EqualTo(expected[i]));
+            Assert.That(await target.ExecuteAsync("GET", Key(3)), Is.Null);
+            Assert.That(await target.ExecuteAsync("GET", Key(4)), Is.EqualTo("value-4"));
+        }
+
         [TestCase(1024, false)]
         [TestCase(1024, true)]
         [TestCase(1025, false)]

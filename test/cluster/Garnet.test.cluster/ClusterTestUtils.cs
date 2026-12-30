@@ -1344,28 +1344,46 @@ namespace Garnet.test.cluster
         {
             if (nodes == null)
                 nodes = [.. Enumerable.Range(0, endpoints.Count)];
-            var fromNodeConfig = ClusterNodes(fromNode, logger: logger);
+            WaitForConfigPropagation(fromNode, nodes, node => ClusterNodes(node, logger), context.cts.Token);
+        }
+
+        internal static void WaitForConfigPropagation(int fromNode, List<int> nodes,
+            Func<int, ClusterConfiguration> clusterNodes, CancellationToken cancellationToken)
+        {
             while (true)
             {
-            retry:
+                // Gossip can change the source's membership and slots while peers converge.
+                var fromNodeConfig = clusterNodes(fromNode);
+                var propagated = true;
                 foreach (var nodeIndex in nodes)
                 {
                     if (nodeIndex == fromNode)
                         continue;
 
-                    var nodeConfig = ClusterNodes(nodeIndex, logger: logger);
+                    var nodeConfig = clusterNodes(nodeIndex);
                     if (!MatchConfig(fromNodeConfig, nodeConfig))
                     {
-                        BackOff(cancellationToken: context.cts.Token);
-                        goto retry;
+                        if (cancellationToken.IsCancellationRequested)
+                        {
+                            Assert.Fail($"Cluster configuration did not propagate from node {fromNode} to node {nodeIndex}." +
+                                $"\nSource:\n{string.Join("\n", fromNodeConfig.Nodes.Select(node => node.Raw))}" +
+                                $"\nPeer:\n{string.Join("\n", nodeConfig.Nodes.Select(node => node.Raw))}");
+                        }
+                        BackOff();
+                        propagated = false;
+                        break;
                     }
                 }
-                break;
+                if (propagated)
+                    return;
             }
         }
 
         public static bool MatchConfig(ClusterConfiguration configA, ClusterConfiguration configB)
         {
+            if (configA.Nodes.Count != configB.Nodes.Count)
+                return false;
+
             foreach (var nodeA in configA.Nodes)
             {
                 bool found = false;
