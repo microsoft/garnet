@@ -1086,6 +1086,41 @@ namespace Garnet.test
         }
 
         [Test]
+        public void ImportExportConfigWithLogger()
+        {
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+            var configPath = Path.Combine(TestUtils.MethodTestDir, "garnet.conf");
+
+            // GarnetServer always passes a logger to the configuration parser
+            using var logProvider = new MemoryLoggerProvider();
+            var logger = logProvider.CreateLogger(nameof(ImportExportConfigWithLogger));
+
+            try
+            {
+                var parseSuccessful = ServerSettingsManager.TryParseCommandLineArguments(["--config-export-path", configPath, "--port", "53"], out _, out _, out _, out _, silentMode: true, logger: logger);
+                ClassicAssert.IsTrue(parseSuccessful);
+
+                // The logger is not an option, so the exported file does not contain it
+                var exportedOptions = JsonSerializer.Deserialize<Dictionary<string, object>>(File.ReadAllText(configPath));
+                ClassicAssert.IsFalse(exportedOptions.ContainsKey("runtimeLogger"));
+
+                parseSuccessful = ServerSettingsManager.TryParseCommandLineArguments(["--config-import-path", configPath], out var options, out _, out _, out _, silentMode: true, logger: logger);
+                ClassicAssert.IsTrue(parseSuccessful);
+                ClassicAssert.AreEqual(53, options.Port);
+
+                // Files exported by earlier versions contain the logger
+                File.WriteAllText(configPath, """{ "Port": 54, "runtimeLogger": {} }""");
+                parseSuccessful = ServerSettingsManager.TryParseCommandLineArguments(["--config-import-path", configPath], out options, out _, out _, out _, silentMode: true, logger: logger);
+                ClassicAssert.IsTrue(parseSuccessful);
+                ClassicAssert.AreEqual(54, options.Port);
+            }
+            finally
+            {
+                TestUtils.DeleteDirectory(TestUtils.MethodTestDir);
+            }
+        }
+
+        [Test]
         public void ImportExportRedisConfigLocal()
         {
             TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);

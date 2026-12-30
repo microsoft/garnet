@@ -807,8 +807,9 @@ namespace Garnet
 
         /// <summary>
         /// Logger instance used for runtime option validation
+        /// Not public, so that config export does not write it and config import does not read it
         /// </summary>
-        public ILogger runtimeLogger { get; set; }
+        internal ILogger runtimeLogger { get; set; }
 
         /// <summary>
         /// Check the validity of all options with an explicit ValidationAttribute
