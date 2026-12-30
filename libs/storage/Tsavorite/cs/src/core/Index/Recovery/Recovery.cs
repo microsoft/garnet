@@ -741,7 +741,7 @@ namespace Tsavorite.core
                         snapshotStartAddress: recoveredHLCInfo.info.snapshotFileLogicalStartAddress, snapshotEndAddress: recoveredHLCInfo.info.recoveredTailAddress,
                         snapshotObjectLogTail: recoveredHLCInfo.info.snapshotEndObjectLogTail,
                         recoveredHLCInfo.info.nextVersion, recoveredHLCInfo.info.guid, headAddress: recoveryStatus.headAddress,
-                        options, cancellationToken).ConfigureAwait(false);
+                        beginAddress: recoveredHLCInfo.info.beginAddress, options, cancellationToken).ConfigureAwait(false);
 
                 readOnlyAddress = recoveredHLCInfo.info.mainLogRecoveryEndAddress;
             }
@@ -1323,11 +1323,12 @@ namespace Tsavorite.core
         /// <param name="nextVersion">The next version of the database at the time of checkpoint flush</param>
         /// <param name="guid">The checkpoint token guid</param>
         /// <param name="headAddress">The headAddress resulting from the preceding hybrid-log recovery phase (the lowest resident address); seeds eviction tracking here</param>
+        /// <param name="beginAddress">The checkpoint's BeginAddress; main-log bytes below it are not read</param>
         /// <param name="options">The recovery options</param>
         /// <returns>The final headAddress (lowest resident address) after reading the snapshot pages and loading objects</returns>
         private async ValueTask<long> RecoverHybridLogFromSnapshotFileAsync(long scanFromAddress, long recoverFromAddress, long untilAddress,
             long snapshotStartAddress, long snapshotEndAddress, long snapshotObjectLogTail,
-            long nextVersion, Guid guid, long headAddress, RecoveryOptions options,
+            long nextVersion, Guid guid, long headAddress, long beginAddress, RecoveryOptions options,
             CancellationToken cancellationToken)
         {
             GetSnapshotPageRangesToRead(scanFromAddress, untilAddress, snapshotStartAddress, snapshotEndAddress, snapshotObjectLogTail, options.checkpointVersion, guid,
@@ -1355,17 +1356,26 @@ namespace Tsavorite.core
                 // Snapshot recovery overlays the snapshot image only at/above scanFromAddress, which is the recovered
                 // mainLogRecoveryEndAddress. Usually the preceding main-log recovery leaves this boundary page resident. An
                 // index checkpoint may make that replay unnecessary, however, so load the durable main prefix on demand
-                // before issuing the snapshot suffix read.
+                // before issuing the snapshot suffix read. When BeginAddress is at or above the boundary, the prefix holds no
+                // live record and may never have been written, since a shift of BeginAddress past records that were never
+                // flushed (as FLUSHALL and FLUSHDB do) writes nothing; the page is then allocated empty instead of read.
                 if (hlogBase.GetOffsetOnPage(scanFromAddress) > 0)
                 {
                     var boundaryPageIndex = hlogBase.GetPageIndexForPage(snapshotBoundaryPage);
                     if (!hlogBase.IsAllocated(boundaryPageIndex))
                     {
-                        recoveryStatus.readStatus[boundaryPageIndex] = ReadStatus.Pending;
-                        hlogBase.AsyncReadPagesForRecovery(snapshotBoundaryPage, 1, scanFromAddress, recoveryStatus,
-                            recoveryPhase: RecoveryPhase.Pass1);
-                        await recoveryStatus.WaitReadAsync(boundaryPageIndex, cancellationToken).ConfigureAwait(false);
-                        ClearBitsOnPage(snapshotBoundaryPage, scanFromAddress, in options, recoveryStatus.headAddress);
+                        if (beginAddress >= scanFromAddress)
+                        {
+                            hlogBase._wrapper.AllocatePage(boundaryPageIndex);
+                        }
+                        else
+                        {
+                            recoveryStatus.readStatus[boundaryPageIndex] = ReadStatus.Pending;
+                            hlogBase.AsyncReadPagesForRecovery(snapshotBoundaryPage, 1, scanFromAddress, recoveryStatus,
+                                recoveryPhase: RecoveryPhase.Pass1);
+                            await recoveryStatus.WaitReadAsync(boundaryPageIndex, cancellationToken).ConfigureAwait(false);
+                            ClearBitsOnPage(snapshotBoundaryPage, scanFromAddress, in options, recoveryStatus.headAddress);
+                        }
                     }
                 }
 
