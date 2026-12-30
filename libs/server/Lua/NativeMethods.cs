@@ -88,6 +88,13 @@ namespace Garnet.server
         private static partial double luaL_checknumber(lua_State luaState, int n);
 
         /// <summary>
+        /// see: https://www.lua.org/manual/5.4/manual.html#lua_tonumberx
+        /// </summary>
+        [LibraryImport(LuaLibraryName)]
+        [UnmanagedCallConv(CallConvs = [typeof(CallConvCdecl)])]
+        private static partial double lua_tonumberx(lua_State luaState, int n, out int isNum);
+
+        /// <summary>
         /// see: https://www.lua.org/manual/5.4/manual.html#lua_rawlen
         /// </summary>
         [LibraryImport(LuaLibraryName)]
@@ -562,6 +569,15 @@ namespace Garnet.server
         /// </summary>
         internal static double CheckNumber(lua_State luaState, int n)
         => luaL_checknumber(luaState, n);
+
+        /// <summary>
+        /// Convert a number, or a string Lua can read as one (hex included), to a double without raising an error.
+        /// </summary>
+        internal static bool TryToNumber(lua_State luaState, int n, out double number)
+        {
+            number = lua_tonumberx(luaState, n, out var isNum);
+            return isNum != 0;
+        }
 
         /// <summary>
         /// Gets the length of an object on the stack, ignoring metatable methods.

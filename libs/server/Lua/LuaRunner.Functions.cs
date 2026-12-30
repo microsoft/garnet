@@ -1216,15 +1216,38 @@ namespace Garnet.server
             {
                 Debug.Assert(self.state.Type(self.state.StackTop) == LuaType.Number, "Expected number on top of stack");
 
+                var r = WriteNumber(self, quoted: false);
+                if (r != 1)
+                {
+                    return r;
+                }
+
+                self.state.Pop(1);
+
+                return 1;
+            }
+
+            // Write the number on the top of the stack with the current precision, leaving it on the stack.
+            // Quoted is for object keys, which lua-cjson writes as "number".
+            static int WriteNumber(LuaRunner self, bool quoted)
+            {
                 var number = self.state.CheckNumber(self.state.StackTop);
 
-                Span<byte> space = stackalloc byte[64];
+                Span<byte> space = stackalloc byte[66];
+                var start = quoted ? 1 : 0;
 
                 // Same as %.{precision}g in C, which is what lua-cjson (and so Redis) uses
                 var format = CJsonNumberFormats[self.cjsonEncodeNumberPrecision];
-                if (!number.TryFormat(space, out var written, format, CultureInfo.InvariantCulture))
+                if (!number.TryFormat(space[start..], out var written, format, CultureInfo.InvariantCulture))
                 {
                     return self.LuaWrappedError(1, self.constStrs.UnableToFormatNumber);
+                }
+
+                if (quoted)
+                {
+                    space[0] = (byte)'"';
+                    space[written + 1] = (byte)'"';
+                    written += 2;
                 }
 
                 var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, written).Span;
@@ -1235,8 +1258,6 @@ namespace Garnet.server
 
                 space[..written].CopyTo(into);
                 self.scratchBufferBuilder.MoveOffset(written);
-
-                self.state.Pop(1);
 
                 return 1;
             }
@@ -1473,23 +1494,26 @@ namespace Garnet.server
                     }
 
                     // Copy key to top of stack
-                    self.state.PushValue(tableIndex + 1);
-
-                    // Force the _copy_ of the key to be a string
-                    // if it is not already one.
                     //
                     // We don't modify the original key value, so we
                     // can continue using it with Next(...)
+                    self.state.PushValue(tableIndex + 1);
+
+                    int r1;
                     if (keyType == LuaType.Number)
                     {
-                        if (!self.state.TryNumberToString(tableIndex + 3, out _))
+                        // Numeric keys are written as quoted numbers, with the same precision as values
+                        r1 = WriteNumber(self, quoted: true);
+                        if (r1 == 1)
                         {
-                            return self.LuaWrappedError(1, self.constStrs.OutOfMemory);
+                            self.state.Pop(1);
                         }
                     }
+                    else
+                    {
+                        r1 = Encode(self, depth + 1);
+                    }
 
-                    // Encode key
-                    var r1 = Encode(self, depth + 1);
                     if (r1 != 1)
                     {
                         return r1;
@@ -1555,6 +1579,36 @@ namespace Garnet.server
         private int cjsonEncodeNumberPrecision = DefaultCJsonEncodeNumberPrecision;
 
         /// <summary>
+        /// The cjson.encode_keep_buffer setting. Garnet has no encode buffer to keep, so only queries see it.
+        /// 
+        /// Reset at the start of every invocation, like <see cref="cjsonEncodeNumberPrecision"/>.
+        /// </summary>
+        private bool cjsonEncodeKeepBuffer = true;
+
+        /// <summary>
+        /// Entry point for cjson.encode_keep_buffer from a Lua script.
+        /// 
+        /// The Lua wrapper validates the argument and passes a boolean or nothing; always returns the current setting.
+        /// </summary>
+        internal int CJsonEncodeKeepBuffer(nint luaStatePtr)
+        {
+            state.CallFromLuaEntered(luaStatePtr);
+
+            if (state.StackTop >= 1)
+            {
+                if (state.Type(1) == LuaType.Boolean)
+                {
+                    cjsonEncodeKeepBuffer = state.ToBoolean(1);
+                }
+
+                state.Pop(state.StackTop);
+            }
+
+            state.PushBoolean(cjsonEncodeKeepBuffer);
+            return 1;
+        }
+
+        /// <summary>
         /// Entry point for cjson.encode_number_precision from a Lua script.
         /// 
         /// With a number (or a string holding one), sets the precision; always returns the current precision.
@@ -1574,20 +1628,8 @@ namespace Garnet.server
                 var argType = state.Type(1);
                 if (argType != LuaType.Nil)
                 {
-                    double precision;
-                    if (argType == LuaType.Number)
-                    {
-                        precision = state.CheckNumber(1);
-                    }
-                    else if (argType == LuaType.String)
-                    {
-                        state.KnownStringToBuffer(1, out var str);
-                        if (!double.TryParse(Encoding.UTF8.GetString(str).Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out precision))
-                        {
-                            return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecision);
-                        }
-                    }
-                    else
+                    // Numbers and strings Lua reads as numbers (hex included), as luaL_checknumber in Redis
+                    if (argType is not (LuaType.Number or LuaType.String) || !state.TryToNumber(1, out var precision))
                     {
                         return LuaWrappedError(1, constStrs.BadArgEncodeNumberPrecision);
                     }
@@ -4409,6 +4451,22 @@ namespace Garnet.server
             try
             {
                 return CallbackContext.CJsonEncode(luaState);
+            }
+            catch (Exception e)
+            {
+                return FailOnException(e);
+            }
+        }
+
+        /// <summary>
+        /// Entry point for calls to cjson.encode_keep_buffer.
+        /// </summary>
+        [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
+        internal static int CJsonEncodeKeepBuffer(nint luaState)
+        {
+            try
+            {
+                return CallbackContext.CJsonEncodeKeepBuffer(luaState);
             }
             catch (Exception e)
             {

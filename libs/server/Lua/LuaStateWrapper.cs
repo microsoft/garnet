@@ -563,6 +563,17 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// This should be used for all TryToNumbers into Lua.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal readonly bool TryToNumber(int stackIndex, out double number)
+        {
+            AssertLuaStackIndexInBounds(stackIndex);
+
+            return NativeMethods.TryToNumber(state, stackIndex, out number);
+        }
+
+        /// <summary>
         /// This should be used for all ToUserDatas into Lua.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

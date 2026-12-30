@@ -298,6 +298,7 @@ namespace Garnet.server
             Register(ref state, "garnet_cjson_encode\0"u8, &LuaRunnerTrampolines.CJsonEncode);
             Register(ref state, "garnet_cjson_decode\0"u8, &LuaRunnerTrampolines.CJsonDecode);
             Register(ref state, "garnet_cjson_encode_number_precision\0"u8, &LuaRunnerTrampolines.CJsonEncodeNumberPrecision);
+            Register(ref state, "garnet_cjson_encode_keep_buffer\0"u8, &LuaRunnerTrampolines.CJsonEncodeKeepBuffer);
             Register(ref state, "garnet_bit_tobit\0"u8, &LuaRunnerTrampolines.BitToBit);
             Register(ref state, "garnet_bit_tohex\0"u8, &LuaRunnerTrampolines.BitToHex);
             // garnet_bitop implements bnot, bor, band, xor, etc. but isn't directly exposed
@@ -1525,6 +1526,7 @@ namespace Garnet.server
 
                 // Every invocation starts with the default cjson settings
                 cjsonEncodeNumberPrecision = DefaultCJsonEncodeNumberPrecision;
+                cjsonEncodeKeepBuffer = true;
 
                 _ = state.RawGetInteger(LuaType.Function, (int)LuaRegistry.Index, functionRegistryIndex);
 
@@ -1701,7 +1703,7 @@ namespace Garnet.server
             {
                 var curTop = runner.state.StackTop;
                 var retType = runner.state.Type(curTop);
-                var isNullish = retType is LuaType.Nil or LuaType.UserData or LuaType.Function or LuaType.Thread or LuaType.UserData;
+                var isNullish = retType is LuaType.Nil or LuaType.UserData or LuaType.Function or LuaType.Thread or LuaType.LightUserData;
 
                 if (isNullish)
                 {
