@@ -248,8 +248,9 @@ namespace Garnet.server
         /// after the last checkpoint exists only in the second, and with <c>--aof</c> that is the common
         /// case rather than an edge, because a server may checkpoint rarely or never.
         ///
-        /// The two are combined per storage slot rather than wholesale: a log truncated by an intervening
-        /// flush carries no label, and that slot must keep the one its checkpoint recorded instead of
+        /// The two are combined per storage slot rather than wholesale: a log can carry no label past the
+        /// checkpoint (a flush records the flushed database's label again, but a log truncated by an earlier
+        /// build's flush does not), and that slot must keep the one its checkpoint recorded instead of
         /// falling back to its own index. Only slots whose logged epoch beats <see cref="swapEpoch"/> -
         /// the epoch already applied from the checkpoints - contribute.
         /// </remarks>
@@ -1349,8 +1350,9 @@ namespace Garnet.server
         /// <summary>
         /// Journal each active database's current logical label into its own AOF, so a swap made after
         /// the last checkpoint is still known at recovery. Every active database is written on every
-        /// swap, not just the two that exchanged labels, so a log that was truncated by an intervening
-        /// flush regains its label at the next swap.
+        /// swap, not just the two that exchanged labels, and a flushed database's label is written again
+        /// after its flush (<see cref="OnDatabaseFlushJournaled"/>), because the flush truncates the AOF
+        /// below the flush and with it the label.
         /// </summary>
         private void JournalDatabaseLabels()
         {
@@ -1363,6 +1365,14 @@ namespace Garnet.server
                 var db = databaseMapSnapshot[activeDbIdsMapSnapshot[i]];
                 db?.AppendOnlyFile?.Log.EnqueueSwapDb(swapEpoch, db.Id);
             }
+        }
+
+        /// <inheritdoc/>
+        protected override void OnDatabaseFlushJournaled(GarnetDatabase db)
+        {
+            // Before any swap every label is the database's own index, which recovery assumes without a record.
+            if (swapEpoch > 0)
+                db.AppendOnlyFile?.Log.EnqueueSwapDb(swapEpoch, db.Id);
         }
 
         /// <summary>
