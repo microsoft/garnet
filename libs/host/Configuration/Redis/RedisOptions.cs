@@ -92,7 +92,7 @@ Specify your subject name via the cert-subject-name command line argument, if ap
         [RedisOption("io-threads", nameof(Options.ThreadPoolMinThreads))]
         public Option<int> IoThreads { get; set; }
 
-        [RedisOption("repl-diskless-sync-delay", nameof(Options.ReplicaSyncDelayMs))]
+        [RedisOption("repl-diskless-sync-delay", nameof(Options.ReplicaDisklessSyncDelay))]
         public Option<int> ReplicaDisklessSyncDelay { get; set; }
 
         [RedisOption("unixsocket", nameof(Options.UnixSocketPath))]

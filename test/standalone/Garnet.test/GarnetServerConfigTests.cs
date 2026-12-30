@@ -1113,7 +1113,8 @@ namespace Garnet.test
             ClassicAssert.AreEqual(4, options.ThreadPoolMinThreads);
             ClassicAssert.AreEqual(15, options.ClusterTimeout);
             ClassicAssert.AreEqual(LogLevel.Information, options.LogLevel);
-            ClassicAssert.AreEqual(10, options.ReplicaSyncDelayMs);
+            ClassicAssert.AreEqual(10, options.ReplicaDisklessSyncDelay);
+            ClassicAssert.AreEqual(5, options.ReplicaSyncDelayMs);
             ClassicAssert.IsTrue(options.EnableTLS);
             ClassicAssert.IsTrue(options.ClientCertificateRequired);
             ClassicAssert.AreEqual("testcert.pfx", options.CertFileName);
@@ -1132,7 +1133,8 @@ namespace Garnet.test
             ClassicAssert.AreEqual("20gb", options.LogMemorySize);
             ClassicAssert.AreEqual("1g", options.SegmentSize);
             ClassicAssert.AreEqual(6, options.ThreadPoolMinThreads);
-            ClassicAssert.AreEqual(10, options.ReplicaSyncDelayMs);
+            ClassicAssert.AreEqual(10, options.ReplicaDisklessSyncDelay);
+            ClassicAssert.AreEqual(5, options.ReplicaSyncDelayMs);
             ClassicAssert.IsFalse(options.EnableTLS);
             ClassicAssert.IsTrue(options.ClientCertificateRequired);
             ClassicAssert.AreEqual("testcert.pfx", options.CertFileName);
