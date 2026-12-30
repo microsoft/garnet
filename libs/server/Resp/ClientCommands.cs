@@ -621,9 +621,11 @@ namespace Garnet.server
                     return true;
                 }
 
-                if (session.storeWrapper?.itemBroker is not null)
+                // The client may change its database at any time, so take the broker and the ID from the same storage session
+                var clientStorageSession = session.storageSession;
+                if (clientStorageSession?.itemBroker is not null)
                 {
-                    var isBlocked = session.storeWrapper.itemBroker.TryGetObserver(session.ObjectStoreSessionID, out var observer);
+                    var isBlocked = clientStorageSession.itemBroker.TryGetObserver(clientStorageSession.ObjectStoreSessionID, out var observer);
 
                     if (!isBlocked)
                     {

@@ -465,7 +465,7 @@ namespace Garnet.server
                 storeWrapper.monitor.AddMetricsHistorySessionDispose(sessionMetrics, LatencyMetrics, commandStats);
 
             subscribeBroker?.RemoveSubscription(this);
-            storeWrapper.itemBroker?.HandleSessionDisposed(this);
+            storageSession.itemBroker?.HandleSessionDisposed(this);
             sessionScriptCache?.Dispose();
         }
 

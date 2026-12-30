@@ -106,6 +106,12 @@ namespace Garnet.server
         public readonly RangeIndexManager RangeIndexManager;
 
         /// <summary>
+        /// Broker for the blocking collection commands. Clients wait for a key of one database, and session IDs are
+        /// unique only within a store, so every database has its own broker.
+        /// </summary>
+        internal CollectionItemBroker ItemBroker { get; init; }
+
+        /// <summary>
         /// Storage session intended for store-wide object collection operations
         /// </summary>
         internal StorageSession StoreCollectionDbStorageSession;
@@ -169,6 +175,7 @@ namespace Garnet.server
         public GarnetDatabase()
         {
             VersionMap = new WatchVersionMap(DefaultVersionMapSize);
+            ItemBroker = new CollectionItemBroker();
             LastSaveStoreTailAddress = 0;
             LastSaveTime = DateTimeOffset.FromUnixTimeSeconds(0);
 
@@ -249,6 +256,8 @@ namespace Garnet.server
             if (disposed)
                 return;
             disposed = true;
+
+            ItemBroker.Dispose();
 
             // Shutdown vector replays and cleanup operations
             VectorManager?.Dispose();

@@ -64,7 +64,7 @@ namespace Garnet.server
         public TransactionManager txnManager;
         public StateMachineDriver stateMachineDriver;
         readonly ILogger logger;
-        private readonly CollectionItemBroker itemBroker;
+        internal readonly CollectionItemBroker itemBroker;
         internal readonly RuntimeServerConfig runtimeConfig;
 
         public int SessionID => stringBasicContext.Session.ID;
@@ -101,7 +101,6 @@ namespace Garnet.server
             this.scratchBufferBuilder = scratchBufferBuilder;
             this.scratchBufferAllocator = scratchBufferAllocator;
             this.logger = logger;
-            this.itemBroker = storeWrapper.itemBroker;
             this.runtimeConfig = storeWrapper.runtimeConfig;
             this.IsConsistentReadSession = readSessionState != null;
             this.readSessionState = readSessionState;
@@ -120,6 +119,8 @@ namespace Garnet.server
 
             if (!storeWrapper.serverOptions.DisableObjects)
             {
+                this.itemBroker = db.ItemBroker;
+
                 var objectStoreFunctions = new ObjectSessionFunctions(functionsState, readSessionState);
                 var objectStoreSession = db.Store.NewSession<FixedSpanByteKey, ObjectInput, ObjectOutput, long, ObjectSessionFunctions>(objectStoreFunctions, IsConsistentReadSession, sessionIdOverride: session.ID);
                 objectBasicContext = objectStoreSession.BasicContext;
