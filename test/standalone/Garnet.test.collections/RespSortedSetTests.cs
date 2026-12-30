@@ -2537,6 +2537,66 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase("ZEXPIRE", "XX")]
+        [TestCase("ZEXPIRE", "GT")]
+        [TestCase("ZPEXPIRE", "XX")]
+        [TestCase("ZPEXPIRE", "GT")]
+        [TestCase("ZEXPIREAT", "XX")]
+        [TestCase("ZEXPIREAT", "GT")]
+        [TestCase("ZPEXPIREAT", "XX")]
+        [TestCase("ZPEXPIREAT", "GT")]
+        public void SortedSetExpireConditionNotMetKeepsMemberWithoutExpiration(string command, string option)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.SortedSetAdd("mykey", [new SortedSetEntry("item1", 1), new SortedSetEntry("item2", 2)]);
+
+            var futureExpiration = command switch
+            {
+                "ZEXPIRE" => "3600",
+                "ZPEXPIRE" => "3600000",
+                "ZEXPIREAT" => DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString(),
+                "ZPEXPIREAT" => DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds().ToString(),
+                _ => throw new ArgumentException("Invalid command")
+            };
+
+            var result = (RedisResult[])db.Execute(command, "mykey", futureExpiration, option, "MEMBERS", "1", "item1");
+            ClassicAssert.AreEqual(0, (long)result[0]);
+
+            ClassicAssert.AreEqual(1, db.SortedSetScore("mykey", "item1"));
+            ClassicAssert.AreEqual(2, db.SortedSetLength("mykey"));
+
+            var timeToLive = (RedisResult[])db.Execute("ZTTL", "mykey", "MEMBERS", "1", "item1");
+            ClassicAssert.AreEqual(-1, (long)timeToLive[0]);
+        }
+
+        [Test]
+        [TestCase("NX", true, 0)]
+        [TestCase("XX", false, 0)]
+        [TestCase("GT", false, 0)]
+        [TestCase("GT", true, 0)]
+        [TestCase("XX", true, 2)]
+        [TestCase("NX", false, 2)]
+        [TestCase("LT", false, 2)]
+        [TestCase("LT", true, 2)]
+        public void SortedSetExpireInThePastHonorsCondition(string option, bool hasExpiration, long expectedResult)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.SortedSetAdd("mykey", [new SortedSetEntry("item1", 1), new SortedSetEntry("item2", 2)]);
+            if (hasExpiration)
+                db.Execute("ZEXPIRE", "mykey", "3600", "MEMBERS", "1", "item1");
+
+            var result = (RedisResult[])db.Execute("ZEXPIRE", "mykey", "0", option, "MEMBERS", "1", "item1");
+            ClassicAssert.AreEqual(expectedResult, (long)result[0]);
+
+            var isKept = expectedResult == 0;
+            ClassicAssert.AreEqual(isKept, db.SortedSetScore("mykey", "item1").HasValue);
+        }
+
+        [Test]
         public async Task CanDoSortedSetExpireWithAofRecoveryAsync()
         {
             // Test AOF recovery of sorted set entries with expiry

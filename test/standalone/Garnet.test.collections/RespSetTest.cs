@@ -702,6 +702,30 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase(1)]
+        [TestCase(5)]
+        public void SRANDMEMBERWithCountPicksFromWholeSet(int count)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = new RedisKey("myset");
+            var values = Enumerable.Range(0, 20).Select(i => (RedisValue)$"member{i}").ToArray();
+            _ = db.SetAdd(key, values);
+
+            // The chance of any member never being picked in this many calls is negligible
+            var seen = new HashSet<RedisValue>();
+            for (var i = 0; i < 1000; i++)
+            {
+                var members = db.SetRandomMembers(key, count);
+                ClassicAssert.AreEqual(count, members.Length);
+                ClassicAssert.AreEqual(count, members.Distinct().Count());
+                seen.UnionWith(members);
+            }
+
+            CollectionAssert.AreEquivalent(values, seen);
+        }
+
+        [Test]
         public void SRANDMEMBERRejectsUnrepresentableCount()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());

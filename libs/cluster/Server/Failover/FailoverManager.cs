@@ -180,16 +180,26 @@ namespace Garnet.cluster
             if (!failoverTaskLock.TryWriteLock())
                 return false;
 
-            var session = new FailoverSession(
-                clusterProvider: clusterProvider,
-                option: option,
-                clusterTimeout: clusterTimeout,
-                failoverTimeout: timeout,
-                epoch: epoch,
-                isReplicaSession: false,
-                hostAddress: replicaAddress,
-                hostPort: replicaPort,
-                logger: logger);
+            FailoverSession session;
+            try
+            {
+                session = new FailoverSession(
+                    clusterProvider: clusterProvider,
+                    option: option,
+                    clusterTimeout: clusterTimeout,
+                    failoverTimeout: timeout,
+                    epoch: epoch,
+                    isReplicaSession: false,
+                    hostAddress: replicaAddress,
+                    hostPort: replicaPort,
+                    logger: logger);
+            }
+            catch
+            {
+                // The worker releases the lock, and none runs without a session.
+                Reset();
+                throw;
+            }
             currentFailoverSession = session;
             var registered = clusterProvider.storeWrapper.TaskManager.RegisterAndRun(TaskType.FailoverTask, token => Task.Run(async () =>
             {
