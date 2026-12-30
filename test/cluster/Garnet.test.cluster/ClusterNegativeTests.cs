@@ -395,6 +395,114 @@ namespace Garnet.test.cluster
             Assert.That(value.ToString(), Is.EqualTo("fresh-value"));
         }
 
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncRejectsInvalidChunkedOverflowLengths()
+        {
+            var maxOverflowDataLength = Array.MaxLength - 2 * sizeof(int);
+            int[] invalidLengths = [0, -1, -7, -8, int.MinValue, maxOverflowDataLength + 1, int.MaxValue];
+
+            var payloads = new List<byte[]>(invalidLengths.Length * 2);
+            foreach (var invalidLength in invalidLengths)
+            {
+                payloads.Add(BuildSingleChunkSyncBatch(BuildOverflowKeyChunk("v"u8, invalidLength), moreChunksFollow: true));
+                payloads.Add(BuildSingleChunkSyncBatch(BuildOverflowValueChunk("k"u8, invalidLength), moreChunksFollow: true));
+            }
+
+            await AssertClusterSyncRejectedAsync([.. payloads]);
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncRejectsSplitNegativeOverflowLengthPrefix()
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            var config = TestUtils.GetConfig([endpoint], allowAdmin: true);
+            config.SyncTimeout = 3000;
+            config.AsyncTimeout = 3000;
+            using var client = ConnectionMultiplexer.Connect(config);
+            var connectionFailed = 0;
+            client.ConnectionFailed += (_, _) => Interlocked.Increment(ref connectionFailed);
+            var server = client.GetServer(endpoint);
+
+            var fullChunk = BuildOverflowKeyChunk("v"u8, -1);
+            // Split right in the middle of the 4-byte negative length prefix (2 bytes + 2 bytes).
+            var splitIndex = fullChunk.Length - 2;
+            var part1 = BuildSingleChunkSyncBatch(fullChunk.AsSpan(0, splitIndex), moreChunksFollow: true);
+            var part2 = BuildSingleChunkSyncBatch(fullChunk.AsSpan(splitIndex), moreChunksFollow: false);
+
+            Assert.That((await server.ExecuteAsync("CLUSTER", "SYNC", "source", part1)).ToString(), Is.EqualTo("OK"));
+            var error = Assert.ThrowsAsync<RedisServerException>(async () =>
+                await server.ExecuteAsync("CLUSTER", "SYNC", "source", part2));
+            Assert.That(error.Message, Does.Contain("Failed to apply sync batch"));
+            await server.PingAsync();
+            Assert.That(Volatile.Read(ref connectionFailed), Is.EqualTo(0));
+        }
+
+        [Test]
+        [CancelAfter(30_000)]
+        public async Task ClusterSyncAcceptsValidChunkedOverflowKeyRecord()
+        {
+            context.CreateInstances(1);
+            var endpoint = context.endpoints[0].ToIPEndPoint();
+            var config = TestUtils.GetConfig([endpoint], allowAdmin: true);
+            config.SyncTimeout = 3000;
+            config.AsyncTimeout = 3000;
+            using var client = ConnectionMultiplexer.Connect(config);
+            var server = client.GetServer(endpoint);
+            Assert.That((string)await server.ExecuteAsync("CLUSTER", "ADDSLOTSRANGE", 0, 16383), Is.EqualTo("OK"));
+
+            // 1024-byte key exceeds MaxInlineKeySize (1023), exercising the genuine overflow key path end-to-end.
+            var overflowKey = new byte[1024];
+            Array.Fill(overflowKey, (byte)'k');
+            var chunk = BuildOverflowKeyChunk("ok-val"u8, overflowKey.Length, overflowKey);
+            var batch = BuildSingleChunkSyncBatch(chunk, moreChunksFollow: false);
+
+            Assert.That((await server.ExecuteAsync("CLUSTER", "SYNC", "source", batch)).ToString(), Is.EqualTo("OK"));
+            var stored = await client.GetDatabase().StringGetAsync(overflowKey);
+            Assert.That(stored.ToString(), Is.EqualTo("ok-val"));
+        }
+
+        static byte[] BuildOverflowKeyChunk(ReadOnlySpan<byte> inlineValue, int declaredKeyLength, ReadOnlySpan<byte> keyPayload = default)
+        {
+            const int RecordAlignment = 8;
+            var fixedHeaderSize = DiskLogRecord.ChunkedRecordHeaderSize;
+            var unalignedSize = fixedHeaderSize + ObjectIdMap.ObjectIdSize + inlineValue.Length + sizeof(long);
+            var alignedSize = ((unalignedSize + RecordAlignment - 1) / RecordAlignment) * RecordAlignment;
+            var chunk = new byte[alignedSize + sizeof(int) + keyPayload.Length];
+
+            var recordInfo = new RecordInfo();
+            MemoryMarshal.Write(chunk, in recordInfo);
+
+            // KeyIsOverflow (KeyIsInline=0) | ValueIsInline (bit 1) | KeyLength=ObjectIdSize | ValueLength=inlineValue.Length
+            var dataHeaderWord = (1UL << 1) | ((ulong)ObjectIdMap.ObjectIdSize << 14) | ((ulong)inlineValue.Length << 24);
+            BinaryPrimitives.WriteUInt64LittleEndian(chunk.AsSpan(RecordInfo.Size), dataHeaderWord);
+            inlineValue.CopyTo(chunk.AsSpan(fixedHeaderSize + ObjectIdMap.ObjectIdSize));
+            BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(alignedSize), declaredKeyLength);
+            keyPayload.CopyTo(chunk.AsSpan(alignedSize + sizeof(int)));
+            return chunk;
+        }
+
+        static byte[] BuildOverflowValueChunk(ReadOnlySpan<byte> inlineKey, int declaredValueLength)
+        {
+            const int RecordAlignment = 8;
+            var fixedHeaderSize = DiskLogRecord.ChunkedRecordHeaderSize;
+            var unalignedSize = fixedHeaderSize + inlineKey.Length + ObjectIdMap.ObjectIdSize + sizeof(long);
+            var alignedSize = ((unalignedSize + RecordAlignment - 1) / RecordAlignment) * RecordAlignment;
+            var chunk = new byte[alignedSize + sizeof(int)];
+
+            var recordInfo = new RecordInfo();
+            MemoryMarshal.Write(chunk, in recordInfo);
+
+            // KeyIsInline (bit 0) | ValueIsOverflow (ValueIsInline=0, ValueIsObject=0) | KeyLength=inlineKey.Length | ValueLength=ObjectIdSize
+            var dataHeaderWord = (1UL << 0) | ((ulong)inlineKey.Length << 14) | ((ulong)ObjectIdMap.ObjectIdSize << 24);
+            BinaryPrimitives.WriteUInt64LittleEndian(chunk.AsSpan(RecordInfo.Size), dataHeaderWord);
+            inlineKey.CopyTo(chunk.AsSpan(fixedHeaderSize));
+            BinaryPrimitives.WriteInt32LittleEndian(chunk.AsSpan(alignedSize), declaredValueLength);
+            return chunk;
+        }
+
         static byte[] BuildInlineLogRecord(ReadOnlySpan<byte> key, ReadOnlySpan<byte> value)
         {
             const int RecordAlignment = 8;
