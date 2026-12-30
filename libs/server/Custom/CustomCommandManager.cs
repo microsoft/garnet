@@ -38,6 +38,11 @@ namespace Garnet.server
         // Map holding all registered modules by module name
         private readonly ConcurrentDictionary<string, ModuleLoadContext> modules;
 
+        private readonly ILogger logger;
+
+        // Type ids of unregistered custom objects that were already reported, so that the log has one error per type
+        private readonly ConcurrentDictionary<byte, byte> reportedUnregisteredObjectTypes = new();
+
         // Maps holding custom command info and docs by command name
         private readonly ConcurrentDictionary<string, RespCommandsInfo> customCommandsInfo = new(StringComparer.OrdinalIgnoreCase);
         private readonly ConcurrentDictionary<string, RespCommandDocs> customCommandsDocs = new(StringComparer.OrdinalIgnoreCase);
@@ -52,10 +57,22 @@ namespace Garnet.server
         internal static readonly byte CustomTypeIdStartOffset = (byte)CustomObjectTypeMinId;
 
         /// <summary>
+        /// Reports an object of a custom type that is not registered, which loads as null. Logs an error once per type id.
+        /// </summary>
+        /// <param name="type">The type id of the object</param>
+        internal void ReportUnregisteredObjectType(byte type)
+        {
+            if (reportedUnregisteredObjectTypes.TryAdd(type, 0))
+                logger?.LogError("Unregistered custom object type 0x{typeId:X2}: its objects load as null; register it at startup, before recovery", type);
+        }
+
+        /// <summary>
         /// Create new custom command manager
         /// </summary>
-        public CustomCommandManager()
+        public CustomCommandManager(ILogger logger = null)
         {
+            this.logger = logger;
+
             Debug.Assert(CustomRawStringCommandMinId > (ushort)RespCommandExtensions.LastValidCommand);
 
             rawStringCommandMap = new ExpandableMap<CustomRawStringCommand>(MinMapSize,

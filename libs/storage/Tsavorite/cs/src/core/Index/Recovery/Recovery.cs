@@ -1223,19 +1223,25 @@ namespace Tsavorite.core
 
             await WaitUntilAllPagesHaveBeenFlushedAsync(startPage, endPage, recoveryStatus, cancellationToken).ConfigureAwait(false);
 
-            // Deferred object load: a single top-down pass over the full recovered range [headAddress, untilAddress), evicting bottom-up to honor the
-            // memory budget and flushing any evicted snapshot page to the main log first. Records at or above snapshotFromAddress still carry their snapshot
-            // object-log positions, so their objects are read from the snapshot object-log device; records below it reference the main object-log. The
-            // device is selected per record inside the pass. This leaves a clean, unbroken set of resident pages down to headAddress with their objects loaded.
-            RecoveryLoadObjectsPass2(recoveryStatus, recoveryStatus.headAddress, untilAddress, recoveryStatus.objectLogRecoveryDevice, snapshotFromAddress);
+            // Close the snapshot files even if loading fails: without FailOnRecoveryError the process keeps running
+            try
+            {
+                // Deferred object load: a single top-down pass over the full recovered range [headAddress, untilAddress), evicting bottom-up to honor the
+                // memory budget and flushing any evicted snapshot page to the main log first. Records at or above snapshotFromAddress still carry their snapshot
+                // object-log positions, so their objects are read from the snapshot object-log device; records below it reference the main object-log. The
+                // device is selected per record inside the pass. This leaves a clean, unbroken set of resident pages down to headAddress with their objects loaded.
+                RecoveryLoadObjectsPass2(recoveryStatus, recoveryStatus.headAddress, untilAddress, recoveryStatus.objectLogRecoveryDevice, snapshotFromAddress);
 
-            // Bring AllocatedPageCount within the hard MaxAllocatedPageCount cap for object-free pages (see TrimResidentPagesToBudget): the per-batch
-            // read-time trim targets the delta-padded highTargetSize and does not run after the final batch, so an inline store can settle one page over.
-            TrimResidentPagesToBudget(recoveryStatus, untilAddress);
+                // Bring AllocatedPageCount within the hard MaxAllocatedPageCount cap for object-free pages (see TrimResidentPagesToBudget): the per-batch
+                // read-time trim targets the delta-padded highTargetSize and does not run after the final batch, so an inline store can settle one page over.
+                TrimResidentPagesToBudget(recoveryStatus, untilAddress);
 
-            var finalHeadAddress = recoveryStatus.headAddress;
-            recoveryStatus.Dispose();
-            return finalHeadAddress;
+                return recoveryStatus.headAddress;
+            }
+            finally
+            {
+                recoveryStatus.Dispose();
+            }
         }
 
         /// <summary>Saves the resident main-log bytes in the sector holding <paramref name="untilAddress"/> that are below it.</summary>

@@ -21,7 +21,8 @@ namespace Tsavorite.core
         /// <summary>
         /// Serialize object
         /// </summary>
-        /// <param name="obj"></param>
+        /// <param name="obj">The object to serialize. It is null for a record whose object deserialized as null, and must then be written so that it
+        /// deserializes as null again.</param>
         void Serialize(T obj);
 
         /// <summary>

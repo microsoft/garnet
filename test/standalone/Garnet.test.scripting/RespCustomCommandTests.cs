@@ -787,6 +787,44 @@ namespace Garnet.test
         }
 
         [Test]
+        public void RecoveryWithUnregisteredCustomObjectKeepsOtherKeys()
+        {
+            var factory = new MyDictFactory();
+            server.Register.NewCommand("MYDICTSET", CommandType.ReadModifyWrite, factory, new MyDictSet(), new RespCommandsInfo { Arity = 4 });
+
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                db.Execute("MYDICTSET", "dict", "field", "value");
+                db.StringSet("string", "value");
+                db.Execute("SAVE");
+            }
+            server.Dispose(false);
+
+            // Without the type the dictionary loads as null, and recovery goes on: the other keys are recovered, and so is the next checkpoint
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, failOnRecoveryError: true);
+            server.Start();
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            {
+                var db = redis.GetDatabase(0);
+                ClassicAssert.AreEqual("value", (string)db.StringGet("string"));
+                db.StringSet("other", "1");
+                db.Execute("SAVE");
+            }
+            server.Dispose(false);
+
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, tryRecover: true, failOnRecoveryError: true);
+            server.Register.NewCommand("MYDICTSET", CommandType.ReadModifyWrite, factory, new MyDictSet(), new RespCommandsInfo { Arity = 4 });
+            server.Register.NewCommand("MYDICTGET", CommandType.Read, factory, new MyDictGet(), new RespCommandsInfo { Arity = 3 });
+            server.Start();
+
+            using var recovered = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var recoveredDb = recovered.GetDatabase(0);
+            ClassicAssert.AreEqual("value", (string)recoveredDb.StringGet("string"));
+            ClassicAssert.AreEqual("1", (string)recoveredDb.StringGet("other"));
+        }
+
+        [Test]
         public void CustomObjectCommandTest3()
         {
             // Register sample custom command on object

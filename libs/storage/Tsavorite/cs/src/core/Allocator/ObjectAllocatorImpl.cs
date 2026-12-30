@@ -977,7 +977,7 @@ namespace Tsavorite.core
                                     // The main-log allocator page is left untouched by these calls.
                                     logRecord.SetReuseObjectIdForSize();
 
-                                    var valueObjectLength = logWriter.WriteRecordObjects(in keyOverflow, in valueOverflow, in valueObject);
+                                    var valueObjectLength = logWriter.WriteRecordObjects(in keyOverflow, in valueOverflow, in valueObject, logRecord.DataHeader.ValueIsObject);
                                     logRecord.SetObjectLogRecordStartPositionAndLength(recordStartPosition, valueObjectLength);
                                 }
                                 else if (isSnapshotRecoveryCopy && logicalAddress >= formerFlushedUntilAddress)
