@@ -168,7 +168,7 @@ namespace Garnet.server
                 var indexes = countParameter <= RandomUtils.IndexStackallocThreshold ?
                     stackalloc int[RandomUtils.IndexStackallocThreshold].Slice(0, countParameter) : new int[countParameter];
 
-                RandomUtils.PickKRandomIndexes(countParameter, indexes, seed);
+                RandomUtils.PickKRandomIndexes(Set.Count, indexes, seed);
 
                 // Write the size of the array reply
                 writer.WriteSetLength(countParameter);
