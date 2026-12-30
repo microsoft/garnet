@@ -537,6 +537,46 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase("01")]
+        [TestCase("+1")]
+        [TestCase("-0")]
+        [TestCase("1f")]
+        public async Task HINCRBYRejectsInvalidIntegersAsync(string by)
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            ClassicAssert.IsTrue(await db.HashSetAsync("foo", "bar", "01").ConfigureAwait(false));
+
+            var exc0 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("HINCRBY", "foo", "bar", "1"));
+            ClassicAssert.AreEqual("ERR hash value is not an integer.", exc0.Message);
+            ClassicAssert.AreEqual("01", (string)await db.HashGetAsync("foo", "bar").ConfigureAwait(false));
+
+            ClassicAssert.IsFalse(await db.HashSetAsync("foo", "bar", "1").ConfigureAwait(false));
+
+            var exc1 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("HINCRBY", "foo", "bar", by));
+            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", exc1.Message);
+            ClassicAssert.AreEqual("1", (string)await db.HashGetAsync("foo", "bar").ConfigureAwait(false));
+
+            var exc2 = ClassicAssert.ThrowsAsync<RedisServerException>(() => db.ExecuteAsync("HINCRBY", "foo", "fizz", by));
+            ClassicAssert.AreEqual("ERR value is not an integer or out of range.", exc2.Message);
+            ClassicAssert.IsNull((string)await db.HashGetAsync("foo", "fizz").ConfigureAwait(false));
+        }
+
+        [Test]
+        public async Task HINCRBYFLOATNormalizeFloatAsync()
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+            var db = redis.GetDatabase();
+
+            ClassicAssert.AreEqual("10", (string)await db.ExecuteAsync("HINCRBYFLOAT", ["foo", "bar", "1e1"]).ConfigureAwait(false));
+            ClassicAssert.AreEqual("10", (string)await db.HashGetAsync("foo", "bar").ConfigureAwait(false));
+
+            ClassicAssert.AreEqual("110", (string)await db.ExecuteAsync("HINCRBYFLOAT", ["foo", "bar", "1e2"]).ConfigureAwait(false));
+            ClassicAssert.AreEqual("110", (string)await db.HashGetAsync("foo", "bar").ConfigureAwait(false));
+        }
+
+        [Test]
         public void CanDoHashDecrement()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
@@ -1612,6 +1652,66 @@ namespace Garnet.test
                     ClassicAssert.AreEqual(1, (long)result[2]); // 20 < 30
                     break;
             }
+        }
+
+        [Test]
+        [TestCase("HEXPIRE", "XX")]
+        [TestCase("HEXPIRE", "GT")]
+        [TestCase("HPEXPIRE", "XX")]
+        [TestCase("HPEXPIRE", "GT")]
+        [TestCase("HEXPIREAT", "XX")]
+        [TestCase("HEXPIREAT", "GT")]
+        [TestCase("HPEXPIREAT", "XX")]
+        [TestCase("HPEXPIREAT", "GT")]
+        public void HashExpireConditionNotMetKeepsFieldWithoutExpiration(string command, string option)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.HashSet("mykey", [new HashEntry("item1", "value1"), new HashEntry("item2", "value2")]);
+
+            var futureExpiration = command switch
+            {
+                "HEXPIRE" => "3600",
+                "HPEXPIRE" => "3600000",
+                "HEXPIREAT" => DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeSeconds().ToString(),
+                "HPEXPIREAT" => DateTimeOffset.UtcNow.AddHours(1).ToUnixTimeMilliseconds().ToString(),
+                _ => throw new ArgumentException("Invalid command")
+            };
+
+            var result = (RedisResult[])db.Execute(command, "mykey", futureExpiration, option, "FIELDS", "1", "item1");
+            ClassicAssert.AreEqual(0, (long)result[0]);
+
+            ClassicAssert.AreEqual("value1", (string)db.HashGet("mykey", "item1"));
+            ClassicAssert.AreEqual(2, db.HashLength("mykey"));
+
+            var timeToLive = (RedisResult[])db.Execute("HTTL", "mykey", "FIELDS", "1", "item1");
+            ClassicAssert.AreEqual(-1, (long)timeToLive[0]);
+        }
+
+        [Test]
+        [TestCase("NX", true, 0)]
+        [TestCase("XX", false, 0)]
+        [TestCase("GT", false, 0)]
+        [TestCase("GT", true, 0)]
+        [TestCase("XX", true, 2)]
+        [TestCase("NX", false, 2)]
+        [TestCase("LT", false, 2)]
+        [TestCase("LT", true, 2)]
+        public void HashExpireInThePastHonorsCondition(string option, bool hasExpiration, long expectedResult)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            db.HashSet("mykey", [new HashEntry("item1", "value1"), new HashEntry("item2", "value2")]);
+            if (hasExpiration)
+                db.Execute("HEXPIRE", "mykey", "3600", "FIELDS", "1", "item1");
+
+            var result = (RedisResult[])db.Execute("HEXPIRE", "mykey", "0", option, "FIELDS", "1", "item1");
+            ClassicAssert.AreEqual(expectedResult, (long)result[0]);
+
+            var isKept = expectedResult == 0;
+            ClassicAssert.AreEqual(isKept, db.HashExists("mykey", "item1"));
         }
 
         #endregion 

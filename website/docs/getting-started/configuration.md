@@ -52,7 +52,7 @@ Garnet supports the `redis.conf` file format as a configuration file. Note that 
 | `cluster-enabled`   | `EnableCluster`        | |
 | `requirepass`      | `Password`       | |
 | `aclfile`   | `AclFile`        | |
-| `cluster-node-timeout`   | `ClusterTimeout`        | |
+| `cluster-node-timeout`   | `ClusterTimeout`        | Specified in milliseconds in `redis.conf` and in seconds in `garnet.conf`. The imported value is converted to seconds and rounded up. |
 | `tls-port`   | `EnableTLS`        | Value used to indicate if TLS should be used, port number is otherwise ignored
 | `tls-cert-file`   | `CertFileName`        | Garnet currently supports TLS using a .pfx file and passphrase, while Redis supports TLS using .crt and .key files. In order to use TLS in Garnet while using redis.conf, convert your certificate to .pfx format (see details in the [security](security.md#using-garnetserver-with-tls) section), then use the .pfx file path as the `tls-cert-file` value. If a passphrase was used when creating the original certificate, specify it in the `tls-key-file-pass` parameter as you would in Redis (or via the `--cert-password` command line argument). When starting the server, use the `--cert-subject-name` command line argument to set the certificate subject name, if applicable. |
 | `tls-key-file-pass`   | `CertPassword`        | See `tls-cert-file` notes |
@@ -274,7 +274,7 @@ Set `MigrationDeleteBatchSize` in `garnet.conf`, or use `--migrate-delete-batch-
 | **UnixSocketPermission** | ```--unixsocketperm``` | ```int``` | Integer in range:<br/>[0, 777] | Unix socket permissions in octal (Unix platforms only) |
 | **MaxDatabases** | ```--max-databases``` | ```int``` | Integer in range:<br/>[1, 256] | Max number of logical databases allowed in a single Garnet server instance |
 | **ExpiredKeyDeletionScanFrequencySecs** | ```--expired-key-deletion-scan-freq``` | ```int``` | Integer in range:<br/>[-1, MaxValue] | Frequency of background scan for expired key deletion, in seconds |
-| **ClusterReplicationReestablishmentTimeout** | ```--cluster-replication-reestablishment-timeout``` | ```int``` | Integer in range:<br/>[0, MaxValue] |  |
+| **ClusterReplicationReestablishmentTimeout** | ```--cluster-replication-reestablishment-timeout``` | ```int``` | Integer in range:<br/>[0, MaxValue] | Minimum interval between automatic replication reattachment attempts, in seconds. The default, 0, disables automatic reattachment; the coordinator must explicitly reattach replicas after a lost stream. |
 | **ClusterReplicaResumeWithData** | ```--cluster-replica-resume-with-data``` | ```bool``` |  | If a Cluster Replica resumes with data, allow it to be served prior to a Primary being available |
 | **EnableVectorSetPreview** | ```--enable-vector-set-preview``` | ```bool``` |  | Enable Vector Sets (preview) - this feature (and associated commands) are incomplete, unstable, and subject to change while still in preview |
 | **VectorSetReplayTaskCount** | ```--vector-set-replay-task-count``` | ```int``` | Integer in range:<br/>[0, MaxValue] | Configure how many replay tasks are used to replay VectorSet operations at the replica (default: 0 uses the machine CPU count) |

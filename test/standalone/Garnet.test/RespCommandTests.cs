@@ -59,7 +59,9 @@ namespace Garnet.test
             RespCommand.INVALID,
             RespCommand.DELIFEXPIM,
             RespCommand.RIPROMOTE,
-            RespCommand.RIRESTORE
+            RespCommand.RIRESTORE,
+            RespCommand.CLUSTER_SEND_CKPT_FILE_SEGMENT,
+            RespCommand.CLUSTER_SEND_CKPT_METADATA
         ];
 
         [SetUp]
@@ -602,6 +604,7 @@ namespace Garnet.test
                 RespCommand.INFO,
                 RespCommand.TIME,
                 RespCommand.LASTSAVE,
+                RespCommand.CLUSTER_GOSSIP,
                 // ACL
                 RespCommand.ACL_CAT,
                 RespCommand.ACL_DELUSER,

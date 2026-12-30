@@ -172,7 +172,7 @@ namespace Tsavorite.test.recovery.objects
             return files[0];
         }
 
-        private static bool TryReadValue(BasicContext<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions, ClassStoreFunctions, ClassAllocator> bContext,
+        private static bool TryReadValue(BasicContext<TestObjectKey, TestObjectInput, TestObjectOutput, Empty, TestObjectFunctions, ClassStoreFunctions, ClassAllocator, BasicSessionLocker<ClassStoreFunctions, ClassAllocator>> bContext,
             int key, out int value)
         {
             TestObjectInput input = default;

@@ -299,22 +299,28 @@ namespace Garnet.cluster
                             break;
                         }
 
+                        if (ClusterConfig.OutOfRange(slotStart))
+                        {
+                            pstate = MigrateCmdParseState.SLOTOUTOFRANGE;
+                            slotParseError = slotStart;
+                            continue;
+                        }
+
+                        if (ClusterConfig.OutOfRange(slotEnd))
+                        {
+                            pstate = MigrateCmdParseState.SLOTOUTOFRANGE;
+                            slotParseError = slotEnd;
+                            continue;
+                        }
+
                         for (var slot = slotStart; slot <= slotEnd; slot++)
                         {
-                            // Check if slot is in valid range
-                            if (ClusterConfig.OutOfRange(slot))
-                            {
-                                pstate = MigrateCmdParseState.SLOTOUTOFRANGE;
-                                slotParseError = slot;
-                                continue;
-                            }
-
                             // Check if slot is not owned by current node or cluster mode is not enabled
                             if (!current.IsLocal((ushort)slot, enableReplicaReads: false))
                             {
                                 pstate = MigrateCmdParseState.SLOTNOTLOCAL;
                                 slotParseError = slot;
-                                continue;
+                                break;
                             }
 
                             // Add slot range and check for duplicates or overlap
@@ -322,7 +328,7 @@ namespace Garnet.cluster
                             {
                                 pstate = MigrateCmdParseState.MULTISLOTREF;
                                 slotParseError = slot;
-                                continue;
+                                break;
                             }
                         }
                     }

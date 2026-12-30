@@ -76,6 +76,13 @@ namespace Garnet.server
         /// </summary>
         public long ReplayedRecordCount { get; private set; } = 0;
 
+        /// <summary>
+        /// Gets the address the replay scan reached, which is below the requested address when the scan ended early.
+        /// Multi-log replay is prefix-consistent by sequence number, so records beyond the boundary may be skipped
+        /// even though the scan has read past them. The scan position can therefore be ahead of the applied records.
+        /// </summary>
+        public long RecoveredUntilAddress => Math.Min(replayIterator.NextAddress, untilAddress);
+
         public void Dispose()
         {
             replayIterator?.Dispose();
@@ -120,6 +127,8 @@ namespace Garnet.server
                     }
                     else if (payloadLength < 0)
                     {
+                        // Committing metadata can release a protected chunk, so the commit must end it
+                        GarnetAsserts.Assert(!isProtected || ptr + entryLength + TsavoriteLog.UnsafeAlign(-payloadLength) == record + recordLength, "Commit metadata must end an epoch-protected replay chunk");
                         TsavoriteLogRecoveryInfo info = new();
                         info.Initialize(new ReadOnlySpan<byte>(ptr + entryLength, -payloadLength));
                         physicalSublog.UnsafeCommitMetadataOnly(info, isProtected);
@@ -184,7 +193,8 @@ namespace Garnet.server
             replayTasks = [.. Enumerable.Range(0, serverOptions.AofReplayTaskCount).Select(i => Task.Run(() => RecoverReplayTaskAsync(i, physicalSublog)))];
         }
 
-        public void Throttle() { }
+        // Stop between chunks once replay is cancelled, so nothing past the sequence limit is applied
+        public void Throttle() => cts.Token.ThrowIfCancellationRequested();
 
         /// <summary>
         /// Starts a background task to replay and recover data until a specified address or when cancellation is requested.
@@ -202,9 +212,10 @@ namespace Garnet.server
                     {
                         await replayIterator.BulkConsumeAllAsync(
                             this,
-                            runtimeConfig.GetInt(ServerConfigType.REPLICA_SYNC_DELAY),
+                            stopAtCommitRecord: true,
+                            throttleMs: runtimeConfig.GetInt(ServerConfigType.REPLICA_SYNC_DELAY),
                             maxChunkSize: 1 << 20,
-                            cts.Token).ConfigureAwait(false);
+                            token: cts.Token).ConfigureAwait(false);
 
                         // Replay completed
                         if (replayIterator.NextAddress == untilAddress)

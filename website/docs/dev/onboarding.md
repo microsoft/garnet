@@ -37,6 +37,7 @@ For an introduction to Garnet and its capabilities, you can start with [Welcome 
 
 ```bash
 git clone https://github.com/microsoft/garnet.git
+cd garnet
 ```
 
 After cloning the repository you can either run the unit tests or run the server and use one of the RESP client suggested in Windows or Linux.
@@ -49,10 +50,10 @@ dotnet test -c Release -f net10.0 -l "console;verbosity=detailed"
 
 3. Run the server
 
-Using a size memory of 4 GB and index size of 64 MB:
+From the repository root, using a size memory of 4 GB and index size of 64 MB:
 
 ```bash
-cd <root>/main/GarnetServer/
+cd main/GarnetServer
 dotnet run -c Debug -f net10.0 -- --logger-level Trace -m 4g -i 64m
 ```
 
@@ -64,9 +65,9 @@ dotnet run -c Debug -f net10.0 -- --logger-level Trace -m 4g -i 64m
 
 ## Troubleshooting
 
-1. If you need to use TLS in Linux, follow the guide at:
+1. If you need to use TLS in Linux, follow the guide in the repository at:
 
-   `<root>/Garnet/test/testcerts/README.md`
+   `test/testcerts/README.md`
 
 2. If you need to run the local device library, make sure to have these dependencies:
 
@@ -185,7 +186,7 @@ As a sanity check, you can run the Garnet test suite. The command to run tests i
 dotnet test -c Release -f net10.0 -l "console;verbosity=detailed"
 ```
 
-Note that Tsavorite has its own solution file and test suite in the folder `<root>`/Garnet/libs/storage/Tsavorite.
+Note that Tsavorite has its own solution file and test suite in the folder `libs/storage/Tsavorite/cs`.
 
 **Tip:** By default, Garnet listens to TCP port 6379, you can use this information to adjust your firewall settings if you need to access Garnet from remote machines.
 

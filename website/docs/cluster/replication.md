@@ -27,12 +27,12 @@ For this reason, an exact version of the data is identified from the following t
 [replication-id, checkpoint-version, replication-offset]
 ```
 
-Allowing replicas to take their own checkpoints speeds up the recovery process because in the common case replicas can recover from their own checkpoint and replay their AOF before connecting to their primary and resuming synchronization. 
+Allowing replicas to take their own checkpoints speeds up the recovery process because in the common case replicas can recover from their own checkpoint and replay their own AOF when they reattach to their primary, instead of receiving the primary's checkpoint.
 On rare occasions, the replica must perform a full synchronization by retrieving the latest checkpoint from the primary.
 Partial synchronization involves recovering from a local checkpoint (if any) and replaying only the primary's AOF log after the corresponding Checkpoint Covered Replication Offset (CCRO).
 Full synchronization involves retrieving the latest primary checkpoint and recovering from it before starting to accept any new AOF log records.
 
-The replica decides if it will perform either type of synchronization as follows:
+The primary decides which type of synchronization the replica needs, as follows:
 
 1. If the primary replication-id differs from the replica replication-id, a full synchronization must occur.
 2. If the primary checkpoint version differs from the replica checkpoint, a full synchronization must occur.
@@ -100,6 +100,32 @@ Larger chunks and deeper windows increase memory costs. The primary's checkpoint
 Each chunk's `--repl-sync-timeout` deadline starts when submission begins, including time blocked by socket backpressure, and is not restarted when its response reaches the head of the window. Allow enough time for network transfer and queued replica writes. An error, disconnect, timeout or cancellation aborts the checkpoint connection rather than reusing it with outstanding replies.
 
 The [replica-transfer benchmark](https://github.com/microsoft/garnet/tree/main/benchmark/Replica-transfer.benchmark) sweeps chunk sizes and pipeline depths on one machine or two, in two scenarios. The default, `--scenario full`, launches real primary and replica servers and times a complete disk-based full sync: from `CLUSTER REPLICATE ... SYNC` until a new post-attach marker is readable on the replica, including checkpoint shipping, recovery and AOF catch-up. Population, the preparatory checkpoint and verification are untimed. This is full-sync time, not checkpoint-shipping throughput; `--phase-timing true` also reports the shipment separately. `--scenario transfer-only` measures checkpoint-file shipping alone, using the same device reads, network sender, queue acceptance replies and final write-completion barrier, from a generated checkpoint or an existing offline file. The README includes concrete commands, representative output, measurement caveats and how to compare the scenarios.
+
+## Replication Timeouts
+
+Three settings bound how long a replica may take to attach to its primary, and decide whether it retries after a failure. The developer guide describes [each step of an attach](../dev/cluster/replication.md#diskbased-attachsync-details), and [how a replica recovers from a failed one](../dev/cluster/replication.md#when-an-attach-fails-and-how-the-replica-recovers).
+
+| Setting | Default | Whose value applies | What it bounds | Changing it |
+| --- | --- | --- | --- | --- |
+| `--repl-attach-timeout` | 60 seconds | The replica's | The replica's whole wait for an attach: any checkpoint transfer, then loading the checkpoint and replaying its own AOF. With diskless replication, the whole sync. | `CONFIG SET`, applied from the next attach |
+| `--repl-sync-timeout` | 5 seconds | Each node's, for its own waits | On the primary: its wait for the replica to load the checkpoint and replay its own AOF, each checkpoint chunk's acknowledgement, and each connection attempt. On the replica: connecting to the primary, and writing each checkpoint chunk. With diskless replication, how long the stream may go without progress. | Restart only |
+| `--cluster-replication-reestablishment-timeout` | 0 (off) | The replica's | Whether, and how often, a replica that has lost its primary's stream starts a new attach on its own | `CONFIG SET` |
+
+**The primary's `repl-sync-timeout` must cover a replica's checkpoint load plus its replay of its own AOF.** A replica replays its own AOF when it attaches already holding its primary's newest checkpoint: typically after it restarts, after a network failure, or after the primary restarts. It replays the AOF it received after that checkpoint, so the replay grows with the time between the primary's checkpoints. Few such replays fit in the default 5 seconds; replaying 100 GB at 200 MB/s, for example, takes over 8 minutes. To measure one, compare two lines in the replica's log:
+
+- `ReplicaRecover: replay local AOF from <start> until <end>` starts the replay. It is logged at Error level, and the difference between its two addresses is the replay's size in bytes.
+- `ReplicaRecover: ReplicaReplicationOffset = <offset>` ends the recovery. It is logged at Information level.
+
+**The replica's `repl-attach-timeout` must cover its longest attach:** a full checkpoint transfer plus the checkpoint load, or the checkpoint load plus a replay of its own AOF, whichever is longer. A full transfer takes about the checkpoint's size divided by the transfer rate (see [Disk-Based Full-Sync Transfer Size](#disk-based-full-sync-transfer-size)).
+
+Also:
+
+- **Set `repl-sync-timeout` on every node, not only the current primary.** Any replica can become the primary after a failover, and its value then applies. Changing it requires a restart.
+- **Don't set either timeout to 0, which means no limit.** A replica that stalls without disconnecting would then hold its primary's sync session indefinitely: the primary keeps its checkpoint and the AOF after it, and refuses that replica's new attaches. A replica whose primary stalls would likewise wait indefinitely.
+- **A larger `repl-sync-timeout` slows failure detection,** because it also bounds connection attempts and each checkpoint chunk.
+- **Turn on automatic resync** with `cluster-replication-reestablishment-timeout`, for example 10 seconds. Otherwise a replica that loses its primary's stream, for example because the primary restarted, stays detached until it restarts or an operator runs `REPLICAOF` on it.
+- **Checkpoint the primary often enough to keep local replays short.** `--checkpoint-freq` takes a checkpoint every so many seconds (default 0, off), and `--aof-size-limit` takes one when the AOF grows past that size, checked every `--aof-size-limit-enforce-frequency` seconds (default 5). A replica that is following the stream takes its own checkpoint at each of the primary's, which bounds how much a later local replay must cover. A replica that is detached when the primary takes a checkpoint gets a full checkpoint transfer on its next attach instead.
+- **A replica with no checkpoint or AOF of its own always gets a full sync,** with no local replay. It then catches up from the primary's AOF stream after the attach, which has no overall time limit. That is a way to attach a replica whose local replay does not fit its primary's `repl-sync-timeout` without restarting the primary, at the cost of a full checkpoint transfer, bounded by `repl-attach-timeout`.
 
 # Creating a Garnet Cluster with Replication
 
@@ -212,8 +238,9 @@ role: role of the instance being queried
 connected_slaves: number of replicas connected to the instance.
 master_failover_state:  The state of an ongoing failover, if any.
 master_replid: replication id of this Garnet server instance.
-master_replid2: secondary replication id (currently not being used).
+master_replid2: the replication ID this node had before it was promoted to primary, which is its previous primary's; empty if it was never promoted. When a replica of that previous primary attaches to this node, its replay of its own AOF stops at second_repl_offset.
 master_repl_offset: current primary AOF offset.
+second_repl_offset: this node's committed AOF address when it was promoted to primary.
 store_current_safe_aof_address: AOF address covered by latest checkpoint
 store_recovered_safe_aof_address:  AOF address covered by the recovered checkpoint
 
@@ -255,6 +282,15 @@ slave_read_only:1
 replica_announced:1
 192.168.1.26:7001>
 ```
+
+On a replica, `master_link_status` reports whether all AOF replication streams from its configured primary have initialized and remain connected.
+It does not report gossip connectivity, and `up` does not mean the replica has caught up with its primary.
+An idle replication stream remains `up`; a detected disconnect makes the link `down`, even if gossip reconnects.
+
+Automatic replication reattachment is disabled by default (`--cluster-replication-reestablishment-timeout 0`).
+After a primary restarts or a stream is lost, the coordinator must explicitly reattach the replica using `REPLICAOF <primary-address> <primary-port>`.
+Set a positive value to enable automatic reattachment, with that value specifying the minimum interval between attempts in seconds.
+This setting does not enable automatic failover or leader election.
 
 # Diskless Replication
 

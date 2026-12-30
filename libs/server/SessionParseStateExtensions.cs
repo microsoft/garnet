@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.Linq;
 using System.Text;
 using Garnet.common;
@@ -795,7 +796,7 @@ namespace Garnet.server
                 (lon > GeoHash.LongitudeMax) ||
                 (lat > GeoHash.LatitudeMax))
             {
-                error = Encoding.ASCII.GetBytes(string.Format(CmdStrings.GenericErrLonLat, lon, lat));
+                error = Encoding.ASCII.GetBytes(string.Format(CultureInfo.InvariantCulture, CmdStrings.GenericErrLonLat, lon, lat));
                 return false;
             }
 

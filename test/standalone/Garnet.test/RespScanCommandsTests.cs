@@ -715,6 +715,7 @@ namespace Garnet.test
             RedisValue[] keysMatch = ((RedisValue[])((RedisResult[])result!)[1]);
             ClassicAssert.IsTrue(cursor == 0);
             ClassicAssert.IsTrue(keysMatch.Length == 100);
+            ClassicAssert.IsTrue(keysMatch.All(static k => k.ToString().StartsWith("key:")));
 
             cursor = 0;
             result = db.Execute("SCAN", cursor.ToString(), "TYPE", "zset");
@@ -722,7 +723,7 @@ namespace Garnet.test
             keysMatch = ((RedisValue[])((RedisResult[])result!)[1]);
             ClassicAssert.IsTrue(cursor == 0);
             ClassicAssert.IsTrue(keysMatch.Length == 10);
-            ClassicAssert.IsTrue(keysMatch[0].ToString().Equals("sskey:0", StringComparison.OrdinalIgnoreCase));
+            ClassicAssert.IsTrue(keysMatch.All(static k => k.ToString().StartsWith("sskey:", StringComparison.OrdinalIgnoreCase)));
 
             cursor = 0;
             result = db.Execute("SCAN", cursor.ToString(), "TYPE", "LIST");
@@ -730,7 +731,7 @@ namespace Garnet.test
             keysMatch = ((RedisValue[])((RedisResult[])result!)[1]);
             ClassicAssert.IsTrue(cursor == 0);
             ClassicAssert.IsTrue(keysMatch.Length == 10);
-            ClassicAssert.IsTrue(keysMatch[0].ToString().Equals("lkey:0", StringComparison.OrdinalIgnoreCase));
+            ClassicAssert.IsTrue(keysMatch.All(static k => k.ToString().StartsWith("lkey:", StringComparison.OrdinalIgnoreCase)));
         }
 
 

@@ -2177,9 +2177,8 @@ namespace Garnet.server
         /// <param name="storeCursor">Value of the cursor returned</param>
         /// <param name="Keys">The list of keys from the stores</param>
         /// <param name="count">The size of the batch of keys</param>
-        /// <param name="type">Type of key to filter out</param>
         /// <returns></returns>
-        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> Keys, long count = 10, ReadOnlySpan<byte> type = default);
+        public bool DbScan(PinnedSpanByte patternB, bool allKeys, long cursor, out long storeCursor, out List<byte[]> Keys, long count = 10);
 
         /// <summary>
         /// Iterate the contents of the store

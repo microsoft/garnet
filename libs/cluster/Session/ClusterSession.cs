@@ -1,6 +1,7 @@
 ﻿// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -40,6 +41,7 @@ namespace Garnet.cluster
 
         bool readOnlySession;
         bool internalWriteSession;
+        bool waitForAofBlocking = true;
 
         public bool ReadOnlySession => readOnlySession;
         public bool IsInternalWriteSession => internalWriteSession;
@@ -83,6 +85,20 @@ namespace Garnet.cluster
         /// <inheritdoc/>
         public IGarnetServer Server { get; set; }
 
+        /// <inheritdoc/>
+        public string ClientName
+        {
+            get => clientName;
+            set
+            {
+                clientName = value;
+                clientAttachId = ReplicaAttachConnectionName.TryParse(value, out var attachId) ? attachId : null;
+            }
+        }
+
+        string clientName;
+        Guid? clientAttachId;
+
         private StringBasicContext stringBasicContext;
         private VectorBasicContext vectorBasicContext;
 
@@ -114,8 +130,9 @@ namespace Garnet.cluster
                 rangeIndexMigrationState = new RangeIndexMigrationReceiveState(clusterProvider.storeWrapper.DefaultDatabase.RangeIndexManager, clusterProvider.storeWrapper.appendOnlyFile, logger);
         }
 
-        public unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend)
+        public unsafe void ProcessClusterCommands(RespCommand command, VectorManager vectorManager, ref SessionParseState parseState, ref byte* dcurr, ref byte* dend, bool waitForAofBlocking)
         {
+            this.waitForAofBlocking = waitForAofBlocking || !command.IsAofIndependent();
             this.dcurr = dcurr;
             this.dend = dend;
             this.parseState = parseState;
@@ -159,6 +176,7 @@ namespace Garnet.cluster
             {
                 dcurr = this.dcurr;
                 dend = this.dend;
+                this.waitForAofBlocking = true;
 
                 // this.parseState is a copy of the caller's struct, so it holds its own reference to the
                 // session's pinned root buffer. Left populated it survives the owning session's shrink and
@@ -219,7 +237,7 @@ namespace Garnet.cluster
             if ((int)(end - d) > 0)
             {
                 // Debug.WriteLine("SEND: [" + Encoding.UTF8.GetString(new Span<byte>(d, (int)(end - d))).Replace("\n", "|").Replace("\r", "!") + "]");
-                if (clusterProvider.storeWrapper.appendOnlyFile != null && clusterProvider.storeWrapper.serverOptions.WaitForCommit)
+                if (waitForAofBlocking && clusterProvider.storeWrapper.appendOnlyFile != null && clusterProvider.storeWrapper.serverOptions.WaitForCommit)
                 {
                     var task = clusterProvider.storeWrapper.appendOnlyFile.Log.WaitForCommitAsync();
                     if (!task.IsCompletedSuccessfully) AsyncUtils.BlockingWait(task);
@@ -315,9 +333,9 @@ namespace Garnet.cluster
             // will reach.
             chunkedRecordReassembler?.Dispose();
 
-            // Call dispose on ref of this session if this session is a replication task
+            // Drain replay before the network handler releases this session's receive buffer.
             if (IsReplicating)
-                replicaReplayDriverStore?.Dispose();
+                clusterProvider.replicationManager.DisposeReplicaReplayDriverStore(replicaReplayDriverStore);
         }
     }
 }

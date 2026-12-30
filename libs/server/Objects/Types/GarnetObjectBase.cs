@@ -43,6 +43,20 @@ namespace Garnet.server
         /// <inheritdoc />
         public override void WriteType(BinaryWriter writer, bool isNull) => writer.Write(isNull ? (byte)GarnetObjectType.Null : Type);
 
+        private protected static bool IsExpireConditionMet(ExpireOption expireOption, bool hasExpiration, long currentExpiration, long newExpiration)
+        {
+            if (!hasExpiration)
+                return (expireOption & (ExpireOption.XX | ExpireOption.GT)) == 0;
+
+            if ((expireOption & ExpireOption.NX) != 0)
+                return false;
+
+            if ((expireOption & ExpireOption.GT) != 0 && newExpiration <= currentExpiration)
+                return false;
+
+            return (expireOption & ExpireOption.LT) == 0 || newExpiration < currentExpiration;
+        }
+
         /// <summary>
         /// Scan the items of the collection
         /// </summary>

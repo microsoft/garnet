@@ -24,6 +24,11 @@ namespace Tsavorite.core
         private readonly bool assumeInMemory;
         private readonly bool includeValues = true;
 
+        /// <summary>Invalid records to skip before copying their fields; see <see cref="InvalidRecordScanFilter"/>.</summary>
+        private readonly InvalidRecordScanFilter invalidRecordFilter;
+
+        private readonly bool unsafeSkipLocking;
+
         private DiskLogRecord diskLogRecord;
 
         /// <summary>
@@ -40,10 +45,12 @@ namespace Tsavorite.core
         /// <param name="assumeInMemory">Provided address range is known by caller to be in memory, even if less than HeadAddress</param>
         /// <param name="logger"></param>
         /// <param name="includeValues">Whether in-memory snapshots must retain values.</param>
+        /// <param name="invalidRecordFilter">Invalid records to skip before copying their fields.</param>
         internal SpanByteScanIterator(TsavoriteKV<TStoreFunctions, TAllocator> store, AllocatorBase<TStoreFunctions, TAllocator> hlogBase,
                 long beginAddress, long endAddress, LightEpoch epoch,
                 DiskScanBufferingMode diskScanBufferingMode, InMemoryScanBufferingMode memScanBufferingMode = InMemoryScanBufferingMode.NoBuffering,
-                bool includeClosedRecords = false, bool assumeInMemory = false, ILogger logger = null, bool includeValues = true)
+                bool includeClosedRecords = false, bool assumeInMemory = false, bool unsafeSkipLocking = false, ILogger logger = null, bool includeValues = true,
+                InvalidRecordScanFilter invalidRecordFilter = InvalidRecordScanFilter.None)
             : base(beginAddress == 0 ? hlogBase.GetFirstValidLogicalAddressOnPage(0) : beginAddress, endAddress,
                 diskScanBufferingMode, memScanBufferingMode, includeClosedRecords, epoch, hlogBase.LogPageSizeBits, hlogBase._wrapper, logger: logger)
         {
@@ -51,6 +58,8 @@ namespace Tsavorite.core
             this.hlogBase = hlogBase;
             this.assumeInMemory = assumeInMemory;
             this.includeValues = includeValues;
+            this.invalidRecordFilter = invalidRecordFilter;
+            this.unsafeSkipLocking = unsafeSkipLocking;
             if (frameSize > 0)
                 frame = new BlittableFrame(frameSize, hlogBase.PageSize, hlogBase.GetDeviceSectorSize());
         }
@@ -230,7 +239,7 @@ namespace Tsavorite.core
                     nextAddress = currentAddress + allocatedSize;
 
                     var skipOnScan = !includeClosedRecords && recordInfo.SkipOnScan;
-                    if (skipOnScan || recordInfo.IsNull)
+                    if (skipOnScan || recordInfo.IsNull || invalidRecordFilter.Skips(recordInfo))
                         continue;
 
                     if (currentAddress >= headAddress || assumeInMemory)
@@ -249,8 +258,11 @@ namespace Tsavorite.core
                             var immutable = currentAddress < hlogBase.SafeReadOnlyAddress;
                             if (store is not null && !immutable && (recordInfo.Valid || recordInfo.IsSealed))
                             {
-                                var logRecord = hlogBase._wrapper.CreateLogRecord(currentAddress, physicalAddress);
-                                store.LockForScan(ref stackCtx, logRecord);
+                                if (!unsafeSkipLocking)
+                                {
+                                    var logRecord = hlogBase._wrapper.CreateLogRecord(currentAddress, physicalAddress);
+                                    store.LockForScan(ref stackCtx, logRecord);
+                                }
 
                                 // LockForScan may spin via epoch.ProtectAndDrain(), which advances this thread's localCurrentEpoch and may synchronously fire a
                                 // previously-queued OnPagesClosed action (from a concurrent ShiftHeadAddress). If HeadAddress now exceeds currentAddress, the page
@@ -261,6 +273,10 @@ namespace Tsavorite.core
                                     continue;
                                 }
                             }
+
+                            // Recheck under the scan lock: the record may have been elided since the check above.
+                            if (invalidRecordFilter.Skips(LogRecord.GetInfo(physicalAddress)))
+                                continue;
 
                             // Copy the record, or for a key-only scan just its key and metadata. Then check the copy, and remap its objectIds to the
                             // transient map.

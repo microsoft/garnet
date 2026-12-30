@@ -465,6 +465,29 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_STRING_EXCEEDS_MAX_SIZE);
             }
 
+            // Empty update value is equivalent to STRLEN behavior
+            if (value.Length == 0)
+            {
+                var status = storageApi.GET(key, out PinnedSpanByte currentValue);
+
+                switch (status)
+                {
+                    case GarnetStatus.OK:
+                        while (!RespWriteUtils.TryWriteInt32(currentValue.Length, ref dcurr, dend))
+                            SendAndReset();
+                        break;
+                    case GarnetStatus.NOTFOUND:
+                        while (!RespWriteUtils.TryWriteInt32(0, ref dcurr, dend))
+                            SendAndReset();
+                        break;
+                    case GarnetStatus.WRONGTYPE:
+                        WriteError(CmdStrings.RESP_ERR_WRONG_TYPE);
+                        break;
+                }
+
+                return true;
+            }
+
             var input = new StringInput(RespCommand.SETRANGE, ref parseState, startIdx: 1);
 
             Span<byte> outputBuffer = stackalloc byte[NumUtils.MaximumFormatInt64Length];
@@ -496,7 +519,7 @@ namespace Garnet.server
             var key = parseState.GetArgSliceByRef(0);
 
             // Validate range
-            if (!parseState.TryGetInt(1, out _) || !parseState.TryGetInt(2, out _))
+            if (!parseState.TryGetLong(1, out _) || !parseState.TryGetLong(2, out _))
             {
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
             }
@@ -1061,6 +1084,10 @@ namespace Garnet.server
                     while (!RespWriteUtils.TryWriteIntegerFromBytes(outputBuffer.Slice(0, output.Length), ref dcurr, dend))
                         SendAndReset();
                 }
+                else if ((stringOutput.OutputFlags & StringOutputFlags.OverflowError) == StringOutputFlags.OverflowError)
+                {
+                    WriteError(CmdStrings.RESP_ERR_INCR_DECR_OVERFLOW);
+                }
                 else
                 {
                     WriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
@@ -1257,8 +1284,6 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_FLUSHALL_READONLY_REPLICA);
             }
 
-            // Since Garnet currently only supports a single database,
-            // FLUSHALL and FLUSHDB share the same logic
             FlushDb(RespCommand.FLUSHALL);
 
             return true;
@@ -2101,22 +2126,40 @@ namespace Garnet.server
                 return;
             }
 
+            var dbId = activeDbId;
             if (async)
-                _ = Task.Run(() => ExecuteFlushDb(cmd, unsafeTruncateLog));
+            {
+                _ = Task.Run(() =>
+                {
+                    try
+                    {
+#if DEBUG
+                        ExceptionInjectionHelper.ResetAndWait(ExceptionInjectionType.Flush_Pause_Before_Async_Execution);
+#endif
+                        ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
+                    }
+                    catch (Exception ex)
+                    {
+                        logger?.LogError(ex, "Asynchronous {command} failed for database {databaseId}", cmd, dbId);
+                    }
+                });
+            }
+            else if (txnManager.HasDatabaseFlushLocks)
+                txnManager.FlushDatabase(cmd, unsafeTruncateLog);
             else
-                ExecuteFlushDb(cmd, unsafeTruncateLog);
+                ExecuteFlushDb(cmd, unsafeTruncateLog, dbId);
 
             logger?.LogInformation($"Running {nameof(cmd)} {{async}} {{mode}}", async ? "async" : "sync", unsafeTruncateLog ? " with unsafetruncatelog." : string.Empty);
             while (!RespWriteUtils.TryWriteDirect(CmdStrings.RESP_OK, ref dcurr, dend))
                 SendAndReset();
         }
 
-        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog)
+        void ExecuteFlushDb(RespCommand cmd, bool unsafeTruncateLog, int dbId)
         {
             switch (cmd)
             {
                 case RespCommand.FLUSHDB:
-                    storeWrapper.FlushDatabase(unsafeTruncateLog, activeDbId);
+                    storeWrapper.FlushDatabase(unsafeTruncateLog, dbId);
                     break;
                 case RespCommand.FLUSHALL:
                     storeWrapper.FlushAllDatabases(unsafeTruncateLog);

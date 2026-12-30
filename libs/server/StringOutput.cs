@@ -71,5 +71,6 @@ namespace Garnet.server
         InvalidTypeError = Error | (1 << 0),
         NaNOrInfinityError = Error | (1 << 1),
         ValueTooLargeError = Error | (1 << 2),
+        OverflowError = Error | (1 << 3),
     }
 }

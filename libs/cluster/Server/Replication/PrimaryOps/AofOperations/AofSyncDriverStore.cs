@@ -122,21 +122,20 @@ namespace Garnet.cluster
         /// </summary>
         /// <param name="role">Role of caller</param>
         /// <param name="truncateUntil">TruncateUntil address</param>
-        public void SafeTruncateAof(NodeRole role, in AofAddress truncateUntil)
+        /// <param name="truncatedUntil">Published logical truncation frontier, captured before releasing the writer lock.
+        /// Physical log reclamation may lag behind this frontier.</param>
+        public void SafeTruncateAof(NodeRole role, in AofAddress truncateUntil, out AofAddress truncatedUntil)
         {
             Debug.Assert(role == NodeRole.PRIMARY, $"{nameof(SafeTruncateAof)} should be called only by a PRIMARY node!");
             _lock.WriteLock();
-
-            if (_disposed)
-            {
-                _lock.WriteUnlock();
-                return;
-            }
 
             // Calculate min address of all iterators
             var TruncatedUntil = truncateUntil;
             try
             {
+                if (_disposed)
+                    ExceptionUtils.ThrowException(new ObjectDisposedException(nameof(AofSyncDriverStore)));
+
                 for (var i = 0; i < numDrivers; i++)
                 {
                     Debug.Assert(syncDrivers[i] != null, $"syncDriver cannot be null {nameof(SafeTruncateAof)}");
@@ -151,6 +150,7 @@ namespace Garnet.cluster
                 // NOTE: Do not need truncation based on replicationOffset because caller should always be a PRIMARY.
                 // Inform that we have logically truncatedUntil
                 this.TruncatedUntil.MonotonicUpdate(ref TruncatedUntil);
+                truncatedUntil = this.TruncatedUntil;
             }
             finally
             {
@@ -320,9 +320,10 @@ namespace Garnet.cluster
         /// <param name="remoteNodeId"></param>
         /// <param name="startAddress"></param>
         /// <param name="aofSyncDriver"></param>
+        /// <param name="attachId">Attach identity tagged onto the driver's connection names, or null for untagged connections.</param>
         /// <returns></returns>
         /// <exception cref="GarnetException"></exception>
-        public bool TryAddReplicationDriver(string remoteNodeId, ref AofAddress startAddress, out AofSyncDriver aofSyncDriver)
+        public bool TryAddReplicationDriver(string remoteNodeId, ref AofAddress startAddress, out AofSyncDriver aofSyncDriver, Guid? attachId = null)
         {
             aofSyncDriver = null;
 
@@ -345,6 +346,7 @@ namespace Garnet.cluster
                     remoteNodeId,
                     new IPEndPoint(IPAddress.Parse(address), port),
                     ref startAddress,
+                    attachId,
                     logger);
             }
             catch (Exception ex)
@@ -451,6 +453,7 @@ namespace Garnet.cluster
                         replicaNodeId,
                         new IPEndPoint(IPAddress.Parse(address), port),
                         ref startAddress,
+                        rss.attachId,
                         logger));
                 }
                 catch (Exception ex)
@@ -656,25 +659,27 @@ namespace Garnet.cluster
             PublishShippedAddresses();
         }
 
-        [Conditional("DEBUG")]
-        public void AssertDoesNotExist(string remoteNodeId)
+#if DEBUG
+        internal AofSyncDriver TryGetDriver(string remoteNodeId)
         {
             _lock.ReadLock();
             try
             {
-                if (_disposed) return;
+                if (_disposed) return null;
 
                 for (var i = 0; i < numDrivers; i++)
                 {
                     var syncDriver = syncDrivers[i];
                     if (syncDriver.RemoteNodeId == remoteNodeId)
-                        Debug.Fail($"syncDriver with {remoteNodeId} should not exist!");
+                        return syncDriver;
                 }
+                return null;
             }
             finally
             {
                 _lock.ReadUnlock();
             }
         }
+#endif
     }
 }

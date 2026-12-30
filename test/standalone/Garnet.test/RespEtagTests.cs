@@ -1034,7 +1034,11 @@ namespace Garnet.test
             {
                 exception = true;
                 var msg = ex.Message;
-                ClassicAssert.AreEqual("ERR value is not an integer or out of range.", msg);
+                // Here the INCRBY/DECRBY argument itself is out of range
+                var expectedMsg = cmd is RespCommand.INCR or RespCommand.DECR
+                    ? "ERR increment or decrement would overflow"
+                    : "ERR value is not an integer or out of range.";
+                ClassicAssert.AreEqual(expectedMsg, msg);
             }
             ClassicAssert.IsTrue(exception);
         }

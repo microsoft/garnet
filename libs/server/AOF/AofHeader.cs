@@ -184,7 +184,11 @@ namespace Garnet.server
         // ShardedChunkHeader for large values split across multiple entries. A version-4 reader masks the
         // type with 0b0011 and would misparse a chunk header as its non-chunked base type, so this bump
         // makes down-level recovery fail safe (a v4 build rejects v5 entries as an unsupported newer version).
-        internal const byte AofHeaderVersion = 5;
+        // Version 6 requires an inline, length-prefixed truncation address vector on FlushDb
+        // and FlushAll entries. Each marker applies to the database whose AOF carries it.
+        internal const byte AofHeaderVersion = 6;
+
+        internal const byte FlushTruncationAddressVersion = 6;
 
         /// <summary>
         /// Highest AOF header version this build can read/replay. Entries with a higher version were

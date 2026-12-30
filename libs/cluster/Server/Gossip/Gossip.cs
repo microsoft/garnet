@@ -229,7 +229,7 @@ namespace Garnet.cluster
 
             var primaryLinkStatus = new MetricsItem[2]
             {
-                new("master_link_status", info.connected ? "up" : "down"),
+                new("master_link_status", clusterProvider.replicationManager.IsPrimaryStreamConnected(config) ? "up" : "down"),
                 new("master_last_io_seconds_ago", info.lastIO.ToString())
             };
             return primaryLinkStatus;

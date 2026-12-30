@@ -60,6 +60,42 @@ namespace Garnet.server
         /// eXtension Binary quantized Unsigned integer 8 bits
         /// </summary>
         XBin_U8 = 7,
+
+        /// <summary>
+        /// Vectors stored as floats (32 bits). XSpherical2 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized
+        /// </summary>
+        XSpherical2 = 8,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits signed). XSpherical2_I8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized Integer 8 bits
+        /// </summary>
+        XSpherical2_I8 = 9,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits unsigned). XSpherical2_U8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 2-bit quantized Unsigned integer 8 bits
+        /// </summary>
+        XSpherical2_U8 = 10,
+
+        /// <summary>
+        /// Vectors stored as floats (32 bits). XSpherical4 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized
+        /// </summary>
+        XSpherical4 = 11,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits signed). XSpherical4_I8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized Integer 8 bits
+        /// </summary>
+        XSpherical4_I8 = 12,
+
+        /// <summary>
+        /// Vectors stored as bytes (8 bits unsigned). XSpherical4_U8 is a non-Redis extension, stands for:
+        /// eXtension Spherical 4-bit quantized Unsigned integer 8 bits
+        /// </summary>
+        XSpherical4_U8 = 13,
     }
 
     /// <summary>
@@ -245,7 +281,7 @@ namespace Garnet.server
             result = VectorManagerResult.BadParams;
             errorMsg = default;
 
-            if (reduceDims != 0 && quantizer is VectorQuantType.XNoQuant_U8 or VectorQuantType.XNoQuant_I8 or VectorQuantType.XBin_U8 or VectorQuantType.XBin_I8)
+            if (reduceDims != 0 && quantizer is VectorQuantType.XNoQuant_U8 or VectorQuantType.XNoQuant_I8 or VectorQuantType.XBin_U8 or VectorQuantType.XBin_I8 or VectorQuantType.XSpherical2_I8 or VectorQuantType.XSpherical2_U8 or VectorQuantType.XSpherical4_I8 or VectorQuantType.XSpherical4_U8)
             {
                 errorMsg = "ERR REDUCE is not supported with this quantization"u8;
                 result = VectorManagerResult.BadParams;
@@ -411,7 +447,7 @@ namespace Garnet.server
                 if (result is VectorManagerResult.OK or VectorManagerResult.Duplicate)
                 {
                     // On successful addition, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetAdd(key, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetAdd(this, key, ref input);
                 }
 
                 return GarnetStatus.OK;
@@ -443,7 +479,7 @@ namespace Garnet.server
                 if (res == VectorManagerResult.OK)
                 {
                     // On successful removal, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetRemove(key, element, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetRemove(this, key, element, ref input);
 
                     return GarnetStatus.OK;
                 }
@@ -476,7 +512,7 @@ namespace Garnet.server
                 if (vectorManager.TrySetAttribute(indexSpan, element, attribute))
                 {
                     // On successful update, we need to manually replicate the write
-                    vectorManager.ReplicateVectorSetSetAttribute(key, element, attribute, ref input, ref stringBasicContext);
+                    vectorManager.ReplicateVectorSetSetAttribute(this, key, element, attribute, ref input);
 
                     return GarnetStatus.OK;
                 }

@@ -199,13 +199,18 @@ With no option, it coordinates with the reachable primary to pause writes and wa
 This hand-off does not protect against competing promotions or provide an unconditional no-data-loss guarantee.
 When a replica receives the command with no option, it executes the following steps:
 
-1. Issue stop writes to primary.
-2. Primary replies with current replication offset after it has blocked any writes.
-3. Replica waits for its local replication offset to catch up with that of the primary.
-4. Replica takes over as new primary and bumps its local config epoch.
-5. New primary propagates configuration change through gossip.
+1. Exchange gossip with the primary and merge its latest known configuration.
+2. Issue stop writes to primary.
+3. Primary replies with current replication offset after it has blocked any writes.
+4. Replica waits for its local replication offset to catch up with that of the primary.
+5. Replica takes over as new primary and bumps its local config epoch.
+6. New primary propagates configuration change through gossip.
 
-`FORCE` and `TAKEOVER` are both accepted for Redis protocol compatibility. Both skip steps 1-3, allowing promotion
+The initial configuration exchange lets the replica learn ownership changes, such as a slot migration already
+completed on the primary, before promotion. It is not a barrier against concurrent migration or configuration
+updates still in flight. The external coordinator remains responsible for ordering conflicting topology changes.
+
+`FORCE` and `TAKEOVER` are both accepted for Redis protocol compatibility. Both skip steps 1-4, allowing promotion
 without contacting the old primary or waiting for replication catch-up. Writes not replicated to the promoted
 replica can be lost. Unlike Redis Cluster, Garnet does not perform quorum voting for default or `FORCE` failover;
 there is no voting phase for `TAKEOVER` to bypass.
