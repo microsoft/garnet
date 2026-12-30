@@ -95,6 +95,29 @@ namespace Garnet.server
             loadedAssemblies = null;
             errorMessage = default;
 
+            if (allowedExtensionPaths == null)
+            {
+                errorMessage = CmdStrings.RESP_ERR_GENERIC_MUST_DEFINE_ASSEMBLY_BINPATH;
+                return false;
+            }
+
+            bool inAllowedPath;
+            try
+            {
+                inAllowedPath = allowedExtensionPaths.Any(p => FileUtils.IsFileInDirectory(modulePath, p));
+            }
+            catch (Exception)
+            {
+                errorMessage = CmdStrings.RESP_ERR_GENERIC_GETTING_BINARY_FILES;
+                return false;
+            }
+
+            if (!inAllowedPath)
+            {
+                errorMessage = CmdStrings.RESP_ERR_GENERIC_BINARY_FILES_NOT_IN_ALLOWED_PATHS;
+                return false;
+            }
+
             // Read referenced assembly names from the module without loading it into the runtime
             AssemblyName[] referencedNames;
             try
@@ -154,7 +177,8 @@ namespace Garnet.server
                 return true;
 
             return LoadAssemblies(toLoad, allowedExtensionPaths, allowUnsignedAssemblies,
-                out loadedAssemblies, out errorMessage, ignoreAssemblyLoadErrors: true, ignorePathCheckWhenUndefined: true);
+                out loadedAssemblies, out errorMessage, ignoreAssemblyLoadErrors: true,
+                ignorePathCheckWhenUndefined: false);
         }
 
         /// <summary>
