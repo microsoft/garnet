@@ -293,7 +293,7 @@ namespace Garnet.test
         public const string certPassword = "placeholder";
 
         static X509Certificate2 clientCertificate;
-        static readonly object clientCertificateLock = new();
+        static readonly Lock clientCertificateLock = new();
 
         /// <summary>
         /// Returns the client certificate used by TLS-enabled tests, importing it from disk on first use.

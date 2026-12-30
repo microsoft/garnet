@@ -48,7 +48,7 @@ namespace Garnet.server
         /// <summary>
         /// Lock protecting the intrusive waiter list.
         /// </summary>
-        readonly object @lock = new();
+        readonly Lock @lock = new();
 
         /// <summary>
         /// Head of the intrusive sorted linked list of waiters (ascending by target sequence number).

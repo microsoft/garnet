@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Garnet.server
 {
@@ -31,7 +32,7 @@ namespace Garnet.server
         // accept, so the lock is uncontended; it guards the read-modify-write against a caller that
         // registers a listener later, because an array that lost one under-counts the population for
         // the lifetime of the process.
-        readonly object registrationLock = new();
+        readonly Lock registrationLock = new();
         volatile IConnectionSource[] sources = [];
 
         /// <summary>

@@ -40,7 +40,7 @@ namespace HdrHistogram.Utilities
     /// </remarks>
     public class WriterReaderPhaser
     {
-        private readonly object _readerLock = new object();
+        private readonly Lock _readerLock = new();
 
         private long _startEpoch = 0;
         private long _evenEndEpoch = 0;
@@ -114,7 +114,7 @@ namespace HdrHistogram.Utilities
         /// </summary>
         public void ReaderLock()
         {
-            Monitor.Enter(_readerLock);
+            _readerLock.Enter();
         }
 
         /// <summary>
@@ -122,7 +122,7 @@ namespace HdrHistogram.Utilities
         /// </summary>
         public void ReaderUnlock()
         {
-            Monitor.Exit(_readerLock);
+            _readerLock.Exit();
         }
 
 
@@ -142,7 +142,7 @@ namespace HdrHistogram.Utilities
         /// </remarks>
         public void FlipPhase(TimeSpan yieldPeriod)
         {
-            if (!Monitor.IsEntered(_readerLock))
+            if (!_readerLock.IsHeldByCurrentThread)
             {
                 throw new InvalidOperationException("FlipPhase can only be called while holding the reader lock");
             }

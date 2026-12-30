@@ -32,12 +32,12 @@ namespace Garnet.test.cluster
         struct ControllableObserverSource : IEpochObserver
         {
             readonly List<long> epochs;
-            readonly object gate;
+            readonly Lock gate;
 
             public ControllableObserverSource()
             {
                 epochs = [];
-                gate = new object();
+                gate = new();
             }
 
             public readonly int AddSession(long epoch)

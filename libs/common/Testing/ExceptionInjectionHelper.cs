@@ -14,7 +14,7 @@ namespace Garnet.common
     /// </summary>
     public static class ExceptionInjectionHelper
     {
-        static object @lock = new();
+        static readonly Lock @lock = new();
         static TaskCompletionSource<bool> update = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         /// <summary>

@@ -29,7 +29,7 @@ namespace Garnet.cluster
         }
 
         ExponentialBackoff backoff;
-        readonly object initializationSync = new();
+        readonly Lock initializationSync = new();
 
         // Version of the GOSSIP_CLIENT configuration group this node's client options were built from. Compared
         // against the live version to detect a superseding publish before the node is added to the store.

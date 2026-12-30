@@ -70,7 +70,7 @@ namespace Garnet.cluster
         TimeSpan GossipClientSwapGrace
             => TimeSpan.FromSeconds(clusterProvider.storeWrapper.runtimeConfig.GetSeconds(ServerConfigType.GOSSIP_CLIENT_SWAP_GRACE));
 
-        readonly object retireSync = new();
+        readonly Lock retireSync = new();
         readonly List<GarnetServerNode> pendingRetired = [];
         bool retireTaskActive;
         bool retireClosed;

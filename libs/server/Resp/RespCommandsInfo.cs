@@ -8,6 +8,7 @@ using System.Collections.ObjectModel;
 using System.Linq;
 using System.Numerics;
 using System.Text.Json.Serialization;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.Resp;
 using Microsoft.Extensions.Logging;
@@ -104,7 +105,7 @@ namespace Garnet.server
         private const string UnknownCommandName = "UNKNOWN";
 
         private static bool IsInitialized = false;
-        private static readonly object IsInitializedLock = new();
+        private static readonly Lock IsInitializedLock = new();
         private static IReadOnlyDictionary<string, RespCommandsInfo> AllRespCommandsInfo = null;
         private static IReadOnlyDictionary<string, RespCommandsInfo> AllRespSubCommandsInfo = null;
         private static IReadOnlyDictionary<string, RespCommandsInfo> ExternalRespCommandsInfo = null;

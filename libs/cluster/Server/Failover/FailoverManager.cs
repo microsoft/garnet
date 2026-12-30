@@ -20,7 +20,7 @@ namespace Garnet.cluster
         public volatile FailoverStatus lastFailoverStatus = FailoverStatus.NO_FAILOVER;
 
         int writePauseCount;
-        readonly object writePauseLock = new();
+        readonly Lock writePauseLock = new();
         TaskCompletionSource writesResumed;
 
         /// <summary>
