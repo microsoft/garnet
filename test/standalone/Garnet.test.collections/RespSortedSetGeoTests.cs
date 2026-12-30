@@ -160,7 +160,7 @@ namespace Garnet.test
 
             var memresponse = db.Execute("MEMORY", "USAGE", "cities");
             var actualValue = ResultType.Integer == memresponse.Resp2Type ? int.Parse(memresponse.ToString()) : -1;
-            var expectedResponse = 3984;
+            var expectedResponse = 3968;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -204,7 +204,7 @@ namespace Garnet.test
 
             var memresponse = db.Execute("MEMORY", "USAGE", "Sicily");
             var actualValue = ResultType.Integer == memresponse.Resp2Type ? Int32.Parse(memresponse.ToString()) : -1;
-            var expectedResponse = 384;
+            var expectedResponse = 368;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             db.GeoAdd(new RedisKey("SecondKey"), 13.361389, 38.115556, new RedisValue("Palermo"));
@@ -214,7 +214,7 @@ namespace Garnet.test
 
             memresponse = db.Execute("MEMORY", "USAGE", "SecondKey");
             actualValue = ResultType.Integer == memresponse.Resp2Type ? Int32.Parse(memresponse.ToString()) : -1;
-            expectedResponse = 392;
+            expectedResponse = 376;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var responseHash = db.GeoHash(new RedisKey("SecondKey"), ["Palermo"]);
@@ -223,7 +223,7 @@ namespace Garnet.test
 
             memresponse = db.Execute("MEMORY", "USAGE", "SecondKey");
             actualValue = ResultType.Integer == memresponse.Resp2Type ? Int32.Parse(memresponse.ToString()) : -1;
-            expectedResponse = 392;
+            expectedResponse = 376;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -452,6 +452,152 @@ namespace Garnet.test
 
             actualValues = db.SortedSetRangeByScoreWithScores(destinationKey);
             ClassicAssert.AreEqual(0, actualValues.Length);
+        }
+
+        [Test]
+        [TestCase("World")]
+        [TestCase("City")]
+        [TestCase("Poles")]
+        [TestCase("180thMeridian")]
+        [TestCase("GridBorders")]
+        public void GeoSearchFindsEveryMemberInArea(string location)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = new RedisKey("points");
+            var random = new Random(42);
+
+            var entries = Enumerable.Range(0, 2000).Select(i =>
+            {
+                var (lon, lat) = NextPoint();
+                return new GeoEntry(lon, lat, $"p{i}");
+            }).ToArray();
+            db.GeoAdd(key, entries);
+
+            // The order of the sorted set, with the positions that the server works with
+            var members = entries
+                .Select(e => (Name: (string)e.Member, Score: GeoHash.GeoToLongValue(e.Latitude, e.Longitude)))
+                .OrderBy(m => m.Score).ThenBy(m => m.Name, StringComparer.Ordinal)
+                .Select(m => (m.Name, Position: GeoHash.GetCoordinatesFromLong(m.Score)))
+                .ToArray();
+
+            var found = 0;
+            for (var i = 0; i < 500; i++)
+            {
+                var (lon, lat) = i % 4 == 0 ? (random.Next(-180, 181), random.Next(-90, 91)) : NextPoint();
+                var width = NextSize();
+                var height = NextSize();
+                double distance = 0;
+
+                var expected = members
+                    .Where(m => GeoHash.IsPointWithinRadius(width, lat, lon, m.Position.Latitude, m.Position.Longitude, ref distance))
+                    .Select(m => m.Name).ToArray();
+                Check(expected, "BYRADIUS", width, "m");
+                found += expected.Length;
+
+                expected = members
+                    .Where(m => GeoHash.GetDistanceWhenInRectangle(width, height, lat, lon, m.Position.Latitude, m.Position.Longitude, ref distance))
+                    .Select(m => m.Name).ToArray();
+                Check(expected, "BYBOX", width, height, "m");
+                found += expected.Length;
+
+                void Check(string[] expected, params object[] shape)
+                {
+                    object[] search = [key, "FROMLONLAT", lon, lat, .. shape];
+                    var description = string.Join(' ', search);
+                    CollectionAssert.AreEqual(expected, (string[])db.Execute("GEOSEARCH", search), description);
+                    CollectionAssert.AreEqual(expected.Take(3), (string[])db.Execute("GEOSEARCH", [.. search, "COUNT", 3, "ANY"]), description);
+                }
+            }
+            ClassicAssert.Greater(found, 1000);
+
+            (double Longitude, double Latitude) NextPoint()
+            {
+                var (lon, lat) = location switch
+                {
+                    "City" => (-74 + random.NextDouble(), 40 + random.NextDouble()),
+                    "Poles" => (random.NextDouble() * 360 - 180, (random.Next(2) * 2 - 1) * (90 - random.NextDouble() * random.NextDouble())),
+                    "180thMeridian" => ((random.Next(2) * 2 - 1) * (180 - random.NextDouble()), -17 + random.NextDouble()),
+                    // Up to 1e-6 degrees (0.1 m) from the corners of 16 x 16 cells
+                    "GridBorders" => (random.Next(17) * 22.5 - 180 + (random.NextDouble() - 0.5) * 2e-6, random.Next(17) * 11.25 - 90 + (random.NextDouble() - 0.5) * 2e-6),
+                    _ => (random.NextDouble() * 360 - 180, random.NextDouble() * 180 - 90)
+                };
+                return (Math.Clamp(lon, -180, 180), Math.Clamp(lat, -90, 90));
+            }
+
+            // From 0.1 m to more than the way around the world
+            double NextSize() => Math.Pow(10, random.NextDouble() * 9 - 1);
+        }
+
+        [Test]
+        public void GeoSearchFindsMemberOnEdgeOfBoxNearPole()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = new RedisKey("points");
+            var random = new Random(42);
+
+            // In the grid cell next to the pole, just east of longitude 0
+            db.GeoAdd(key, 0, 90, "Member");
+            var (lat, lon) = GeoHash.GetCoordinatesFromLong(GeoHash.GeoToLongValue(90, 0));
+
+            for (var i = 0; i < 1000; i++)
+            {
+                // Boxes that have the member exactly on their corner, where rounding decides
+                var centerLat = lat - 45.1 - (random.NextDouble() * 22);
+                var centerLon = lon - 90.1 - (random.NextDouble() * 44);
+                var width = 2 * GeoHash.Distance(lat, lon, lat, centerLon);
+                var height = 2 * GeoHash.Distance(lat, lon, centerLat, lon);
+
+                object[] search = [key, "FROMLONLAT", centerLon, centerLat, "BYBOX", width, height, "m"];
+                ClassicAssert.AreEqual(new[] { "Member" }, (string[])db.Execute("GEOSEARCH", search), string.Join(' ', search));
+            }
+        }
+
+        [Test]
+        public void GeoSearchDoesNotFindMemberOnOppositeSide()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = new RedisKey("points");
+            var random = new Random(42);
+
+            // Rounding can make the distance to the opposite point NaN, which no radius excludes. Only the search ranges do.
+            double memberLat, memberLon, lat, lon, distance = 0;
+            var tries = 0;
+            do
+            {
+                (memberLat, memberLon) = GeoHash.GetCoordinatesFromLong(random.NextInt64(1L << GeoHash.BitsOfPrecision));
+                lat = -memberLat + (random.NextDouble() * 1e-9);
+                lon = memberLon > 0 ? memberLon - 180 : memberLon + 180;
+            } while (!GeoHash.IsPointWithinRadius(1, lat, lon, memberLat, memberLon, ref distance) && ++tries < 1_000_000);
+
+            db.GeoAdd(key, memberLon, memberLat, "Member");
+            ClassicAssert.IsEmpty((string[])db.Execute("GEOSEARCH", key, "FROMLONLAT", lon, lat, "BYRADIUS", 1, "m"));
+        }
+
+        [Test]
+        public void GeoSearchFindsMembersWithScoresOutsideGeoHashRange()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = new RedisKey("points");
+
+            // Only the low 52 bits of a score are used as the position
+            const long EndOfGeoHashes = 1L << GeoHash.BitsOfPrecision;
+            var score = GeoHash.GeoToLongValue(latitude: -90, longitude: -180);
+            ClassicAssert.AreEqual(0, score);
+            db.SortedSetAdd(key, "Inside", score);
+            ClassicAssert.AreEqual(new[] { "Inside" }, Search());
+
+            db.SortedSetAdd(key, "Above", score + EndOfGeoHashes);
+            ClassicAssert.AreEqual(new[] { "Inside", "Above" }, Search());
+
+            db.SortedSetRemove(key, "Above");
+            db.SortedSetAdd(key, "Below", score - EndOfGeoHashes);
+            ClassicAssert.AreEqual(new[] { "Below", "Inside" }, Search());
+
+            string[] Search() => (string[])db.Execute("GEOSEARCH", key, "FROMLONLAT", -180, -90, "BYRADIUS", 1, "km");
         }
 
         //end region of SE tests

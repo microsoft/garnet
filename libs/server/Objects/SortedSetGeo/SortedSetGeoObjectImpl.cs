@@ -23,7 +23,6 @@ namespace Garnet.server
             public Byte[] Member;
             public double Distance;
             public long GeoHash;
-            public string GeoHashCode;
             public (double Latitude, double Longitude) Coordinates;
         }
 
@@ -167,6 +166,35 @@ namespace Garnet.server
             }
         }
 
+        /// <summary>
+        /// Gets the members that can be in the search area, in the order of the sorted set.
+        /// Returns the sorted set itself if all of them have to be checked.
+        /// </summary>
+        private IEnumerable<(double Score, byte[] Element)> GetGeoSearchCandidates(ref GeoSearchOptions opts)
+        {
+            // ZADD can store scores that are not geohashes. Only their low bits are used as the position, so they can be anywhere.
+            const long EndOfGeoHashes = 1L << server.GeoHash.BitsOfPrecision;
+            if (!(sortedSet.Min.Score >= 0 && sortedSet.Max.Score < EndOfGeoHashes))
+                return sortedSet;
+
+            var isBox = opts.searchType == GeoSearchType.ByBox;
+            var ranges = new (long Start, long End)[server.GeoHash.MaxSearchRanges];
+            var count = server.GeoHash.GetSearchRanges(
+                opts.lat, opts.lon,
+                server.GeoHash.ConvertValueToMeters(isBox ? opts.boxWidth / 2 : opts.radius, opts.unit),
+                server.GeoHash.ConvertValueToMeters(isBox ? opts.boxHeight / 2 : opts.radius, opts.unit),
+                ranges);
+
+            if (ranges[0] == (0, EndOfGeoHashes))
+                return sortedSet;
+
+            return ranges.Take(count).SelectMany(range =>
+            {
+                var (first, last) = GetScoreRange(range.Start, range.End, minExclusive: false, maxExclusive: true);
+                return sortedSet.GetRange(first, last - first);
+            });
+        }
+
         internal void GeoSearch(ref ObjectInput input,
                                 ref SpanByteAndMemory spam,
                                 byte respProtocolVersion,
@@ -190,12 +218,14 @@ namespace Garnet.server
             }
 
             // Get the results
+            var candidates = GetGeoSearchCandidates(ref opts);
             var responseData = new List<GeoSearchData>(
+                candidates != sortedSet ? 0 :
                 opts.withCountAny && opts.countValue > 0 && opts.countValue < sortedSet.Count ?
                 opts.countValue :
                 sortedSet.Count);
 
-            foreach (var point in sortedSet)
+            foreach (var point in candidates)
             {
                 var coorInItem = server.GeoHash.GetCoordinatesFromLong((long)point.Score);
                 double distance = 0;
@@ -226,8 +256,7 @@ namespace Garnet.server
                     Member = point.Element,
                     Distance = distance,
                     GeoHash = (long)point.Score,
-                    GeoHashCode = server.GeoHash.GetGeoHashCode((long)point.Score),
-                    Coordinates = server.GeoHash.GetCoordinatesFromLong((long)point.Score)
+                    Coordinates = coorInItem
                 });
 
                 if (opts.withCountAny && (responseData.Count == opts.countValue))
@@ -254,7 +283,7 @@ namespace Garnet.server
                     innerArrayLength++;
                 }
 
-                var q = responseData.AsQueryable();
+                IEnumerable<GeoSearchData> q = responseData;
                 switch (opts.sort)
                 {
                     case GeoOrder.Descending:

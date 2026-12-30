@@ -20,7 +20,7 @@ namespace Tsavorite.core
         public const int ListEntryOverhead = 48;
 
         /// <summary>.Net object overhead for sorted set</summary>
-        public const int SortedSetOverhead = 48;
+        public const int SortedSetOverhead = 32;
 
         /// <summary>.Net object avg. overhead for holding a sorted set entry</summary>
         public const int SortedSetEntryOverhead = 48;
