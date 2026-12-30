@@ -172,6 +172,7 @@ namespace Garnet.test
         {
             StartServer(sublogCount, replayTaskCount);
             var persistedDbId = swapBeforeFlush ? 1 : 0;
+            var flushedDbId = swapBeforeFlush ? 0 : 1;
             AofAddress boundary;
             using (var client = TestUtils.CreateRequest(countResponseType: CountResponseType.Bytes))
             {
@@ -184,16 +185,17 @@ namespace Garnet.test
                 Assert.That(await wrapper.TakeCheckpointAsync(background: false), Is.EqualTo(CheckpointStatus.Success));
                 Assert.That(wrapper.TryGetOrAddDatabase(persistedDbId, out var database, out _), Is.True);
                 var log = database.AppendOnlyFile.Log;
-                boundary = log.TailAddress;
 
                 Assert.That(client.Execute("SELECT 0", 5), Is.EqualTo("+OK\r\n"));
                 if (swapBeforeFlush)
                     Assert.That(client.Execute("SWAPDB 0 1", 5), Is.EqualTo("+OK\r\n"));
+
+                // SWAPDB records each database's new label in its AOF, so the flush's boundary is the tail after that record.
+                boundary = log.TailAddress;
                 Assert.That(client.Execute("FLUSHDB SYNC", 5), Is.EqualTo("+OK\r\n"));
                 if (!swapBeforeFlush)
                     Assert.That(client.Execute("SWAPDB 0 1", 5), Is.EqualTo("+OK\r\n"));
 
-                var flushedDbId = swapBeforeFlush ? 0 : 1;
                 Assert.That(client.Execute($"SELECT {flushedDbId}", 5), Is.EqualTo("+OK\r\n"));
                 Assert.That(client.Execute("EXISTS before", 4), Is.EqualTo(":0\r\n"));
                 Assert.That(client.Execute("SET after flushed", 5), Is.EqualTo("+OK\r\n"));
@@ -210,14 +212,14 @@ namespace Garnet.test
                 server = null;
                 StartServer(sublogCount, replayTaskCount, recover: true);
                 using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
-                // Recovery opens each persisted AOF by its original ID, independently of the live SWAPDB mapping.
-                var flushed = redis.GetDatabase(persistedDbId);
-                var untouched = redis.GetDatabase(1 - persistedDbId);
+                // Recovery restores the labels SWAPDB recorded in the AOFs, so the flushed store comes back as the database it was flushed through.
+                var flushed = redis.GetDatabase(flushedDbId);
+                var untouched = redis.GetDatabase(1 - flushedDbId);
                 Assert.That(flushed.KeyExists("before"), Is.False);
                 Assert.That(flushed.StringGet("after").ToString(), Is.EqualTo("flushed"));
                 Assert.That(untouched.StringGet("before").ToString(), Is.EqualTo($"db{1 - persistedDbId}"));
                 Assert.That(untouched.StringGet("after").ToString(), Is.EqualTo("untouched"));
-                Assert.That(server.Provider.StoreWrapper.TryGetOrAddDatabase(persistedDbId, out var database, out _), Is.True);
+                Assert.That(server.Provider.StoreWrapper.TryGetOrAddDatabase(flushedDbId, out var database, out _), Is.True);
                 Assert.That(database.AppendOnlyFile.Log.BeginAddress.Equals(boundary), Is.True);
             }
         }

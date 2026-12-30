@@ -443,6 +443,17 @@ namespace Garnet.server
             else
                 log.TruncateUntil(boundary);
             log.EnqueueSafeFlushAOF(entryType, unsafeTruncateLog, db.Id, boundary);
+            OnDatabaseFlushJournaled(db);
+        }
+
+        /// <summary>
+        /// Called after a flush has truncated a database's AOF and recorded the flush in it, while the caller still holds the
+        /// database's flush lock. The truncation removes every record below the flush, so a manager that records other state
+        /// in the AOF records it again here.
+        /// </summary>
+        /// <param name="db">Database that was flushed.</param>
+        protected virtual void OnDatabaseFlushJournaled(GarnetDatabase db)
+        {
         }
 
         void IDatabaseManager.FlushDatabaseUnderLock(GarnetDatabase db, bool unsafeTruncateLog, AofEntryType entryType)
