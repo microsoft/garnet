@@ -367,7 +367,7 @@ namespace Tsavorite.core
         {
             OperationStatus status;
             do
-                status = store.InternalModifiedBitOperation(key, out _);
+                status = store.InternalResetModified<TKey, TInput, TOutput, TContext, TSessionFunctionsWrapper>(key, sessionFunctions);
             while (store.HandleImmediateNonPendingRetryStatus<TInput, TOutput, TContext, TSessionFunctionsWrapper>(status, sessionFunctions));
         }
 
@@ -392,7 +392,7 @@ namespace Tsavorite.core
             RecordInfo modifiedInfo;
             OperationStatus status;
             do
-                status = store.InternalModifiedBitOperation(key, out modifiedInfo, false);
+                status = store.InternalCheckModified(key, out modifiedInfo);
             while (store.HandleImmediateNonPendingRetryStatus<TInput, TOutput, TContext, TSessionFunctionsWrapper>(status, sessionFunctions));
             return modifiedInfo.Modified;
         }

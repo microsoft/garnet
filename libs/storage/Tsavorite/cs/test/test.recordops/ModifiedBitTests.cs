@@ -3,6 +3,8 @@
 
 using System;
 using System.IO;
+using System.Threading;
+using System.Threading.Tasks;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using Tsavorite.core;
@@ -121,6 +123,103 @@ namespace Tsavorite.test.ModifiedBit
             AssertLockandModified(lContext, key, xlock: false, slock: false, modified: false);
             lContext.EndTransaction();
         }
+
+        /// <summary>Pauses in the in-place update callbacks, which run before Tsavorite sets the record's modified bit.</summary>
+        sealed class PausingInPlaceFunctions : SimpleIntSimpleFunctions
+        {
+            internal readonly ManualResetEventSlim reached = new();
+            internal readonly ManualResetEventSlim resume = new();
+
+            void Pause()
+            {
+                reached.Set();
+                _ = resume.Wait(TimeSpan.FromSeconds(30));
+            }
+
+            public override bool InPlaceWriter(ref LogRecord logRecord, ref int input, ReadOnlySpan<byte> srcValue, ref int output, ref UpsertInfo upsertInfo)
+            {
+                Pause();
+                return base.InPlaceWriter(ref logRecord, ref input, srcValue, ref output, ref upsertInfo);
+            }
+
+            public override bool InPlaceUpdater(ref LogRecord logRecord, ref int input, ref int output, ref RMWInfo rmwInfo)
+            {
+                Pause();
+                return base.InPlaceUpdater(ref logRecord, ref input, ref output, ref rmwInfo);
+            }
+        }
+
+        [Test]
+        [Category(ModifiedBitTestCategory), Category(SmokeTestCategory)]
+        public void ResetModifiedWaitsForInPlaceUpdate([Values(UpdateOp.Upsert, UpdateOp.RMW)] UpdateOp updateOp)
+        {
+            Populate();
+            const int key = NumRecords - 500;
+
+            var functions = new PausingInPlaceFunctions();
+            using var writerSession = store.NewSession<TestSpanByteKey, int, int, Empty, PausingInPlaceFunctions>(functions);
+
+            var writer = Task.Factory.StartNew(() =>
+            {
+                int writerKey = key, value = 14;
+                var writerContext = writerSession.BasicContext;
+                var spanByteKey = TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref writerKey));
+                _ = updateOp == UpdateOp.Upsert
+                    ? writerContext.Upsert(spanByteKey, SpanByte.FromPinnedVariable(ref value))
+                    : writerContext.RMW(spanByteKey, ref value);
+            }, TaskCreationOptions.LongRunning);
+
+            Task reset;
+            try
+            {
+                ClassicAssert.IsTrue(functions.reached.Wait(TimeSpan.FromSeconds(30)), "The writer did not reach its in-place update");
+                reset = Task.Factory.StartNew(() => ResetModified(key), TaskCreationOptions.LongRunning);
+                ClassicAssert.IsFalse(reset.Wait(TimeSpan.FromMilliseconds(250)), "The reset did not wait for the in-place update");
+            }
+            finally
+            {
+                functions.resume.Set();
+            }
+
+            ClassicAssert.IsTrue(Task.WaitAll([writer, reset], TimeSpan.FromSeconds(30)));
+            AssertLockandModified(session, key, xlock: false, slock: false, modified: false);
+        }
+
+        [Test]
+        [Category(ModifiedBitTestCategory), Category(SmokeTestCategory)]
+        public void ResetModifiedWhileAnotherSessionHoldsLock([Values(LockType.Shared, LockType.Exclusive)] LockType lockType)
+        {
+            Populate();
+            int key = NumRecords - 500;
+
+            using var lockSession = store.NewSession<TestSpanByteKey, int, int, Empty, SimpleIntSimpleFunctions>(new SimpleIntSimpleFunctions());
+            var lContext = lockSession.TransactionalContext;
+            lContext.BeginTransaction();
+            var keyVec = new[] { new FixedLengthTransactionalKeyStruct(SpanByte.FromPinnedVariable(ref key), lockType, lContext) };
+            lContext.Lock(keyVec);
+
+            Task reset;
+            try
+            {
+                reset = Task.Factory.StartNew(() => ResetModified(NumRecords - 500), TaskCreationOptions.LongRunning);
+
+                // A shared lock does not block the reset; an exclusive one does, until it is released.
+                if (lockType == LockType.Shared)
+                    ClassicAssert.IsTrue(reset.Wait(TimeSpan.FromSeconds(30)));
+                else
+                    ClassicAssert.IsFalse(reset.Wait(TimeSpan.FromMilliseconds(250)), "The reset did not wait for the exclusive lock");
+            }
+            finally
+            {
+                lContext.Unlock(keyVec);
+                lContext.EndTransaction();
+            }
+
+            ClassicAssert.IsTrue(reset.Wait(TimeSpan.FromSeconds(30)));
+            AssertLockandModified(session, key, xlock: false, slock: false, modified: false);
+        }
+
+        void ResetModified(int key) => bContext.ResetModified(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
 
         [Test]
         [Category(ModifiedBitTestCategory), Category(SmokeTestCategory)]

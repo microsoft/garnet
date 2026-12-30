@@ -498,12 +498,13 @@ namespace Garnet.server
         {
             watchContainer.AddWatch(key);
 
-            // Release context
+            // The transaction has not locked its keys yet, so use the basic contexts: they lock the key's bucket for the reset, which
+            // must not interleave with an in-place writer.
             if ((storeTypes & TransactionStoreTypes.Main) == TransactionStoreTypes.Main)
-                stringTransactionalContext.ResetModified((FixedSpanByteKey)key);
+                stringBasicContext.ResetModified((FixedSpanByteKey)key);
             if ((storeTypes & TransactionStoreTypes.Object) == TransactionStoreTypes.Object && !objectBasicContext.IsNull)
-                objectTransactionalContext.ResetModified((FixedSpanByteKey)key);
-            unifiedTransactionalContext.ResetModified((FixedSpanByteKey)key);
+                objectBasicContext.ResetModified((FixedSpanByteKey)key);
+            unifiedBasicContext.ResetModified((FixedSpanByteKey)key);
         }
 
         internal void AddTransactionStoreTypes(TransactionStoreTypes transactionStoreTypes)
