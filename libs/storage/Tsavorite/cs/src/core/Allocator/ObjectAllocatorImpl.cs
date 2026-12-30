@@ -456,6 +456,11 @@ namespace Tsavorite.core
                 if (heapSize != 0)
                     logSizeTracker?.IncrementSize(-heapSize);
 
+                // The head can stop part-way through a page, and the page's ObjectIdMap is cleared only once the whole page is freed. Until then an
+                // evicted record's objects would stay alive although the size tracker no longer counts them, so release them now.
+                if (!isRecovery && stopAddress < pageEndAddress)
+                    logRecord.ClearHeapFields(clearKey: true);
+
                 address += allocatedSize;
             }
         }
