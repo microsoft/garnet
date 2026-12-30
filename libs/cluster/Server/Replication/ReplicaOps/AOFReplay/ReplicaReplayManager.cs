@@ -51,6 +51,13 @@ namespace Garnet.cluster
             }
         }
 
+        long maxObservedSequenceNumber;
+
+        /// <summary>
+        /// Highest sequence number any replay processor of this replica has seen, including operations not applied
+        /// </summary>
+        public long MaxObservedSequenceNumber => Math.Max(maxObservedSequenceNumber, aofProcessor.MaxObservedSequenceNumber);
+
         /// <summary>
         /// Resets the state of the replica replay driver store
         /// </summary>
@@ -61,6 +68,9 @@ namespace Garnet.cluster
                 ObjectDisposedException.ThrowIf(_disposed, this);
                 ReplicaReplayDriverStore?.Dispose();
                 AsyncUtils.BlockingWait(clusterProvider.storeWrapper.SuspendReplicaOnlyTasksAsync());
+                // Save the highest sequence number the old processor has seen, including buffered operations it did not apply.
+                // The new processor starts without it, and those records are still in the log.
+                maxObservedSequenceNumber = Math.Max(maxObservedSequenceNumber, aofProcessor.MaxObservedSequenceNumber);
                 // A new replay generation cannot inherit failed barriers or buffered transactions.
                 aofProcessor.Dispose();
                 var replayDriverStore = new ReplicaReplayDriverStore(clusterProvider, logger);

@@ -294,6 +294,7 @@ namespace Garnet.server
             try
             {
                 var res = ReplayDatabaseAOF(aofProcessor, defaultDatabase, untilAddress);
+                aofProcessor.EndDatabaseReplay(defaultDatabase);
 
                 // Wait for Vector Sets to catch up before declaring us "recovered"
                 defaultDatabase.VectorManager?.WaitForQuiescence();

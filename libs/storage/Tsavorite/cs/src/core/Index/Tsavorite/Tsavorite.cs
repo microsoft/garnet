@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -170,6 +171,10 @@ namespace Tsavorite.core
         public LogAccessor<TStoreFunctions, TAllocator> ReadCache { get; }
 
         int maxSessionID;
+
+        /// <summary>Session IDs that <see cref="maxSessionID"/> passes over; replaced as a whole, never modified.</summary>
+        volatile FrozenSet<int> reservedSessionIds = [];
+        readonly object reservedSessionIdsLock = new();
 
         internal readonly OverflowBucketLockTable<TStoreFunctions, TAllocator> LockTable;
 

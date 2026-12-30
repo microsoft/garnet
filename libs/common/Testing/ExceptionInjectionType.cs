@@ -224,6 +224,10 @@ namespace Garnet.common
         /// </summary>
         Aof_Pause_After_TxnStart,
         /// <summary>
+        /// Pause a transaction after its operations are logged and before its TxnCommit record
+        /// </summary>
+        Aof_Pause_Before_TxnCommit,
+        /// <summary>
         /// Server network sender: pause a send completion that frees a slot for a waiting send, after it has
         /// decremented the send count and before it releases the waiter.
         /// </summary>

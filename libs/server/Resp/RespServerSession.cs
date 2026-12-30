@@ -1473,6 +1473,40 @@ namespace Garnet.server
         public bool TryKill()
         => networkSender.TryClose();
 
+        /// <summary>
+        /// Whether a storage session of this connection has a session ID that its store has reserved.
+        /// </summary>
+        /// <param name="sessionId">The reserved session ID</param>
+        internal bool HoldsReservedSessionId(out int sessionId)
+        {
+            foreach (var databaseSession in GetDatabaseSessionsSnapshot())
+            {
+                if (HoldsReservedSessionId(databaseSession, out sessionId))
+                    return true;
+            }
+
+            sessionId = 0;
+            return consistentReadDBSession != null && HoldsReservedSessionId(consistentReadDBSession, out sessionId);
+        }
+
+        /// <summary>
+        /// Closes this connection if one of its storage sessions has a reserved session ID.
+        /// </summary>
+        /// <param name="sessionId">The reserved session ID</param>
+        /// <param name="endpoint">The remote endpoint of the connection</param>
+        /// <returns>True if this call closed the connection</returns>
+        internal bool TryKillIfHoldingReservedSessionId(out int sessionId, out string endpoint)
+        {
+            endpoint = networkSender.RemoteEndpointName;
+            return HoldsReservedSessionId(out sessionId) && TryKill();
+        }
+
+        bool HoldsReservedSessionId(GarnetDatabaseSession databaseSession, out int sessionId)
+        {
+            sessionId = databaseSession.StorageSession.SessionID;
+            return storeWrapper.TryGetDatabase(databaseSession.Id, out var database) && database.Store.IsSessionIdReserved(sessionId);
+        }
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private unsafe bool Write(ref Status s, ref byte* dst, int length)
         {

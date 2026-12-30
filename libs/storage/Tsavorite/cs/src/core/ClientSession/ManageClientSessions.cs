@@ -2,7 +2,9 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Frozen;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading;
 
 namespace Tsavorite.core
@@ -35,7 +37,7 @@ namespace Tsavorite.core
             if (functions == null)
                 throw new ArgumentNullException(nameof(functions));
 
-            var sessionID = sessionIdOverride ?? Interlocked.Increment(ref maxSessionID);
+            var sessionID = sessionIdOverride ?? NextSessionID();
             var ctx = new TsavoriteExecutionContext<TInput, TOutput, TContext>(sessionID);
             ctx.MergeReadCopyOptions(ReadCopyOptions, readCopyOptions);
             ctx.InitialIORecordSize = initialIORecordSize;
@@ -46,6 +48,39 @@ namespace Tsavorite.core
                 _ = _activeSessions.TryAdd(session, new SessionInfo { session = session, isActive = true });
             }
             return session;
+        }
+
+        /// <summary>
+        /// Keep the given IDs from being assigned to new sessions, in addition to any reserved earlier. For IDs that a log
+        /// still refers to, such as those of transactions that were never committed or aborted.
+        /// </summary>
+        /// <param name="sessionIds">Session IDs to reserve</param>
+        public void ReserveSessionIds(IEnumerable<int> sessionIds)
+        {
+            lock (reservedSessionIdsLock)
+                reservedSessionIds = reservedSessionIds.Concat(sessionIds).ToFrozenSet();
+        }
+
+        /// <summary>Whether the session ID is reserved, so that it is never assigned to a new session.</summary>
+        /// <param name="sessionId">Session ID</param>
+        public bool IsSessionIdReserved(int sessionId) => reservedSessionIds.Contains(sessionId);
+
+        /// <summary>Make all reserved session IDs assignable again. For tests.</summary>
+        internal void ClearReservedSessionIds()
+        {
+            lock (reservedSessionIdsLock)
+                reservedSessionIds = [];
+        }
+
+        int NextSessionID()
+        {
+            int sessionID;
+            do
+            {
+                sessionID = Interlocked.Increment(ref maxSessionID);
+            }
+            while (reservedSessionIds.Contains(sessionID));
+            return sessionID;
         }
 
         /// <summary>

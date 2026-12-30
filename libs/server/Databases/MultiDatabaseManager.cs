@@ -505,6 +505,7 @@ namespace Garnet.server
                     var db = databasesMapSnapshot[dbId];
 
                     var offset = ReplayDatabaseAOF(aofProcessor, db, dbId == 0 ? untilAddress : AppendOnlyFile.InvalidAofAddress);
+                    aofProcessor.EndDatabaseReplay(db);
                     if (dbId == 0) replicationOffset = offset;
 
                     // Wait for Vector Sets to catch up before declaring us "recovered"

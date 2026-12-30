@@ -294,6 +294,12 @@ namespace Garnet.cluster
                 _ = await clusterProvider.BumpAndWaitForEpochTransitionAsync(cts.Token).ConfigureAwait(false);
                 cts.Token.ThrowIfCancellationRequested();
 
+                // Reset replay and reserve the session IDs of the incomplete transactions the old primary left.
+                // Close any connections that have a session ID already in use. This is before the role changes,
+                // so that no write arrives sooner.
+                clusterProvider.replicationManager.ResetReplicaReplayDriverStore();
+                _ = clusterProvider.storeWrapper.CloseConnectionsHoldingReservedSessionIds();
+
                 // Take over slots from old primary
                 if (!clusterProvider.clusterManager.TryTakeOverForPrimary())
                 {
@@ -310,7 +316,7 @@ namespace Garnet.cluster
                 // Update sequence number generator for sharded log if needed
                 if (clusterProvider.serverOptions.AofPhysicalSublogCount > 1)
                 {
-                    clusterProvider.storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator();
+                    clusterProvider.storeWrapper.appendOnlyFile.ResetSequenceNumberGenerator(clusterProvider.replicationManager.MaxObservedSequenceNumber);
                 }
 
                 // Initialize checkpoint history
