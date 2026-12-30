@@ -50,5 +50,15 @@ namespace Garnet.server
         /// </remarks>
         internal void IncrementVersion(long keyHash)
             => Interlocked.Increment(ref map[keyHash & sizeMask]);
+
+        /// <summary>
+        /// Increment the version of every slot
+        /// Call after flushing the database
+        /// </summary>
+        internal void IncrementAllVersions()
+        {
+            for (var i = 0; i < map.Length; i++)
+                Interlocked.Increment(ref map[i]);
+        }
     }
 }

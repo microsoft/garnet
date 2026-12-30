@@ -751,6 +751,44 @@ namespace Garnet.test
                 CollectionAssert.AreEqual(new[] { "PONG" }, results);
         }
 
+        [Test]
+        public async Task FlushUpdatesWatch([Values("FLUSHDB", "FLUSHALL")] string command)
+        {
+            using var writer = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            using var client = TestUtils.GetGarnetClientSession();
+            client.Connect();
+            var db = writer.GetDatabase(0);
+            db.StringSet("key", "old");
+
+            await client.ExecuteAsync("WATCH", "key");
+            ClassicAssert.AreEqual("OK", (string)db.Execute(command, "SYNC"));
+
+            await client.ExecuteAsync("MULTI");
+            await client.ExecuteAsync("SET", "key", "new");
+            var results = await client.ExecuteForArrayAsync("EXEC");
+            ClassicAssert.IsNull(results);
+            ClassicAssert.IsFalse(db.KeyExists("key"));
+        }
+
+        [Test]
+        public async Task FlushOtherDbDoesNotUpdateWatch()
+        {
+            using var writer = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            using var client = TestUtils.GetGarnetClientSession();
+            client.Connect();
+            var db = writer.GetDatabase(0);
+            db.StringSet("key", "old");
+
+            await client.ExecuteAsync("WATCH", "key");
+            ClassicAssert.AreEqual("OK", (string)writer.GetDatabase(1).Execute("FLUSHDB", "SYNC"));
+
+            await client.ExecuteAsync("MULTI");
+            await client.ExecuteAsync("SET", "key", "new");
+            var results = await client.ExecuteForArrayAsync("EXEC");
+            CollectionAssert.AreEqual(new[] { "OK" }, results);
+            ClassicAssert.AreEqual("new", (string)db.StringGet("key"));
+        }
+
         [TestCase("DELIFEQ", ExistOptions.IFEQ)]
         [TestCase("DELEX", ExistOptions.IFEQ)]
         [TestCase("DELEX", ExistOptions.IFNE)]
