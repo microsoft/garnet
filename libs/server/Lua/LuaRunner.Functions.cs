@@ -226,7 +226,8 @@ namespace Garnet.server
                 {
                     ref var key = ref parseState.GetArgSliceByRef(offset);
 
-                    if (txnMode)
+                    // EXEC already locked the keys of a script in a transaction
+                    if (txnMode && !preambleOuterSession.IsTransactionRunning)
                     {
                         txnKeyEntries.AddKey(key, LockType.Exclusive);
                     }
@@ -323,7 +324,7 @@ namespace Garnet.server
         /// Entry point for redis.call method from a Lua script (non-transactional mode)
         /// </summary>
         public int GarnetCall(nint luaStatePtr)
-        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi, inTransaction: false);
+        => ProcessCommandFromScripting(luaStatePtr, ref respServerSession.basicGarnetApi, inTransaction: respServerSession.TransactionOwner != null);
 
         /// <summary>
         /// Registers a debug hook which forces a timeout.
@@ -3460,7 +3461,7 @@ namespace Garnet.server
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private bool CanServeFastPathKey(RespCommand cmd, PinnedSpanByte key)
-            => respServerSession.clusterSession is null || CanServeFastPathKeyInCluster(cmd, key);
+            => respServerSession.TransactionOwner is null && (respServerSession.clusterSession is null || CanServeFastPathKeyInCluster(cmd, key));
 
         [MethodImpl(MethodImplOptions.NoInlining)]
         private bool CanServeFastPathKeyInCluster(RespCommand cmd, PinnedSpanByte key)
@@ -3720,6 +3721,14 @@ namespace Garnet.server
                     {
                         _ = api.SET(key, value);
 
+                        CountCall(RespCommand.SET);
+                        state.PushConstantString(constStrs.Ok);
+                        return 1;
+                    }
+
+                    // The RESP path returns a status reply rather than a string, so don't let that depend on the transaction
+                    if (respServerSession.TransactionOwner is not null && respServerSession.TrySetInTransaction(key, value))
+                    {
                         CountCall(RespCommand.SET);
                         state.PushConstantString(constStrs.Ok);
                         return 1;

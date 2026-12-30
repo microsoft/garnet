@@ -115,6 +115,30 @@ namespace Garnet.server
             keyCount += toAdd.Length;
         }
 
+        /// <summary>
+        /// Request exclusive locks for all keys added so far.
+        /// </summary>
+        internal void MakeExclusive()
+        {
+            for (var i = 0; i < keyCount; i++)
+                keys[i].lockType = LockType.Exclusive;
+        }
+
+        /// <summary>
+        /// Whether <see cref="LockAllKeys"/> took an exclusive lock that covers the given key.
+        /// </summary>
+        internal bool IsLockedExclusive(PinnedSpanByte key)
+        {
+            TxnKeyEntry entry = new()
+            {
+                keyHash = comparison.UnifiedTransactionalContext.GetKeyHash((FixedSpanByteKey)key),
+                lockType = LockType.Exclusive
+            };
+
+            // Locking sorted the keys by bucket, and entries of the same bucket and lock type compare as equal
+            return unifiedStoreKeyLocked && MemoryExtensions.BinarySearch(keys.AsSpan(0, keyCount), entry, comparison) >= 0;
+        }
+
         internal void LockAllKeys()
         {
             phase = 1;

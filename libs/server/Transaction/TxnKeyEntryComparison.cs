@@ -2,12 +2,13 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Collections.Generic;
 using Garnet.common;
 using Tsavorite.core;
 
 namespace Garnet.server
 {
-    internal sealed class TxnKeyComparison
+    internal sealed class TxnKeyComparison : IComparer<TxnKeyEntry>
     {
         public TransactionalContext<FixedSpanByteKey, UnifiedInput, UnifiedOutput, long, UnifiedSessionFunctions, StoreFunctions, StoreAllocator> UnifiedTransactionalContext;
 
