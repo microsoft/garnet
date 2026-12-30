@@ -126,13 +126,11 @@ namespace Tsavorite.core
             return logRecord;
         }
 
-        /// <summary>Remaps the object Ids to the transient map.</summary>
-        /// <remarks>This is ONLY to be done for transient log records, not records on the main log.</remarks>
+        /// <summary>Remaps the object Ids to newly allocated ones in the transient map. The caller owns these, and must free them by disposing the record.</summary>
+        /// <remarks>This is ONLY to be done for transient log records, not records on the main log. New Ids are needed even if <paramref name="allocatorMap"/>
+        /// is already the transient map: the source is then a record read from disk, which frees its own Ids as soon as the read completes.</remarks>
         public readonly void RemapOverPinnedTransientMemory(ObjectIdMap allocatorMap, ObjectIdMap transientMap)
         {
-            if (ReferenceEquals(allocatorMap, transientMap))
-                return;
-
             var dataHeader = DataHeader;
 
             if (DataHeader.KeyIsOverflow)

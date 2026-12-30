@@ -230,7 +230,8 @@ namespace Garnet.server
             where TSourceLogRecord : ISourceLogRecord
         {
             // First, copy the inline portion of the record to the output. Any object references are retained in this step; we do *not* serialize,
-            // but rather hand off the object references (remapped to the transient allocator if needed), because RENAME is an in-memory operation.
+            // but rather hand off the object references (remapped to the transient allocator), because RENAME is an in-memory operation.
+            // The caller must release the output with StorageSession.DisposeRenameOutput, to free the transient object Ids.
 
             // network In case of significant shrinkage, calculate this AllocatedSize separately rather than logRecord.GetInlineRecordSizes().allocatedSize.
             var inlineRecordSize = RoundUp(srcLogRecord.ActualSize, 8); // TODO: Constants.kRecordAlignment

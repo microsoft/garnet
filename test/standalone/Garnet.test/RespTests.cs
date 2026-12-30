@@ -3776,6 +3776,92 @@ namespace Garnet.test
             ClassicAssert.AreEqual(origList, result);
         }
 
+        // A record read from disk frees its slots in the transient object map when the read completes, so RENAME has to hold
+        // the value through a slot of its own. If not, it finds the slot empty, or in use by another key that is being read.
+        [Test]
+        public void RenameObjectsOnDisk([Values] bool renameNx, [Values] bool concurrentReads)
+        {
+            server.Dispose();
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            const int keyCount = 64;
+            for (var i = 0; i < keyCount; i++)
+            {
+                _ = db.ListRightPush($"list{i}", [$"list{i}-a", $"list{i}-b"]);
+                db.HashSet($"hash{i}", "field", $"hash{i}");
+                _ = db.SetAdd($"set{i}", $"set{i}");
+                _ = db.SortedSetAdd($"zset{i}", $"zset{i}", i);
+                _ = db.ListRightPush($"other{i}", $"other{i}");
+            }
+
+            // Push all of these out of memory
+            var filler = new byte[512];
+            for (var i = 0; i < 256; i++)
+                db.StringSet($"filler{i}", filler);
+
+            using var stop = new CancellationTokenSource();
+            var readers = Enumerable.Range(0, concurrentReads ? 4 : 0).Select(_ => Task.Run(() =>
+            {
+                using var readerRedis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+                var readerDb = readerRedis.GetDatabase(0);
+                for (var i = 0; !stop.IsCancellationRequested; i = (i + 1) % keyCount)
+                    ClassicAssert.AreEqual(new RedisValue[] { $"other{i}" }, readerDb.ListRange($"other{i}"));
+            })).ToArray();
+
+            try
+            {
+                var when = renameNx ? When.NotExists : When.Always;
+                for (var i = 0; i < keyCount; i++)
+                {
+                    foreach (var type in new[] { "list", "hash", "set", "zset" })
+                    {
+                        ClassicAssert.IsTrue(db.KeyRename($"{type}{i}", $"new-{type}{i}", when));
+                        ClassicAssert.IsFalse(db.KeyExists($"{type}{i}"));
+                    }
+
+                    ClassicAssert.AreEqual(new RedisValue[] { $"list{i}-a", $"list{i}-b" }, db.ListRange($"new-list{i}"));
+                    ClassicAssert.AreEqual($"hash{i}", (string)db.HashGet($"new-hash{i}", "field"));
+                    ClassicAssert.AreEqual(new RedisValue[] { $"set{i}" }, db.SetMembers($"new-set{i}"));
+                    ClassicAssert.AreEqual(new RedisValue[] { $"zset{i}" }, db.SortedSetRangeByRank($"new-zset{i}"));
+                }
+            }
+            finally
+            {
+                stop.Cancel();
+                Task.WaitAll(readers);
+            }
+        }
+
+        [Test]
+        public void RenameReleasesTransientObjects()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            var transientObjectIdMap = server.Provider.StoreWrapper.store.TransientObjectIdMap;
+            var initialCount = transientObjectIdMap.Count;
+
+            const int iterations = 20;
+            for (var i = 0; i < iterations; i++)
+            {
+                _ = db.ListRightPush("lkey1", "a");
+                _ = db.ListRightPush("lkey2", "b");
+
+                // The new key exists, so this reads both values
+                ClassicAssert.IsFalse(db.KeyRename("lkey1", "lkey2", When.NotExists));
+                ClassicAssert.IsTrue(db.KeyRename("lkey1", "lkey2"));
+                ClassicAssert.AreEqual(new RedisValue[] { "a" }, db.ListRange("lkey2"));
+                ClassicAssert.IsTrue(db.KeyDelete("lkey2"));
+            }
+
+            // Freed slots are reused, so the map only grows by the slots that one RENAME needs
+            ClassicAssert.LessOrEqual(transientObjectIdMap.Count - initialCount, 2);
+        }
+
         [Test]
         public void SingleRenameObjectStoreWithExpiry()
         {
