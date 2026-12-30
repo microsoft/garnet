@@ -225,7 +225,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1840;
+            var expectedResponse = 1824;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var entries2 = new SortedSetEntry[entries.Length + 1];
@@ -238,7 +238,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 2000;
+            expectedResponse = 1984;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // no new entries get added
@@ -544,7 +544,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1832;
+            var expectedResponse = 1816;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var card = db.SortedSetLength(key);
@@ -655,7 +655,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1848;
+            var expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remove all entries
@@ -681,7 +681,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 408;
+            expectedResponse = 392;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remove the single entry
@@ -710,7 +710,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1848;
+            expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // 1 entry removed
@@ -723,7 +723,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1688;
+            expectedResponse = 1672;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             // remaining entries removed
@@ -798,7 +798,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1840;
+            var expectedResponse = 1824;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last = db.SortedSetPop(key, Order.Descending);
@@ -808,7 +808,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1680;
+            expectedResponse = 1664;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last2 = db.SortedSetPop(key, 2, Order.Descending);
@@ -819,7 +819,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", key);
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 1360;
+            expectedResponse = 1344;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
 
             var last3 = db.SortedSetPop(key, 999, Order.Descending);
@@ -854,7 +854,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1848;
+            var expectedResponse = 1832;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -879,7 +879,7 @@ namespace Garnet.test
 
             var memResponse = db.Execute("MEMORY", "USAGE", key);
             var memActualValue = ResultType.Integer == memResponse.Resp2Type ? Int32.Parse(memResponse.ToString()) : -1;
-            var memExpectedResponse = 1864;
+            var memExpectedResponse = 1848;
             ClassicAssert.AreEqual(memExpectedResponse, memActualValue);
         }
 
@@ -976,7 +976,7 @@ namespace Garnet.test
 
             var response = db.Execute("MEMORY", "USAGE", key);
             var actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            var expectedResponse = 1832;
+            var expectedResponse = 1816;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -1035,7 +1035,7 @@ namespace Garnet.test
 
             response = db.Execute("MEMORY", "USAGE", "nokey");
             actualValue = ResultType.Integer == response.Resp2Type ? Int32.Parse(response.ToString()) : -1;
-            expectedResponse = 384;
+            expectedResponse = 368;
             ClassicAssert.AreEqual(expectedResponse, actualValue);
         }
 
@@ -3758,6 +3758,228 @@ namespace Garnet.test
             unionStoreResult = db.SortedSetRangeByRankWithScores("key3");
             ClassicAssert.AreEqual(4, unionStoreResult.Length);
             CollectionAssert.AreEquivalent(new[] { "b", "c", "d", "e" }, unionStoreResult.Select(x => x.Element.ToString()));
+        }
+
+        /// <summary>
+        /// Compares rank, page, count and score range replies with a sorted list, for members with ties and infinite
+        /// scores, and with members that have expired but are still stored.
+        /// </summary>
+        [Test]
+        public void RankAndRangeCommandsMatchSortedList([Values] bool withExpiredMembers)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var random = new Random(1);
+
+            var members = Enumerable.Range(0, 500).Select(i => (Name: $"m{i}", Score: (double)random.Next(-20, 20))).ToList();
+            members.Add(("low", double.NegativeInfinity));
+            members.Add(("high", double.PositiveInfinity));
+            _ = db.SortedSetAdd("key1", [.. members.Select(m => new SortedSetEntry(m.Name, m.Score))]);
+
+            if (withExpiredMembers)
+            {
+                var expiring = members.Where((_, i) => i % 3 == 0).ToArray();
+                _ = db.Execute("ZPEXPIRE", ["key1", "50", "MEMBERS", expiring.Length, .. expiring.Select(m => m.Name)]);
+
+                // Reads skip expired members, only writes remove them
+                while (((int[])db.Execute("ZPTTL", ["key1", "MEMBERS", expiring.Length, .. expiring.Select(m => m.Name)])).Any(ttl => ttl != -2))
+                    Thread.Sleep(10);
+
+                foreach (var member in expiring)
+                {
+                    ClassicAssert.IsNull(db.SortedSetRank("key1", member.Name));
+                    _ = members.Remove(member);
+                }
+            }
+
+            // Bytes decide the order of equal scores
+            members = [.. members.OrderBy(m => m.Score).ThenBy(m => m.Name, StringComparer.Ordinal)];
+            var names = members.Select(m => m.Name).ToList();
+            ClassicAssert.AreEqual(names.Count, db.SortedSetLength("key1"));
+
+            for (var i = 0; i < names.Count; i++)
+            {
+                ClassicAssert.AreEqual(i, db.SortedSetRank("key1", names[i]));
+                ClassicAssert.AreEqual(names.Count - 1 - i, db.SortedSetRank("key1", names[i], Order.Descending));
+            }
+
+            for (var i = 0; i < 500; i++)
+            {
+                int start = random.Next(names.Count), stop = random.Next(start, names.Count + 10);
+                AssertReply(Page(names, start, stop - start + 1), "ZRANGE", "key1", start, stop);
+                AssertReply(Page(Reversed(names), start, stop - start + 1), "ZREVRANGE", "key1", start, stop);
+
+                double min = random.Next(-22, 22), max = random.Next(-22, 22);
+                bool minExclusive = random.Next(2) == 0, maxExclusive = random.Next(2) == 0;
+                if (random.Next(5) == 0) min = double.NegativeInfinity;
+                if (random.Next(5) == 0) max = double.PositiveInfinity;
+                string minArg = Bound(min, minExclusive), maxArg = Bound(max, maxExclusive);
+
+                var inRange = members.Where(m => (minExclusive ? m.Score > min : m.Score >= min) && (maxExclusive ? m.Score < max : m.Score <= max))
+                    .Select(m => m.Name).ToList();
+                ClassicAssert.AreEqual(inRange.Count, (int)db.Execute("ZCOUNT", "key1", minArg, maxArg));
+                AssertReply(inRange, "ZRANGEBYSCORE", "key1", minArg, maxArg);
+                AssertReply(Reversed(inRange), "ZREVRANGEBYSCORE", "key1", maxArg, minArg);
+
+                // A negative count returns everything after the offset
+                int offset = random.Next(20), count = random.Next(-1, 20);
+                AssertReply(Page(inRange, offset, count), "ZRANGEBYSCORE", "key1", minArg, maxArg, "LIMIT", offset, count);
+                AssertReply(Page(Reversed(inRange), offset, count), "ZREVRANGEBYSCORE", "key1", maxArg, minArg, "LIMIT", offset, count);
+            }
+
+            void AssertReply(List<string> expected, string command, params object[] args)
+                => CollectionAssert.AreEqual(expected, (string[])db.Execute(command, args), $"{command} {string.Join(' ', args)}");
+
+            static string Bound(double score, bool exclusive)
+                => (exclusive ? "(" : "") + (double.IsInfinity(score) ? (score > 0 ? "+inf" : "-inf") : score.ToString(CultureInfo.InvariantCulture));
+        }
+
+        /// <summary>
+        /// Several clients read a sorted set while another client adds, moves and removes members. Every reply has to fit
+        /// the state between two writes.
+        /// </summary>
+        [Test]
+        public async Task ReadsAreConsistentDuringWrites()
+        {
+            const int Fixed = 512, Moving = 256;
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // Member f{i} keeps score i. The writer only uses scores between a multiple of 8 and the next integer, so the
+            // members with the 7 scores after that never change, while their positions do.
+            _ = db.SortedSetAdd("key1", [.. Enumerable.Range(0, Fixed).Select(i => new SortedSetEntry($"f{i}", i))]);
+
+            var readers = Task.WhenAll(Enumerable.Range(0, 4).Select(seed => Task.Run(() => Read(seed))));
+            var random = new Random(4);
+            var scores = new Dictionary<string, double>();
+            while (!readers.IsCompleted)
+            {
+                var batch = db.CreateBatch();
+                var replies = new List<Task>();
+                for (var i = 0; i < 32; i++)
+                {
+                    var name = $"m{random.Next(Moving)}";
+                    var score = (8 * random.Next(Fixed / 8)) + 0.5;
+                    var exists = scores.Remove(name, out var oldScore);
+                    switch (random.Next(3))
+                    {
+                        case 0:
+                            replies.Add(AssertReply(!exists, batch.SortedSetAddAsync("key1", name, score)));
+                            scores[name] = score;
+                            break;
+                        case 1:
+                            replies.Add(AssertReply(score, batch.SortedSetIncrementAsync("key1", name, score - oldScore)));
+                            scores[name] = score;
+                            break;
+                        default:
+                            replies.Add(AssertReply(exists, batch.SortedSetRemoveAsync("key1", name)));
+                            break;
+                    }
+                }
+                batch.Execute();
+                await Task.WhenAll(replies).ConfigureAwait(false);
+            }
+            await readers.ConfigureAwait(false);
+
+            static async Task AssertReply<T>(T expected, Task<T> reply)
+                => ClassicAssert.AreEqual(expected, await reply.ConfigureAwait(false));
+
+            static void Read(int seed)
+            {
+                using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+                var db = redis.GetDatabase(0);
+                var random = new Random(seed);
+                for (var i = 0; i < 1000; i++)
+                {
+                    // All fixed members with a lower score come before this one, and at most all moving members
+                    var member = random.Next(Fixed);
+                    ClassicAssert.That(db.SortedSetRank("key1", $"f{member}"), Is.InRange(member, member + Moving));
+
+                    var first = (8 * random.Next(Fixed / 8)) + 1;
+                    ClassicAssert.AreEqual(7, db.SortedSetLength("key1", first, first + 6));
+                    CollectionAssert.AreEqual(Enumerable.Range(first, 7).Select(score => $"f{score}"),
+                        db.SortedSetRangeByScore("key1", first, first + 6).Select(m => (string)m));
+
+                    // A page is in order and doesn't skip a fixed member
+                    var start = random.Next(Fixed - 100);
+                    var page = db.SortedSetRangeByRankWithScores("key1", start, start + 99);
+                    ClassicAssert.AreEqual(100, page.Length);
+                    ClassicAssert.That(page.Select(e => e.Score), Is.Ordered);
+                    var fixedScores = page.Where(e => e.Element.StartsWith("f")).Select(e => (int)e.Score).ToArray();
+                    CollectionAssert.AreEqual(Enumerable.Range(fixedScores[0], fixedScores.Length), fixedScores);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Compares lexicographical range replies with a sorted list, for members with the same score.
+        /// </summary>
+        [Test]
+        public void LexRangeCommandsMatchSortedList()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var random = new Random(1);
+
+            // The empty member comes before all others
+            var names = Enumerable.Range(0, 200).Select(i => $"m{i}").Append("").Order(StringComparer.Ordinal).ToList();
+            _ = db.SortedSetAdd("key1", [.. names.Select(name => new SortedSetEntry(name, 7))]);
+
+            for (var i = 0; i < 500; i++)
+            {
+                string min = $"m{random.Next(220)}", max = $"m{random.Next(220)}";
+                bool minExclusive = random.Next(2) == 0, maxExclusive = random.Next(2) == 0;
+                bool noMin = random.Next(5) == 0, noMax = random.Next(5) == 0;
+                var minArg = noMin ? "-" : (minExclusive ? "(" : "[") + min;
+                var maxArg = noMax ? "+" : (maxExclusive ? "(" : "[") + max;
+
+                var inRange = names.Where(name => (noMin || string.CompareOrdinal(name, min) >= (minExclusive ? 1 : 0)) &&
+                    (noMax || string.CompareOrdinal(name, max) <= (maxExclusive ? -1 : 0))).ToList();
+                ClassicAssert.AreEqual(inRange.Count, (int)db.Execute("ZLEXCOUNT", "key1", minArg, maxArg));
+                CollectionAssert.AreEqual(inRange, (string[])db.Execute("ZRANGEBYLEX", "key1", minArg, maxArg));
+
+                int offset = random.Next(20), count = random.Next(-1, 20);
+                CollectionAssert.AreEqual(Page(inRange, offset, count),
+                    (string[])db.Execute("ZRANGEBYLEX", "key1", minArg, maxArg, "LIMIT", offset, count));
+                CollectionAssert.AreEqual(Page(Reversed(inRange), offset, count),
+                    (string[])db.Execute("ZREVRANGEBYLEX", "key1", maxArg, minArg, "LIMIT", offset, count));
+            }
+        }
+
+        private static List<string> Reversed(List<string> names) => [.. Enumerable.Reverse(names)];
+
+        private static List<string> Page(List<string> names, int offset, int count) => [.. names.Skip(offset).Take(count < 0 ? int.MaxValue : count)];
+
+        /// <summary>
+        /// Removing a range removes exactly its members, and gives back the memory that is accounted for them.
+        /// </summary>
+        [Test]
+        [TestCase("ZREMRANGEBYRANK", "100", "299", 200)]
+        [TestCase("ZREMRANGEBYLEX", "[m100", "(m300", 200)]
+        [TestCase("ZREMRANGEBYSCORE", "1", "2", 200)]
+        [TestCase("ZREMRANGEBYSCORE", "(1", "(2", 0)]
+        [TestCase("ZREMRANGEBYSCORE", "-inf", "+inf", 1000)]
+        public void RemoveRangeKeepsOtherMembersAndMemoryUsage(string command, string min, string max, int removed)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            // ZREMRANGEBYLEX needs equal scores
+            var entries = Enumerable.Range(0, 1000).Select(i => new SortedSetEntry($"m{i:000}", command == "ZREMRANGEBYLEX" ? 0 : i / 100)).ToArray();
+            _ = db.SortedSetAdd("key1", entries);
+            ClassicAssert.AreEqual(removed, (int)db.Execute(command, "key1", min, max));
+
+            SortedSetEntry[] remaining = [.. entries.Take(100), .. entries.Skip(100 + removed)];
+            if (removed == entries.Length)
+            {
+                ClassicAssert.IsFalse(db.KeyExists("key1"));
+                return;
+            }
+
+            CollectionAssert.AreEqual(remaining, db.SortedSetRangeByRankWithScores("key1"));
+            _ = db.SortedSetAdd("key2", remaining);
+            ClassicAssert.AreEqual((long)db.Execute("MEMORY", "USAGE", "key2"), (long)db.Execute("MEMORY", "USAGE", "key1"));
         }
 
         [Test]
