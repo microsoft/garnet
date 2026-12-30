@@ -154,6 +154,13 @@ namespace Garnet.server
 
             var key = parseState.GetArgSliceByRef(0);
 
+            // The object only sees the options when the key exists, so check them here as well
+            SortedSetObject.ZRangeOptions options = default;
+            if (!SortedSetObject.TryParseRangeOptions(ref parseState, 3, ref options, out var error))
+            {
+                return AbortWithErrorMessage(error);
+            }
+
             var rangeOpts = SortedSetRangeOpts.None;
 
             switch (command)
@@ -216,6 +223,13 @@ namespace Garnet.server
 
             var dstKey = parseState.GetArgSliceByRef(0);
             var srcKey = parseState.GetArgSliceByRef(1);
+
+            // A missing source deletes the destination, so reject bad options before reading it
+            SortedSetObject.ZRangeOptions options = default;
+            if (!SortedSetObject.TryParseRangeOptions(ref parseState, 4, ref options, out var error))
+            {
+                return AbortWithErrorMessage(error);
+            }
 
             var header = new RespInputHeader(GarnetObjectType.SortedSet) { SortedSetOp = SortedSetOperation.ZRANGE };
             var input = new ObjectInput(header, ref parseState, startIdx: 2, arg1: respProtocolVersion, arg2: (int)SortedSetRangeOpts.Store);

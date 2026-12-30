@@ -920,6 +920,14 @@ namespace Garnet.test
             var ex = Assert.Throws<RedisServerException>(() => db.Execute(command, args));
             ClassicAssert.AreEqual("ERR syntax error", ex.Message);
             ClassicAssert.IsFalse(db.KeyExists("dst"));
+
+            // The options are rejected for a missing key too, and an existing destination is kept
+            db.KeyDelete("key");
+            db.SortedSetAdd("dst", "b", 2);
+
+            ex = Assert.Throws<RedisServerException>(() => db.Execute(command, args));
+            ClassicAssert.AreEqual("ERR syntax error", ex.Message);
+            ClassicAssert.IsTrue(db.KeyExists("dst"));
         }
 
         [Test]
