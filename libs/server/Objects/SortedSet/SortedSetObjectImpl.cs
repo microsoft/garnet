@@ -19,7 +19,7 @@ namespace Garnet.server
         /// <summary>
         /// Small struct to store options for ZRange command
         /// </summary>
-        private struct ZRangeOptions
+        internal struct ZRangeOptions
         {
             public bool ByScore { get; set; }
             public bool ByLex { get; set; }
@@ -379,6 +379,63 @@ namespace Garnet.server
         /// </summary>
         internal const int RangeError = -1;
 
+        /// <summary>
+        /// Reads the options that follow min and max in the ZRANGE family of commands.
+        /// </summary>
+        internal static bool TryParseRangeOptions(ref SessionParseState parseState, int currIdx, ref ZRangeOptions options, out ReadOnlySpan<byte> error)
+        {
+            error = default;
+
+            while (currIdx < parseState.Count)
+            {
+                var tokenSpan = parseState.GetArgSliceByRef(currIdx++).ReadOnlySpan;
+
+                if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("BYSCORE"u8))
+                {
+                    options.ByScore = true;
+                }
+                else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("BYLEX"u8))
+                {
+                    options.ByLex = true;
+                }
+                else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("REV"u8))
+                {
+                    options.Reverse = true;
+                }
+                else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("LIMIT"u8))
+                {
+                    // Verify that there are at least 2 more tokens to read
+                    if (parseState.Count - currIdx < 2)
+                    {
+                        error = CmdStrings.RESP_SYNTAX_ERROR;
+                        return false;
+                    }
+
+                    // Read the next two tokens
+                    if (!parseState.TryGetInt(currIdx++, out var offset) ||
+                        !parseState.TryGetInt(currIdx++, out var countLimit))
+                    {
+                        error = CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER;
+                        return false;
+                    }
+
+                    options.Limit = (offset, countLimit);
+                    options.ValidLimit = true;
+                }
+                else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("WITHSCORES"u8))
+                {
+                    options.WithScores = true;
+                }
+                else
+                {
+                    error = CmdStrings.RESP_SYNTAX_ERROR;
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
         private void SortedSetRange(ref ObjectInput input, ref ObjectOutput output, byte respProtocolVersion)
         {
             //ZRANGE key min max [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]
@@ -410,51 +467,11 @@ namespace Garnet.server
 
             try
             {
-                if (count > 2)
+                if (!TryParseRangeOptions(ref input.parseState, currIdx, ref options, out var optionsError))
                 {
-                    while (currIdx < count)
-                    {
-                        var tokenSpan = input.parseState.GetArgSliceByRef(currIdx++).ReadOnlySpan;
-
-                        if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("BYSCORE"u8))
-                        {
-                            options.ByScore = true;
-                        }
-                        else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("BYLEX"u8))
-                        {
-                            options.ByLex = true;
-                        }
-                        else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("REV"u8))
-                        {
-                            options.Reverse = true;
-                        }
-                        else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("LIMIT"u8))
-                        {
-                            // Verify that there are at least 2 more tokens to read
-                            if (input.parseState.Count - currIdx < 2)
-                            {
-                                writer.WriteError(CmdStrings.RESP_SYNTAX_ERROR);
-                                output.result1 = RangeError;
-                                return;
-                            }
-
-                            // Read the next two tokens
-                            if (!input.parseState.TryGetInt(currIdx++, out var offset) ||
-                                !input.parseState.TryGetInt(currIdx++, out var countLimit))
-                            {
-                                writer.WriteError(CmdStrings.RESP_ERR_GENERIC_VALUE_IS_NOT_INTEGER);
-                                output.result1 = RangeError;
-                                return;
-                            }
-
-                            options.Limit = (offset, countLimit);
-                            options.ValidLimit = true;
-                        }
-                        else if (tokenSpan.EqualsUpperCaseSpanIgnoringCase("WITHSCORES"u8))
-                        {
-                            options.WithScores = true;
-                        }
-                    }
+                    writer.WriteError(optionsError);
+                    output.result1 = RangeError;
+                    return;
                 }
 
                 if (count >= 2 && options.ByScore)
