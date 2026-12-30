@@ -126,7 +126,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: lowMemory);
             server.Start();
 
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
             for (var dbId = 0; dbId < NumDbs; dbId++)
                 WriteHashes(redis.GetDatabase(dbId), dbId);
 
@@ -142,7 +142,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: lowMemory);
             server.Start();
 
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
             for (var dbId = 0; dbId < NumDbs; dbId++)
                 WriteStrings(redis.GetDatabase(dbId), dbId);
 
@@ -159,7 +159,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig()))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                 {
@@ -187,7 +187,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true));
             for (var dbId = 0; dbId < NumDbs; dbId++)
                 WriteStrings(redis.GetDatabase(dbId), dbId);
 
@@ -210,7 +210,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                 {
@@ -228,7 +228,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 AssertNoCrossDatabaseReads(redis, ReadString, StrVal);
                 AssertNoCrossDatabaseReads(redis, ReadHash, Val);
@@ -246,7 +246,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
@@ -263,7 +263,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // After the swap, database 0 holds what database 1 wrote, and vice versa.
             var (db0Correct, _) = CountValues(redis2.GetDatabase(0), 1, ReadString, StrVal);
@@ -286,7 +286,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < 3; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
@@ -321,7 +321,7 @@ namespace Garnet.test
             lock (logs)
                 reported = logBuffer.ToString();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // Slot 0 was never remapped, so database 0 still holds its own records.
             var (db0Correct, _) = CountValues(redis2.GetDatabase(0), 0, ReadString, StrVal);
@@ -355,7 +355,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < CycleDbs; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
@@ -374,7 +374,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // Each database must hold the records of the one it took its slot from, all the way around the
             // cycle: database 0 has what was written to 2, 1 has 0's, and 2 has 1's.
@@ -398,7 +398,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
@@ -422,7 +422,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // Slot 0 holds what was written to database 0 before the swap, and the mapping labels it
             // database 1. Recovering it as database 0 would hand one database another database's records.
@@ -447,7 +447,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 var db = redis.GetDatabase(0);
                 for (var dbId = 0; dbId < NumDbs; dbId++)
@@ -472,7 +472,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // The two swaps cancelled out, so every database holds exactly what it was given.
             AssertNoCrossDatabaseReads(redis2, ReadString, StrVal);
@@ -490,7 +490,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 var db = redis.GetDatabase(0);
                 for (var dbId = 0; dbId < NumDbs; dbId++)
@@ -513,7 +513,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true));
 
             // Slot 1 holds what was written to database 1, and the mapping labels it database 0.
             var (db0Correct, _) = CountValues(redis2.GetDatabase(0), 1, ReadString, StrVal);
@@ -539,7 +539,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, enableAOF: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 var db = redis.GetDatabase(0);
                 for (var dbId = 0; dbId < NumDbs; dbId++)
@@ -556,7 +556,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true, enableAOF: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             // After the swap, database 0 holds what database 1 wrote, and vice versa.
             var (db0Correct, _) = CountValues(redis2.GetDatabase(0), 1, ReadString, StrVal);
@@ -577,7 +577,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, enableAOF: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
@@ -591,7 +591,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, tryRecover: true, enableAOF: true);
             server.Start();
 
-            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            using var redis2 = ConnectionMultiplexer.Connect(TestUtils.GetConfig(disablePubSub: true));
 
             var (db0Correct, db0Foreign) = CountValues(redis2.GetDatabase(0), 0, ReadString, StrVal);
             ClassicAssert.AreEqual(NumKeys, db0Correct, "Database 0 lost records to the replay of database 1's flush");
@@ -617,7 +617,7 @@ namespace Garnet.test
             server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, lowMemory: true, disableObjects: true);
             server.Start();
 
-            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true)))
+            using (var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true, disablePubSub: true)))
             {
                 for (var dbId = 0; dbId < NumDbs; dbId++)
                     WriteStrings(redis.GetDatabase(dbId), dbId);
