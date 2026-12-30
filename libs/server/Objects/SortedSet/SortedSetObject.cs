@@ -182,13 +182,13 @@ namespace Garnet.server
             sortedSet = new(SortedSetComparer.Instance);
             sortedSetDict = new Dictionary<byte[], double>(ByteArrayComparer.Instance);
 
-            var count = reader.ReadInt32();
+            var count = ReadValidatedElementCount(reader, minEntryBytes: sizeof(int) + sizeof(double), out _);
             for (var i = 0; i < count; i++)
             {
                 var keyLength = reader.ReadInt32();
                 var hasExpiration = (keyLength & ExpirationBitMask) != 0;
                 keyLength &= ~ExpirationBitMask;
-                var item = reader.ReadBytes(keyLength);
+                var item = ReadExactBytes(reader, keyLength);
                 var score = reader.ReadDouble();
                 var canAddItem = true;
                 long expiration = 0;

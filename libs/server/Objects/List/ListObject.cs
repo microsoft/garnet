@@ -80,10 +80,10 @@ namespace Garnet.server
         {
             list = new LinkedList<byte[]>();
 
-            var count = reader.ReadInt32();
+            var count = ReadValidatedElementCount(reader, minEntryBytes: sizeof(int), out _);
             for (var i = 0; i < count; i++)
             {
-                var item = reader.ReadBytes(reader.ReadInt32());
+                var item = ReadExactBytes(reader, reader.ReadInt32());
                 _ = list.AddLast(item);
                 UpdateSize(item);
             }
