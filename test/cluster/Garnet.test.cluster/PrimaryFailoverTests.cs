@@ -70,6 +70,36 @@ namespace Garnet.test.cluster
             Assert.That(Provider(index).storeWrapper.TaskManager.IsRunning(TaskType.IndexAutoGrowTask), Is.True);
         }
 
+        [Test, CancelAfter(120_000)]
+        public void PrimaryFailoverWithoutTargetPromotesOnlyReplica()
+        {
+            SetupReplica(1);
+            Assert.That(() => Provider(0).clusterManager.CurrentConfig.GetLocalNodeReplicaIds().Count,
+                Is.EqualTo(1).After(15_000, 10));
+
+            Assert.That(context.clusterTestUtils.GetServer(0).Execute("FAILOVER", "TIMEOUT", 30_000).ToString(), Is.EqualTo("OK"));
+            Assert.That(() => Provider(1).clusterManager.CurrentConfig.LocalNodeRole,
+                Is.EqualTo(ClusterNodeRole.PRIMARY).After(15_000, 10));
+            context.clusterTestUtils.WaitForNoFailover(0, context.logger);
+            context.clusterTestUtils.WaitForNoFailover(1, context.logger);
+            Assert.That(Provider(0).clusterManager.CurrentConfig.LocalNodeRole, Is.EqualTo(ClusterNodeRole.REPLICA));
+            context.ValidateKVCollectionAgainstReplica(ref context.kvPairs, 1, 1);
+        }
+
+        [Test, CancelAfter(120_000)]
+        public void PrimaryFailoverThatCannotStartAllowsNextFailover()
+        {
+            SetupReplica(1);
+            _ = Assert.Throws<FormatException>(() => Provider(0).failoverManager.TryStartPrimaryFailover(
+                "not-an-address", 1, FailoverOption.DEFAULT, Timeout.InfiniteTimeSpan));
+
+            var endpoint = (IPEndPoint)context.clusterTestUtils.GetEndPoint(1);
+            Assert.That(Provider(0).failoverManager.TryStartPrimaryFailover(
+                endpoint.Address.ToString(), endpoint.Port, FailoverOption.DEFAULT, TimeSpan.FromSeconds(30)), Is.True);
+            Assert.That(() => Provider(1).clusterManager.CurrentConfig.LocalNodeRole,
+                Is.EqualTo(ClusterNodeRole.PRIMARY).After(15_000, 10));
+        }
+
         [TestCase(false)]
         [TestCase(true)]
         [CancelAfter(120_000)]
