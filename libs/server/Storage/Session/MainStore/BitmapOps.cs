@@ -113,6 +113,7 @@ namespace Garnet.server
                 var localHeadAddress = uc.Session.HeadAddress;
                 var localReadCacheHeadAddress = uc.Session.ReadCacheHeadAddress;
                 var keysFound = 0;
+                var srcCount = 0;
 
                 for (var i = 1; i < keys.Length; i++)
                 {
@@ -127,9 +128,19 @@ namespace Garnet.server
                         goto readFromScratch;
                     }
 
-                    //Skip if key does not exist
+                    // A key that does not exist is a stream of zero bytes. That leaves the result of OR and XOR
+                    // unchanged, so it can be skipped there, but AND and DIFF need it as an empty source.
                     if (status == GarnetStatus.NOTFOUND)
+                    {
+                        if (bitOp is BitmapOperation.AND or BitmapOperation.DIFF)
+                        {
+                            srcBitmapPtrs[srcCount] = null;
+                            srcBitmapEndPtrs[srcCount] = null;
+                            srcCount++;
+                            minBitmapLen = 0;
+                        }
                         continue;
+                    }
 
                     if (status == GarnetStatus.WRONGTYPE)
                     {
@@ -164,8 +175,9 @@ namespace Garnet.server
                     }
 
                     // Keep track of pointers returned from ISessionFunctions
-                    srcBitmapPtrs[keysFound] = localBitmapPtr;
-                    srcBitmapEndPtrs[keysFound] = localBitmapPtr + localBitmapLength;
+                    srcBitmapPtrs[srcCount] = localBitmapPtr;
+                    srcBitmapEndPtrs[srcCount] = localBitmapPtr + localBitmapLength;
+                    srcCount++;
                     keysFound++;
 
                     maxBitmapLen = Math.Max(localBitmapLength, maxBitmapLen);
@@ -185,7 +197,7 @@ namespace Garnet.server
                     }
 
                     var dstBitmapPtr = sectorAlignedMemoryBitmap.GetValidPointer();
-                    BitmapManager.InvokeBitOperationUnsafe(bitOp, keysFound, srcBitmapPtrs, srcBitmapEndPtrs, dstBitmapPtr, maxBitmapLen, minBitmapLen);
+                    BitmapManager.InvokeBitOperationUnsafe(bitOp, srcCount, srcBitmapPtrs, srcBitmapEndPtrs, dstBitmapPtr, maxBitmapLen, minBitmapLen);
 
                     if (maxBitmapLen > 0)
                     {
