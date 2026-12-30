@@ -1222,6 +1222,45 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// A client blocked on a key is served by any command that puts an item there.
+        /// </summary>
+        [Test]
+        [TestCase("BZPOPMIN", "ZINCRBY {key} 1 item", null)]
+        [TestCase("BZPOPMIN", "GEOADD {key} 1 1 item", null)]
+        [TestCase("BZPOPMIN", "GEOSEARCHSTORE {key} {other} FROMLONLAT 1 1 BYRADIUS 1 km", "GEOADD {other} 1 1 item")]
+        [TestCase("BZPOPMIN", "RENAME {other} {key}", "ZADD {other} 1 item")]
+        [TestCase("BLPOP", "RENAME {other} {key}", "RPUSH {other} item")]
+        [TestCase("BLPOP", "RENAMENX {other} {key}", "RPUSH {other} item")]
+        public async Task CommandThatFillsKeyWakesBlockedClient(string blockingCmd, string command, string setupCommand)
+        {
+            await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            await using var blockedRedis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+
+            const string key = "waited-key";
+
+            if (setupCommand != null)
+                _ = await ExecuteAsync(setupCommand);
+
+            var waiter = blockedRedis.GetDatabase(0).ExecuteAsync(blockingCmd, key, "30");
+            await Task.Delay(500);
+            ClassicAssert.IsFalse(waiter.IsCompleted);
+
+            _ = await ExecuteAsync(command);
+
+            var result = (RedisResult[])await waiter.WaitAsync(NonBlockingReplyTimeout);
+            ClassicAssert.AreEqual(key, (string)result[0]);
+            ClassicAssert.AreEqual("item", (string)result[1]);
+            ClassicAssert.IsFalse(await db.KeyExistsAsync(key));
+
+            Task<RedisResult> ExecuteAsync(string commandLine)
+            {
+                var parts = commandLine.Replace("{key}", key).Replace("{other}", "other-key").Split(' ');
+                return db.ExecuteAsync(parts[0], parts[1..].Cast<object>().ToArray());
+            }
+        }
+
+        /// <summary>
         /// A BLMOVE that is served from the broker must not drop the key TTL. Rotating a single-element list onto
         /// itself is a no-op and must not empty and recreate the record, which would discard its expiration.
         /// </summary>

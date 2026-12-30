@@ -22,7 +22,11 @@ namespace Garnet.server
         /// <returns></returns>
         public GarnetStatus GeoAdd<TObjectContext>(PinnedSpanByte key, ref ObjectInput input, ref ObjectOutput output, ref TObjectContext objectContext)
           where TObjectContext : ITsavoriteContext<FixedSpanByteKey, ObjectInput, ObjectOutput, long, ObjectSessionFunctions, StoreFunctions, StoreAllocator>
-          => RMWObjectStoreOperation(key.ReadOnlySpan, ref input, ref objectContext, ref output);
+        {
+            var status = RMWObjectStoreOperation(key.ReadOnlySpan, ref input, ref objectContext, ref output);
+            itemBroker?.HandleCollectionUpdate(key.ToArray());
+            return status;
+        }
 
         /// <summary>
         /// GEOHASH: Returns valid Geohash strings representing the position of one or more elements in a geospatial data of the sorted set.
@@ -204,6 +208,7 @@ namespace Garnet.server
                     try
                     {
                         RMWObjectStoreOperation(destination, ref zAddInput, ref geoObjectTransactionalContext, ref zAddOutput);
+                        itemBroker?.HandleCollectionUpdate(destination.ToArray());
 
                         writer.WriteInt32(foundItems);
                     }
