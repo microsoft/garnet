@@ -93,6 +93,10 @@ namespace Garnet.server
             internal int BadArgEncode { get; }
             /// <see cref="CmdStrings.LUA_bad_arg_decode"/>
             internal int BadArgDecode { get; }
+            /// <see cref="CmdStrings.LUA_bad_arg_encode_number_precision"/>
+            internal int BadArgEncodeNumberPrecision { get; }
+            /// <see cref="CmdStrings.LUA_bad_arg_encode_number_precision_range"/>
+            internal int BadArgEncodeNumberPrecisionRange { get; }
             /// <see cref="CmdStrings.LUA_bad_arg_pack"/>
             internal int BadArgPack { get; }
             /// <see cref="CmdStrings.LUA_bad_arg_unpack"/>
@@ -216,6 +220,8 @@ namespace Garnet.server
                 BadArgBNot = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_bnot);
                 BadArgEncode = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_encode);
                 BadArgDecode = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_decode);
+                BadArgEncodeNumberPrecision = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_encode_number_precision);
+                BadArgEncodeNumberPrecisionRange = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_encode_number_precision_range);
                 BadArgPack = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_pack);
                 BadArgUnpack = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_unpack);
                 BadArgFormat = ConstantStringToRegistry(ref state, CmdStrings.LUA_bad_arg_format);

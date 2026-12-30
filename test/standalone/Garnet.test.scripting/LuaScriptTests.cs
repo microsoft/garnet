@@ -2455,6 +2455,121 @@ return cjson.encode(nested)");
         }
 
         [Test]
+        public void CJsonNumberPrecision()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+
+            // Expected values are what Redis 7.4 returns for the same scripts
+
+            // Default is 14 significant digits, like %.14g
+            ClassicAssert.AreEqual(14, (int)db.ScriptEvaluate("return cjson.encode_number_precision()"));
+            ClassicAssert.AreEqual("[0.3,0.33333333333333,1e+15,1.2345678901235e+17]", (string)db.ScriptEvaluate("return cjson.encode({0.1+0.2, 1/3, 1e15, 123456789012345678})"));
+            ClassicAssert.AreEqual("[-0.5,100,1e-05,9.007199254741e+15]", (string)db.ScriptEvaluate("return cjson.encode({-0.5, 100, 1e-5, 2^53})"));
+
+            ClassicAssert.AreEqual(3, (int)db.ScriptEvaluate("return cjson.encode_number_precision(3)"));
+            ClassicAssert.AreEqual("[0.333,1.23e+04]", (string)db.ScriptEvaluate("cjson.encode_number_precision(3) return cjson.encode({1/3, 12345.678})"));
+
+            // nil only reads the setting
+            ClassicAssert.AreEqual(3, (int)db.ScriptEvaluate("cjson.encode_number_precision(3) return cjson.encode_number_precision(nil)"));
+
+            // Strings holding numbers are accepted (as Lua reads them, so hex and exponents too), fractions are truncated
+            ClassicAssert.AreEqual(5, (int)db.ScriptEvaluate("return cjson.encode_number_precision('5')"));
+            ClassicAssert.AreEqual(10, (int)db.ScriptEvaluate("return cjson.encode_number_precision('0xA')"));
+            ClassicAssert.AreEqual(3, (int)db.ScriptEvaluate("return cjson.encode_number_precision(' 0x3 ')"));
+            ClassicAssert.AreEqual(10, (int)db.ScriptEvaluate("return cjson.encode_number_precision('1e1')"));
+            ClassicAssert.AreEqual(5, (int)db.ScriptEvaluate("return cjson.encode_number_precision(5.7)"));
+
+            foreach (var bad in new[] { "0", "15", "-1" })
+            {
+                var exc = ClassicAssert.Throws<RedisServerException>(() => db.ScriptEvaluate($"return cjson.encode_number_precision({bad})"));
+                ClassicAssert.True(exc.Message.Contains("expected integer between 1 and 14"), exc.Message);
+            }
+
+            foreach (var bad in new[] { "'x'", "{}", "true", "1, 2" })
+            {
+                var exc = ClassicAssert.Throws<RedisServerException>(() => db.ScriptEvaluate($"return cjson.encode_number_precision({bad})"));
+                ClassicAssert.True(exc.Message.Contains("bad argument to encode_number_precision"), exc.Message);
+            }
+
+            // Numeric object keys use the same precision as values
+            ClassicAssert.AreEqual("{\"0.33333333333333\":1}", (string)db.ScriptEvaluate("return cjson.encode({[1/3]=1})"));
+            ClassicAssert.AreEqual("{\"1.23\":1.23}", (string)db.ScriptEvaluate("cjson.encode_number_precision(3) return cjson.encode({[1.23456]=1.23456})"));
+            ClassicAssert.AreEqual("{\"a\":{\"1.2e+03\":true}}", (string)db.ScriptEvaluate("cjson.encode_number_precision(2) return cjson.encode({a={[1234.5]=true}})"));
+
+            // A failed call leaves the setting alone
+            ClassicAssert.AreEqual(4, (int)db.ScriptEvaluate("cjson.encode_number_precision(4) pcall(cjson.encode_number_precision, 99) return cjson.encode_number_precision()"));
+
+            // Each invocation starts from the default, including another run of the same script
+            const string SetAndRead = "local before = cjson.encode_number_precision() cjson.encode_number_precision(2) return before";
+            ClassicAssert.AreEqual(14, (int)db.ScriptEvaluate(SetAndRead));
+            ClassicAssert.AreEqual(14, (int)db.ScriptEvaluate(SetAndRead));
+            ClassicAssert.AreEqual("[0.33333333333333]", (string)db.ScriptEvaluate("return cjson.encode({1/3})"));
+        }
+
+        [Test]
+        public void CJsonKeepBufferNullAndVersion()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+
+            // encode_keep_buffer takes true/false/'on'/'off'; Garnet has no buffer to keep, so it only echoes the setting
+            ClassicAssert.AreEqual(true, (bool)db.ScriptEvaluate("return cjson.encode_keep_buffer()"));
+            ClassicAssert.AreEqual(true, (bool)db.ScriptEvaluate("return cjson.encode_keep_buffer(true)"));
+            ClassicAssert.AreEqual(true, (bool)db.ScriptEvaluate("return cjson.encode_keep_buffer('on')"));
+            ClassicAssert.AreEqual(true, (bool)db.ScriptEvaluate("return cjson.encode_keep_buffer(false) == false"));
+            ClassicAssert.AreEqual(true, (bool)db.ScriptEvaluate("return cjson.encode_keep_buffer('off') == false"));
+            foreach (var bad in new[] { "1", "'bogus'", "true, true" })
+            {
+                var exc = ClassicAssert.Throws<RedisServerException>(() => db.ScriptEvaluate($"return cjson.encode_keep_buffer({bad})"));
+                ClassicAssert.True(exc.Message.Contains("bad argument to encode_keep_buffer"), exc.Message);
+            }
+
+            // A query returns the last setting of the invocation; each invocation starts from true
+            ClassicAssert.AreEqual("false", (string)db.ScriptEvaluate("cjson.encode_keep_buffer(false) return tostring(cjson.encode_keep_buffer())"));
+            ClassicAssert.AreEqual("false", (string)db.ScriptEvaluate("cjson.encode_keep_buffer('off') return tostring(cjson.encode_keep_buffer(nil))"));
+            ClassicAssert.AreEqual("true", (string)db.ScriptEvaluate("cjson.encode_keep_buffer(false) cjson.encode_keep_buffer('on') return tostring(cjson.encode_keep_buffer())"));
+            ClassicAssert.AreEqual("false", (string)db.ScriptEvaluate("cjson.encode_keep_buffer(false) pcall(cjson.encode_keep_buffer, 'bogus') return tostring(cjson.encode_keep_buffer())"));
+            const string SetAndRead = "local before = cjson.encode_keep_buffer() cjson.encode_keep_buffer(false) return tostring(before)";
+            ClassicAssert.AreEqual("true", (string)db.ScriptEvaluate(SetAndRead));
+            ClassicAssert.AreEqual("true", (string)db.ScriptEvaluate(SetAndRead));
+
+            // cjson.null is a light userdata that encodes as null
+            ClassicAssert.AreEqual("userdata", (string)db.ScriptEvaluate("return type(cjson.null)"));
+            ClassicAssert.AreEqual(false, (bool)db.ScriptEvaluate("return cjson.null == nil"));
+            ClassicAssert.AreEqual("null", (string)db.ScriptEvaluate("return cjson.encode(cjson.null)"));
+            ClassicAssert.AreEqual("{\"a\":null}", (string)db.ScriptEvaluate("return cjson.encode({a=cjson.null})"));
+            ClassicAssert.AreEqual("[1,null,3]", (string)db.ScriptEvaluate("return cjson.encode({1, cjson.null, 3})"));
+
+            ClassicAssert.AreEqual("cjson 2.1.0", (string)db.ScriptEvaluate("return cjson._NAME .. ' ' .. cjson._VERSION"));
+        }
+
+        [Test]
+        public void CJsonNullReply([Values(RedisProtocol.Resp2, RedisProtocol.Resp3)] RedisProtocol protocol)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(protocol: protocol));
+            var db = redis.GetDatabase();
+
+            // Like Redis, returning cjson.null replies with a null, alone or inside an array
+            ClassicAssert.True(db.ScriptEvaluate("return cjson.null").IsNull);
+            ClassicAssert.True(db.ScriptEvaluate("redis.setresp(3) return cjson.null").IsNull);
+
+            foreach (var script in new[] { "return {1, cjson.null, 3}", "redis.setresp(3) return {1, cjson.null, 3}" })
+            {
+                var arr = (RedisResult[])db.ScriptEvaluate(script);
+                ClassicAssert.AreEqual(3, arr.Length, script);
+                ClassicAssert.AreEqual(1, (int)arr[0], script);
+                ClassicAssert.True(arr[1].IsNull, script);
+                ClassicAssert.AreEqual(3, (int)arr[2], script);
+            }
+
+            var nested = (RedisResult[])db.ScriptEvaluate("return {{cjson.null}, 'x'}");
+            ClassicAssert.AreEqual(2, nested.Length);
+            ClassicAssert.True(((RedisResult[])nested[0])[0].IsNull);
+            ClassicAssert.AreEqual("x", (string)nested[1]);
+        }
+
+        [Test]
         public void CMsgPackPack()
         {
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());

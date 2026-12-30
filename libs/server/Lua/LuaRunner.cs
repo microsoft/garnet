@@ -297,6 +297,8 @@ namespace Garnet.server
             // Things provided as Lua libraries, which we actually implement in .NET
             Register(ref state, "garnet_cjson_encode\0"u8, &LuaRunnerTrampolines.CJsonEncode);
             Register(ref state, "garnet_cjson_decode\0"u8, &LuaRunnerTrampolines.CJsonDecode);
+            Register(ref state, "garnet_cjson_encode_number_precision\0"u8, &LuaRunnerTrampolines.CJsonEncodeNumberPrecision);
+            Register(ref state, "garnet_cjson_encode_keep_buffer\0"u8, &LuaRunnerTrampolines.CJsonEncodeKeepBuffer);
             Register(ref state, "garnet_bit_tobit\0"u8, &LuaRunnerTrampolines.BitToBit);
             Register(ref state, "garnet_bit_tohex\0"u8, &LuaRunnerTrampolines.BitToHex);
             // garnet_bitop implements bnot, bor, band, xor, etc. but isn't directly exposed
@@ -313,6 +315,13 @@ namespace Garnet.server
             Register(ref state, "garnet_acl_check_cmd\0"u8, &LuaRunnerTrampolines.AclCheckCommand);
             Register(ref state, "garnet_setresp\0"u8, &LuaRunnerTrampolines.SetResp);
             Register(ref state, "garnet_unpack_trampoline\0"u8, &LuaRunnerTrampolines.UnpackTrampoline);
+
+            // cjson.null is a light userdata wrapping NULL, as in Redis
+            state.PushLightUserData(0);
+            if (!state.TrySetGlobal("garnet_cjson_null\0"u8))
+            {
+                throw new GarnetException("Insufficient space in Lua VM for cjson.null global");
+            }
 
             var redisVersionBytes = Encoding.UTF8.GetBytes(redisVersion);
             if (!state.TryPushBuffer(redisVersionBytes) || !state.TrySetGlobal("garnet_REDIS_VERSION\0"u8))
@@ -1515,6 +1524,10 @@ namespace Garnet.server
                     respServerSession.UpdateRespProtocolVersion(2);
                 }
 
+                // Every invocation starts with the default cjson settings
+                cjsonEncodeNumberPrecision = DefaultCJsonEncodeNumberPrecision;
+                cjsonEncodeKeepBuffer = true;
+
                 _ = state.RawGetInteger(LuaType.Function, (int)LuaRegistry.Index, functionRegistryIndex);
 
                 var callRes = state.PCall(0, 1);
@@ -1690,7 +1703,7 @@ namespace Garnet.server
             {
                 var curTop = runner.state.StackTop;
                 var retType = runner.state.Type(curTop);
-                var isNullish = retType is LuaType.Nil or LuaType.UserData or LuaType.Function or LuaType.Thread or LuaType.UserData;
+                var isNullish = retType is LuaType.Nil or LuaType.UserData or LuaType.Function or LuaType.Thread or LuaType.LightUserData;
 
                 if (isNullish)
                 {
