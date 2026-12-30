@@ -49,11 +49,11 @@ namespace Garnet.server
 
             if (status.IsPending)
             {
-                context.EndUnsafe();
+                // Keep the epoch: CompletePending on an unsafe context requires it, and suspends and resumes it
+                // around the wait for the I/O. Every return from this method leaves the caller protected.
                 StartPendingMetrics();
                 CompletePendingForSession(ref status, ref output, ref context);
                 StopPendingMetrics();
-                context.BeginUnsafe();
                 // If either the main-log head or the read-cache head advanced while we waited on
                 // pending I/O, any log/read-cache pointers captured by previous reads in this loop
                 // may now reference evicted pages. Tell the caller to re-read all sources from
@@ -61,7 +61,6 @@ namespace Garnet.server
                 if (context.Session.HeadAddress != localHeadAddress
                     || context.Session.ReadCacheHeadAddress != localReadCacheHeadAddress)
                 {
-                    context.EndUnsafe();
                     epochChanged = true;
                 }
             }
