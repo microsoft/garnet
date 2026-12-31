@@ -626,10 +626,7 @@ namespace Garnet.server
                         {
                             // Allocate session for current batch, now so we stay on same managed thread
                             using var allocatedSession = obtainServerSession();
-                            if (allocatedSession.activeDbId != self.dbId && !allocatedSession.TrySwitchActiveDatabaseSession(self.dbId))
-                            {
-                                throw new GarnetException($"Could not switch replication replay session to {self.dbId}, replication will fail");
-                            }
+                            self.SwitchToOwnDatabase(allocatedSession, "replication replay");
 
                             while (reader.TryRead(out var entry))
                             {

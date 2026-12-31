@@ -2453,6 +2453,71 @@ namespace Garnet.test
         }
 
         /// <summary>
+        /// Compaction drops a record whose expiration has passed, but copies an expired range index: dropping its record would skip the dispose
+        /// that deletes its working file. The copy remains for a later deletion of the key, which deletes that file.
+        /// </summary>
+        [Test]
+        public void RICompactionCopiesExpiredIndexForCleanupTest([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            server.Dispose();
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+
+            // One segment of 64 KB: SAVE compacts once the log exceeds it, and then compacts all of it below ReadOnlyAddress
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, enableRangeIndexPreview: true, compactionType: compactionType,
+                compactionMaxSegments: 1, segmentSize: "64k", pageSize: "4k", memorySize: "1m");
+            server.Start();
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            ClassicAssert.AreEqual("OK", (string)db.Execute("RI.CREATE", "expiring", "DISK", "CACHESIZE", "65536", "MINRECORD", "8"));
+            db.Execute("RI.SET", "expiring", "field", "value");
+            var shortTtl = TimeSpan.FromMilliseconds(200);
+            ClassicAssert.IsTrue(db.KeyExpire("expiring", shortTtl));
+            var expiresAt = DateTime.UtcNow + shortTtl;
+
+            var riLogRoot = Path.Combine(TestUtils.MethodTestDir, "Store", "rangeindex");
+            ClassicAssert.AreEqual(1, Directory.GetFiles(riLogRoot, "*.data.bftree").Length, "RI.CREATE should create the working file");
+
+            // Fill more than the one segment that compaction keeps, put every record on disk, and then let the expiration pass
+            var filler = new byte[256];
+            for (var i = 0; i < 400; i++)
+                ClassicAssert.IsTrue(db.StringSet($"filler:{i}", filler));
+            var log = server.Provider.StoreWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+            var untilExpired = expiresAt + TimeSpan.FromMilliseconds(100) - DateTime.UtcNow;
+            if (untilExpired > TimeSpan.Zero)
+                Thread.Sleep(untilExpired);
+
+            var tailBeforeSave = log.TailAddress;
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+            ClassicAssert.GreaterOrEqual(log.BeginAddress, tailBeforeSave, "SAVE did not compact the log");
+
+            var copies = 0;
+            using (var iter = log.Scan(log.BeginAddress, log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    if (!iter.Info.Tombstone && iter.Key.SequenceEqual("expiring"u8))
+                        copies++;
+                }
+            }
+            ClassicAssert.AreEqual(1, copies, "Compaction did not copy the expired range index");
+            ClassicAssert.AreEqual(1, Directory.GetFiles(riLogRoot, "*.data.bftree").Length, "Compaction deleted the working file");
+
+            // DEL reports that the expired key does not exist, but deletes its copy, which deletes the working file once the store's epoch has
+            // moved past the deletion
+            ClassicAssert.IsFalse(db.KeyDelete("expiring"));
+            var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+            while (Directory.GetFiles(riLogRoot, "*.data.bftree").Length > 0 && DateTime.UtcNow < deadline)
+            {
+                ClassicAssert.IsFalse(db.KeyExists("expiring"));
+                Thread.Sleep(50);
+            }
+            ClassicAssert.AreEqual(0, Directory.GetFiles(riLogRoot, "*.data.bftree").Length, "Deleting the expired range index did not delete its working file");
+        }
+
+        /// <summary>
         /// Verifies that <c>DisposeTreeUnderLock</c> with <c>deleteFiles: false</c> (eviction
         /// path) NO-OPS when the source stub has <c>IsTransferred=true</c>, even when its
         /// <c>TreeHandle</c> is zero. After <c>PostCopyToTail</c> (compaction) or RIPROMOTE

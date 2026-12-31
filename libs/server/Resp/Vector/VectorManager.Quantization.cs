@@ -5,7 +5,6 @@ using System;
 using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
-using Garnet.common;
 using Microsoft.Extensions.Logging;
 using Tsavorite.core;
 
@@ -105,10 +104,7 @@ namespace Garnet.server
                 while (await channel.WaitToReadAsync().ConfigureAwait(false))
                 {
                     using var session = (RespServerSession)self.getTempSession();
-                    if (session.activeDbId != self.dbId && !session.TrySwitchActiveDatabaseSession(self.dbId))
-                    {
-                        throw new GarnetException($"Could not switch VectorManager cleanup session to {self.dbId}, initialization failed");
-                    }
+                    self.SwitchToOwnDatabase(session, "VectorManager quantization");
 
                     // Pinned once and reused; the synchronous per-request body views it as a Span. Kept as a byte[]
                     // (not a Span) because it must survive the awaits in the cooperative retry loop below.

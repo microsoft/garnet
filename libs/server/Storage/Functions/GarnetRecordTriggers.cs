@@ -10,7 +10,8 @@ namespace Garnet.server
     /// <summary>
     /// Record lifecycle triggers for Garnet's unified store. Implements <see cref="IRecordTriggers"/>
     /// to handle per-record cleanup on delete, eviction, flush, copy-to-tail, log truncation,
-    /// and disk read for BfTree stubs (RangeIndex).
+    /// and disk read for BfTree stubs (RangeIndex), and <see cref="ICompactionFunctions"/> to tell
+    /// compaction which records to drop.
     /// </summary>
     public readonly struct GarnetRecordTriggers : IRecordTriggers, ICompactionFunctions
     {
@@ -40,6 +41,12 @@ namespace Garnet.server
         internal readonly bool endProcessOnFlushFailure;
 
         /// <summary>
+        /// Whether <see cref="IsDeleted"/> reports a record whose expiration has passed, other than a Vector Set, as live, so that compaction copies
+        /// it rather than drops it. Set only on the copy returned by <see cref="ForReplicaCompaction"/>.
+        /// </summary>
+        readonly bool keepExpiredRecords;
+
+        /// <summary>
         /// Creates a GarnetRecordTriggers with a cache size tracker and optional RangeIndexManager.
         /// </summary>
         /// <param name="cacheSizeTracker">Cache size tracker for heap size accounting, or <c>null</c> if memory tracking is disabled.</param>
@@ -55,6 +62,18 @@ namespace Garnet.server
             this.vectorManager = vectorManager;
             this.endProcessOnFlushFailure = endProcessOnFlushFailure;
         }
+
+        GarnetRecordTriggers(in GarnetRecordTriggers source, bool keepExpiredRecords)
+            : this(source.cacheSizeTracker, source.rangeIndexManager, source.vectorManager, source.endProcessOnFlushFailure)
+            => this.keepExpiredRecords = keepExpiredRecords;
+
+        /// <summary>
+        /// A copy of these triggers with which to compact a replica's store: its <see cref="IsDeleted"/> keeps records whose expiration has passed,
+        /// other than Vector Sets. A replica expires a key only as its primary's log directs: when it replays an update that its primary made before
+        /// the key expired, it applies the update to the key even if its own clock has passed the expiration. A key that the replica's compaction
+        /// had dropped would be missing for that update.
+        /// </summary>
+        internal readonly GarnetRecordTriggers ForReplicaCompaction() => new(this, keepExpiredRecords: true);
 
         // Trigger gates: when EnableRangeIndexPreview=false (the default), GarnetServer
         // passes null in place of a manager, so these gates return false → Tsavorite skips
@@ -287,15 +306,32 @@ namespace Garnet.server
         }
 
         /// <inheritdoc/>
+        /// <remarks>
+        /// <para>A record whose expiration has passed is logically absent, so compaction drops it as it drops a deleted record, with two exceptions.</para>
+        /// <para>A range index is copied. Compaction drops a record without <see cref="OnDispose"/>, which is what releases a range index's tree
+        /// and deletes its files; a copy leaves them for a later deletion or in-memory expiration to release.</para>
+        /// <para>A replica copies every other record but a Vector Set (see <see cref="ForReplicaCompaction"/>). The checkpoint that follows a
+        /// compaction removes an expired Vector Set's elements by the node's own clock, replica or not; a copy of its index record would queue
+        /// its context for cleanup again at each later compaction, after the context may have been issued to another Vector Set, whose elements
+        /// that cleanup would then remove.</para>
+        /// </remarks>
         public readonly bool IsDeleted<TSourceLogRecord>(in TSourceLogRecord logRecord)
             where TSourceLogRecord : ISourceLogRecord
         {
-            if (vectorManager is not null && logRecord.RecordType == VectorManager.RecordType)
+            var recordType = logRecord.RecordType;
+
+            // Compaction may drop this record, so have the Vector Set's liveness checked when the next checkpoint completes
+            if (vectorManager is not null && recordType == VectorManager.RecordType)
             {
                 vectorManager.VectorSetPotentiallyDeleted(logRecord.KeyBytes, logRecord.ValueSpan);
             }
 
-            return false;
+            return recordType switch
+            {
+                RangeIndexManager.RangeIndexRecordType => false,
+                VectorManager.RecordType => LogRecordUtils.CheckExpiry(in logRecord),
+                _ => !keepExpiredRecords && LogRecordUtils.CheckExpiry(in logRecord),
+            };
         }
     }
 }

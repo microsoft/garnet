@@ -2,7 +2,11 @@
 // Licensed under the MIT license.
 using System;
 using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
+using Garnet.server;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using StackExchange.Redis;
@@ -63,6 +67,120 @@ namespace Garnet.test
         [Test]
         public Task TestScheduledExpiredKeyDeletionViaSimulation()
             => TestExpiredKeyDeletionScanAsync((_, expectedKeysToExpire) => Task.Delay(TimeSpan.FromSeconds(ExpiredKeyDeletionScanFrequencySecs)));
+
+        /// <summary>
+        /// With compaction configured and no compaction frequency, SAVE compacts the log before it checkpoints. Compaction must drop a record
+        /// whose expiration has passed, as it drops a deleted one, rather than copy it to the tail; and it must copy each live record, with or
+        /// without an expiration, keeping that expiration.
+        /// </summary>
+        [Test]
+        public void CompactionAtSaveDropsExpiredRecords([Values(LogCompactionType.Scan, LogCompactionType.Lookup)] LogCompactionType compactionType)
+        {
+            TearDown();
+            TestUtils.DeleteDirectory(TestUtils.MethodTestDir, wait: true);
+
+            // One segment of 64 KB: SAVE compacts once the log exceeds it, and then compacts all of it below ReadOnlyAddress
+            server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir, compactionType: compactionType, compactionMaxSegments: 1,
+                segmentSize: "64k", pageSize: "4k", memorySize: "1m");
+            server.Start();
+
+            const int KeysPerKind = 16;
+            string[] Keys(string kind) => [.. Enumerable.Range(0, KeysPerKind).Select(i => $"{kind}:{i}")];
+            var liveStrings = Keys("live:string");
+            var liveStringsWithTtl = Keys("live:string:ttl");
+            var liveHashes = Keys("live:hash");
+            var liveHashesWithTtl = Keys("live:hash:ttl");
+            var expiredStrings = Keys("expired:string");
+            var expiredHashes = Keys("expired:hash");
+
+            var liveTtl = TimeSpan.FromHours(1);
+            var shortTtl = TimeSpan.FromMilliseconds(200);
+
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig(allowAdmin: true));
+            var db = redis.GetDatabase(0);
+
+            foreach (var key in liveStrings)
+                ClassicAssert.IsTrue(db.StringSet(key, key));
+            foreach (var key in liveStringsWithTtl)
+                ClassicAssert.IsTrue(db.StringSet(key, key, liveTtl));
+            foreach (var key in liveHashes)
+                ClassicAssert.IsTrue(db.HashSet(key, "field", key));
+            foreach (var key in liveHashesWithTtl)
+            {
+                ClassicAssert.IsTrue(db.HashSet(key, "field", key));
+                ClassicAssert.IsTrue(db.KeyExpire(key, liveTtl));
+            }
+
+            // Fill more than the one segment that compaction keeps
+            var filler = new byte[256];
+            for (var i = 0; i < 400; i++)
+                ClassicAssert.IsTrue(db.StringSet($"filler:{i}", filler));
+
+            foreach (var key in expiredStrings)
+                ClassicAssert.IsTrue(db.StringSet(key, key, shortTtl));
+            foreach (var key in expiredHashes)
+            {
+                ClassicAssert.IsTrue(db.HashSet(key, "field", key));
+                ClassicAssert.IsTrue(db.KeyExpire(key, shortTtl));
+            }
+            var shortTtlSetAt = DateTime.UtcNow;
+
+            // Put every record on disk, below ReadOnlyAddress, and then let the short expirations pass
+            var log = server.Provider.StoreWrapper.store.Log;
+            log.FlushAndEvict(wait: true);
+            var untilExpired = shortTtlSetAt + shortTtl + TimeSpan.FromMilliseconds(100) - DateTime.UtcNow;
+            if (untilExpired > TimeSpan.Zero)
+                Thread.Sleep(untilExpired);
+
+            var tailBeforeSave = log.TailAddress;
+            ClassicAssert.AreEqual("OK", (string)db.Execute("SAVE"));
+
+            // SAVE compacted the whole log, so all that is left of it is compaction's copies
+            ClassicAssert.GreaterOrEqual(log.BeginAddress, tailBeforeSave, "SAVE did not compact the log");
+            var copiedKeys = new List<string>();
+            using (var iter = log.Scan(log.BeginAddress, log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    if (!iter.Info.Tombstone)
+                        copiedKeys.Add(Encoding.UTF8.GetString(iter.Key));
+                }
+            }
+            Assert.That(copiedKeys.Where(static key => key.StartsWith("expired:", StringComparison.Ordinal)), Is.Empty, "Compaction copied expired records");
+            Assert.That(copiedKeys.Where(static key => key.StartsWith("live:", StringComparison.Ordinal)),
+                Is.EquivalentTo(liveStrings.Concat(liveStringsWithTtl).Concat(liveHashes).Concat(liveHashesWithTtl)), "Compaction did not copy each live record once");
+
+            foreach (var key in expiredStrings.Concat(expiredHashes))
+                ClassicAssert.IsFalse(db.KeyExists(key), $"Expired key {key} exists");
+
+            foreach (var key in liveStrings)
+            {
+                ClassicAssert.AreEqual(key, (string)db.StringGet(key));
+                ClassicAssert.IsNull(db.KeyTimeToLive(key), $"Key {key} gained an expiration");
+            }
+            foreach (var key in liveHashes)
+            {
+                ClassicAssert.AreEqual(key, (string)db.HashGet(key, "field"));
+                ClassicAssert.IsNull(db.KeyTimeToLive(key), $"Key {key} gained an expiration");
+            }
+            foreach (var key in liveStringsWithTtl)
+            {
+                ClassicAssert.AreEqual(key, (string)db.StringGet(key));
+                AssertKeepsLiveTtl(key);
+            }
+            foreach (var key in liveHashesWithTtl)
+            {
+                ClassicAssert.AreEqual(key, (string)db.HashGet(key, "field"));
+                AssertKeepsLiveTtl(key);
+            }
+
+            void AssertKeepsLiveTtl(string key)
+            {
+                var ttl = db.KeyTimeToLive(key);
+                ClassicAssert.IsNotNull(ttl, $"Key {key} lost its expiration");
+                Assert.That(ttl.Value, Is.GreaterThan(liveTtl - TimeSpan.FromMinutes(5)).And.LessThanOrEqualTo(liveTtl), $"Key {key} has the wrong expiration");
+            }
+        }
 
         private async Task TestExpiredKeyDeletionScanAsync(Func<IDatabase, int, Task> expiredKeyDeletionScanInvocation)
         {
