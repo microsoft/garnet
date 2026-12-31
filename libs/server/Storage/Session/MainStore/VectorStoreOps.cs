@@ -447,7 +447,7 @@ namespace Garnet.server
 
                 if (result is VectorManagerResult.OK or VectorManagerResult.Duplicate)
                 {
-                    ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof);
+                    ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof);
 
                     // On successful addition, we need to manually replicate the write
                     vectorManager.ReplicateVectorSetAdd(this, key, ref input);
@@ -481,7 +481,7 @@ namespace Garnet.server
 
                 if (res == VectorManagerResult.OK)
                 {
-                    ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof);
+                    ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof);
 
                     // On successful removal, we need to manually replicate the write
                     vectorManager.ReplicateVectorSetRemove(this, key, element, ref input);
@@ -516,7 +516,7 @@ namespace Garnet.server
 
                 if (vectorManager.TrySetAttribute(indexSpan, element, attribute))
                 {
-                    ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof);
+                    ExceptionInjectionHelper.WaitOnClear(ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof);
 
                     // On successful update, we need to manually replicate the write
                     vectorManager.ReplicateVectorSetSetAttribute(this, key, element, attribute, ref input);

@@ -6121,6 +6121,7 @@ namespace Garnet.test
             }
 
             using var waitForSave = new SemaphoreSlim(0, 1);
+            using var saveComplete = new SemaphoreSlim(0, 1);
 
             // Perform some interrupted op followed by another VADD
             var operateTask = Task.Run(
@@ -6173,7 +6174,7 @@ namespace Garnet.test
                     waitForSave.Release();
 
                     // Wait for save to complete, then op to unblock and complete
-                    await Task.WhenAll(interruptedOpTask, waitForSave.WaitAsync()).ConfigureAwait(false);
+                    await Task.WhenAll(interruptedOpTask, saveComplete.WaitAsync()).ConfigureAwait(false);
 
                     // Add another op so we can tell if AOF replay was broken
                     ClassicAssert.True(await db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(SecondElement, secondData)).ConfigureAwait(false));
@@ -6204,7 +6205,7 @@ namespace Garnet.test
             ExceptionInjectionHelper.DisableException(exceptionType);
 
             // Allow remove AOF addition and subsequent op to proceed
-            waitForSave.Release();
+            saveComplete.Release();
             await operateTask.ConfigureAwait(false);
 
             // Commit the AOF
