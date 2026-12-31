@@ -22,7 +22,20 @@ namespace Tsavorite.core
         {
             if (untilAddress == -1)
                 untilAddress = Log.TailAddress;
-            return new TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator>(this, functions, untilAddress, loggerFactory: loggerFactory);
+
+            // The iterator's temporary store holds copies of this store's records, so its functions call no record trigger. They are a different
+            // type, so it needs an allocator over them of the same kind as this store's. For a struct TAllocator, the JIT resolves these type tests.
+            var tempStoreFunctions = new NoTriggerStoreFunctions<TStoreFunctions>(storeFunctions);
+            if (typeof(TAllocator) == typeof(ObjectAllocator<TStoreFunctions>))
+                return new TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, NoTriggerStoreFunctions<TStoreFunctions>,
+                    ObjectAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(this, functions, untilAddress, tempStoreFunctions,
+                    static (settings, tempFunctions) => new(settings, tempFunctions), loggerFactory);
+            if (typeof(TAllocator) == typeof(SpanByteAllocator<TStoreFunctions>))
+                return new TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, NoTriggerStoreFunctions<TStoreFunctions>,
+                    SpanByteAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(this, functions, untilAddress, tempStoreFunctions,
+                    static (settings, tempFunctions) => new(settings, tempFunctions), loggerFactory);
+            ThrowUnsupportedTemporaryStoreAllocator();
+            return default;
         }
 
         /// <summary>
@@ -38,7 +51,39 @@ namespace Tsavorite.core
         {
             if (untilAddress == -1)
                 untilAddress = Log.TailAddress;
-            using TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> iter = new(this, functions, untilAddress, loggerFactory: loggerFactory);
+
+            // The temporary store's allocator is chosen as for the pull iterator above
+            var tempStoreFunctions = new NoTriggerStoreFunctions<TStoreFunctions>(storeFunctions);
+            if (typeof(TAllocator) == typeof(ObjectAllocator<TStoreFunctions>))
+                return PushIterate<TInput, TOutput, TContext, TFunctions, TScanFunctions, NoTriggerStoreFunctions<TStoreFunctions>, ObjectAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(
+                    functions, ref scanFunctions, untilAddress, tempStoreFunctions, static (settings, tempFunctions) => new(settings, tempFunctions));
+            if (typeof(TAllocator) == typeof(SpanByteAllocator<TStoreFunctions>))
+                return PushIterate<TInput, TOutput, TContext, TFunctions, TScanFunctions, NoTriggerStoreFunctions<TStoreFunctions>, SpanByteAllocator<NoTriggerStoreFunctions<TStoreFunctions>>>(
+                    functions, ref scanFunctions, untilAddress, tempStoreFunctions, static (settings, tempFunctions) => new(settings, tempFunctions));
+            ThrowUnsupportedTemporaryStoreAllocator();
+            return default;
+        }
+
+        /// <summary>
+        /// Push iteration of all (distinct) live key-values, with a temporary store of the given types; see
+        /// <see cref="Iterate{TInput, TOutput, TContext, TFunctions, TScanFunctions}(TFunctions, ref TScanFunctions, long)"/>.
+        /// </summary>
+        /// <param name="functions">Functions used to manage key-values during iteration</param>
+        /// <param name="scanFunctions">Functions receiving pushed records</param>
+        /// <param name="untilAddress">Report records until this address</param>
+        /// <param name="tempStoreFunctions">The temporary store's functions, which call no record trigger.</param>
+        /// <param name="tempAllocatorFactory">Creates the temporary store's allocator.</param>
+        /// <returns>Whether the iteration ran to the end rather than being stopped by <paramref name="scanFunctions"/>.</returns>
+        private bool PushIterate<TInput, TOutput, TContext, TFunctions, TScanFunctions, TTempStoreFunctions, TTempAllocator>(TFunctions functions,
+                ref TScanFunctions scanFunctions, long untilAddress, TTempStoreFunctions tempStoreFunctions,
+                Func<AllocatorSettings, TTempStoreFunctions, TTempAllocator> tempAllocatorFactory)
+            where TFunctions : ISessionFunctions<TInput, TOutput, TContext>
+            where TScanFunctions : IScanIteratorFunctions
+            where TTempStoreFunctions : IStoreFunctions
+            where TTempAllocator : IAllocator<TTempStoreFunctions>
+        {
+            using TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, TTempStoreFunctions, TTempAllocator> iter
+                = new(this, functions, untilAddress, tempStoreFunctions, tempAllocatorFactory, loggerFactory);
 
             if (!scanFunctions.OnStart(iter.BeginAddress, iter.EndAddress))
                 return false;
@@ -53,15 +98,22 @@ namespace Tsavorite.core
         }
     }
 
-    internal sealed class TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> : ITsavoriteScanIterator
+    /// <summary>
+    /// Iterator over the distinct live records of a store. It puts each record that a later record of its key may supersede into a temporary
+    /// store, which holds copies of the store's records and so runs none of the store's record triggers on them; see
+    /// <see cref="NoTriggerStoreFunctions{TStoreFunctions}"/>.
+    /// </summary>
+    internal sealed class TsavoriteKVIterator<TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, TTempStoreFunctions, TTempAllocator> : ITsavoriteScanIterator
         where TFunctions : ISessionFunctions<TInput, TOutput, TContext>
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
+        where TTempStoreFunctions : IStoreFunctions
+        where TTempAllocator : IAllocator<TTempStoreFunctions>
     {
         private readonly TsavoriteKV<TStoreFunctions, TAllocator> store;
-        private readonly TsavoriteKV<TStoreFunctions, TAllocator> tempKv;
-        private readonly ClientSession<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator> tempKvSession;
-        private readonly BasicContext<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TStoreFunctions, TAllocator, BasicSessionLocker<TStoreFunctions, TAllocator>> tempbContext;
+        private readonly TsavoriteKV<TTempStoreFunctions, TTempAllocator> tempKv;
+        private readonly ClientSession<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TTempStoreFunctions, TTempAllocator> tempKvSession;
+        private readonly BasicContext<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions, TTempStoreFunctions, TTempAllocator, BasicSessionLocker<TTempStoreFunctions, TTempAllocator>> tempbContext;
         private ITsavoriteScanIterator mainKvIter;
         private ITsavoriteScanIterator tempKvIter;
 
@@ -73,7 +125,17 @@ namespace Tsavorite.core
         };
         private IterationPhase iterationPhase;
 
-        public TsavoriteKVIterator(TsavoriteKV<TStoreFunctions, TAllocator> store, TFunctions functions, long untilAddress, ILoggerFactory loggerFactory = null)
+        /// <summary>
+        /// Create an iterator over the distinct live records of <paramref name="store"/> below <paramref name="untilAddress"/>.
+        /// </summary>
+        /// <param name="store">The store to iterate.</param>
+        /// <param name="functions">Session functions for the temporary store's session.</param>
+        /// <param name="untilAddress">Report records until this address.</param>
+        /// <param name="tempStoreFunctions">The temporary store's functions, which call no record trigger.</param>
+        /// <param name="tempAllocatorFactory">Creates the temporary store's allocator.</param>
+        /// <param name="loggerFactory">The temporary store's logger factory, if any.</param>
+        public TsavoriteKVIterator(TsavoriteKV<TStoreFunctions, TAllocator> store, TFunctions functions, long untilAddress, TTempStoreFunctions tempStoreFunctions,
+            Func<AllocatorSettings, TTempStoreFunctions, TTempAllocator> tempAllocatorFactory, ILoggerFactory loggerFactory = null)
         {
             this.store = store;
             iterationPhase = IterationPhase.MainKv;
@@ -87,7 +149,7 @@ namespace Tsavorite.core
                 loggerFactory = loggerFactory
             };
 
-            tempKv = new TsavoriteKV<TStoreFunctions, TAllocator>(tempKVSettings, store.storeFunctions, store.allocatorFactory);
+            tempKv = new TsavoriteKV<TTempStoreFunctions, TTempAllocator>(tempKVSettings, tempStoreFunctions, tempAllocatorFactory);
             tempKvSession = tempKv.NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, TFunctions>(functions);
             tempbContext = tempKvSession.BasicContext;
             mainKvIter = store.Log.Scan(store.Log.BeginAddress, untilAddress);

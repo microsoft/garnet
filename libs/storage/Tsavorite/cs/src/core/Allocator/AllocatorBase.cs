@@ -4,6 +4,7 @@
 using System;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
@@ -250,6 +251,21 @@ namespace Tsavorite.core
         /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation, and
         /// by <see cref="Dispose"/> to wait for a running truncation</summary>
         readonly object truncationLock = new();
+
+        /// <summary>
+        /// The generation of the log that a main-log flush writes. <see cref="ResetCore"/> starts a new one before it discards the log, and each
+        /// flush records the generation it was issued in (<see cref="PageAsyncFlushResult{TContext}.generation"/>). The device can complete a flush
+        /// of the discarded log after the reset, with an error if resetting the device aborts it, so <see cref="AsyncFlushPageCallback"/> only
+        /// releases the resources of a flush from an earlier generation: its outcome would otherwise be recorded against the new log.
+        /// </summary>
+        long flushGeneration;
+
+        /// <summary>
+        /// The number of page-flush completions running in <see cref="AsyncFlushPageCallback"/>. Each holds it from before its generation check until
+        /// it has recorded its outcome, so <see cref="ResetCore"/>, once it has started a new <see cref="flushGeneration"/>, can wait for the completions
+        /// that passed the check before that: they would otherwise record their outcome against the new log.
+        /// </summary>
+        int flushCompletionsInProgress;
         #endregion
 
         #region Private page metadata
@@ -332,6 +348,13 @@ namespace Tsavorite.core
 
         /// <summary>Flush callback</summary>
         protected readonly Action<CommitInfo> FlushCallback = null;
+
+        /// <summary>
+        /// Whether a failed flush fails the waits for it (see <see cref="ThrowIfFlushFailedBelow"/>) and is reported through
+        /// <see cref="IRecordTriggers.OnFlushFailed"/>. False for a log whose owner handles failed flushes itself through
+        /// <see cref="FlushCallback"/>, as <see cref="TsavoriteLog"/> does.
+        /// </summary>
+        private readonly bool failWaitsOnFlushFailure;
 
         /// <summary>Whether to preallocate log on initialization</summary>
         private readonly bool PreallocateLog = false;
@@ -460,6 +483,9 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void ResetCore()
         {
+            // Flushes issued before this belong to the log being discarded; see flushGeneration
+            _ = Interlocked.Increment(ref flushGeneration);
+
             var newBeginAddress = GetTailAddress();
 
             // To use BumpCurrentEpoch we must be epoch-protected; conversely to wait for the
@@ -468,6 +494,10 @@ namespace Tsavorite.core
             var wasProtected = epoch.ThisInstanceProtected();
             if (wasProtected)
                 epoch.Suspend();
+
+            // A flush completion that passed its generation check before the increment above would record its outcome in the log that the
+            // phases below discard; wait for it to finish. Completions that start later see the new generation and return at once.
+            WaitForFlushCompletionsInProgress();
 
             // -------- Phase 1: ReadOnly -> wait for writer drain -> SafeReadOnly + FlushedUntil --------
             _ = MonotonicUpdate(ref ReadOnlyAddress, newBeginAddress, out _);
@@ -548,6 +578,9 @@ namespace Tsavorite.core
             // later Set() signals the new instance.
             flushEvent.Set();
             Array.Clear(PageStatusIndicator, 0, BufferSize);
+
+            // The failed flushes belong to the discarded log; a stale one would fail waits for the new log's addresses
+            errorList.ClearError();
             if (PendingFlush != null)
             {
                 for (int i = 0; i < BufferSize; i++)
@@ -815,6 +848,7 @@ namespace Tsavorite.core
             EvictCallback = evictCallback;
 
             FlushCallback = flushCallback;
+            failWaitsOnFlushFailure = flushCallback is null;
             PreallocateLog = logSettings.PreallocateLog;
             flushEvent.Initialize();
 
@@ -1447,6 +1481,7 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="newReadOnlyAddress">Address to shift read-only until</param>
         /// <param name="wait">Wait to ensure shift is complete (may involve page flushing)</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing up to <paramref name="newReadOnlyAddress"/>.</exception>
         internal void ShiftReadOnlyAddressWithWait(long newReadOnlyAddress, bool wait)
         {
             // If we don't have the epoch, acquire it only long enough to launch the shift.
@@ -1463,14 +1498,20 @@ namespace Tsavorite.core
 
                 // Wait for flush to complete
                 while (wait && !disposed && FlushedUntilAddress < newReadOnlyAddress)
+                {
+                    ThrowIfFlushFailedBelow(newReadOnlyAddress);
                     _ = Thread.Yield();
+                }
                 return;
             }
 
             // Epoch already protected, so launch the shift and wait for flush to complete
             _ = ShiftReadOnlyAddress(newReadOnlyAddress);
             while (wait && !disposed && FlushedUntilAddress < newReadOnlyAddress)
+            {
+                ThrowIfFlushFailedBelow(newReadOnlyAddress);
                 epoch.ProtectAndDrain();
+            }
         }
 
         /// <summary>
@@ -1479,14 +1520,37 @@ namespace Tsavorite.core
         /// <param name="newReadOnlyAddress">New ReadOnlyAddress</param>
         /// <param name="newHeadAddress">New HeadAddress</param>
         /// <param name="waitForEviction">Wait for eviction to complete, i.e., until ClosedUntilAddress catches up (may involve page flushing, closing, and eviction callbacks)</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing up to <paramref name="newReadOnlyAddress"/>.
+        /// HeadAddress is still shifted as far as the log has flushed, and with <paramref name="waitForEviction"/> the eviction is waited for.</exception>
         public void ShiftAddressesWithWait(long newReadOnlyAddress, long newHeadAddress, bool waitForEviction)
         {
             Debug.Assert(newHeadAddress <= newReadOnlyAddress, $"new HeadAddress {newHeadAddress} must not be ahead of newReadOnlyAddress {newReadOnlyAddress}");
 
             // First shift read-only; force wait so that we do not close unflushed page
-            ShiftReadOnlyAddressWithWait(newReadOnlyAddress, wait: true);
+            TsavoriteFlushFailedException flushFailure = null;
+            try
+            {
+                ShiftReadOnlyAddressWithWait(newReadOnlyAddress, wait: true);
+            }
+            catch (TsavoriteFlushFailedException ex)
+            {
+                // Still evict what has been flushed, so that a caller freeing memory frees what it can; ShiftHeadAddress stops at FlushedUntilAddress
+                flushFailure = ex;
+            }
 
-            // Then shift head address. If we don't have the epoch, acquire it only long enough to launch the shift.
+            ShiftHeadAddressWithWait(newHeadAddress, waitForEviction);
+            if (flushFailure is not null)
+                ExceptionDispatchInfo.Throw(flushFailure);
+        }
+
+        /// <summary>
+        /// Shift HeadAddress, which stops at FlushedUntilAddress, with an optional wait for the eviction.
+        /// </summary>
+        /// <param name="newHeadAddress">New HeadAddress</param>
+        /// <param name="waitForEviction">Wait until ClosedUntilAddress catches up with the shifted HeadAddress</param>
+        private void ShiftHeadAddressWithWait(long newHeadAddress, bool waitForEviction)
+        {
+            // If we don't have the epoch, acquire it only long enough to launch the shift.
             if (epoch.ResumeIfNotProtected())
             {
                 try
@@ -1707,6 +1771,10 @@ namespace Tsavorite.core
 
                 // Shift only after TailPageOffset is reset to a valid state
                 IssueShiftAddress(pageIndex, needSHA);
+
+                // RETRY_LATER makes the caller report a failed flush that keeps this page turn from ever evicting what it needs
+                if (failWaitsOnFlushFailure && !errorList.Empty && IsPageTurnBlockedByFailedFlush(pageIndex))
+                    return 0; // RETRY_LATER
                 return -1; // RETRY_NOW
             }
 
@@ -1938,7 +2006,37 @@ namespace Tsavorite.core
             return readOnlyAddress;
         }
 
+        /// <summary>
+        /// A task that completes when the log has flushed up to <paramref name="untilAddress"/>, for a caller that needs a flush that it did not
+        /// start, such as a fold-over checkpoint whose ReadOnlyAddress a shift that did not wait had already moved to the tail.
+        /// </summary>
+        /// <param name="untilAddress">The address up to which the caller needs the log flushed.</param>
+        /// <returns>Null if the log has already flushed that far; otherwise a task that completes when it has, and faults with
+        /// <see cref="TsavoriteFlushFailedException"/> if a failed flush keeps it from doing so.</returns>
+        internal Task NotifyWhenFlushedUntil(long untilAddress)
+        {
+            if (FlushedUntilAddress >= untilAddress)
+                return null;
+
+            // This uses the notification that ShiftReadOnlyToTail sets up; both serve checkpoints, which run one at a time. The exchange orders
+            // the publication before the reads below, as ShiftFlushedUntilAddress's update orders FlushedUntilAddress before its read of the
+            // notification, so a flush that completes meanwhile either completes the notification itself or is seen below.
+            var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            notifyFlushedUntilAddress = untilAddress;
+            _ = Interlocked.Exchange(ref notifyFlushedUntilAddressTcs, tcs);
+
+            if (FlushedUntilAddress >= untilAddress)
+                _ = tcs.TrySetResult(true);
+            FailFlushNotificationIfBlocked();
+            return tcs.Task;
+        }
+
         /// <summary>Used by applications to make the current state of the database immutable quickly</summary>
+        /// <param name="tailAddress">The tail address, to which ReadOnlyAddress is shifted.</param>
+        /// <param name="notifyDone">If this call shifted ReadOnlyAddress, a task that completes when the log has flushed up to
+        /// <paramref name="tailAddress"/>, and faults with <see cref="TsavoriteFlushFailedException"/> if a failed flush keeps it from doing so;
+        /// otherwise null.</param>
+        /// <returns>Whether this call shifted ReadOnlyAddress.</returns>
         public bool ShiftReadOnlyToTail(out long tailAddress, out Task notifyDone)
         {
             notifyDone = null;
@@ -1950,6 +2048,9 @@ namespace Tsavorite.core
                 notifyDone = notifyFlushedUntilAddressTcs.Task;
                 notifyFlushedUntilAddress = localTailAddress;
                 epoch.BumpCurrentEpoch(() => OnPagesMarkedReadOnly(localTailAddress));
+
+                // A flush may have failed before the notification was set up
+                FailFlushNotificationIfBlocked();
                 return true;
             }
             return false;
@@ -1967,6 +2068,8 @@ namespace Tsavorite.core
         }
 
         /// <summary>Shift begin address</summary>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing up to <paramref name="newBeginAddress"/>,
+        /// which the shift waits for unless <paramref name="noFlush"/> is set. BeginAddress has already moved.</exception>
         public void ShiftBeginAddress(long newBeginAddress, bool truncateLog, bool noFlush = false)
         {
             // Recorded with the request, so the truncation is skipped if a Reset rewinds the log before it runs
@@ -1997,6 +2100,9 @@ namespace Tsavorite.core
                     // further flush can advance FlushedUntilAddress; stop waiting rather than spin.
                     if (IsDisposed)
                         break;
+
+                    // A failed flush also keeps FlushedUntilAddress from advancing; it signals flushEvent when it is recorded.
+                    ThrowIfFlushFailedBelow(newBeginAddress);
 
                     if (++spins < Constants.kFlushSpinCount)
                     {
@@ -2284,8 +2390,12 @@ namespace Tsavorite.core
 
             if (update)
             {
-                // Anything here must be valid flushes because error flushes do not set LastFlushedUntilAddress, which
-                // prevents future ranges from being marked as flushed
+                // A failed flush does not set its page's LastFlushedUntilAddress, but a later successful flush of part of the same page does, past
+                // the failed range: the ObjectAllocator issues each partial-page flush without waiting for the one before it. Nothing retries a
+                // failed write, so FlushedUntilAddress stops at the start of the earliest failed range, whose records were never written.
+                if (!errorList.Empty)
+                    currentFlushedUntilAddress = Math.Min(currentFlushedUntilAddress, errorList.GetEarliestError().FromAddress);
+
                 if (MonotonicUpdate(ref FlushedUntilAddress, currentFlushedUntilAddress, out long oldFlushedUntilAddress))
                 {
                     FlushCallback?.Invoke(
@@ -2345,6 +2455,9 @@ namespace Tsavorite.core
             FlushedUntilAddress = readonlyAddress;
             ReadOnlyAddress = readonlyAddress;
             SafeReadOnlyAddress = readonlyAddress;
+
+            // The failed flushes belong to the log that recovery replaces
+            errorList.ClearError();
 
             // for the last page which contains tailoffset, it must be open
             var pageIndex = GetPageIndexForAddress(tailAddress);
@@ -2578,7 +2691,8 @@ namespace Tsavorite.core
                 count = 1,
                 partial = false,
                 fromAddress = pageStartAddress,
-                untilAddress = pageEndAddress
+                untilAddress = pageEndAddress,
+                generation = Volatile.Read(ref flushGeneration)
             };
 
             // If either fromAddress or untilAddress is in the middle of the page, this will be a partial page flush.
@@ -3146,8 +3260,23 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private protected void AsyncFlushPageCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
+            // Held until the outcome is recorded; see flushCompletionsInProgress
+            _ = Interlocked.Increment(ref flushCompletionsInProgress);
             try
             {
+                var result = (PageAsyncFlushResult<Empty>)context;
+
+                // A flush of the log that a Reset discarded releases its resources, and records nothing against the new log (see flushGeneration)
+                if (result.generation != Volatile.Read(ref flushGeneration))
+                {
+                    logger?.LogDebug("Ignoring the completion, with error {errorCode}, of a flush of [{fromAddress}, {untilAddress}) issued before the log was reset",
+                        errorCode, result.fromAddress, result.untilAddress);
+                    _ = result.Release();
+                    return;
+                }
+
+                OnFlushCompletionPastGenerationCheckTestHook(result.untilAddress);    // Test only; compiled out of Release builds.
+
                 if (errorCode != 0)
                 {
                     if (ioException is null)
@@ -3157,15 +3286,20 @@ namespace Tsavorite.core
                 }
 
                 // Set the page status to flushed
-                var result = (PageAsyncFlushResult<Empty>)context;
-
                 if (result.Release() == 0)
                 {
                     if (errorCode != 0)
                     {
                         // Note down error details and trigger handling only when we are certain this is the earliest error among currently issued flushes.
                         // Surface the device's underlying exception (plumbed through the completion callback) so an opaque numeric code carries the real fault for diagnosis.
-                        errorList.Add(new CommitInfo { FromAddress = result.fromAddress, UntilAddress = result.untilAddress, ErrorCode = errorCode, Exception = ioException });
+                        var failure = new CommitInfo { FromAddress = result.fromAddress, UntilAddress = result.untilAddress, ErrorCode = errorCode, Exception = ioException };
+
+                        // Report the failure before recording it, so that the application learns of it before any operation can fail because of it.
+                        // A write that fails once disposal has begun, such as one that disposing the device aborts, is not reported: the store is
+                        // going away, and an application that ends its process on a report would turn a shutdown into a crash.
+                        if (failWaitsOnFlushFailure && !disposed)
+                            ReportFlushFailure(failure);
+                        errorList.Add(failure);
                     }
                     else
                     {
@@ -3174,6 +3308,9 @@ namespace Tsavorite.core
                     }
 
                     ShiftFlushedUntilAddress();
+
+                    if (errorCode != 0 && failWaitsOnFlushFailure)
+                        FailWaitsForFlush();
                 }
 
                 // Continue the chained flushes, popping the next request from the queue if it is adjacent.
@@ -3185,6 +3322,147 @@ namespace Tsavorite.core
                 }
             }
             catch when (disposed) { }
+            finally
+            {
+                _ = Interlocked.Decrement(ref flushCompletionsInProgress);
+            }
+        }
+
+        /// <summary>
+        /// Wait until no page-flush completion is running in <see cref="AsyncFlushPageCallback"/>. A completion records its outcome within
+        /// microseconds unless it is preempted, and a Reset is rare, so the wait yields and then sleeps rather than spinning.
+        /// </summary>
+        private void WaitForFlushCompletionsInProgress()
+        {
+            var spinner = new SpinWait();
+            while (Volatile.Read(ref flushCompletionsInProgress) != 0)
+                spinner.SpinOnce();
+        }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testOnFlushCompletionPastGenerationCheck</c>.</summary>
+        /// <param name="untilAddress">The end address of the flush whose completion has passed its generation check.</param>
+        [Conditional("DEBUG")]
+        private void OnFlushCompletionPastGenerationCheckTestHook(long untilAddress)
+        {
+#if DEBUG
+            testOnFlushCompletionPastGenerationCheck?.Invoke(untilAddress);
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, <see cref="AsyncFlushPageCallback"/> invokes it with the flush's end address once the flush
+        /// has passed its generation check, before it records its outcome.</summary>
+        internal Action<long> testOnFlushCompletionPastGenerationCheck;
+#endif
+
+        /// <summary>
+        /// Throw <see cref="TsavoriteFlushFailedException"/> if a failed flush keeps FlushedUntilAddress from ever reaching
+        /// <paramref name="untilAddress"/>.
+        /// </summary>
+        /// <remarks>FlushedUntilAddress cannot pass the start of a failed range, and nothing retries the write, so a wait for an address above
+        /// the start of the earliest failed range would never end.</remarks>
+        /// <param name="untilAddress">The address up to which the caller needs the log flushed.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ThrowIfFlushFailedBelow(long untilAddress)
+        {
+            if (failWaitsOnFlushFailure && !errorList.Empty)
+                ThrowIfEarliestFlushFailureBelow(untilAddress);
+        }
+
+        /// <summary>
+        /// Throw <see cref="TsavoriteFlushFailedException"/> if FlushedUntilAddress has stopped at a failed range, so that an allocation that
+        /// waits for a flush to free memory would wait forever.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void ThrowIfFlushStoppedAtFailure() => ThrowIfFlushFailedBelow(FlushedUntilAddress + 1);
+
+        /// <summary>
+        /// Whether FlushedUntilAddress has stopped at a failed range, so that an allocation that waits for a flush to free memory would wait
+        /// forever; <see cref="ThrowIfFlushStoppedAtFailure"/> throws in the same case.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal bool IsFlushStoppedAtFailure()
+            => failWaitsOnFlushFailure && !errorList.Empty && errorList.GetEarliestError().FromAddress <= FlushedUntilAddress;
+
+        /// <summary>
+        /// Whether a page turn to <paramref name="pageIndex"/> that must first evict can never proceed, because FlushedUntilAddress has
+        /// stopped at a failed flush and HeadAddress cannot pass it.
+        /// </summary>
+        /// <param name="pageIndex">The page the tail is turning to.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool IsPageTurnBlockedByFailedFlush(long pageIndex)
+        {
+            var flushedUntilAddress = FlushedUntilAddress;
+            if (errorList.GetEarliestError().FromAddress > flushedUntilAddress)
+                return false;
+
+            // Staying within MaxAllocatedPageCount needs HeadAddress at the start of the page this returns
+            if (GetLogicalAddressOfStartOfPage(pageIndex - MaxAllocatedPageCount + 1) > flushedUntilAddress)
+                return true;
+
+            // The size tracker needs records evicted, and every record that can be evicted has been
+            return HeadAddress >= flushedUntilAddress && ClosedUntilAddress >= HeadAddress
+                && logSizeTracker is not null && logSizeTracker.IsRunning && logSizeTracker.IsBeyondSizeLimitAndCanEvict(addingPage: true);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ThrowIfEarliestFlushFailureBelow(long untilAddress)
+        {
+            // An empty list returns FromAddress == long.MaxValue
+            var failure = errorList.GetEarliestError();
+            if (failure.FromAddress < untilAddress)
+                throw CreateFlushFailedException(failure);
+        }
+
+        private static TsavoriteFlushFailedException CreateFlushFailedException(CommitInfo failure)
+            => new(failure.FromAddress, failure.UntilAddress, failure.ErrorCode, failure.Exception);
+
+        /// <summary>
+        /// Report a failed flush to the application through <see cref="IRecordTriggers.OnFlushFailed"/>. Called before the failure is recorded,
+        /// so before any operation can fail because of it; an exception that the callback throws is logged and ignored.
+        /// </summary>
+        /// <param name="failure">The failed range and the device's error.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ReportFlushFailure(CommitInfo failure)
+        {
+            try
+            {
+                storeFunctions.OnFlushFailed(CreateFlushFailedException(failure));
+            }
+            catch (Exception ex)
+            {
+                logger?.LogError(ex, "OnFlushFailed threw for the failed flush of [{fromAddress}, {untilAddress})", failure.FromAddress, failure.UntilAddress);
+            }
+        }
+
+        /// <summary>
+        /// Fail or wake everything that waits for the log to flush past a recorded failure: each waiter whose target is above the failed range
+        /// then throws <see cref="TsavoriteFlushFailedException"/> rather than waiting forever.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void FailWaitsForFlush()
+        {
+            FailFlushNotificationIfBlocked();
+
+            // Wake the threads that wait on flushEvent, such as allocations and ShiftBeginAddress, so they find the failure
+            flushEvent.Set();
+        }
+
+        /// <summary>
+        /// Fault the flush notification, which <see cref="ShiftReadOnlyToTail"/> or <see cref="NotifyWhenFlushedUntil"/> set up, if a failed flush
+        /// keeps the log from flushing up to its address.
+        /// </summary>
+        private void FailFlushNotificationIfBlocked()
+        {
+            var tcs = notifyFlushedUntilAddressTcs;
+            if (tcs is null || !failWaitsOnFlushFailure || errorList.Empty)
+                return;
+            var failure = errorList.GetEarliestError();
+            if (failure.FromAddress < notifyFlushedUntilAddress && tcs.TrySetException(CreateFlushFailedException(failure)))
+            {
+                // Observe the exception: a caller may ignore the task, and an unobserved fault would be reported when it is collected
+                _ = tcs.Task.Exception;
+            }
         }
 
         internal void UnsafeSkipError(CommitInfo info)

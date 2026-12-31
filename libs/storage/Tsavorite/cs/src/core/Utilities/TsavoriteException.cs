@@ -51,6 +51,40 @@ namespace Tsavorite.core
     }
 
     /// <summary>
+    /// A write of a main-log page range to the device failed. The log cannot flush past the start of the failed range, so it cannot evict
+    /// past it either, and nothing retries the write: every wait for the log to flush past that address, and every append that needs memory
+    /// that only such an eviction would free, throws this exception until the store is restarted. Reads are not affected.
+    /// </summary>
+    public class TsavoriteFlushFailedException : TsavoriteIOException
+    {
+        /// <summary>The start of the failed range: the log cannot flush past this address.</summary>
+        public long FromAddress { get; }
+
+        /// <summary>The end of the failed range.</summary>
+        public long UntilAddress { get; }
+
+        /// <summary>The device's error code for the failed write.</summary>
+        public uint ErrorCode { get; }
+
+        /// <summary>
+        /// Create the exception for a failed write of a log range.
+        /// </summary>
+        /// <param name="fromAddress">The start of the failed range.</param>
+        /// <param name="untilAddress">The end of the failed range.</param>
+        /// <param name="errorCode">The device's error code for the failed write.</param>
+        /// <param name="deviceException">The device's exception for the failed write, if any; it becomes the <see cref="Exception.InnerException"/>.</param>
+        public TsavoriteFlushFailedException(long fromAddress, long untilAddress, uint errorCode, Exception deviceException)
+            : base($"Writing log range [{fromAddress}, {untilAddress}) to the device failed with error {errorCode}"
+                  + (deviceException is null ? "" : $" ({deviceException.Message})")
+                  + $", so the log cannot flush or evict past address {fromAddress}; restart the store to recover.", deviceException)
+        {
+            FromAddress = fromAddress;
+            UntilAddress = untilAddress;
+            ErrorCode = errorCode;
+        }
+    }
+
+    /// <summary>
     /// TsavoriteNoHybridLog exception type with message and inner exception.
     /// </summary>
     public class TsavoriteNoHybridLogException : TsavoriteException

@@ -34,13 +34,26 @@ namespace Garnet.server
         internal readonly VectorManager vectorManager;
 
         /// <summary>
+        /// Whether a failed write of the main log ends the process (<see cref="OnFlushFailed"/>), as it does in cluster mode. Otherwise the
+        /// server keeps running: reads continue, and the operations that need the log written or evicted past the failed write fail.
+        /// </summary>
+        internal readonly bool endProcessOnFlushFailure;
+
+        /// <summary>
         /// Creates a GarnetRecordTriggers with a cache size tracker and optional RangeIndexManager.
         /// </summary>
-        public GarnetRecordTriggers(CacheSizeTracker cacheSizeTracker, RangeIndexManager rangeIndexManager, VectorManager vectorManager)
+        /// <param name="cacheSizeTracker">Cache size tracker for heap size accounting, or <c>null</c> if memory tracking is disabled.</param>
+        /// <param name="rangeIndexManager">The RangeIndexManager, or <c>null</c> if RangeIndex is not enabled.</param>
+        /// <param name="vectorManager">The VectorManager, or <c>null</c> if Vector Sets are not enabled.</param>
+        /// <param name="endProcessOnFlushFailure">Whether a failed write of the main log ends the process; set in cluster mode, so that the
+        /// cluster's coordinator can act on the node's exit, for example by promoting a replica.</param>
+        public GarnetRecordTriggers(CacheSizeTracker cacheSizeTracker, RangeIndexManager rangeIndexManager, VectorManager vectorManager,
+            bool endProcessOnFlushFailure = false)
         {
             this.cacheSizeTracker = cacheSizeTracker;
             this.rangeIndexManager = rangeIndexManager;
             this.vectorManager = vectorManager;
+            this.endProcessOnFlushFailure = endProcessOnFlushFailure;
         }
 
         // Trigger gates: when EnableRangeIndexPreview=false (the default), GarnetServer
@@ -261,6 +274,16 @@ namespace Garnet.server
         public readonly void OnTruncate(long newBeginAddress)
         {
             rangeIndexManager?.OnTruncateImpl(newBeginAddress);
+        }
+
+        /// <inheritdoc/>
+        public readonly void OnFlushFailed(TsavoriteFlushFailedException exception)
+        {
+            // A cluster node ends its process, which a cluster coordinator can act on, for example by promoting a replica; a node that stayed
+            // up would keep its slots but could not write. A standalone server keeps serving reads, and fails the operations that need the log
+            // written or evicted past the failed write.
+            if (endProcessOnFlushFailure)
+                Environment.FailFast($"Ending the process, because it runs in cluster mode and a write of its main log failed: {exception.Message}", exception);
         }
 
         /// <inheritdoc/>

@@ -45,6 +45,56 @@ namespace Tsavorite.test
             TestUtils.OnTearDown();
         }
 
+        /// <summary>Writes each record with an ETag, an expiration and a record type.</summary>
+        internal sealed class OptionalFieldsFunctions : SimpleLongSimpleFunctions
+        {
+            internal const long ETag = 42;
+            internal const long Expiration = 0x0123456789ABCDEL;
+            internal const byte RecordType = 7;
+
+            public override RecordFieldInfo GetUpsertFieldInfo<TKey>(TKey key, System.ReadOnlySpan<byte> value, ref long input)
+            {
+                var fieldInfo = base.GetUpsertFieldInfo(key, value, ref input);
+                fieldInfo.HasETag = true;
+                fieldInfo.HasExpiration = true;
+                fieldInfo.RecordType = RecordType;
+                return fieldInfo;
+            }
+
+            public override bool InitialWriter(ref LogRecord dstLogRecord, in RecordSizeInfo sizeInfo, ref long input, System.ReadOnlySpan<byte> srcValue, ref long output, ref UpsertInfo upsertInfo)
+                => base.InitialWriter(ref dstLogRecord, in sizeInfo, ref input, srcValue, ref output, ref upsertInfo)
+                    && dstLogRecord.TrySetETag(ETag) && dstLogRecord.TrySetExpiration(Expiration);
+        }
+
+        /// <summary>Compaction copies each live record to the tail with its ETag, expiration and record type.</summary>
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("Compaction")]
+        public void CompactionKeepsETagExpirationAndRecordType([Values] CompactionType compactionType)
+        {
+            const int totalRecords = 500;
+            using var session = store.NewSession<TestSpanByteKey, long, long, Empty, OptionalFieldsFunctions>(new OptionalFieldsFunctions());
+            var bContext = session.BasicContext;
+            for (long key = 0; key < totalRecords; key++)
+                _ = bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref key));
+
+            store.Log.ShiftReadOnlyAddress(store.Log.TailAddress, wait: true);
+            var compactUntil = session.Compact(store.Log.TailAddress, compactionType);
+            ClassicAssert.AreEqual(compactUntil, store.Log.BeginAddress);
+
+            var copies = 0;
+            using var iter = store.Log.Scan(store.Log.BeginAddress, store.Log.TailAddress);
+            while (iter.GetNext())
+            {
+                copies++;
+                var key = iter.Key.AsRef<long>();
+                ClassicAssert.AreEqual(OptionalFieldsFunctions.ETag, iter.ETag, $"ETag of key {key}");
+                ClassicAssert.AreEqual(OptionalFieldsFunctions.Expiration, iter.Expiration, $"Expiration of key {key}");
+                ClassicAssert.AreEqual(OptionalFieldsFunctions.RecordType, iter.RecordType, $"RecordType of key {key}");
+            }
+            ClassicAssert.AreEqual(totalRecords, copies);
+        }
+
         [Test]
         [Category("TsavoriteKV")]
         [Category("Compaction")]

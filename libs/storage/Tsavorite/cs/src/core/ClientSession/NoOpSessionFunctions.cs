@@ -83,7 +83,13 @@ namespace Tsavorite.core
         public readonly RecordFieldInfo GetUpsertFieldInfo<TKey, TSourceLogRecord>(TKey key, in TSourceLogRecord inputLogRecord, ref TInput input)
             where TKey : IKey, allows ref struct
             where TSourceLogRecord : ISourceLogRecord
-            => new() { KeySize = key.KeyBytes.Length, ValueSize = inputLogRecord.DataHeader.ValueIsObject ? ObjectIdMap.ObjectIdSize : inputLogRecord.ValueSpan.Length, ValueIsObject = inputLogRecord.DataHeader.ValueIsObject, ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in key) };
+        {
+            // The record's own field information, so that a copy keeps its ETag, expiration and record type
+            var fieldInfo = inputLogRecord.GetRecordFieldInfo();
+            fieldInfo.KeySize = key.KeyBytes.Length;
+            fieldInfo.ExtendedNamespaceSize = RecordNamespace.GetExtendedNamespaceSize(in key);
+            return fieldInfo;
+        }
 
         /// <summary>
         /// No reads during compaction

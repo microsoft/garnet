@@ -123,6 +123,7 @@ namespace Tsavorite.core
         /// <param name="snapToPageStart">Whether given address should be snapped to nearest earlier page start address</param>
         /// <param name="truncateLog">If true, we will also truncate the log on disk until the given BeginAddress. Truncate is a destructive operation 
         /// that can result in data loss. If false, log will be truncated after the next checkpoint.</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void ShiftBeginAddress(long untilAddress, bool snapToPageStart = false, bool truncateLog = false)
         {
             if (snapToPageStart)
@@ -156,6 +157,7 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="newHeadAddress">Address to shift head until</param>
         /// <param name="wait">Wait for operation to complete (may involve page flushing and closing)</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void ShiftHeadAddress(long newHeadAddress, bool wait) => ShiftAddresses(newHeadAddress, newHeadAddress, wait);
 
         /// <summary>
@@ -163,6 +165,7 @@ namespace Tsavorite.core
         /// </summary>
         /// <param name="newReadOnlyAddress">Address to shift read-only until</param>
         /// <param name="wait">Wait to ensure shift is complete (may involve page flushing)</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void ShiftReadOnlyAddress(long newReadOnlyAddress, bool wait) => allocatorBase.ShiftReadOnlyAddressWithWait(newReadOnlyAddress, wait);
 
         /// <summary>
@@ -171,6 +174,7 @@ namespace Tsavorite.core
         /// <param name="newReadOnlyAddress">New ReadOnlyAddress</param>
         /// <param name="newHeadAddress">New HeadAddress</param>
         /// <param name="waitForEviction">Wait for operation to complete (may involve page flushing and closing)</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void ShiftAddresses(long newReadOnlyAddress, long newHeadAddress, bool waitForEviction)
             => allocatorBase.ShiftAddressesWithWait(newReadOnlyAddress, newHeadAddress, waitForEviction);
 
@@ -282,12 +286,14 @@ namespace Tsavorite.core
         /// Flush log until current tail (records are still retained in memory)
         /// </summary>
         /// <param name="wait">Synchronous wait for operation to complete</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void Flush(bool wait) => ShiftReadOnlyAddress(allocatorBase.GetTailAddress(), wait);
 
         /// <summary>
         /// Flush log and evict all records from memory
         /// </summary>
         /// <param name="wait">Wait for operation to complete</param>
+        /// <exception cref="TsavoriteFlushFailedException">A failed flush keeps the log from flushing as far as the wait needs.</exception>
         public void FlushAndEvict(bool wait) => ShiftHeadAddress(allocatorBase.GetTailAddress(), wait);
 
         /// <summary>

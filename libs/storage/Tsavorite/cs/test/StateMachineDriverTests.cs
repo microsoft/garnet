@@ -410,4 +410,156 @@ namespace Tsavorite.test.recovery
             [Values] TimeFuzzMode timeFuzzMode)
             => await DoGrowIndexVersionSwitchEquivalenceCheck(indexSize, timeFuzzMode == TimeFuzzMode.TimeFuzz).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The helpers that start a checkpoint and wait for it report that checkpoint's own outcome, even when it fails before they wait.
+    /// </summary>
+    [TestFixture]
+    public class CheckpointCompletionTests : TestBase
+    {
+        const string InjectedMessage = "Injected failure of the checkpoint's first phase";
+
+        static readonly TimeSpan Timeout = TimeSpan.FromSeconds(30);
+
+        /// <summary>The helper that a test calls.</summary>
+        public enum CheckpointHelper
+        {
+            /// <summary><c>TakeFullCheckpointAsync</c></summary>
+            Full,
+
+            /// <summary><c>TakeIndexCheckpointAsync</c></summary>
+            IndexOnly,
+
+            /// <summary><c>TakeHybridLogCheckpointAsync</c></summary>
+            HybridLogOnly,
+        }
+
+        IDevice log;
+        TsavoriteKV<LongStoreFunctions, LongAllocator> store;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            log = CreateTestDevice(TestDeviceType.LSD, Path.Join(MethodTestDir, "Test.log"));
+            store = new(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                PageSize = MinKvLogPageSize,
+                LogMemorySize = 1L << 20,
+                CheckpointDir = MethodTestDir
+            }, StoreFunctions.Create(LongKeyComparer.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions));
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            store?.Dispose();
+            store = null;
+            log?.Dispose();
+            log = null;
+            OnTearDown(waitForDelete: true);
+        }
+
+        /// <summary>
+        /// A checkpoint that fails before its helper starts to wait for it, here in its first phase, is reported as failed, rather than as
+        /// successful because no checkpoint is running when the helper waits. The test holds the helper between starting the checkpoint and
+        /// waiting for it until the checkpoint has ended. The store can then checkpoint again.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(CheckpointRestoreCategory)]
+        public async Task ACheckpointThatFailsBeforeItsHelperWaitsIsReportedAsFailed([Values] CheckpointHelper helper)
+        {
+            store.stateMachineDriver.UnsafeRegisterCallback(new FailFirstPhase());
+            store.beforeCheckpointCompletionWait = completion =>
+                Assert.That(SpinWait.SpinUntil(() => completion.IsCompleted, Timeout), Is.True, "the checkpoint did not end");
+
+            var exception = Assert.ThrowsAsync<InvalidOperationException>(async () => await TakeCheckpointAsync(helper).ConfigureAwait(false));
+            Assert.That(exception.Message, Is.EqualTo(InjectedMessage));
+
+            store.beforeCheckpointCompletionWait = null;
+            var (success, _) = await TakeCheckpointAsync(helper).AsTask().WaitAsync(Timeout).ConfigureAwait(false);
+            Assert.That(success, Is.True, "the failed checkpoint must leave the store at rest");
+        }
+
+        /// <summary>
+        /// A caller that cancels its wait for whatever checkpoint is running (<c>CompleteCheckpointAsync(CancellationToken)</c>) ends only its own
+        /// wait: it leaves the running checkpoint's state alone, the checkpoint runs on, and the helper that started it reports its success. The
+        /// test holds the checkpoint at its first phase after PREPARE while the other caller's wait is cancelled.
+        /// </summary>
+        [Test]
+        [Category(TsavoriteKVTestCategory)]
+        [Category(CheckpointRestoreCategory)]
+        public async Task CancellingAnotherWaitForACheckpointDoesNotEndIt([Values] CheckpointHelper helper)
+        {
+            var hold = new HoldAfterPrepare();
+            store.stateMachineDriver.UnsafeRegisterCallback(hold);
+
+            var checkpoint = TakeCheckpointAsync(helper).AsTask();
+            Assert.That(hold.Entered.Wait(Timeout), Is.True, "the checkpoint did not reach its next phase");
+            var indexToken = store._indexCheckpoint.info.token;
+            var logToken = store._hybridLogCheckpoint.info.guid;
+            Assert.That(indexToken != default || logToken != default, Is.True, "the held checkpoint must have begun");
+
+            using (var cancellation = new CancellationTokenSource())
+            {
+                var otherWait = store.CompleteCheckpointAsync(cancellation.Token).AsTask();
+                cancellation.Cancel();
+                _ = Assert.CatchAsync<OperationCanceledException>(async () => await otherWait.ConfigureAwait(false));
+            }
+
+            // The cancelled wait must leave the running checkpoint's state alone
+            Assert.That(store._indexCheckpoint.info.token, Is.EqualTo(indexToken), "the cancelled wait reset the running index checkpoint");
+            Assert.That(store._hybridLogCheckpoint.info.guid, Is.EqualTo(logToken), "the cancelled wait disposed the running log checkpoint");
+
+            hold.Release.Set();
+            var (success, _) = await checkpoint.WaitAsync(Timeout).ConfigureAwait(false);
+            Assert.That(success, Is.True, "cancelling another caller's wait must not end the checkpoint");
+        }
+
+        ValueTask<(bool success, Guid token)> TakeCheckpointAsync(CheckpointHelper helper) => helper switch
+        {
+            CheckpointHelper.Full => store.TakeFullCheckpointAsync(CheckpointType.FoldOver),
+            CheckpointHelper.IndexOnly => store.TakeIndexCheckpointAsync(),
+            _ => store.TakeHybridLogCheckpointAsync(CheckpointType.FoldOver),
+        };
+
+        /// <summary>Holds the first checkpoint before the phase that follows PREPARE until released; the driver keeps a callback for the store's lifetime.</summary>
+        sealed class HoldAfterPrepare : IStateMachineCallback
+        {
+            int held;
+
+            /// <summary>Set when the checkpoint is held.</summary>
+            internal readonly ManualResetEventSlim Entered = new();
+
+            /// <summary>Set by the test to let the checkpoint continue.</summary>
+            internal readonly ManualResetEventSlim Release = new();
+
+            /// <inheritdoc/>
+            public void BeforeEnteringState(SystemState next)
+            {
+                if (next.Phase is not Phase.PREPARE and not Phase.REST && Interlocked.Exchange(ref held, 1) == 0)
+                {
+                    Entered.Set();
+                    _ = Release.Wait(Timeout);
+                }
+            }
+        }
+
+        /// <summary>Fails the first checkpoint's PREPARE phase, once; the driver keeps a callback for the store's lifetime.</summary>
+        sealed class FailFirstPhase : IStateMachineCallback
+        {
+            int failed;
+
+            /// <inheritdoc/>
+            public void BeforeEnteringState(SystemState next)
+            {
+                if (next.Phase == Phase.PREPARE && Interlocked.Exchange(ref failed, 1) == 0)
+                    throw new InvalidOperationException(InjectedMessage);
+            }
+        }
+    }
 }

@@ -644,6 +644,10 @@ namespace Garnet.server
                 // The session is no longer usable, dispose it
                 networkSender.DisposeNetworkSender(true);
             }
+            catch (TsavoriteFlushFailedException ex)
+            {
+                RefuseCommandAndEndSession("an operation", ex);
+            }
             catch (GarnetException ex)
             {
                 sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
@@ -676,20 +680,7 @@ namespace Garnet.server
             }
             catch (TsavoriteAddressSpaceFullException ex)
             {
-                sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
-                logger?.LogWarning("Refused a write: {message}", ex.Message);
-
-                // Forward the refusal as a RESP error. The command stopped partway, so the session ends, as for other exceptions.
-                while (!RespWriteUtils.TryWriteError($"ERR {ex.Message}", ref dcurr, dend))
-                    SendAndReset();
-
-                // A failed send leaves no response buffer, and nothing further can be sent.
-                var responseHead = networkSender.GetResponseObjectHead();
-                if (responseHead != null && dcurr > responseHead)
-                    Send(responseHead);
-
-                // The session is no longer usable, dispose it
-                networkSender.DisposeNetworkSender(true);
+                RefuseCommandAndEndSession("a write", ex);
             }
             catch (Exception ex)
             {
@@ -735,6 +726,31 @@ namespace Garnet.server
                 sessionMetrics?.incr_total_net_input_bytes((ulong)readHead);
             }
             return readHead;
+        }
+
+        /// <summary>
+        /// Refuse the command that threw <paramref name="ex"/>: reply with the exception's message as an error, on one line, and end the
+        /// session, since the command stopped partway, as for other exceptions.
+        /// </summary>
+        /// <param name="what">What the log says was refused, such as "a write".</param>
+        /// <param name="ex">The exception that refused the command; its message is the reply.</param>
+        private void RefuseCommandAndEndSession(string what, Exception ex)
+        {
+            sessionMetrics?.incr_total_number_resp_server_session_exceptions(1);
+            logger?.LogWarning("Refused {what}: {message}", what, ex.Message);
+
+            // A RESP error is a single line, and the message can include a device's error text, which can span lines
+            var reply = $"ERR {ex.Message.ReplaceLineEndings(" ")}";
+            while (!RespWriteUtils.TryWriteError(reply, ref dcurr, dend))
+                SendAndReset();
+
+            // A failed send leaves no response buffer, and nothing further can be sent.
+            var responseHead = networkSender.GetResponseObjectHead();
+            if (responseHead != null && dcurr > responseHead)
+                Send(responseHead);
+
+            // The session is no longer usable, dispose it
+            networkSender.DisposeNetworkSender(true);
         }
 
         /// <summary>

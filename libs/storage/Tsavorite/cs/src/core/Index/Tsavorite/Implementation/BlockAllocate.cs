@@ -13,13 +13,28 @@ namespace Tsavorite.core
         where TStoreFunctions : IStoreFunctions
         where TAllocator : IAllocator<TStoreFunctions>
     {
+        /// <summary>
+        /// Allocate <paramref name="recordSize"/> bytes at the tail of <paramref name="allocator"/>'s log, unless the allocation must wait for a
+        /// flush to free memory.
+        /// </summary>
+        /// <param name="allocator">The log to allocate in.</param>
+        /// <param name="recordSize">The number of bytes to allocate.</param>
+        /// <param name="logicalAddress">The allocated address, or 0 if the allocation must wait for a flush.</param>
+        /// <param name="operationState">The operation's state, which keeps the flush event to wait on.</param>
+        /// <param name="internalStatus">SUCCESS if allocated; ALLOCATE_FAILED if the allocation must wait for a flush; SUCCESS, with no
+        /// allocation, for a read's copy that is skipped.</param>
+        /// <param name="isReadCopy">Whether the allocation is for a read's copy of its record to the tail. If FlushedUntilAddress has stopped at a
+        /// failed flush, so that the wait would never end, such a copy is skipped, since the read already has its record; any other allocation
+        /// throws <see cref="TsavoriteFlushFailedException"/>.</param>
+        /// <returns>Whether the allocation succeeded.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool TryBlockAllocate<TInput, TOutput, TContext>(
                 AllocatorBase<TStoreFunctions, TAllocator> allocator,
                 int recordSize,
                 out long logicalAddress,
                 ref OperationState<TInput, TOutput, TContext> operationState,
-                out OperationStatus internalStatus)
+                out OperationStatus internalStatus,
+                bool isReadCopy = false)
         {
             operationState.flushEvent = allocator.flushEvent;
             if (allocator.TryAllocateRetryNow(recordSize, out logicalAddress))
@@ -31,6 +46,15 @@ namespace Tsavorite.core
 
             // logicalAddress less than 0 (RETRY_NOW) should already have been handled. We expect flushEvent to be signaled.
             Debug.Assert(logicalAddress == 0, "Expected RETRY_LATER");
+
+            // The allocation waits for a flush to free memory, which never happens once FlushedUntilAddress has stopped at a failed flush
+            if (isReadCopy && allocator.IsFlushStoppedAtFailure())
+            {
+                operationState.flushEvent = default;
+                internalStatus = OperationStatus.SUCCESS;
+                return false;
+            }
+            allocator.ThrowIfFlushStoppedAtFailure();
             internalStatus = OperationStatus.ALLOCATE_FAILED;
             return false;
         }
@@ -47,7 +71,8 @@ namespace Tsavorite.core
             /// <summary>If true, the record is a tombstone, which may be appended up to the delete limit rather than the write limit.</summary>
             internal bool isTombstone;
 
-            /// <summary>If true, the record is a copy to the tail. A read's copy is skipped, rather than failing, at the write limit.</summary>
+            /// <summary>If true, the record is a copy to the tail. A read's copy is skipped, rather than failing, at the write limit, and when the
+            /// log cannot free memory for it because FlushedUntilAddress has stopped at a failed flush.</summary>
             internal bool isCopyToTail;
         };
 
@@ -106,7 +131,8 @@ namespace Tsavorite.core
             // Spin to make sure newLogicalAddress is > recSrc.LatestLogicalAddress (the .PreviousAddress and CAS comparison value).
             while (true)
             {
-                if (!TryBlockAllocate(hlogBase, sizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status))
+                if (!TryBlockAllocate(hlogBase, sizeInfo.AllocatedInlineRecordSize, out newLogicalAddress, ref operationState, out status,
+                        isReadCopy: options.isCopyToTail && !sessionFunctions.Ctx.isCompactionSession))
                     break;
 
                 newPhysicalAddress = hlogBase.GetPhysicalAddress(newLogicalAddress);

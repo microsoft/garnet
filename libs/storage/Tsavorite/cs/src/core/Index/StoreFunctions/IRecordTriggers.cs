@@ -147,14 +147,18 @@ namespace Tsavorite.core
         /// implementations may safely mutate <paramref name="dstLogRecord"/>'s value bytes (e.g.
         /// adjust embedded native handles). The source record is still in the chain with its old
         /// state; implementations may also clear handles on the source if appropriate (analogous
-        /// to RIPROMOTE's PostCopyUpdater for live transfers).
+        /// to RIPROMOTE's PostCopyUpdater for live transfers), but not through <paramref name="srcLogRecord"/>
+        /// when that is a copy, as it is in compaction.
         ///
         /// <para>Only called when <see cref="CallPostCopyToTail"/> is true. Default implementation is a no-op.</para>
         /// </summary>
         /// <typeparam name="TSourceLogRecord">Source record type (in-memory log record or DiskLogRecord).</typeparam>
-        /// <param name="srcLogRecord">The source record that was copied from.</param>
+        /// <param name="srcLogRecord">The source record that was copied from, or a copy of it. Compaction passes a copy, so a change to the copy
+        /// does not reach the record in the log: for <see cref="CompactionType.Scan"/> compaction, its copy in the temporary store; for
+        /// <see cref="CompactionType.Lookup"/> compaction, the scan iterator's copy of a record in memory, or the record as read from the
+        /// device.</param>
         /// <param name="srcLogicalAddress">Logical address of the source record (or
-        /// <see cref="LogAddress.kInvalidAddress"/> if not available, e.g. read-cache source).</param>
+        /// <see cref="LogAddress.kInvalidAddress"/> if not available, e.g. read-cache source, or <see cref="CompactionType.Scan"/> compaction).</param>
         /// <param name="dstLogRecord">The destination record at the tail (sealed).</param>
         /// <param name="dstLogicalAddress">Logical address of the destination record at the tail.</param>
         void PostCopyToTail<TSourceLogRecord>(in TSourceLogRecord srcLogRecord, long srcLogicalAddress,
@@ -172,6 +176,21 @@ namespace Tsavorite.core
         /// <param name="newBeginAddress">The new BeginAddress. Application state tied to addresses
         /// strictly less than this value may be reclaimed.</param>
         void OnTruncate(long newBeginAddress) { }
+
+        /// <summary>
+        /// Called once for each failed write of a main-log page range to the device, before any operation can fail because of it. The log cannot
+        /// flush, and so cannot evict, past a failed range, and nothing retries the write: from then until the store is
+        /// restarted, every wait for the log to flush past the range, and every append that needs memory that only eviction past it would
+        /// free, throws <paramref name="exception"/>'s type, <see cref="TsavoriteFlushFailedException"/>. An application that would rather end
+        /// the process, for example so that a supervisor or cluster coordinator acts on its exit, can do so here.
+        /// <para>Called on the thread that completed the write, which may be an IO completion thread or a thread inside an operation on the
+        /// store: it must not block or call into the store. An exception that it throws is logged and otherwise ignored.</para>
+        /// <para>Not called for a log whose owner handles failed flushes itself, as <see cref="TsavoriteLog"/> does, nor for a write that
+        /// fails once the store's disposal has begun, such as one that disposing the device aborts. Default implementation is a no-op.</para>
+        /// </summary>
+        /// <param name="exception">Describes the failed range and the device's error; its <see cref="Exception.InnerException"/> is the
+        /// device's exception, if any.</param>
+        void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 
     /// <summary>
@@ -245,6 +264,9 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void OnTruncate(long newBeginAddress) { }
+
+        /// <inheritdoc/>
+        public void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 
     /// <summary>
@@ -317,5 +339,8 @@ namespace Tsavorite.core
         /// <inheritdoc/>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void OnTruncate(long newBeginAddress) { }
+
+        /// <inheritdoc/>
+        public void OnFlushFailed(TsavoriteFlushFailedException exception) { }
     }
 }

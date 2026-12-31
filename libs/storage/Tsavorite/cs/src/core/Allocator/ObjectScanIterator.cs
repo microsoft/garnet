@@ -152,7 +152,16 @@ namespace Tsavorite.core
             headAddress = hlogBase.HeadAddress;
 
             if (currentAddress < hlogBase.BeginAddress && !assumeInMemory)
+            {
                 currentAddress = hlogBase.BeginAddress;
+
+                // A range that ends at or below BeginAddress has no records left to return.
+                if (currentAddress >= stopAddress)
+                {
+                    currentPage = default;
+                    return false;
+                }
+            }
 
             // If currentAddress < headAddress and we're not buffering and not guaranteeing the records are in memory, fail.
             if (frameSize == 0 && currentAddress < headAddress && !assumeInMemory)

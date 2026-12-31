@@ -171,6 +171,39 @@ namespace Tsavorite.test
         [Test]
         [Category("TsavoriteKV")]
         [Category("Compaction")]
+        public void ScanCompactionStopsWhenItsTemporaryStoreEvicts()
+        {
+            using var session = store.NewSession<KeyStruct, InputStruct, OutputStruct, int, FunctionsCompaction>(new FunctionsCompaction());
+            var bContext = session.BasicContext;
+
+            const int totalRecords = 2_000;
+            long compactUntil = 0;
+            for (int i = 0; i < totalRecords; i++)
+            {
+                if (i == totalRecords - 1000)
+                    compactUntil = store.Log.TailAddress;
+
+                var key = new KeyStruct { kfield1 = i, kfield2 = i + 1 };
+                var valueStruct = new ValueStruct { vfield1 = i, vfield2 = i + 1 };
+                _ = bContext.Upsert(key, SpanByte.FromPinnedVariable(ref valueStruct), 0);
+            }
+            store.Log.FlushAndEvict(wait: true);
+
+            // Give the temporary store less memory than the copies of the 1,000 live records in the compacted range take, so that it evicts.
+            store.scanCompactionTempLogMemorySize = 1L << 15;
+            store.scanCompactionTempPageSize = 1L << 12;
+            var beginAddress = store.Log.BeginAddress;
+            var exception = Assert.Throws<TsavoriteException>(() => session.Compact(compactUntil, CompactionType.Scan));
+            Assert.That(exception.Message, Does.Contain("temporary store evicted"));
+            ClassicAssert.AreEqual(beginAddress, store.Log.BeginAddress, "The stopped compaction must leave BeginAddress in place");
+
+            // Read all keys - all should be present
+            VerifyRead(session, totalRecords, key => false);
+        }
+
+        [Test]
+        [Category("TsavoriteKV")]
+        [Category("Compaction")]
         public void SpanByteLogCompactionTest2([Values] CompactionType compactionType, [Values(HashModulo.NoMod, HashModulo.Hundred)] HashModulo hashMod)
         {
             using var session = store.NewSession<KeyStruct, InputStruct, OutputStruct, int, FunctionsCompaction>(new FunctionsCompaction());

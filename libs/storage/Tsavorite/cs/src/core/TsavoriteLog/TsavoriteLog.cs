@@ -37,7 +37,19 @@ namespace Tsavorite.core
         readonly GetMemory getMemory;
         readonly int headerSize;
         readonly LogChecksumType logChecksum;
-        readonly WorkQueueLIFO<CommitInfo> commitQueue;
+        readonly WorkQueueLIFO<(CommitInfo info, long generation)> commitQueue;
+
+        /// <summary>
+        /// The generation of the log's commit work. <see cref="Reset"/> starts a new one, and each item queued for the commit worker records the
+        /// generation it was queued in, so that the worker skips the work of the log that a Reset discarded.
+        /// </summary>
+        long commitGeneration;
+
+        /// <summary>
+        /// Held by the commit worker while it processes an item, and by <see cref="Reset"/> while it discards the log, so that no commit work runs
+        /// while the log is discarded.
+        /// </summary>
+        readonly object commitWorkLock = new();
 
         internal readonly bool readOnlyMode;
         internal readonly bool fastCommitMode;
@@ -248,7 +260,7 @@ namespace Tsavorite.core
             CommittedUntilAddress = FirstValidAddress;
             CommittedBeginAddress = FirstValidAddress;
             cachedSafeTailAddress = FirstValidAddress;
-            commitQueue = new WorkQueueLIFO<CommitInfo>(SerialCommitCallbackWorker);
+            commitQueue = new WorkQueueLIFO<(CommitInfo, long)>(SerialCommitCallbackWorker);
             allocator = new(new AllocatorSettings(logSettings.GetLogSettings(), epoch, logger) { flushCallback = CommitCallback });
             allocator.Initialize();
             beginAddress = allocator.BeginAddress;
@@ -526,23 +538,46 @@ namespace Tsavorite.core
         /// Reset TsavoriteLog to empty state
         /// WARNING: Run after database is quiesced
         /// </summary>
+        /// <remarks>
+        /// The commit work in progress for the discarded log is discarded with it: its commit requests, and the items queued for the commit worker,
+        /// which belong to an earlier <see cref="commitGeneration"/>. An item that the worker is processing finishes first.
+        /// </remarks>
         public void Reset()
         {
             var beginAddress = allocator.GetFirstValidLogicalAddressOnPage(0);
-            allocator.Reset();
-            CommittedUntilAddress = beginAddress;
-            CommittedBeginAddress = beginAddress;
-            cachedSafeTailAddress = beginAddress;
 
-            // Reset monotonic page trackers to the new (lower) address so that the first post-reset
-            // enqueue that crosses into a new page re-arms both producer-drive and callback dispatch.
-            var resetPage = beginAddress >> allocator.LogPageSizeBits;
-            Volatile.Write(ref lastPublishedSafeTailPage, resetPage);
-            Volatile.Write(ref lastProducerObservedPage, resetPage);
+            // Keep the commit worker out until the log is reset. Items queued meanwhile run afterward, and belong to an earlier generation.
+            lock (commitWorkLock)
+            {
+                // Once this returns, no flush of the discarded log is completing, and none can record its outcome in the new log
+                allocator.Reset();
 
-            commitNum = 0;
-            this.beginAddress = beginAddress;
-            RecordCurrentPosition(cookie: null);
+                // A commit request of the discarded log, left queued, would be completed by a flush of the new log that passes its address, or
+                // would hold back every later request until a flush did. The covered address starts at the new log's beginning, so that a commit
+                // is required once there is something to commit, but not before.
+                lock (ongoingCommitRequests)
+                {
+                    ongoingCommitRequests.Clear();
+                    commitCoveredAddress = beginAddress;
+                    commitNum = 0;
+                    _ = Interlocked.Increment(ref commitGeneration);
+                }
+                commitPolicy.OnReset();
+
+                CommittedUntilAddress = beginAddress;
+                CommittedBeginAddress = beginAddress;
+                cachedSafeTailAddress = beginAddress;
+                persistedCommitNum = 0;
+
+                // Reset monotonic page trackers to the new (lower) address so that the first post-reset
+                // enqueue that crosses into a new page re-arms both producer-drive and callback dispatch.
+                var resetPage = beginAddress >> allocator.LogPageSizeBits;
+                Volatile.Write(ref lastPublishedSafeTailPage, resetPage);
+                Volatile.Write(ref lastProducerObservedPage, resetPage);
+
+                this.beginAddress = beginAddress;
+                RecordCurrentPosition(cookie: null);
+            }
         }
 
         /// <summary>
@@ -2774,7 +2809,7 @@ namespace Tsavorite.core
             // Using count is safe as a fast filtering mechanism to reduce number of invocations despite concurrency
             if (ongoingCommitRequests.Count == 0 && commitInfo.ErrorCode == 0)
                 return;
-            commitQueue.AddWorkItem(commitInfo);
+            commitQueue.AddWorkItem((commitInfo, Volatile.Read(ref commitGeneration)));
         }
 
         /// <summary>
@@ -2885,7 +2920,28 @@ namespace Tsavorite.core
             _ = source.Task.Exception;
         }
 
-        private void SerialCommitCallbackWorker(CommitInfo commitInfo)
+        /// <summary>
+        /// The commit worker's handler for one item of <see cref="commitQueue"/>: processes the item under <see cref="commitWorkLock"/>, unless it
+        /// was queued before a <see cref="Reset"/>, whose log it belongs to.
+        /// </summary>
+        /// <param name="work">A flush outcome, and the <see cref="commitGeneration"/> in which it was queued.</param>
+        private void SerialCommitCallbackWorker((CommitInfo info, long generation) work)
+        {
+            lock (commitWorkLock)
+            {
+                // An item queued before a Reset belongs to the log that the Reset discarded
+                if (work.generation == commitGeneration)
+                    ProcessCommitInfo(work.info);
+            }
+        }
+
+        /// <summary>
+        /// Process a flush outcome. A failed flush fails the commits that wait for it, or, with <see cref="TsavoriteLogSettings.TolerateDeviceFailure"/>,
+        /// skips its range. A successful one completes, in address order, the commit requests whose end addresses it has passed: it records the
+        /// newest as the log's committed state, writes their commit metadata, and completes the commit task.
+        /// </summary>
+        /// <param name="commitInfo">The flushed range, and its error code if the flush failed.</param>
+        private void ProcessCommitInfo(CommitInfo commitInfo)
         {
             if (commitInfo.ErrorCode != 0)
             {

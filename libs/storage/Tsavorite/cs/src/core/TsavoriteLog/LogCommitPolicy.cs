@@ -45,6 +45,12 @@ namespace Tsavorite.core
         public abstract void OnCommitFinished(TsavoriteLogRecoveryInfo info);
 
         /// <summary>
+        /// Invoked when the log is reset. The commits created before then are discarded with the log, and <see cref="OnCommitFinished"/> is not
+        /// invoked for them.
+        /// </summary>
+        internal virtual void OnReset() { }
+
+        /// <summary>
         /// The default log commit policy ensures that each record is covered by at most one commit request (except when
         /// the metadata has changed). Redundant commit calls are dropped and corresponding commit invocation will
         /// return false.
@@ -136,6 +142,14 @@ namespace Tsavorite.core
                 log.Commit();
             }
         }
+
+        /// <inheritdoc/>
+        internal override void OnReset()
+        {
+            // The commits in progress were discarded with the log, so none will finish; a filtered commit has nothing left to retry
+            _ = Interlocked.Exchange(ref commitInProgress, 0);
+            shouldRetry = false;
+        }
     }
 
     internal sealed class RateLimitLogCommitPolicy : LogCommitPolicy
@@ -194,5 +208,8 @@ namespace Tsavorite.core
 
         /// <inheritdoc/>
         public override void OnCommitFinished(TsavoriteLogRecoveryInfo info) { }
+
+        /// <inheritdoc/>
+        internal override void OnReset() => Volatile.Write(ref lastAdmittedAddress, -thresholdRange);
     }
 }

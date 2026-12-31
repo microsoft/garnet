@@ -13,6 +13,9 @@ namespace Tsavorite.test.ModifiedBit
 {
     using IntAllocator = SpanByteAllocator<StoreFunctions<IntKeyComparer, SpanByteRecordTriggers>>;
     using IntStoreFunctions = StoreFunctions<IntKeyComparer, SpanByteRecordTriggers>;
+    using LongModuloAllocator = SpanByteAllocator<StoreFunctions<LongKeyComparerModulo, SpanByteRecordTriggers>>;
+    using LongModuloStoreFunctions = StoreFunctions<LongKeyComparerModulo, SpanByteRecordTriggers>;
+
     [TestFixture]
     class ModifiedBitTests : TestBase
     {
@@ -417,6 +420,129 @@ namespace Tsavorite.test.ModifiedBit
 
             luContext.EndTransaction();
             luContext.EndUnsafe();
+        }
+    }
+
+    [TestFixture]
+    class ModifiedBitReadCacheTests : TestBase
+    {
+        // Keys k and k + HashModulo share a hash chain.
+        const long HashModulo = 100;
+        const long NumRecords = 2000;
+
+        private TsavoriteKV<LongModuloStoreFunctions, LongModuloAllocator> store;
+        private ClientSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions, LongModuloStoreFunctions, LongModuloAllocator> session;
+        private IDevice log;
+
+        [SetUp]
+        public void Setup()
+        {
+            DeleteDirectory(MethodTestDir, wait: true);
+            log = Devices.CreateLogDevice(Path.Combine(MethodTestDir, "test.log"), deleteOnClose: true);
+            store = new(new()
+            {
+                IndexSize = 1L << 13,
+                LogDevice = log,
+                PageSize = 1L << 12,
+                LogMemorySize = 1L << 15,
+                ReadCacheEnabled = true,
+                ReadCachePageSize = 1L << 12,
+                ReadCacheMemorySize = 1L << 15
+            }, StoreFunctions.Create(new LongKeyComparerModulo(HashModulo), SpanByteRecordTriggers.Instance)
+                , (allocatorSettings, storeFunctions) => new(allocatorSettings, storeFunctions)
+            );
+            session = store.NewSession<TestSpanByteKey, long, long, Empty, SimpleLongSimpleFunctions>(new SimpleLongSimpleFunctions());
+
+            var bContext = session.BasicContext;
+            for (long key = 0; key < NumRecords; key++)
+            {
+                var value = key;
+                ClassicAssert.IsFalse(bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref value)).IsPending);
+            }
+            store.Log.FlushAndEvict(wait: true);
+        }
+
+        [TearDown]
+        public void TearDown()
+        {
+            session?.Dispose();
+            session = null;
+            store?.Dispose();
+            store = null;
+            log?.Dispose();
+            log = null;
+            OnTearDown();
+        }
+
+        /// <summary>Reads a key from disk, which puts its read-cache copy at the head of its hash chain.</summary>
+        void ReadIntoReadCache(long key)
+        {
+            var bContext = session.BasicContext;
+            var (status, _) = bContext.Read(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+            ClassicAssert.IsTrue(status.IsPending, status.ToString());
+            _ = bContext.CompletePending(wait: true);
+            ClassicAssert.IsTrue(store.FindHashBucketEntryForKey(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), out var entry));
+            ClassicAssert.IsTrue(entry.IsReadCache, "Expected a read-cache record at the head of the key's hash chain");
+        }
+
+        bool IsModified(long key)
+        {
+            var luContext = session.TransactionalUnsafeContext;
+            luContext.BeginUnsafe();
+            try
+            {
+                return luContext.IsModified(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+            }
+            finally
+            {
+                luContext.EndUnsafe();
+            }
+        }
+
+        /// <summary>The Modified bit of the key's latest main-log record in memory, read by a scan rather than by the modified-bit operation.</summary>
+        bool InMemoryRecordIsModified(long key)
+        {
+            bool? modified = null;
+            using (var iter = store.Log.Scan(store.Log.HeadAddress, store.Log.TailAddress))
+            {
+                while (iter.GetNext())
+                {
+                    if (iter.Key.AsRef<long>() == key)
+                        modified = iter.Info.Modified;
+                }
+            }
+            ClassicAssert.IsTrue(modified.HasValue, $"Key {key} has no main-log record in memory");
+            return modified.Value;
+        }
+
+        [Test]
+        [Category(ModifiedBitTestCategory), Category(ReadCacheTestCategory)]
+        public void ResetModifiedBehindReadCacheRecord()
+        {
+            // Update the key, so that its record is in memory with its Modified bit set, then put another key of its chain in the read cache.
+            long key = 42, value = 4242;
+            var bContext = session.BasicContext;
+            ClassicAssert.IsFalse(bContext.Upsert(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)), SpanByte.FromPinnedVariable(ref value)).IsPending);
+            ReadIntoReadCache(key + HashModulo);
+            ClassicAssert.IsTrue(InMemoryRecordIsModified(key), "Expected the updated record to be modified");
+            ClassicAssert.IsTrue(IsModified(key), "IsModified of the updated record");
+
+            bContext.ResetModified(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+            ClassicAssert.IsFalse(InMemoryRecordIsModified(key), "ResetModified did not clear the Modified bit of the key's in-memory record");
+            ClassicAssert.IsFalse(IsModified(key), "IsModified after ResetModified");
+        }
+
+        [Test]
+        [Category(ModifiedBitTestCategory), Category(ReadCacheTestCategory)]
+        public void IsModifiedWhenReadCacheCopyHeadsTheChain()
+        {
+            // The key's only main-log record is on disk, which the modified-bit operations report as modified.
+            long key = 42;
+            ReadIntoReadCache(key);
+            ClassicAssert.IsTrue(IsModified(key), "IsModified of a key whose main-log record is on disk");
+
+            session.BasicContext.ResetModified(TestSpanByteKey.FromPinnedSpan(SpanByte.FromPinnedVariable(ref key)));
+            ClassicAssert.IsTrue(IsModified(key), "IsModified after ResetModified of a key whose main-log record is on disk");
         }
     }
 }
