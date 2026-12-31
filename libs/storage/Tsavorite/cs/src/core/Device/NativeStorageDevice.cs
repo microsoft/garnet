@@ -2362,6 +2362,9 @@ namespace Tsavorite.core
         }
 
         /// <inheritdoc/>
+        protected override int GetLowestSegmentToRemove(int fromSegment, int toSegment) => GetLowestSegmentFileToRemove(fromSegment, toSegment);
+
+        /// <inheritdoc/>
         /// <remarks>
         /// <para>
         /// This does not use <see cref="RemoveSegment"/>, because older native libraries remove every segment from the lowest they

@@ -77,11 +77,12 @@ namespace Tsavorite.core
                 // boundary above or holds an epoch that gates the unlink. Its PreviousAddress is therefore always a live
                 // address (a lower readcache record or the main-log boundary). SkipReadCache relies on this same invariant
                 // without a check.
-                Debug.Assert(recordInfo.PreviousAddress > kTempInvalidAddress,
+                var previousAddress = ExpandReadCacheRecordPreviousAddress(curReadCacheLogicalAddress, recordInfo.StoredPreviousAddress);
+                Debug.Assert(previousAddress > kTempInvalidAddress,
                     "readcache record's PreviousAddress was kInvalid/kTempInvalid; eviction must not be observable here under epoch");
 
-                // Update the leading LatestLogicalAddress to recordInfo.PreviousAddress, and if that is a main log record, break out.
-                stackCtx.recSrc.LatestLogicalAddress = recordInfo.PreviousAddress;
+                // Update the leading LatestLogicalAddress to the record's previous address, and if that is a main log record, break out.
+                stackCtx.recSrc.LatestLogicalAddress = previousAddress;
                 if (!IsReadCache(stackCtx.recSrc.LatestLogicalAddress))
                     goto InMainLog;
             }
@@ -109,7 +110,7 @@ namespace Tsavorite.core
                 SpinWaitUntilRecordIsClosed(logicalAddress, readcacheBase);
 
                 // Restore to hlog; we may have set readcache into Log and continued the loop, had to restart, and the matching readcache record was evicted.
-                stackCtx.UpdateRecordSourceToCurrentHashEntry(hlogBase);
+                stackCtx.UpdateRecordSourceToCurrentHashEntry(this, hlogBase);
                 return true;
             }
             return false;
@@ -144,14 +145,15 @@ namespace Tsavorite.core
                 var curReadCachePhysicalAddress = readcacheBase.GetPhysicalAddress(stackCtx.recSrc.LatestLogicalAddress);
 
                 var recordInfo = LogRecord.GetInfo(curReadCachePhysicalAddress);
-                if (!IsReadCache(recordInfo.PreviousAddress))
+                var previousAddress = ExpandReadCacheRecordPreviousAddress(stackCtx.recSrc.LatestLogicalAddress, recordInfo.StoredPreviousAddress);
+                if (!IsReadCache(previousAddress))
                 {
-                    stackCtx.recSrc.LatestLogicalAddress = recordInfo.PreviousAddress;
+                    stackCtx.recSrc.LatestLogicalAddress = previousAddress;
                     stackCtx.recSrc.LogicalAddress = stackCtx.recSrc.LatestLogicalAddress;
                     stackCtx.recSrc.PhysicalAddress = 0;
                     return;
                 }
-                stackCtx.recSrc.LatestLogicalAddress = recordInfo.PreviousAddress;
+                stackCtx.recSrc.LatestLogicalAddress = previousAddress;
             }
         }
 
@@ -185,9 +187,9 @@ namespace Tsavorite.core
                 var closedUntilAddress = kInvalidAddress;
                 while (entry->IsReadCache)
                 {
-                    if (TrySkipReadCacheChain(entry->Address, closedUntilAddress, out var address))
+                    if (TrySkipReadCacheChain(ExpandReadCacheIndexAddress(entry->StoredAddress), closedUntilAddress, out var address))
                     {
-                        entry->Address = address;
+                        entry->SetAddress(address);
                         break;
                     }
 
@@ -207,7 +209,8 @@ namespace Tsavorite.core
         /// <returns>False if the chain reaches a read-cache record below HeadAddress, whose record must not be read.</returns>
         private bool TrySkipReadCacheChain(long logicalAddress, long closedUntilAddress, out long address)
         {
-            for (address = logicalAddress; IsReadCache(address); address = LogRecord.GetInfo(readcacheBase.GetPhysicalAddress(address)).PreviousAddress)
+            for (address = logicalAddress; IsReadCache(address);
+                 address = ExpandReadCacheRecordPreviousAddress(address, LogRecord.GetInfo(readcacheBase.GetPhysicalAddress(address)).StoredPreviousAddress))
             {
                 var absoluteAddress = AbsoluteAddress(address);
                 if (absoluteAddress < closedUntilAddress)
@@ -273,7 +276,7 @@ namespace Tsavorite.core
             // TODO: We currently don't save readcache allocations for retry, but we could
             ref var ri = ref LogRecord.GetInfoRef(physicalAddress);
             ri.SetInvalid();
-            ri.PreviousAddress = kTempInvalidAddress;     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull
+            ri.SetPreviousAddress(kTempInvalidAddress);     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull
         }
 
         internal void ReadCacheEvict(long rcLogicalAddress, long rcToLogicalAddress)
@@ -292,7 +295,7 @@ namespace Tsavorite.core
 
                 // Check PreviousAddress for null to handle the info.IsNull() "partial record at end of page" case as well as readcache CAS failures
                 // (such failed records are not in the hash chain, so we must not process them here). We do process other Invalid records here.
-                if (rcRecordInfo.PreviousAddress <= kTempInvalidAddress)
+                if (IsStoredSentinel(rcRecordInfo.StoredPreviousAddress))
                     goto NextRecord;
 
                 // If there are any readcache entries for this key, the hash chain will always be of the form:
@@ -305,7 +308,9 @@ namespace Tsavorite.core
                 //  2. Call FindTag on that key in the main store to get the start of the hash chain.
                 //  3. Walk the hash chain's readcache entries, removing records in the "to be removed" range.
                 //     Do not remove Invalid records outside this range; that leads to race conditions.
-                Debug.Assert(!IsReadCache(rcRecordInfo.PreviousAddress) || AbsoluteAddress(rcRecordInfo.PreviousAddress) < rcLogicalAddress, "Invalid record ordering in readcache");
+                Debug.Assert(!rcRecordInfo.IsPreviousAddressReadCache
+                        || AbsoluteAddress(ExpandReadCacheRecordPreviousAddress(ToReadCacheAddress(rcLogicalAddress), rcRecordInfo.StoredPreviousAddress)) < rcLogicalAddress,
+                    "Invalid record ordering in readcache");
 
                 // Find the hash index entry for the key in the store's hash table.
                 HashEntryInfo hei = new(storeFunctions.GetKeyHashCode64(logRecord));
@@ -329,12 +334,20 @@ namespace Tsavorite.core
             // Traverse the chain of readcache entries for this key, looking "ahead" to .PreviousAddress to see if it is less than readcache.HeadAddress.
             // nextPhysicalAddress remains Constants.kInvalidAddress if hei.Address is < HeadAddress; othrwise, it is the lowest-address readcache record
             // remaining following this eviction, and its .PreviousAddress is updated to each lower record in turn until we hit a non-readcache record.
+            // 'address' is the expanded logical address of the record being examined, and nextLogicalAddress is the address of nextPhysicalAddress's record.
             var nextPhysicalAddress = kInvalidAddress;
-            HashBucketEntry entry = new() { word = hei.entry.word };
-            while (entry.IsReadCache)
+            var nextLogicalAddress = kInvalidAddress;
+            var address = hei.Address;
+            while (IsReadCache(address))
             {
-                var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(entry.Address));
+                var logRecord = new LogRecord(readcacheBase.GetPhysicalAddress(address));
                 ref var recordInfo = ref logRecord.InfoRef;
+                var storedPreviousAddress = recordInfo.StoredPreviousAddress;
+
+                // A read-cache record's previous address is a lower read-cache record, expanded below this record's address, or, for the last
+                // read-cache record of the chain, a main-log record, expanded from the index floor; ExpandReadCacheRecordPreviousAddress chooses
+                // by the stored read-cache flag. This applies to nextri below too, which is also a read-cache record.
+                var previousAddress = ExpandReadCacheRecordPreviousAddress(address, storedPreviousAddress);
 
 #if DEBUG
                 // Due to collisions, we can compare the hash code *mask* (i.e. the hash bucket index), not the key
@@ -345,36 +358,38 @@ namespace Tsavorite.core
 #endif
 
                 // If the record's address is above the eviction range, leave it there and track nextPhysicalAddress.
-                if (AbsoluteAddress(entry.Address) >= rcToLogicalAddress)
+                if (AbsoluteAddress(address) >= rcToLogicalAddress)
                 {
-                    Debug.Assert(!IsReadCache(recordInfo.PreviousAddress) || entry.Address > recordInfo.PreviousAddress, "Invalid ordering in readcache chain");
+                    Debug.Assert(!IsReadCache(previousAddress) || address > previousAddress, "Invalid ordering in readcache chain");
 
                     nextPhysicalAddress = logRecord.physicalAddress;
-                    entry.word = recordInfo.PreviousAddress;
+                    nextLogicalAddress = address;
+                    address = previousAddress;
                     continue;
                 }
 
-                // The record is being evicted. If we have a higher readcache record that is not being evicted, unlink 'entry.Address' by setting
-                // (nextPhysicalAddress).PreviousAddress to (entry.Address).PreviousAddress.
+                // The record is being evicted. If we have a higher readcache record that is not being evicted, unlink 'address' by setting
+                // (nextPhysicalAddress).PreviousAddress to (address).PreviousAddress. The stored bits are copied unchanged: a read-cache address
+                // expands the same below either record, and a main-log address expands from the index floor.
                 if (nextPhysicalAddress != kInvalidAddress)
                 {
                     ref var nextri = ref LogRecord.GetInfoRef(nextPhysicalAddress);
-                    if (nextri.TryUpdateAddress(entry.Address, recordInfo.PreviousAddress))
+                    if (nextri.TryUpdatePreviousAddress(ToStoredAddress(address), storedPreviousAddress))
                     {
-                        recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
-                        entry.word = nextri.PreviousAddress;
+                        recordInfo.SetPreviousAddress(kTempInvalidAddress);     // The record is no longer in the chain
+                        address = ExpandReadCacheRecordPreviousAddress(nextLogicalAddress, nextri.StoredPreviousAddress);
                     }
                     else
-                        Debug.Assert(entry.word == nextri.PreviousAddress, "We should be about to retry nextri.PreviousAddress");
+                        Debug.Assert(ToStoredAddress(address) == nextri.StoredPreviousAddress, "We should be about to retry nextri.PreviousAddress");
                     continue;
                 }
 
                 // We are evicting the record whose address is in the hash bucket; unlink 'la' by setting the hash bucket to point to (la).PreviousAddress.
-                if (hei.TryCAS(recordInfo.PreviousAddress))
-                    recordInfo.PreviousAddress = kTempInvalidAddress;     // The record is no longer in the chain
+                if (hei.TryCAS(previousAddress))
+                    recordInfo.SetPreviousAddress(kTempInvalidAddress);     // The record is no longer in the chain
                 else
-                    hei.SetToCurrent();
-                entry.word = hei.entry.word;
+                    hei.SetToCurrent(this);
+                address = hei.Address;
             }
         }
     }

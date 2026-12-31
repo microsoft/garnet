@@ -20,6 +20,38 @@ namespace Tsavorite.core
     /// </summary>
     public abstract class AllocatorBase
     {
+        /// <summary>The maximum address of the immutable in-memory log region</summary>
+        public long ReadOnlyAddress;
+
+        /// <summary>The lowest fuzzy mutable address. This is set by OnPagesMarkedReadOnly as the address to which we are setting the
+        /// <see cref="ReadOnlyAddress"/> prior to actually doing the flushes. If it is less than <see cref="ReadOnlyAddress"/> then it
+        /// is the low address of the "fuzzy region" (<see cref="ReadOnlyAddress"/> is the high address of the "fuzzy region").</summary>
+        public long SafeReadOnlyAddress;
+
+        /// <summary>
+        /// The lowest in-memory address in the log. While we hold the epoch this may be changed by other threads as part of ShiftHeadAddress,
+        /// but as long as an address was >= HeadAddress while we held the epoch, it cannot be actually evicted until we release the epoch.
+        /// </summary>
+        public long HeadAddress;
+
+        /// <summary>
+        /// The lowest reliable in-memory address. This is set by OnPagesClosed as the highest address of the range it is starting to close;
+        /// thus it leads <see cref="ClosedUntilAddress"/>. As long as we hold the epoch, records above this address will not be evicted.
+        /// </summary>
+        public long SafeHeadAddress;
+
+        /// <summary>Flushed until address</summary>
+        public long FlushedUntilAddress;
+
+        /// <summary>
+        /// The highest address that has been closed by OnPagesClosed. It will catch up to <see cref="SafeHeadAddress"/>
+        /// when a region is closed.
+        /// </summary>
+        public long ClosedUntilAddress;
+
+        /// <summary>The lowest valid address in the log</summary>
+        public long BeginAddress;
+
         /// <summary>Create the circular buffers for <see cref="LogRecord"/> flushing to device. Only implemented by ObjectAllocator.</summary>
         internal virtual CircularDiskWriteBuffer CreateCircularFlushBuffers(IDevice objectLogDevice, ILogger logger) => default;
         /// <summary>Create the circular flush buffers for object deserialization from device. Only implemented by ObjectAllocator.</summary>
@@ -122,7 +154,7 @@ namespace Tsavorite.core
         /// the page is evicted (post-flush, epoch-drained via OnPagesClosed — no MAIN-log IO), which bounds the
         /// footprint; the parallel <see cref="pageArrays"/> entry is null. The outstanding-IO the owner tracks is
         /// snapshot-checkpoint flush, which reads page pointers directly and is NOT gated by
-        /// <see cref="FlushedUntilAddress"/>, so a page evicted mid-snapshot is parked rather than unmapped. See
+        /// <see cref="AllocatorBase.FlushedUntilAddress"/>, so a page evicted mid-snapshot is parked rather than unmapped. See
         /// <see cref="DirectVmBlockOwner"/> for the protocol; <see cref="FreeNativeLogPage"/> and
         /// <see cref="BeginNativeSnapshotFlush"/>/<see cref="EndNativeSnapshotFlush"/> are this allocator's uses of
         /// it, and <see cref="RecycleOrFreeNativeBlock"/> is its allocator-specific terminal disposition.</summary>
@@ -163,38 +195,6 @@ namespace Tsavorite.core
         #endregion
 
         #region Public addresses
-        /// <summary>The maximum address of the immutable in-memory log region</summary>
-        public long ReadOnlyAddress;
-
-        /// <summary>The lowest fuzzy mutable address. This is set by OnPagesMarkedReadOnly as the address to which we are setting the
-        /// <see cref="ReadOnlyAddress"/> prior to actually doing the flushes. If it is less than <see cref="ReadOnlyAddress"/> then it
-        /// is the low address of the "fuzzy region" (<see cref="ReadOnlyAddress"/> is the high address of the "fuzzy region").</summary>
-        public long SafeReadOnlyAddress;
-
-        /// <summary>
-        /// The lowest in-memory address in the log. While we hold the epoch this may be changed by other threads as part of ShiftHeadAddress,
-        /// but as long as an address was >= HeadAddress while we held the epoch, it cannot be actually evicted until we release the epoch.
-        /// </summary>
-        public long HeadAddress;
-
-        /// <summary>
-        /// The lowest reliable in-memory address. This is set by OnPagesClosed as the highest address of the range it is starting to close;
-        /// thus it leads <see cref="ClosedUntilAddress"/>. As long as we hold the epoch, records above this address will not be evicted.
-        /// </summary>
-        public long SafeHeadAddress;
-
-        /// <summary>Flushed until address</summary>
-        public long FlushedUntilAddress;
-
-        /// <summary>
-        /// The highest address that has been closed by <see cref="OnPagesClosed"/>. It will catch up to <see cref="SafeHeadAddress"/>
-        /// when a region is closed.
-        /// </summary>
-        public long ClosedUntilAddress;
-
-        /// <summary>The lowest valid address in the log</summary>
-        public long BeginAddress;
-
         /// <summary>
         /// Address until which we are currently closing. Used to coordinate linear closing of pages.
         /// Only one thread will be closing pages at a time.
@@ -240,14 +240,15 @@ namespace Tsavorite.core
         protected readonly int sectorSize;
 
         /// <summary>
-        /// The number of times <see cref="Reset"/> has reset the device. A truncation records it when requested, and is skipped if
-        /// it has changed by the time the truncation runs: the reset device truncates from segment 0, so the truncation would remove
-        /// the new log's segments.
+        /// The number of times <see cref="Reset"/> has reset the device, plus one once <see cref="Dispose"/> begins. A truncation records it
+        /// when requested, and is skipped if it has changed by the time the truncation runs: the reset device truncates from segment 0, so
+        /// the truncation would remove the new log's segments, and a disposed allocator's epoch and device are gone.
         /// </summary>
         long resetCount;
 
-        /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation, and by
-        /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation</summary>
+        /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation and its OnTruncate, by
+        /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation, and
+        /// by <see cref="Dispose"/> to wait for a running truncation</summary>
         readonly object truncationLock = new();
         #endregion
 
@@ -257,8 +258,27 @@ namespace Tsavorite.core
         internal readonly FullPageStatus[] PageStatusIndicator;
         internal readonly PendingFlushList[] PendingFlush;
 
+        /// <summary>Holds <see cref="TailPageOffset"/> on a cache line of its own. Every allocation updates it atomically, so a field that shared its
+        /// cache line would move between cores with each allocation.</summary>
+        private CacheLinePaddedPageOffset tailPageOffset;
+
         /// <summary>Global address of the current tail (next element to be allocated from the circular buffer) </summary>
-        internal PageOffset TailPageOffset;
+        internal ref PageOffset TailPageOffset => ref tailPageOffset.Value;
+
+        /// <summary>The number of the page that <see cref="TailPageOffset"/> is on. <see cref="PageOffset.Page"/> holds only the low 32 bits of a
+        /// page number, so the full number is reconstructed from this field (see <see cref="GetTailPage"/>), which changes only when the tail turns a page.</summary>
+        internal long tailPage;
+
+        /// <summary>No page that would extend past this address is turned onto, so no allocation reaches it; see <see cref="SetAllocationLimitAddress"/>.</summary>
+        internal long allocationLimitAddress;
+
+        /// <summary>The highest allocation limit: below the in-memory read-cache flag and, for a log on a storage device, within the 2^31 device
+        /// segments that 32-bit segment ids can name.</summary>
+        internal readonly long deviceAddressLimit;
+
+        /// <summary>Called when page eviction on a log without a storage device advances <see cref="AllocatorBase.BeginAddress"/>; it may run on any
+        /// epoch-protected thread. A TsavoriteKV sets it for its main log, to start index cleanups.</summary>
+        internal Action beginAddressAdvancedCallback;
 
         /// <summary>Whether log is disposed</summary>
         private volatile bool disposed = false;
@@ -547,7 +567,9 @@ namespace Tsavorite.core
         /// <see cref="IStoreFunctions.CallOnTruncate"/> is true.</summary>
         /// <param name="toAddress">The address to truncate the log below</param>
         /// <param name="requestResetCount">The value of <see cref="resetCount"/> when the truncation was requested. If a
-        /// <see cref="Reset"/> has happened since, the truncation and OnTruncate are skipped.</param>
+        /// <see cref="Reset"/> or <see cref="Dispose"/> has happened since, the truncation and OnTruncate are skipped.</param>
+        /// <remarks>OnTruncate runs under <see cref="truncationLock"/> too, so that once <see cref="Dispose"/> returns, no truncation of
+        /// this allocator, including its OnTruncate, is still running.</remarks>
         internal void TruncateUntilAddress(long toAddress, long requestResetCount) => _ = Task.Run(() =>
         {
             lock (truncationLock)
@@ -555,13 +577,24 @@ namespace Tsavorite.core
                 if (requestResetCount != Volatile.Read(ref resetCount))
                     return;
                 TruncateUntilAddressBlocking(toAddress);
+                if (storeFunctions.CallOnTruncate)
+                    storeFunctions.OnTruncate(toAddress);
             }
-            if (storeFunctions.CallOnTruncate)
-                storeFunctions.OnTruncate(toAddress);
         });
 
         /// <summary>Synchronously (blocking) wraps <see cref="IDevice.TruncateUntilAddress(long)"/>; overridden when an allocator potentially has to interact with multiple devices</summary>
         protected virtual void TruncateUntilAddressBlocking(long toAddress) => device.TruncateUntilAddress(toAddress);
+
+        /// <summary>Treat the device segments below <paramref name="address"/> as truncated, without removing them, for a log that starts there.</summary>
+        /// <param name="address">The logical address at which the log starts.</param>
+        internal void SkipDeviceSegmentsBelow(long address) => (device as StorageDeviceBase)?.SkipSegmentsBelow(address);
+
+        /// <summary>Test hook: treat exactly the device segments below <paramref name="address"/> as truncated, for a test that restarts an empty log lower.</summary>
+        /// <param name="address">The logical address at which the log restarts.</param>
+        internal void SetDeviceSegmentsSkippedBelow(long address) => (device as StorageDeviceBase)?.SetSegmentsSkippedBelow(address);
+
+        /// <summary>Whether the log device has a fixed capacity, which may not reach addresses far above its first segment.</summary>
+        internal bool HasBoundedDevice => device.Capacity != Devices.CAPACITY_UNSPECIFIED;
 
         internal virtual bool TryComplete() => device.TryComplete();
 
@@ -606,11 +639,38 @@ namespace Tsavorite.core
             logSizeTracker?.Stop(wait: true);
         }
 
+        /// <summary>
+        /// Keep this allocator's truncations from running past its disposal: advancing <see cref="resetCount"/> makes a truncation that
+        /// has not begun skip, and taking <see cref="truncationLock"/> waits for one that has. A running truncation may wait for an epoch
+        /// drain, so the lock is taken with the epoch released, as in <see cref="Reset"/>.
+        /// </summary>
+        void StopTruncationsForDispose()
+        {
+            _ = Interlocked.Increment(ref resetCount);
+            var wasProtected = epoch.ThisInstanceProtected();
+            if (wasProtected)
+                epoch.Suspend();
+            try
+            {
+                lock (truncationLock)
+                {
+                }
+            }
+            finally
+            {
+                if (wasProtected)
+                    epoch.Resume();
+            }
+        }
+
         /// <summary>Dispose allocator</summary>
         public virtual void Dispose()
         {
             // Publishes disposal, releases flushEvent waiters, and drains the resizer, all before anything below is reclaimed.
             StopSizeTrackerForDispose();
+
+            // A truncation uses the epoch and buffer pool that are released below, and the device, which the owner disposes after this.
+            StopTruncationsForDispose();
 
             if (isEpochOwned)
                 epoch.Dispose();
@@ -794,6 +854,8 @@ namespace Tsavorite.core
             }
             BufferSize = (int)NextPowerOf2(MaxAllocatedPageCount);
 
+            // GetPageIndexForPage and GetPageIndexForAddress mask a page number with this, which requires BufferSize to be a power of two.
+            Debug.Assert(IsPowerOfTwo(BufferSize), $"BufferSize {BufferSize} is not a power of two");
             BufferSizeMask = BufferSize - 1;
 
             logMutableFraction = logSettings.MutableFraction;
@@ -803,6 +865,10 @@ namespace Tsavorite.core
             SegmentSize = 1L << LogSegmentSizeBits;
             if (SegmentSize < PageSize)
                 throw new TsavoriteException($"Segment ({SegmentSize}) must be at least of page size ({PageSize})");
+
+            // Device segment ids are 32-bit, so a log on a storage device ends after 2^31 segments. No log reaches the in-memory read-cache flag.
+            deviceAddressLimit = IsNullDevice || LogSegmentSizeBits + 31 >= kReadCacheBitShift ? kReadCacheBitMask : 1L << (LogSegmentSizeBits + 31);
+            allocationLimitAddress = deviceAddressLimit;
 
             PageStatusIndicator = new FullPageStatus[BufferSize];
 
@@ -874,7 +940,7 @@ namespace Tsavorite.core
 
         internal virtual void ClearPage(long page, int offset = 0)
         {
-            var idx = page % BufferSize;
+            var idx = GetPageIndexForPage(page);
             var pageArray = pageArrays[idx];
             if (pageArray is not null)
             {
@@ -1142,7 +1208,8 @@ namespace Tsavorite.core
             BeginAddress = firstValidAddress;
 
             // Initialize TailAddress (the address of the next allocaton); this will always be nonzero.
-            TailPageOffset.Page = (int)GetPage(firstValidAddress);
+            tailPage = GetPage(firstValidAddress);
+            TailPageOffset.Page = (int)tailPage;
             TailPageOffset.Offset = (int)GetOffsetOnPage(firstValidAddress);
         }
 
@@ -1197,8 +1264,27 @@ namespace Tsavorite.core
             var local = TailPageOffset;
             if (local.Offset >= PageSize)
                 local = GetStableTailPageOffset(local);
-            return GetLogicalAddressOfStartOfPage(local.Page) | (uint)local.Offset;
+            return GetLogicalAddressOfStartOfPage(GetTailPage(local.Page)) | (uint)local.Offset;
         }
+
+        /// <summary>The full number of the page whose low 32 bits are <paramref name="page"/>, which must be within 2^31 pages of <see cref="tailPage"/>.</summary>
+        /// <remarks>A <see cref="PageOffset"/> read at any time during the current or a recent page holds such a page.</remarks>
+        /// <param name="page">The 32-bit page number of a <see cref="PageOffset"/>, which wraps after 2^32 pages.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long GetTailPage(int page)
+        {
+            var currentTailPage = tailPage;
+            return currentTailPage + unchecked(page - (int)currentTailPage);
+        }
+
+        /// <summary>The address at which the tail's page starts; it lags the tail by a page while the tail turns a page.</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long GetTailPageStartAddress() => GetLogicalAddressOfStartOfPage(tailPage);
+
+        /// <summary>Set the allocation limit, capped at <see cref="deviceAddressLimit"/>. The tail does not turn onto a page that would extend past
+        /// it, so allocations stop at the last page that ends at or below it, with <see cref="TsavoriteAddressSpaceFullException"/>.</summary>
+        /// <param name="limitAddress">The page-aligned allocation limit: the safe index floor plus the address-limit span, rounded down to a page.</param>
+        internal void SetAllocationLimitAddress(long limitAddress) => Volatile.Write(ref allocationLimitAddress, Math.Min(limitAddress, deviceAddressLimit));
 
         /// <summary>Resolves a tail page offset observed during page overflow.</summary>
         /// <remarks>
@@ -1232,7 +1318,7 @@ namespace Tsavorite.core
         internal long UnstableGetTailAddress(out bool isUnstable)
         {
             var local = TailPageOffset;
-            var address = GetLogicalAddressOfStartOfPage(local.Page);
+            var address = GetLogicalAddressOfStartOfPage(GetTailPage(local.Page));
             isUnstable = local.Offset >= PageSize;
             if (!isUnstable)
                 return address | (uint)local.Offset;
@@ -1246,12 +1332,16 @@ namespace Tsavorite.core
         public long GetPage(long logicalAddress) => _wrapper.GetPageOfAddress(logicalAddress, LogPageSizeBits);
 
         /// <summary>Get page index for page</summary>
+        /// <remarks><see cref="BufferSize"/> is a power of two and a page number is never negative, so the mask gives the page's slot in the
+        /// circular buffer without a division.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetPageIndexForPage(long page) => (int)(page % BufferSize);
+        public int GetPageIndexForPage(long page) => (int)(page & BufferSizeMask);
 
         /// <summary>Get page index for address</summary>
+        /// <remarks>The in-memory read-cache flag lies above every page bit that <see cref="BufferSizeMask"/> keeps, so the address needs no
+        /// <see cref="LogAddress.AbsoluteAddress"/> first.</remarks>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public int GetPageIndexForAddress(long logicalAddress) => GetPageIndexForPage(_wrapper.GetPageOfAddress(logicalAddress, LogPageSizeBits));
+        public int GetPageIndexForAddress(long logicalAddress) => (int)((logicalAddress >> LogPageSizeBits) & BufferSizeMask);
 
         /// <summary>Get page size</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -1295,11 +1385,11 @@ namespace Tsavorite.core
         ///     although for efficiency we keep the <see cref="pagePointers"/> and some utility operations here in
         ///     <see cref="AllocatorBase{TStoreFunctions, TAllocator}"/> (as well as manage <see cref="TailPageOffset"/>).</remarks>
         [MethodImpl(MethodImplOptions.NoInlining)]
-        void AllocatePagesWithException(int pageIndex, PageOffset localTailPageOffset, int numSlots)
+        void AllocatePagesWithException(long page, PageOffset localTailPageOffset, int numSlots)
         {
             try
             {
-                AllocateCurrentAndNextPage(pageIndex);
+                AllocateCurrentAndNextPage(page);
             }
             catch
             {
@@ -1319,12 +1409,12 @@ namespace Tsavorite.core
         void AllocateCurrentAndNextPage(long page)
         {
             // Allocate the current page, if needed.
-            var pageIndex = (int)(page % BufferSize);
+            var pageIndex = GetPageIndexForPage(page);
             if (!IsAllocated(pageIndex))
                 _wrapper.AllocatePage(pageIndex);
 
             // Allocate the next page in advance (an invariant in the allocator), if needed.
-            var nextPageIndex = (pageIndex + 1) % BufferSize;
+            var nextPageIndex = (pageIndex + 1) & BufferSizeMask;
             if (!IsAllocated(nextPageIndex))
                 _wrapper.AllocatePage(nextPageIndex);
         }
@@ -1348,7 +1438,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         bool TryPopulateAheadOfTail()
         {
-            var page = TailPageOffset.Page;
+            var page = GetTailPage(TailPageOffset.Page);
             return logPagePrefaulter.TryPopulateChunk(GetPageIndexForPage(page + 1)) || logPagePrefaulter.TryPopulateChunk(GetPageIndexForPage(page + 2));
         }
 
@@ -1432,7 +1522,7 @@ namespace Tsavorite.core
         /// <returns></returns>
         bool NeedToShiftAddress(long pageIndex, PageOffset localTailPageOffset, int numSlots)
         {
-            var tailAddress = GetLogicalAddressOfStartOfPage(localTailPageOffset.Page) | ((long)(localTailPageOffset.Offset - numSlots));
+            var tailAddress = GetLogicalAddressOfStartOfPage(GetTailPage(localTailPageOffset.Page)) | ((long)(localTailPageOffset.Offset - numSlots));
             var shiftAddress = GetLogicalAddressOfStartOfPage(pageIndex);
 
             // First check whether we need to shift HeadAddress. If we have a logSizeTracker that's over budget then we have already issued
@@ -1506,7 +1596,7 @@ namespace Tsavorite.core
         /// If the page we are trying to allocate is past the last page with an unflushed address region, we have to wait for the flushEvent.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool NeedToWaitForFlush(int page)
+        private bool NeedToWaitForFlush(long page)
             => page >= BufferSize + GetPage(FlushedUntilAddress);   // wraps around the BufferSize
 
         /// <summary>
@@ -1518,7 +1608,7 @@ namespace Tsavorite.core
         /// <param name="page">The page we are about to move to</param>
         /// <param name="needSHA">Returns whether we need to call <see cref="ShiftHeadAddress(long)"/> to advance HeadAddress so ClosedUntilAddress will advance</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private bool NeedToWaitForClose(int page, out bool needSHA)
+        private bool NeedToWaitForClose(long page, out bool needSHA)
         {
             if (page >= BufferSize + GetPage(ClosedUntilAddress))   // wraps around the BufferSize
             {
@@ -1543,7 +1633,8 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         long HandlePageOverflow(ref PageOffset localTailPageOffset, int numSlots, int partialSlots)
         {
-            var pageIndex = localTailPageOffset.Page + 1;
+            var currentPage = GetTailPage(localTailPageOffset.Page);
+            var pageIndex = currentPage + 1;
 
             // See if this thread is trying to allocate at an offset past where one or more previous threads
             // already overflowed; if so, exit and allow the first overflow thread to proceed. Do not try to
@@ -1571,7 +1662,7 @@ namespace Tsavorite.core
                 if (remainingOnPage >= partialSlots && numSlots - remainingOnPage >= partialSlots)
                 {
                     // Get the logical address using the original offset.
-                    var logicalAddress = GetLogicalAddressOfStartOfPage(localTailPageOffset.Page) | ((long)(localTailPageOffset.Offset - numSlots));
+                    var logicalAddress = GetLogicalAddressOfStartOfPage(currentPage) | ((long)(localTailPageOffset.Offset - numSlots));
 
                     // Reset to end of page
                     localTailPageOffset.Offset = PageSize;
@@ -1580,6 +1671,15 @@ namespace Tsavorite.core
                     // We have satisfied the allocation on this page so we do not need to do size tracking, and can simply return the address.
                     return logicalAddress;
                 }
+            }
+
+            // The tail does not turn onto a page that would extend past the allocation limit.
+            if (GetLogicalAddressOfStartOfPage(pageIndex + 1) > allocationLimitAddress)
+            {
+                // Reset to previous tail, so that smaller allocations can still use the rest of the current page
+                localTailPageOffset.PageAndOffset -= numSlots;
+                _ = Interlocked.Exchange(ref TailPageOffset.PageAndOffset, localTailPageOffset.PageAndOffset);
+                ThrowAddressSpaceFull(pageIndex);
             }
 
             // If we need to wait for the flushEvent, we have to RETRY_LATER
@@ -1620,12 +1720,14 @@ namespace Tsavorite.core
             // (only exercised once a partialSlots caller wastes a sub-partialSlots tail; the AOF chunk writer's zero tails are already handled).
 
             // Allocate next page, finish populating the page the tail moves onto, and set new tail
-            if (!IsAllocated(pageIndex % BufferSize) || !IsAllocated((pageIndex + 1) % BufferSize))
+            if (!IsAllocated(GetPageIndexForPage(pageIndex)) || !IsAllocated(GetPageIndexForPage(pageIndex + 1)))
                 AllocatePagesWithException(pageIndex, localTailPageOffset, numSlots);
             EnsureTailPagePopulated(pageIndex);
 
-            // Set up the TailPageOffset to account for the page header and then this allocation.
-            localTailPageOffset.Page++;
+            // Set up the TailPageOffset to account for the page header and then this allocation. The 32-bit page counter wraps; tailPage holds
+            // the full page number.
+            tailPage = pageIndex;
+            unchecked { localTailPageOffset.Page++; }
             localTailPageOffset.Offset = numSlots + pageHeaderSize;
             TailPageOffset = localTailPageOffset;
 
@@ -1639,12 +1741,19 @@ namespace Tsavorite.core
             }
 
             // Now that the tail is stable again, populate what the waiting appenders left of the page allocated after the one the tail moved onto
-            PopulateNextPage(localTailPageOffset.Page);
+            PopulateNextPage(pageIndex);
 
             // At this point the slot is allocated and we are not allowed to refresh epochs any longer.
             // Return the first logical address after the page header.
-            return GetLogicalAddressOfStartOfPage(localTailPageOffset.Page) + pageHeaderSize;   // Same as GetFirstValidLogicalAddressOnPage(localTailPageOffset.Page) but faster
+            return GetLogicalAddressOfStartOfPage(pageIndex) + pageHeaderSize;   // Same as GetFirstValidLogicalAddressOnPage(pageIndex) but faster
         }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        void ThrowAddressSpaceFull(long page)
+            => throw new TsavoriteAddressSpaceFullException($"The log address space is full: page {page} would extend past the allocation limit {AddressString(allocationLimitAddress)}."
+                + (allocationLimitAddress >= deviceAddressLimit
+                    ? $" A log on a storage device ends after 2^31 segments of {SegmentSize} bytes."
+                    : " Compact or truncate the log so that BeginAddress advances; an index cleanup then raises the limit."));
 
         /// <summary>Try allocate, no thread spinning allowed</summary>
         /// <param name="numSlots">Number of slots to allocate</param>
@@ -1666,7 +1775,7 @@ namespace Tsavorite.core
             // Necessary to check because threads keep retrying and we do not want to overflow the offset more than once per thread.
             if (localTailPageOffset.Offset > PageSize)
             {
-                if (NeedToWaitForFlush(localTailPageOffset.Page + 1))
+                if (NeedToWaitForFlush(GetTailPage(localTailPageOffset.Page) + 1))
                     return 0; // RETRY_LATER
                 return -1; // RETRY_NOW
             }
@@ -1685,7 +1794,7 @@ namespace Tsavorite.core
                 return HandlePageOverflow(ref localTailPageOffset, numSlots, partialSlots);
             }
 
-            return GetLogicalAddressOfStartOfPage(localTailPageOffset.Page) | ((long)(localTailPageOffset.Offset - numSlots));
+            return GetLogicalAddressOfStartOfPage(GetTailPage(localTailPageOffset.Page)) | ((long)(localTailPageOffset.Offset - numSlots));
         }
 
         /// <summary>Try allocate, spin for RETRY_NOW (logicalAddress is less than 0) case</summary>
@@ -2092,12 +2201,12 @@ namespace Tsavorite.core
                         _wrapper.EvictRecordsInRange(start, end, evictSource, isRecovery: false);
 
                     // If we are using a null storage device, we must also shift BeginAddress (leave it in-memory)
-                    if (IsNullDevice)
-                        _ = MonotonicUpdate(ref BeginAddress, end, out _);
+                    if (IsNullDevice && MonotonicUpdate(ref BeginAddress, end, out _))
+                        beginAddressAdvancedCallback?.Invoke();
 
                     // If the end of the closing range is at the end of the page, free the page
                     if (end == closePageAddress + PageSize)
-                        _wrapper.FreePage((int)GetPage(closePageAddress));
+                        _wrapper.FreePage(GetPage(closePageAddress));
 
                     _ = MonotonicUpdate(ref ClosedUntilAddress, end, out _);
                 }
@@ -2164,13 +2273,13 @@ namespace Tsavorite.core
             var page = GetPage(currentFlushedUntilAddress);
 
             var update = false;
-            var pageLastFlushedAddress = PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress;
+            var pageLastFlushedAddress = PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress;
             while (pageLastFlushedAddress >= currentFlushedUntilAddress && currentFlushedUntilAddress >= GetLogicalAddressOfStartOfPage(page))
             {
                 currentFlushedUntilAddress = pageLastFlushedAddress;
                 update = true;
                 page++;
-                pageLastFlushedAddress = PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress;
+                pageLastFlushedAddress = PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress;
             }
 
             if (update)
@@ -2216,7 +2325,7 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         protected internal virtual void RecoveryReset(long tailAddress, long headAddress, long beginAddress, long readonlyAddress)
         {
-            long tailPage = GetPage(tailAddress);
+            tailPage = GetPage(tailAddress);
             long offsetInPage = GetOffsetOnPage(tailAddress);
             TailPageOffset.Page = (int)tailPage;
             TailPageOffset.Offset = (int)offsetInPage;
@@ -2226,8 +2335,8 @@ namespace Tsavorite.core
                 TailPageOffset.Offset = pageHeaderSize;
 
             // Allocate the current page and the next page (the allocate-ahead invariant) if necessary.
-            AllocateCurrentAndNextPage(TailPageOffset.Page);
-            EnsureTailPagePopulated(TailPageOffset.Page);
+            AllocateCurrentAndNextPage(tailPage);
+            EnsureTailPagePopulated(tailPage);
 
             BeginAddress = beginAddress;
             HeadAddress = headAddress;
@@ -2348,7 +2457,7 @@ namespace Tsavorite.core
             var pageReadOffset = firstPageReadOffset;
             for (long readPage = readPageStart; readPage < (readPageStart + numPages); readPage++, pageReadOffset = 0)
             {
-                var pageIndex = (int)(readPage % BufferSize);
+                var pageIndex = GetPageIndexForPage(readPage);
                 if (!IsAllocated(pageIndex))
                     _wrapper.AllocatePage(pageIndex);
                 else
@@ -2488,7 +2597,7 @@ namespace Tsavorite.core
             if (asyncResult.untilAddress <= BeginAddress)
             {
                 // Short circuit as no flush needed; just advance the flushed until address to BeginAddress.
-                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, BeginAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(flushPage)].LastFlushedUntilAddress, BeginAddress, out _);
                 ShiftFlushedUntilAddress();
                 skip = true;
             }
@@ -2496,7 +2605,7 @@ namespace Tsavorite.core
             if (IsNullDevice || noFlush)
             {
                 // Short circuit as no flush needed; just advance the flushed until address to untilAddress.
-                _ = MonotonicUpdate(ref PageStatusIndicator[flushPage % BufferSize].LastFlushedUntilAddress, asyncResult.untilAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(flushPage)].LastFlushedUntilAddress, asyncResult.untilAddress, out _);
                 ShiftFlushedUntilAddress();
                 skip = true;
             }
@@ -2779,7 +2888,7 @@ namespace Tsavorite.core
         /// <para>The transfer must go further, because the last record that starts below <paramref name="untilAddress"/> can end above it and
         /// the scan returns that record whole. Reading only to <paramref name="untilAddress"/> leaves that record's tail in the cleared frame,
         /// so it is handed out zero-filled -- the same Scan call then returns different bytes depending on whether the page is in memory.</para>
-        /// <para>The read therefore extends to the end of the page's valid data: the lesser of the page end and <see cref="FlushedUntilAddress"/>,
+        /// <para>The read therefore extends to the end of the page's valid data: the lesser of the page end and <see cref="AllocatorBase.FlushedUntilAddress"/>,
         /// past which this page has nothing on the device. That always covers the straddling record, because records never span pages and
         /// FlushedUntilAddress is a record boundary. It stops short of a blanket full-page read, which would run past what was written for a page
         /// that is only partially flushed. And it never shortens a read below what <paramref name="untilAddress"/> alone would require.</para>
@@ -2856,7 +2965,7 @@ namespace Tsavorite.core
         /// <returns>True if we have the full record and the key was the requested key; if the record is fully inline, then the ctx.diskLogRecord is set and the ctx.record is transferred to it.
         /// Otherwise it is false, and:
         /// <list type="bullet">
-        ///     <item>If the key was present, it did not match ctx.requestKey; <paramref name="prevAddressToRead"/> is recordInfo.PreviousAddress, and <paramref name="prevLengthToRead"/>
+        ///     <item>If the key was present, it did not match ctx.requestKey; <paramref name="prevAddressToRead"/> is the record's previous address, and <paramref name="prevLengthToRead"/>
         ///         is the initial IO size.</item>
         ///     <item>Otherwise, the data we have is not sufficient to determine record length, or we know the length and it is greater than the data we have now.
         ///         <paramref name="prevAddressToRead"/> is the same address we just read, and <paramref name="prevLengthToRead"/>is one of:</item>
@@ -2894,7 +3003,7 @@ namespace Tsavorite.core
                 }
 
                 // Initialize to "invalid record or key does not match so get previous record" address to read
-                prevAddressToRead = recordInfo.PreviousAddress;
+                prevAddressToRead = recordInfo.ExpandMainLogPreviousAddress(ctx.logicalAddress);
 
                 // Follow past copies outside a bounded scan even when they match the requested key.
                 if (recordInfo.Invalid || ctx.logicalAddress >= ctx.maxAddress) // Invalid includes IsNull
@@ -3061,7 +3170,7 @@ namespace Tsavorite.core
                     else
                     {
                         // There is no failure so update the page's last flushed until address.
-                        _ = MonotonicUpdate(ref PageStatusIndicator[result.page % BufferSize].LastFlushedUntilAddress, result.untilAddress, out _);
+                        _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(result.page)].LastFlushedUntilAddress, result.untilAddress, out _);
                     }
 
                     ShiftFlushedUntilAddress();
@@ -3069,7 +3178,7 @@ namespace Tsavorite.core
 
                 // Continue the chained flushes, popping the next request from the queue if it is adjacent.
                 var _flush = FlushedUntilAddress;
-                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPage(_flush) % BufferSize].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
+                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPageIndexForAddress(_flush)].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
                 {
                     request.flushBuffers = result.flushBuffers;  // Reuse the flush buffers from the completed flush to continue the flush chain
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class
@@ -3084,10 +3193,10 @@ namespace Tsavorite.core
             {
                 errorList.TruncateUntil(info.UntilAddress);
                 var page = GetPage(info.FromAddress);
-                _ = MonotonicUpdate(ref PageStatusIndicator[page % BufferSize].LastFlushedUntilAddress, info.UntilAddress, out _);
+                _ = MonotonicUpdate(ref PageStatusIndicator[GetPageIndexForPage(page)].LastFlushedUntilAddress, info.UntilAddress, out _);
                 ShiftFlushedUntilAddress();
                 var _flush = FlushedUntilAddress;
-                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPage(_flush) % BufferSize].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
+                if (GetOffsetOnPage(_flush) > 0 && PendingFlush[GetPageIndexForAddress(_flush)].RemoveNextAdjacent(_flush, out PageAsyncFlushResult<Empty> request))
                 {
                     // Reuse the flush buffers from the completed flush to continue the flush chain
                     WriteAsync(GetPage(request.fromAddress), AsyncFlushPageCallback, request);  // Call the overridden WriteAsync for the derived allocator class

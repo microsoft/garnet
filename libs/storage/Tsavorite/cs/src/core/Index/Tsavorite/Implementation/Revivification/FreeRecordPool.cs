@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
@@ -18,8 +18,8 @@ namespace Tsavorite.core
     internal struct FreeRecord
     {
 #pragma warning disable IDE1006 // Naming Styles
-        internal const int kSizeBits = 64 - kAddressBits;        // 16 currently
-        const int kSizeShiftInWord = kAddressBits;
+        internal const int kSizeBits = 64 - kStoredAddressBits;        // 16 currently
+        const int kSizeShiftInWord = kStoredAddressBits;
 
         const long kSizeMask = RevivificationBin.MaxInlineRecordSize - 1;
         const long kSizeMaskInWord = kSizeMask << kSizeShiftInWord;
@@ -34,30 +34,35 @@ namespace Tsavorite.core
 
         internal const int StructSize = sizeof(long);
 
-        /// <summary>LogicalAddress of the recordPtr.</summary>
-        public long Address
-        {
-            readonly get => word & kAddressBitMask;
-            set => word = (word & ~kAddressBitMask) | (value & kAddressBitMask);
-        }
+        /// <summary>LogicalAddress of the recordPtr, expanded from its stored bits with the index floor read before the record (see
+        /// <see cref="LogAddress.ExpandFromFloor"/>); a free record is always a main-log record in the mutable region.</summary>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly long GetAddress(long indexFloor) => ExpandFromFloor(indexFloor, word & kStoredAddressBitMask);
 
         /// <summary>Inline size of the recordPtr. May contain overflow allocations.</summary>
         public readonly int Size => (int)((word & kSizeMaskInWord) >> kSizeShiftInWord);
 
         /// <inheritdoc/>
-        public override readonly string ToString() => $"address {Address}, size {Size}";
+        public override readonly string ToString() => $"address {StoredAddressString(word & kStoredAddressBitMask)}, size {Size}";
 
         internal readonly bool IsSet => word != EmptyWord;
 
+        /// <summary>Put a freed record into this slot, if the slot is empty or holds an obsolete record: one below <paramref name="minAddress"/>.</summary>
+        /// <param name="address">The logical address of the freed record, a main-log record in the mutable region.</param>
+        /// <param name="recordSize">The freed record's allocated inline size.</param>
+        /// <param name="minAddress">The lowest revivifiable address; a record in the slot below it is obsolete, and is replaced.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <returns>True if the record was put into the slot; false if the slot holds a usable record, or another thread changed the slot first.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal bool Set(long address, long recordSize, long minAddress)
+        internal bool Set(long address, long recordSize, long minAddress, long indexFloor)
         {
             // If the recordPtr is empty or the address is below minAddress, set the new address into it.
             var oldRecord = this;
-            if (oldRecord.IsSet && oldRecord.Address >= minAddress)
+            if (oldRecord.IsSet && oldRecord.GetAddress(indexFloor) >= minAddress)
                 return false;
 
-            var newWord = (recordSize << kSizeShiftInWord) | (address & kAddressBitMask);
+            var newWord = (recordSize << kSizeShiftInWord) | ToStoredAddress(address);
             return Interlocked.CompareExchange(ref word, newWord, oldRecord.word) == oldRecord.word;
         }
 
@@ -68,8 +73,30 @@ namespace Tsavorite.core
             _ = Interlocked.CompareExchange(ref word, EmptyWord, oldWord);
         }
 
+        /// <summary>Empty this record if it is set; a concurrent Take or Set of the same word wins.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal bool TryPeek<TStoreFunctions, TAllocator>(long recordSize, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, long minAddress, out int thisRecordSize)
+        internal void Clear()
+        {
+            var oldWord = word;
+            if (oldWord != EmptyWord)
+                SetEmptyAtomic(oldWord);
+        }
+
+        /// <summary>
+        /// For a best-fit search: report the size of this slot's record, and whether it could be taken for <paramref name="recordSize"/>, without
+        /// taking it. A record below <paramref name="minAddress"/> cannot be taken; its slot is emptied only if the record is also below the
+        /// revivifiable region, since another request may still take it.
+        /// </summary>
+        /// <param name="recordSize">The allocated inline record size needed.</param>
+        /// <param name="store">The store whose log holds the record; an oversize record's size is read from the record there.</param>
+        /// <param name="oversize">Whether this slot is in the oversize bin, whose record sizes do not fit in a slot.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="thisRecordSize">The record's size if it is at least <paramref name="recordSize"/>; otherwise 0.</param>
+        /// <returns>True if the record's size is exactly <paramref name="recordSize"/>.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal bool TryPeek<TStoreFunctions, TAllocator>(long recordSize, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, long minAddress, long indexFloor, out int thisRecordSize)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -77,13 +104,17 @@ namespace Tsavorite.core
             thisRecordSize = 0;
             if (!oldRecord.IsSet)
                 return false;
-            if (oldRecord.Address < minAddress)
+            var address = oldRecord.GetAddress(indexFloor);
+            if (address < minAddress)
             {
-                SetEmptyAtomic(oldRecord.word);
+                // Free the slot only if the record is below the revivifiable range, which only rises, so no request can take it. A record that is
+                // just below this request's minAddress, such as the requesting key's hash-chain head, can still serve other requests.
+                if (address < store.GetMinRevivifiableAddress())
+                    SetEmptyAtomic(oldRecord.word);
                 return false;
             }
 
-            var thisSize = oversize ? GetRecordSize(store, oldRecord.Address) : oldRecord.Size;
+            var thisSize = oversize ? GetRecordSize(store, address) : oldRecord.Size;
             if (thisSize < recordSize)
                 return false;
 
@@ -114,8 +145,16 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>Take this slot's record if it is at or above <paramref name="minAddress"/> and at least <paramref name="actualInlineRecordSize"/> bytes.</summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="takeResult">Records why a take failed, for the revivification statistics.</param>
+        /// <returns>True if the record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal bool TryTake(int actualInlineRecordSize, long minAddress, out long address, ref TakeResult takeResult)
+        internal bool TryTake(int actualInlineRecordSize, long minAddress, long indexFloor, out long address, ref TakeResult takeResult)
         {
             address = 0;
 
@@ -125,7 +164,8 @@ namespace Tsavorite.core
                 if (!oldRecord.IsSet)
                     return false;
                 takeResult.isEmpty = false;
-                if (oldRecord.Address < minAddress)
+                var oldAddress = oldRecord.GetAddress(indexFloor);
+                if (oldAddress < minAddress)
                     return false;
 
                 takeResult.addressOk = true;
@@ -136,7 +176,7 @@ namespace Tsavorite.core
                 // If we're here, the recordPtr was set and size and address were adequate.
                 if (Interlocked.CompareExchange(ref word, EmptyWord, oldRecord.word) == oldRecord.word)
                 {
-                    address = oldRecord.Address;
+                    address = oldAddress;
                     return true;
                 }
 
@@ -154,8 +194,20 @@ namespace Tsavorite.core
             return LogRecord.GetAllocatedSize(store.hlogBase.GetPhysicalAddress(logicalAddress));
         }
 
+        /// <summary>
+        /// Take this slot's record, in the oversize bin, if it is at or above <paramref name="minAddress"/> and at least
+        /// <paramref name="actualInlineRecordSize"/> bytes; its size is read from the record.
+        /// </summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="store">The store whose log holds the record, from which the record's size is read.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="takeResult">Records why a take failed, for the revivification statistics.</param>
+        /// <returns>True if the record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal bool TryTakeOversize<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref TakeResult takeResult)
+        internal bool TryTakeOversize<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, long indexFloor, TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref TakeResult takeResult)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -169,12 +221,13 @@ namespace Tsavorite.core
                 if (!oldRecord.IsSet)
                     return false;
                 takeResult.isEmpty = false;
-                if (oldRecord.Address < minAddress)
+                var oldAddress = oldRecord.GetAddress(indexFloor);
+                if (oldAddress < minAddress)
                     return false;
                 takeResult.addressOk = true;
 
                 // Because this is oversize, we need hlog to get the length out of the recordPtr's value (it won't fit in FreeRecord.kSizeBits)
-                long thisSize = GetRecordSize(store, oldRecord.Address);
+                long thisSize = GetRecordSize(store, oldAddress);
                 if (thisSize < actualInlineRecordSize)
                     return false;
                 takeResult.recordSizeOk = true;
@@ -182,7 +235,7 @@ namespace Tsavorite.core
                 // If we're here, the recordPtr was set and size and address were adequate.
                 if (Interlocked.CompareExchange(ref word, EmptyWord, oldRecord.word) == oldRecord.word)
                 {
-                    address = oldRecord.Address;
+                    address = oldAddress;
                     return true;
                 }
 
@@ -284,8 +337,16 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private FreeRecord* GetRecord(int recordIndex) => records + (recordIndex >= recordCount ? recordIndex - recordCount : recordIndex);
 
+        /// <summary>Add a freed record to the first slot, starting at the segment for its size, that is empty or holds an obsolete record.</summary>
+        /// <param name="logicalAddress">The logical address of the freed record, a main-log record in the mutable region.</param>
+        /// <param name="recordSize">The freed record's allocated inline size.</param>
+        /// <param name="store">The store whose log holds the record.</param>
+        /// <param name="minAddress">The lowest revivifiable address; a slot whose record is below it is obsolete, and may be reused.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="revivStats">The session's revivification statistics.</param>
+        /// <returns>True if the record was added.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryAdd<TStoreFunctions, TAllocator>(long logicalAddress, int recordSize, TsavoriteKV<TStoreFunctions, TAllocator> store, long minAddress, ref RevivificationStats revivStats)
+        public bool TryAdd<TStoreFunctions, TAllocator>(long logicalAddress, int recordSize, TsavoriteKV<TStoreFunctions, TAllocator> store, long minAddress, long indexFloor, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -294,7 +355,7 @@ namespace Tsavorite.core
             for (var ii = 0; ii < recordCount; ii++)
             {
                 var recordPtr = GetRecord(segmentStart + ii);
-                if (recordPtr->Set(logicalAddress, recordSize, minAddress))
+                if (recordPtr->Set(logicalAddress, recordSize, minAddress, indexFloor))
                 {
                     ++revivStats.successfulAdds;
                     isEmpty = false;
@@ -305,14 +366,33 @@ namespace Tsavorite.core
             return false;
         }
 
+        /// <summary>Take a free record of at least <paramref name="actualInlineRecordSize"/> bytes from this bin, whose record sizes fit in a slot.</summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="store">The store whose log holds the records; an oversize record's size is read from the record there.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="revivStats">The session's revivification statistics.</param>
+        /// <returns>True if a record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryTake<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref RevivificationStats revivStats)
+        public bool TryTake<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, long indexFloor, TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
-            => TryTake(actualInlineRecordSize, minAddress, store, oversize: false, out address, ref revivStats);
+            => TryTake(actualInlineRecordSize, minAddress, indexFloor, store, oversize: false, out address, ref revivStats);
 
+        /// <summary>Take a free record of at least <paramref name="actualInlineRecordSize"/> bytes from this bin, by its first-fit or best-fit search.</summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="store">The store whose log holds the records; an oversize record's size is read from the record there.</param>
+        /// <param name="oversize">Whether this is the oversize bin, whose record sizes do not fit in a slot.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="revivStats">The session's revivification statistics.</param>
+        /// <returns>True if a record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryTake<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
+        public bool TryTake<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, long indexFloor, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -322,8 +402,8 @@ namespace Tsavorite.core
                 return false;
             }
             var result = (bestFitScanLimit == RevivificationBin.UseFirstFit)
-                        ? TryTakeFirstFit(actualInlineRecordSize, minAddress, store, oversize, out address, ref revivStats)
-                        : TryTakeBestFit(actualInlineRecordSize, minAddress, store, oversize, out address, ref revivStats);
+                        ? TryTakeFirstFit(actualInlineRecordSize, minAddress, indexFloor, store, oversize, out address, ref revivStats)
+                        : TryTakeBestFit(actualInlineRecordSize, minAddress, indexFloor, store, oversize, out address, ref revivStats);
             if (result)
                 ++revivStats.successfulTakes;
             else
@@ -331,8 +411,18 @@ namespace Tsavorite.core
             return result;
         }
 
+        /// <summary>Take the first free record, starting at the segment for <paramref name="actualInlineRecordSize"/>, that is large enough.</summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="store">The store whose log holds the records; an oversize record's size is read from the record there.</param>
+        /// <param name="oversize">Whether this is the oversize bin, whose record sizes do not fit in a slot.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="revivStats">The session's revivification statistics.</param>
+        /// <returns>True if a record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryTakeFirstFit<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
+        public bool TryTakeFirstFit<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, long indexFloor, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -345,7 +435,7 @@ namespace Tsavorite.core
                 for (var ii = 0; ii < recordCount; ii++)
                 {
                     var recordPtr = GetRecord(segmentStart + ii);
-                    if (oversize ? recordPtr->TryTakeOversize(actualInlineRecordSize, minAddress, store, out address, ref takeResult) : recordPtr->TryTake(actualInlineRecordSize, minAddress, out address, ref takeResult))
+                    if (oversize ? recordPtr->TryTakeOversize(actualInlineRecordSize, minAddress, indexFloor, store, out address, ref takeResult) : recordPtr->TryTake(actualInlineRecordSize, minAddress, indexFloor, out address, ref takeResult))
                     {
                         takeResult.MergeTo(ref revivStats);
                         return true;
@@ -360,8 +450,18 @@ namespace Tsavorite.core
             return false;
         }
 
+        /// <summary>Take the smallest free record that is large enough, among those that the bin's best-fit scan limit lets it examine.</summary>
+        /// <param name="actualInlineRecordSize">The allocated inline record size needed.</param>
+        /// <param name="minAddress">The lowest address that the taken record may have: the start of the revivifiable region, raised to the head of
+        /// the hash chain that the record will join.</param>
+        /// <param name="indexFloor">The index floor, read before the free records, from which their stored addresses are expanded.</param>
+        /// <param name="store">The store whose log holds the records; an oversize record's size is read from the record there.</param>
+        /// <param name="oversize">Whether this is the oversize bin, whose record sizes do not fit in a slot.</param>
+        /// <param name="address">The logical address of the taken record; 0 if none was taken.</param>
+        /// <param name="revivStats">The session's revivification statistics.</param>
+        /// <returns>True if a record was taken.</returns>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryTakeBestFit<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
+        public bool TryTakeBestFit<TStoreFunctions, TAllocator>(int actualInlineRecordSize, long minAddress, long indexFloor, TsavoriteKV<TStoreFunctions, TAllocator> store, bool oversize, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
         {
@@ -381,7 +481,7 @@ namespace Tsavorite.core
                 {
                     // For best-fit we must peek first without taking.
                     record = GetRecord(segmentStart + ii);
-                    if (record->TryPeek(actualInlineRecordSize, store, oversize, minAddress, out var thisRecordSize))
+                    if (record->TryPeek(actualInlineRecordSize, store, oversize, minAddress, indexFloor, out var thisRecordSize))
                     {
                         bestFitIndex = ii;      // Found exact match
                         break;
@@ -406,7 +506,7 @@ namespace Tsavorite.core
                 }
 
                 record = GetRecord(segmentStart + bestFitIndex);
-                if (oversize ? record->TryTakeOversize(actualInlineRecordSize, minAddress, store, out address, ref takeResult) : record->TryTake(actualInlineRecordSize, minAddress, out address, ref takeResult))
+                if (oversize ? record->TryTakeOversize(actualInlineRecordSize, minAddress, indexFloor, store, out address, ref takeResult) : record->TryTake(actualInlineRecordSize, minAddress, indexFloor, out address, ref takeResult))
                 {
                     takeResult.MergeTo(ref revivStats);
                     return true;
@@ -415,8 +515,15 @@ namespace Tsavorite.core
                 // We found a candidate but CAS failed. Reduce the best fit scan length and continue.
                 localBestFitScanLimit /= 2;
                 if (localBestFitScanLimit <= 1)
-                    return TryTakeFirstFit(actualInlineRecordSize, minAddress, store, oversize, out address, ref revivStats);
+                    return TryTakeFirstFit(actualInlineRecordSize, minAddress, indexFloor, store, oversize, out address, ref revivStats);
             }
+        }
+
+        /// <summary>Empty every record in this bin. The CheckEmptyWorker later marks the bin empty.</summary>
+        internal void Clear()
+        {
+            for (var ii = 0; ii < recordCount; ii++)
+                records[ii].Clear();
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -521,7 +628,9 @@ namespace Tsavorite.core
             var recordSize = logRecord.AllocatedSize;
             if (logicalAddress < minAddress || (!GetBinIndex(recordSize, out var binIndex)))
                 return false;
-            if (!bins[binIndex].TryAdd(logicalAddress, recordSize, store, minAddress, ref revivStats))
+            // Read the floor before any free record, so that it expands every free record read below.
+            var indexFloor = Volatile.Read(ref store.indexFloor);
+            if (!bins[binIndex].TryAdd(logicalAddress, recordSize, store, minAddress, indexFloor, ref revivStats))
                 return false;
 
             // We've added a recordPtr, so now start the worker thread that periodically checks to see if Take() has emptied the bins.
@@ -551,12 +660,22 @@ namespace Tsavorite.core
             var allocatedInlineRecordSize = RoundUp(actualInlineRecordSize, Constants.kRecordAlignment);
             if (GetBinIndex(allocatedInlineRecordSize, out var index))
             {
+                // Read the floor before any free record, so that it expands every free record read below.
+                var indexFloor = Volatile.Read(ref store.indexFloor);
+
                 // Try to Take from the initial bin and if unsuccessful, try the next-highest bin if requested.
-                result = bins[index].TryTake(allocatedInlineRecordSize, minAddress, store, oversize: sizeIndex[index] > RevivificationBin.MaxInlineRecordSize, out address, ref revivStats);
+                result = bins[index].TryTake(allocatedInlineRecordSize, minAddress, indexFloor, store, oversize: sizeIndex[index] > RevivificationBin.MaxInlineRecordSize, out address, ref revivStats);
                 for (var ii = 0; !result && ii < numberOfBinsToSearch && index < numBins - 1; ii++)
-                    result = bins[++index].TryTake(allocatedInlineRecordSize, minAddress, store, oversize: sizeIndex[index] > RevivificationBin.MaxInlineRecordSize, out address, ref revivStats);
+                    result = bins[++index].TryTake(allocatedInlineRecordSize, minAddress, indexFloor, store, oversize: sizeIndex[index] > RevivificationBin.MaxInlineRecordSize, out address, ref revivStats);
             }
             return result;
+        }
+
+        /// <summary>Empty every free record. Records added concurrently are not affected.</summary>
+        internal void Clear()
+        {
+            foreach (var bin in bins)
+                bin.Clear();
         }
 
         internal void ScanForEmpty(CancellationToken cancellationToken)

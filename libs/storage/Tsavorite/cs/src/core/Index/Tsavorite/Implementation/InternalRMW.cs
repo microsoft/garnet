@@ -61,7 +61,7 @@ namespace Tsavorite.core
             //   - logicalAddress defaults to 0 (== kInvalidAddress) for a fresh operationState; the in-memory IPU/CU paths
             //     below overwrite it on success, and HandleRetryStatus resets it on retry, so the in-memory path needs no write here.
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindOrCreateTagAndTryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))
@@ -339,7 +339,7 @@ namespace Tsavorite.core
             switch (phase)
             {
                 case Phase.PREPARE: // Thread is in V
-                    if (!IsEntryVersionNew(ref stackCtx.hei.entry))
+                    if (!IsEntryVersionNew(stackCtx.hei.Address))
                         break; // Normal Processing; thread is in V, record is in V
 
                     status = OperationStatus.CPR_SHIFT_DETECTED;
@@ -475,6 +475,7 @@ namespace Tsavorite.core
                 Debug.Assert(!allocOptions.elideSourceRecord, "Elidable records going down the deletion via RMW path from NCU should have already been handled." +
                     "This block only handles NCU requested deletion, or expiration without an initial update, for unelidable src records.");
                 sizeInfo = hlog.GetDeleteRecordSize(key);
+                allocOptions.isTombstone = true;
             }
 
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
@@ -482,7 +483,11 @@ namespace Tsavorite.core
 
             var newLogRecord = WriteNewRecordInfo(key, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
             if (allocOptions.elideSourceRecord)
-                newLogRecord.InfoRef.PreviousAddress = srcLogRecord.Info.PreviousAddress;
+            {
+                // CanElide found the source's previous address below BeginAddress, so the chain ends at the new record. Its stored bits are not
+                // copied, because they expand relative to the record that holds them.
+                newLogRecord.InfoRef.SetPreviousAddress(kInvalidAddress);
+            }
             stackCtx.SetNewRecord(newLogicalAddress);
 
             rmwInfo.Address = newLogicalAddress;
@@ -515,11 +520,14 @@ namespace Tsavorite.core
                 {
                     status = OperationStatusUtils.AdvancedOpCode(OperationStatus.SUCCESS, StatusCode.CopyUpdatedRecord);
 
-                    // Do not elide (restore newRecordInfo.PreviousAddress to its original WriteNewRecordInfo state) if requested to preserve the source record.
+                    // Do not elide (restore the new record's previous address to its WriteNewRecordInfo value) if requested to preserve the source record.
                     if (rmwInfo.PreserveCopyUpdaterSourceRecord)
                     {
+                        // TryAllocateRecord places the new record above the chain's head, so this link is backward, as its expansion requires.
+                        Debug.Assert(LogAddress.IsReadCache(stackCtx.recSrc.LatestLogicalAddress) || newLogicalAddress > stackCtx.recSrc.LatestLogicalAddress,
+                            $"A preserved source must lie below its new record: new record {newLogicalAddress}, source {stackCtx.recSrc.LatestLogicalAddress}");
                         allocOptions.elideSourceRecord = false;
-                        newLogRecord.InfoRef.PreviousAddress = stackCtx.recSrc.LatestLogicalAddress;
+                        newLogRecord.InfoRef.SetPreviousAddress(stackCtx.recSrc.LatestLogicalAddress);
                     }
 
                     // Note: ClearSourceValueObject disposal is deferred to after CAS success (in the post-CAS block)

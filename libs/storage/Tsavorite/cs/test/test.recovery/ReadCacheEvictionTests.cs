@@ -199,10 +199,11 @@ namespace Tsavorite.test.recovery
                     {
                         for (var slot = 0; slot < Constants.kOverflowBucketIndex; slot++)
                         {
-                            var entry = new HashBucketEntry { word = bucket->bucket_entries[slot] };
+                            var entryAddress = store.ExpandIndexEntry(ref bucket->bucket_entries[slot], out var entryWord);
+                            var entry = new HashBucketEntry { word = entryWord };
                             if (entry.word == 0 || entry.Tentative)
                                 continue;
-                            for (var address = entry.Address; IsReadCache(address);)
+                            for (var address = entryAddress; IsReadCache(address);)
                             {
                                 var where = $"bucket {bucketIndex} tag {entry.Tag} read-cache address {AddressString(address)}";
                                 ClassicAssert.GreaterOrEqual(AbsoluteAddress(address), store.readcacheBase.HeadAddress, $"{where} is evicted");
@@ -213,12 +214,12 @@ namespace Tsavorite.test.recovery
                                 ClassicAssert.AreEqual(bucketIndex, hash & table.size_mask, $"{where} holds a key of another bucket");
                                 ClassicAssert.AreEqual(entry.Tag, HashBucketEntry.GetTag(hash), $"{where} holds a key of another tag");
 
-                                address = logRecord.Info.PreviousAddress;
+                                address = store.ExpandReadCacheRecordPreviousAddress(address, logRecord.Info.StoredPreviousAddress);
                                 ClassicAssert.Greater(address, kTempInvalidAddress, $"{where} has PreviousAddress {address}, which eviction skips");
                             }
                         }
 
-                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kAddressBitMask;
+                        var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask;
                         if (overflowAddress == 0)
                             break;
                         bucket = (HashBucket*)store.overflowBucketsAllocator.GetPhysicalAddress(overflowAddress);
@@ -255,7 +256,7 @@ namespace Tsavorite.test.recovery
 
             // The close ends at the tail, inside the record's page, so eviction unlinks and stamps the record without freeing its page.
             store.ReadCache.FlushAndEvict(wait: true);
-            hei.SetToCurrent();
+            hei.SetToCurrent(store);
             ClassicAssert.IsFalse(hei.IsReadCache);
 
             store.epoch.Resume();
@@ -291,7 +292,7 @@ namespace Tsavorite.test.recovery
             var copy = *hei.bucket;
             var readCacheWord = hei.entry.word;
             store.ReadCache.FlushAndEvict(wait: true);
-            hei.SetToCurrent();
+            hei.SetToCurrent(store);
             var mainLogWord = hei.entry.word;
 
             // Simulate an eviction that missed the entry by putting the evicted read-cache address back into the live entry.

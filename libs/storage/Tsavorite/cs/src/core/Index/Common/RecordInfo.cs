@@ -3,6 +3,7 @@
 
 #pragma warning disable CS1591 // Missing XML comment for publicly visible type or member
 
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Threading;
@@ -17,7 +18,7 @@ namespace Tsavorite.core
     //      [Unused1]..[Unused11]
     //   RecordInfo bits:
     //      [Sealed][Modified][InNewVersion][Valid][Tombstone]
-    //   LogAddress bits (where A = address):
+    //   Stored previous-address bits (where A = the low 47 bits of the previous record's address and R = its read-cache flag; see LogAddress):
     //      [R][AAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA] [AAAAAAAA]
     [StructLayout(LayoutKind.Explicit, Size = 8)]
     public struct RecordInfo
@@ -29,7 +30,7 @@ namespace Tsavorite.core
 
         // Other marker bits. Unused* means bits not yet assigned. Numbered Unused0 (highest bit position) down to Unused10
         // (just above the high-end RecordInfo bits) so the ToString output prints them in the natural high-to-low bit order.
-        const int kIsReadCacheBitOffset = kAddressBits - 1;
+        const int kIsReadCacheBitOffset = kStoredReadCacheBitShift;
         const int kTombstoneBitOffset = kIsReadCacheBitOffset + 1;
         const int kValidBitOffset = kTombstoneBitOffset + 1;
         const int kInNewVersionBitOffset = kValidBitOffset + 1;
@@ -47,7 +48,7 @@ namespace Tsavorite.core
         const int kUnused1BitOffset = kUnused2BitOffset + 1;
         const int kUnused0BitOffset = kUnused1BitOffset + 1;
 
-        internal const long kIsReadCacheBitMask = 1L << kIsReadCacheBitOffset;
+        const long kIsReadCacheBitMask = 1L << kIsReadCacheBitOffset;
         const long kTombstoneBitMask = 1L << kTombstoneBitOffset;
         const long kValidBitMask = 1L << kValidBitOffset;
         const long kInNewVersionBitMask = 1L << kInNewVersionBitOffset;
@@ -77,7 +78,7 @@ namespace Tsavorite.core
         public RecordInfo()
         {
             Valid = true;
-            PreviousAddress = kTempInvalidAddress;
+            StoredPreviousAddress = kTempInvalidAddress;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -95,7 +96,7 @@ namespace Tsavorite.core
             // - Revivification sets Sealed; we need to preserve it here.
             // We'll clear both on successful CAS.
             InitializeForNewRecord();
-            PreviousAddress = previousAddress;
+            SetPreviousAddress(previousAddress);
             if (inNewVersion)
                 SetIsInNewVersion();
         }
@@ -175,14 +176,18 @@ namespace Tsavorite.core
             }
         }
 
+        /// <summary>Atomically replace the stored previous address if it still holds <paramref name="expectedStoredPreviousAddress"/>.</summary>
+        /// <param name="expectedStoredPreviousAddress">The expected stored field, as <see cref="StoredPreviousAddress"/> returns it.</param>
+        /// <param name="newStoredPreviousAddress">The new stored field.</param>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        public bool TryUpdateAddress(long expectedPrevAddress, long newPrevAddress)
+        public bool TryUpdatePreviousAddress(long expectedStoredPreviousAddress, long newStoredPreviousAddress)
         {
+            Debug.Assert((expectedStoredPreviousAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field, as StoredPreviousAddress returns it");
             var expected_word = word;
             RecordInfo newRI = new(expected_word);
-            if (newRI.PreviousAddress != expectedPrevAddress)
+            if (newRI.StoredPreviousAddress != expectedStoredPreviousAddress)
                 return false;
-            newRI.PreviousAddress = newPrevAddress;
+            newRI.StoredPreviousAddress = newStoredPreviousAddress;
             return expected_word == Interlocked.CompareExchange(ref word, newRI.word, expected_word);
         }
 
@@ -268,20 +273,34 @@ namespace Tsavorite.core
 
         public readonly bool SkipOnScan => IsClosedWord(word);
 
-        public long PreviousAddress
+        /// <summary>
+        /// The stored field of this record's previous address: the low <see cref="kStoredAbsAddressBits"/> bits of the previous record's logical address,
+        /// and its read-cache flag. Below <see cref="kAddressLap"/> a main-log value equals the address; use <see cref="ExpandMainLogPreviousAddress"/>
+        /// to get the logical address at any address.
+        /// </summary>
+        public long StoredPreviousAddress
         {
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            readonly get { return word & kAddressBitMask; }
+            readonly get { return word & kStoredAddressBitMask; }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            set { word = (word & ~kAddressBitMask) | (value & kAddressBitMask); }
+            set { word = (word & ~kStoredAddressBitMask) | (value & kStoredAddressBitMask); }
         }
 
-        internal bool IsReadCache
-        {
-            readonly get => (word & kIsReadCacheBitMask) != 0;
-            set => word = value ? word | kIsReadCacheBitMask : word & ~kIsReadCacheBitMask;
-        }
+        /// <summary>
+        /// Expand the previous address of a main-log record into a logical address; see <see cref="LogAddress.ExpandMainLogPreviousAddress(long, long)"/>.
+        /// </summary>
+        /// <param name="containingRecordAddress">The logical address of the main-log record that holds this <see cref="RecordInfo"/>.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public readonly long ExpandMainLogPreviousAddress(long containingRecordAddress) => LogAddress.ExpandMainLogPreviousAddress(containingRecordAddress, StoredPreviousAddress);
+
+        /// <summary>Set the previous address from an in-memory logical address or sentinel.</summary>
+        /// <param name="address">The logical address of the previous record, or a sentinel; it is stored as <see cref="LogAddress.ToStoredAddress"/> gives it.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal void SetPreviousAddress(long address) => StoredPreviousAddress = ToStoredAddress(address);
+
+        /// <summary>Whether the stored previous address is a read-cache address.</summary>
+        internal readonly bool IsPreviousAddressReadCache => (word & kIsReadCacheBitMask) != 0;
 
         internal bool Unused0
         {
@@ -357,7 +376,7 @@ namespace Tsavorite.core
             var unusedStr = $"{bstr01(Unused0)}{bstr01(Unused1)}{bstr01(Unused2)}{bstr01(Unused3)}"
                           + $"|{bstr01(Unused4)}{bstr01(Unused5)}{bstr01(Unused6)}{bstr01(Unused7)}"
                           + $"|{bstr01(Unused8)}{bstr01(Unused9)}{bstr01(Unused10)}";
-            return $"prev {AddressString(PreviousAddress)}, valid {bstr(Valid)}, tomb {bstr(Tombstone)}, seal {bstr(IsSealed)}, rc {bstr(IsReadCache)},"
+            return $"prev {StoredAddressString(StoredPreviousAddress)}, valid {bstr(Valid)}, tomb {bstr(Tombstone)}, seal {bstr(IsSealed)}, rc {bstr(IsPreviousAddressReadCache)},"
                  + $" mod {bstr(Modified)}, inv {bstr(IsInNewVersion)},"
                  + $" Unused0-10 {unusedStr}";
         }

@@ -47,7 +47,7 @@ namespace Tsavorite.core
             where TSourceLogRecord : ISourceLogRecord
         {
             // New tags hold LogAddress.kTempInvalidAddress in HashBucketEntry.Address. Eviction skips cached records whose
-            // RecordInfo.PreviousAddress holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
+            // previous address holds that sentinel, so reject empty tags as well as heads below hlogBase.BeginAddress.
             // A fetched main-log source below hlogBase.BeginAddress may still be returned to the in-progress read, but must not be cached.
             // Check the source as well as the head: a colliding key can keep the head in range after the source is truncated.
             // Read-cache sources have a separate address space and must not be compared with hlogBase.BeginAddress.
@@ -62,7 +62,7 @@ namespace Tsavorite.core
                 return false;
             var newLogRecord = WriteNewRecordInfo(inputLogRecord, readcacheBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, inNewVersion: false, previousAddress: stackCtx.hei.Address);
 
-            stackCtx.SetNewRecord(newLogicalAddress | RecordInfo.kIsReadCacheBitMask);
+            stackCtx.SetNewRecord(ToReadCacheAddress(newLogicalAddress));
             _ = newLogRecord.TryCopyFrom(in inputLogRecord, in sizeInfo);
 
             // Insert the new record by CAS'ing it into the hash entry (read-cache records are always head-inserted).
@@ -75,12 +75,12 @@ namespace Tsavorite.core
             // No epoch refresh occurs between this check and the CAS, preserving the index-grow suspension barrier.
             if (readCacheInsertionsSuspended || stackCtx.hei.Address < hlogBase.BeginAddress
                 || (!stackCtx.recSrc.HasReadCacheSrc && operationState.logicalAddress < hlogBase.BeginAddress)
-                || !stackCtx.hei.TryCAS(newLogicalAddress | RecordInfo.kIsReadCacheBitMask))
+                || !stackCtx.hei.TryCAS(ToReadCacheAddress(newLogicalAddress)))
             {
                 // Population is best-effort; abandon a copy that cannot be published.
                 stackCtx.SetNewRecordInvalid(ref newLogRecord.InfoRef);
                 OnDispose(ref newLogRecord, DisposeReason.InitialWriterCASFailed);
-                newLogRecord.InfoRef.PreviousAddress = kTempInvalidAddress;     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull
+                newLogRecord.InfoRef.SetPreviousAddress(kTempInvalidAddress);     // Necessary for ReadCacheEvict, but cannot be kInvalidAddress or we have recordInfo.IsNull
                 return false;
             }
 

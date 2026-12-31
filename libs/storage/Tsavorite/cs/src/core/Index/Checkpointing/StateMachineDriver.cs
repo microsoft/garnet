@@ -117,9 +117,9 @@ namespace Tsavorite.core
                 epoch.Resume();
             try
             {
-                // We create a barrier preventing new transactions from starting in the PREPARE_GROW phase
+                // We create a barrier preventing new transactions from starting in the PREPARE_INDEX_GROW phase
                 // since the lock table needs to be drained and transferred to the larger hash index.
-                while (systemState.Phase == Phase.PREPARE_GROW)
+                while (systemState.Phase == Phase.PREPARE_INDEX_GROW)
                 {
                     epoch.ProtectAndDrain();
                     _ = Thread.Yield();

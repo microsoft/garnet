@@ -111,7 +111,7 @@ namespace Tsavorite.core
                     return true;
                 }
 
-                if (TraceBackForKeyMatch(key, logRecord.Info.PreviousAddress, minAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
+                if (TraceBackForKeyMatch(key, logRecord.Info.ExpandMainLogPreviousAddress(recSrc.LogicalAddress), minAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
                 {
                     recSrc.SetHasMainLogSrc();
                     return true;
@@ -136,7 +136,7 @@ namespace Tsavorite.core
                     return true;
                 }
 
-                if (TraceBackForKeyMatch(key, logRecord.Info.PreviousAddress, minAddress, maxAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
+                if (TraceBackForKeyMatch(key, logRecord.Info.ExpandMainLogPreviousAddress(recSrc.LogicalAddress), minAddress, maxAddress, out recSrc.LogicalAddress, out recSrc.PhysicalAddress))
                 {
                     recSrc.SetHasMainLogSrc();
                     return true;
@@ -145,43 +145,67 @@ namespace Tsavorite.core
             return false;
         }
 
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        // The two loops below keep the current address in a local, so it stays in a register, and write the out parameters only on exit.
+        // The first address is tested before the loop and each previous address at the bottom, so each record visited pays one sentinel test,
+        // inside ExpandMainLogPreviousAddress, and one comparison with minAddress.
+        // They are not inlined: a walk runs only when the newest record of the tag's chain is for another key, and out of line it does not
+        // enlarge the lookups that inline the check of that newest record.
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TraceBackForKeyMatch<TKey>(TKey key, long fromLogicalAddress, long minAddress, out long foundLogicalAddress, out long foundPhysicalAddress)
             where TKey : IKey, allows ref struct
         {
             // This overload is called when the record at the "current" logical address does not match 'key'; fromLogicalAddress is its .PreviousAddress.
-            foundLogicalAddress = fromLogicalAddress;
-            while (foundLogicalAddress >= minAddress)
+            var address = fromLogicalAddress;
+            if (address >= minAddress)
             {
-                var logRecord = hlog.CreateLogRecord(foundLogicalAddress);
-                foundPhysicalAddress = logRecord.physicalAddress;
+                while (true)
+                {
+                    var logRecord = hlog.CreateLogRecord(address);
+                    if (IsValidTracebackRecord(logRecord.Info) && storeFunctions.KeysEqual(key, logRecord))
+                    {
+                        foundLogicalAddress = address;
+                        foundPhysicalAddress = logRecord.physicalAddress;
+                        return true;
+                    }
 
-                if (IsValidTracebackRecord(logRecord.Info) && storeFunctions.KeysEqual(key, logRecord))
-                    return true;
-
-                foundLogicalAddress = logRecord.Info.PreviousAddress;
+                    // A sentinel is returned unchanged, and is below every minAddress.
+                    address = logRecord.Info.ExpandMainLogPreviousAddress(address);
+                    if (address < minAddress)
+                        break;
+                }
             }
+            foundLogicalAddress = address;
             foundPhysicalAddress = kInvalidAddress;
             return false;
         }
 
         // Overload with maxAddress to avoid the extra if condition - TODO: check that this duplication saves on IL/perf
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        [MethodImpl(MethodImplOptions.NoInlining)]
         private bool TraceBackForKeyMatch<TKey>(TKey key, long fromLogicalAddress, long minAddress, long maxAddress, out long foundLogicalAddress, out long foundPhysicalAddress)
             where TKey : IKey, allows ref struct
         {
             // This overload is called when the record at the "current" logical address does not match 'key'; fromLogicalAddress is its .PreviousAddress.
-            foundLogicalAddress = fromLogicalAddress;
-            while (foundLogicalAddress >= minAddress)
+            var address = fromLogicalAddress;
+            if (address >= minAddress)
             {
-                var logRecord = hlog.CreateLogRecord(foundLogicalAddress);
-                foundPhysicalAddress = logRecord.physicalAddress;
+                while (true)
+                {
+                    var logRecord = hlog.CreateLogRecord(address);
+                    if (IsValidTracebackRecord(logRecord.Info) && address < maxAddress && storeFunctions.KeysEqual(key, logRecord))
+                    {
+                        foundLogicalAddress = address;
+                        foundPhysicalAddress = logRecord.physicalAddress;
+                        return true;
+                    }
 
-                if (IsValidTracebackRecord(logRecord.Info) && foundLogicalAddress < maxAddress && storeFunctions.KeysEqual(key, logRecord))
-                    return true;
-
-                foundLogicalAddress = logRecord.Info.PreviousAddress;
+                    // A sentinel is returned unchanged, and is below every minAddress.
+                    address = logRecord.Info.ExpandMainLogPreviousAddress(address);
+                    if (address < minAddress)
+                        break;
+                }
             }
+            foundLogicalAddress = address;
             foundPhysicalAddress = kInvalidAddress;
             return false;
         }

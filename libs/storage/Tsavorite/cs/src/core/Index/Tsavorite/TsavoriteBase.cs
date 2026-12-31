@@ -1,7 +1,8 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
 using System;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using Microsoft.Extensions.Logging;
@@ -74,6 +75,153 @@ namespace Tsavorite.core
         readonly bool isEpochOwned;
 
         internal ResizeInfo resizeInfo;
+
+        /// <summary>
+        /// The index floor: a logical address at or below every main-log address in the hash index, the revivification free lists, and
+        /// read-cache records' previous addresses. Each of those stored addresses is expanded into the <see cref="LogAddress.kAddressLap"/>
+        /// addresses starting here (<see cref="LogAddress.ExpandFromFloor"/>). Only a completed index cleanup raises it; it is never
+        /// persisted, and recovery sets it to the recovered BeginAddress.
+        /// </summary>
+        internal long indexFloor;
+
+        /// <summary>
+        /// <see cref="indexFloor"/> as of one epoch earlier: every thread expands with a floor at or above this value. Allocation limits are
+        /// derived from it, so the log cannot reach an address that a thread still expanding with an older floor would misread.
+        /// </summary>
+        internal long safeIndexFloor;
+
+        /// <summary>
+        /// The read cache's allocator, whose HeadAddress is the base address for expanding read-cache addresses in index entries
+        /// (<see cref="LogAddress.ExpandNear"/>); null when there is no read cache.
+        /// </summary>
+        internal AllocatorBase readCacheAllocatorForExpansion;
+
+        /// <summary>The current index floor; see <see cref="indexFloor"/>.</summary>
+        public long IndexFloor => Volatile.Read(ref indexFloor);
+
+        /// <summary>
+        /// Test hook: if nonzero, every new store starts its log, and its read cache, four pages below this address, so that a test written for a log
+        /// that starts at address 64 runs with addresses whose stored form wraps during the test. Only tests set it.
+        /// </summary>
+        internal static long TestLogStartAddress;
+
+        /// <summary>Read an index entry word and expand the logical address it holds.</summary>
+        /// <param name="entryWord">The entry in a hash bucket.</param>
+        /// <param name="word">The word that was read.</param>
+        /// <remarks>The floor is read before the word, so every main-log address the word can hold lies in that floor's expansion window.</remarks>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandIndexEntry(ref long entryWord, out long word)
+        {
+            var floor = Volatile.Read(ref indexFloor);
+            word = Volatile.Read(ref entryWord);
+            return ExpandIndexWord(word, floor);
+        }
+
+        /// <summary>Read an index entry word and expand the logical address it holds.</summary>
+        /// <param name="entryWord">The entry in a hash bucket.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandIndexEntry(ref long entryWord) => ExpandIndexEntry(ref entryWord, out _);
+
+        /// <summary>Expand the logical address held in an index entry word, using a floor read before the word.</summary>
+        /// <param name="word">The index entry word: its tag and tentative bits, and its stored address.</param>
+        /// <param name="floor">The index floor, read before <paramref name="word"/>; main-log addresses are expanded from it.</param>
+        /// <returns>The logical address, with the in-memory read-cache flag for a read-cache address; a sentinel is returned unchanged.</returns>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandIndexWord(long word, long floor)
+        {
+            var storedAddress = word & kStoredAddressBitMask;
+            if (IsStoredReadCache(storedAddress))
+                return ExpandReadCacheIndexAddress(storedAddress);
+            return storedAddress <= kTempInvalidAddress ? storedAddress : ExpandFromFloor(floor, storedAddress);
+        }
+
+        /// <summary>Expand a stored main-log address that no main-log record holds: one from an index entry, a free-list entry, or a
+        /// read-cache record's previous address. A sentinel is returned unchanged.</summary>
+        /// <param name="storedAddress">The stored main-log address: the stored address field, without the read-cache flag.</param>
+        /// <param name="floor">The index floor that the address is expanded from.</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandMainLogAddressFromFloor(long storedAddress, long floor)
+        {
+            Debug.Assert((storedAddress & ~kStoredAddressBitMask) == 0, "Expected a stored address field");
+            Debug.Assert(!IsStoredReadCache(storedAddress), "Expected a stored main-log address");
+            return storedAddress <= kTempInvalidAddress ? storedAddress : ExpandFromFloor(floor, storedAddress);
+        }
+
+        /// <summary>Expand a stored read-cache address held in an index entry, returning the in-memory read-cache address.</summary>
+        /// <remarks>Not inlined: the index lookups are inlined into every operation, and meet a read-cache entry only in a store with a read cache.</remarks>
+        /// <param name="storedAddress">The stored address field of the index entry, with the stored read-cache flag set.</param>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        internal long ExpandReadCacheIndexAddress(long storedAddress)
+        {
+            var readCache = readCacheAllocatorForExpansion;
+            var baseAddress = readCache is null ? kInvalidAddress : readCache.HeadAddress;
+            return ToReadCacheAddress(ExpandNear(baseAddress, storedAddress));
+        }
+
+        /// <summary>Expand a read-cache record's previous address, given the in-memory read-cache address of that record. The previous
+        /// address is a read-cache address, or the main-log address that ends the chain's read-cache records.</summary>
+        /// <remarks>A read-cache previous address is below the record (<see cref="LogAddress.ExpandReadCachePreviousAddress"/>). A main-log previous
+        /// address is expanded from the index floor; an index cleanup raises the floor only while the read cache is empty and closed to insertions.
+        /// The stored read-cache flag tells the two apart.</remarks>
+        /// <param name="readCacheRecordAddress">The in-memory read-cache address of the record whose previous address this is.</param>
+        /// <param name="storedPreviousAddress">The record's stored previous address (<see cref="RecordInfo.StoredPreviousAddress"/>).</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandReadCacheRecordPreviousAddress(long readCacheRecordAddress, long storedPreviousAddress)
+        {
+            Debug.Assert(IsReadCache(readCacheRecordAddress), "Expected a read-cache record");
+            return IsStoredReadCache(storedPreviousAddress)
+                ? LogAddress.ExpandReadCachePreviousAddress(readCacheRecordAddress, storedPreviousAddress)
+                : ExpandMainLogAddressFromFloor(storedPreviousAddress, Volatile.Read(ref indexFloor));
+        }
+
+        /// <summary>Expand the previous address of the record at <paramref name="recordAddress"/>, which may be in the main log or the read cache.</summary>
+        /// <param name="recordAddress">The logical address of the record, with the in-memory read-cache flag if it is in the read cache.</param>
+        /// <param name="storedPreviousAddress">The record's stored previous address (<see cref="RecordInfo.StoredPreviousAddress"/>).</param>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        internal long ExpandRecordPreviousAddress(long recordAddress, long storedPreviousAddress)
+            => IsReadCache(recordAddress)
+                ? ExpandReadCacheRecordPreviousAddress(recordAddress, storedPreviousAddress)
+                : ExpandMainLogPreviousAddress(recordAddress, storedPreviousAddress);
+
+        /// <summary>
+        /// Clear, by compare-and-swap, every index entry that holds a main-log address below <paramref name="targetFloor"/>. Tentative entries, the
+        /// entries of tags being inserted (which hold <see cref="LogAddress.kTempInvalidAddress"/>) and read-cache entries are left alone.
+        /// </summary>
+        /// <remarks>Called by an index cleanup, while the index floor cannot change. Every entry written meanwhile holds an address at or above the
+        /// target, which the current floor also expands.</remarks>
+        /// <param name="targetFloor">The address to which the cleanup will raise the index floor.</param>
+        /// <param name="cancellationToken">Checked every 65,536 buckets; a cancelled scan throws <see cref="OperationCanceledException"/>.</param>
+        internal unsafe void ClearIndexEntriesBelow(long targetFloor, CancellationToken cancellationToken)
+        {
+            var floor = Volatile.Read(ref indexFloor);
+            var version = resizeInfo.version;
+            var tableSize = state[version].size;
+            var table = state[version].tableAligned;
+            for (long bucketIndex = 0; bucketIndex < tableSize; bucketIndex++)
+            {
+                if ((bucketIndex & 0xFFFF) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                var bucket = table + bucketIndex;
+                while (true)
+                {
+                    for (var slot = 0; slot < Constants.kOverflowBucketIndex; slot++)
+                    {
+                        ref var entryWord = ref bucket->bucket_entries[slot];
+                        HashBucketEntry entry = new() { word = Volatile.Read(ref entryWord) };
+                        if (entry.word == Constants.kInvalidEntry || entry.Tentative || entry.IsReadCache || entry.StoredAddress == kTempInvalidAddress)
+                            continue;
+                        if (ExpandIndexWord(entry.word, floor) < targetFloor)
+                            _ = Interlocked.CompareExchange(ref entryWord, Constants.kInvalidEntry, entry.word);
+                    }
+
+                    var overflowAddress = bucket->bucket_entries[Constants.kOverflowBucketIndex] & kStoredAddressBitMask;
+                    if (overflowAddress == 0)
+                        break;
+                    bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(overflowAddress);
+                }
+            }
+        }
 
         /// <summary>
         /// LoggerFactory
@@ -317,8 +465,11 @@ namespace Tsavorite.core
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
             hei.slot = Constants.kInvalidEntrySlot;
-            hei.entry = default;
+            hei.ClearEntry();
             hei.bucketIndex = masked_entry_word;
+
+            // Read the floor before any entry, so that it expands every entry read below.
+            var floor = Volatile.Read(ref indexFloor);
 
             do
             {
@@ -333,17 +484,18 @@ namespace Tsavorite.core
                     if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
                     {
                         hei.slot = index;
+                        hei.address = ExpandIndexWord(target_entry_word, floor);
                         return true;
                     }
                 }
 
                 // Go to next bucket in the chain (if it is a nonzero overflow allocation)
-                target_entry_word = *(((long*)hei.bucket) + Constants.kOverflowBucketIndex) & kAddressBitMask;
+                target_entry_word = *(((long*)hei.bucket) + Constants.kOverflowBucketIndex) & kStoredAddressBitMask;
                 if (target_entry_word == 0)
                 {
                     // We lock the firstBucket, so it can't be cleared.
                     hei.bucket = default;
-                    hei.entry = default;
+                    hei.ClearEntry();
                     return false;
                 }
                 hei.bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word);
@@ -356,25 +508,35 @@ namespace Tsavorite.core
             var version = resizeInfo.version;
             var masked_entry_word = hei.hash & state[version].size_mask;
             hei.bucketIndex = masked_entry_word;
+            hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
+            hei.slot = Constants.kInvalidEntrySlot;
 
+            if (!FindTagOrFreeInternal(ref hei, BeginAddress))
+                CreateTag(ref hei, BeginAddress, version, masked_entry_word);
+        }
+
+        /// <summary>
+        /// Install the tag of <paramref name="hei"/> in the free slot that <see cref="FindTagOrFreeInternal"/> returned, searching again if another
+        /// session takes that slot or installs the same tag first.
+        /// </summary>
+        /// <remarks>Not inlined: only an operation on a key that has no entry in the index runs it, and <see cref="FindOrCreateTag"/> is inlined
+        /// into every update.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void CreateTag(ref HashEntryInfo hei, long BeginAddress, int version, long masked_entry_word)
+        {
             while (true)
             {
-                hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
-                hei.slot = Constants.kInvalidEntrySlot;
-
-                if (FindTagOrFreeInternal(ref hei, BeginAddress))
-                    return;
-
                 // Install tentative tag in free slot
                 hei.entry = default;
                 hei.entry.Tag = hei.tag;
-                hei.entry.Address = kTempInvalidAddress;
+                hei.entry.SetAddress(kTempInvalidAddress);
                 hei.entry.Tentative = true;
+                hei.address = kTempInvalidAddress;
 
-                // Insert the tag into this slot. Failure means another session inserted a key into that slot, so continue the loop to find another free slot.
+                // Insert the tag into this slot. Failure means another session inserted a key into that slot, so search again for another free slot.
                 if (0 == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[hei.slot], hei.entry.word, 0))
                 {
-                    // Make sure this tag isn't in a different slot already; if it is, make this slot 'available' and continue the search loop.
+                    // Make sure this tag isn't in a different slot already; if it is, make this slot 'available' and search again.
                     var orig_bucket = state[version].tableAligned + masked_entry_word;  // TODO local var not used; use or change to byval param
                     var orig_slot = Constants.kInvalidEntrySlot;                        // TODO local var not used; use or change to byval param
 
@@ -391,6 +553,11 @@ namespace Tsavorite.core
                         return;
                     }
                 }
+
+                hei.firstBucket = hei.bucket = state[version].tableAligned + masked_entry_word;
+                hei.slot = Constants.kInvalidEntrySlot;
+                if (FindTagOrFreeInternal(ref hei, BeginAddress))
+                    return;
             }
         }
 
@@ -403,6 +570,9 @@ namespace Tsavorite.core
         {
             var target_entry_word = default(long);
             var entry_slot_bucket = default(HashBucket*);
+
+            // Read the floor before any entry, so that it expands every entry read below.
+            var floor = Volatile.Read(ref indexFloor);
 
             do
             {
@@ -421,11 +591,25 @@ namespace Tsavorite.core
                         continue;
                     }
 
-                    // If the entry points to an address that has been truncated, it's free; try to reclaim it by setting its word to 0.
-                    hei.entry.word = target_entry_word;
-                    if (hei.entry.Address < BeginAddress && hei.entry.Address != kTempInvalidAddress)
+                    // A read-cache entry is not reclaimed here, and its address is expanded only if its tag matches.
+                    HashBucketEntry entry = new() { word = target_entry_word };
+                    if (entry.IsReadCache)
                     {
-                        if (hei.entry.word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
+                        if (hei.tag == entry.Tag && !entry.Tentative)
+                        {
+                            hei.slot = index;
+                            hei.entry = entry;
+                            hei.address = ExpandReadCacheIndexAddress(entry.StoredAddress);
+                            return true;
+                        }
+                        continue;
+                    }
+
+                    // If the entry points to a main-log address that has been truncated, it's free; try to reclaim it by setting its word to 0.
+                    var entryAddress = ExpandMainLogAddressFromFloor(entry.StoredAddress, floor);
+                    if (entryAddress < BeginAddress && entryAddress != kTempInvalidAddress)
+                    {
+                        if (target_entry_word == Interlocked.CompareExchange(ref hei.bucket->bucket_entries[index], kInvalidAddress, target_entry_word))
                         {
                             if (hei.slot == Constants.kInvalidEntrySlot)
                             {
@@ -436,56 +620,68 @@ namespace Tsavorite.core
                             continue;
                         }
                     }
-                    if (hei.tag == hei.entry.Tag && !hei.entry.Tentative)
+                    if (hei.tag == entry.Tag && !entry.Tentative)
                     {
                         hei.slot = index;
+                        hei.entry = entry;
+                        hei.address = entryAddress;
                         return true;
                     }
                 }
 
                 // Go to next bucket in the chain (if it is a nonzero overflow allocation). Don't mask off the non-address bits here; they're needed for CAS.
                 target_entry_word = *(((long*)hei.bucket) + Constants.kOverflowBucketIndex);
-                while ((target_entry_word & kAddressBitMask) == 0)
+                while ((target_entry_word & kStoredAddressBitMask) == 0)
                 {
                     // There is no next bucket. If slot is Constants.kInvalidEntrySlot then we did not find an empty slot, so must allocate a new bucket.
                     if (hei.slot == Constants.kInvalidEntrySlot)
                     {
-                        // Allocate new bucket
-                        var logicalBucketAddress = overflowBucketsAllocator.Allocate();
-                        var physicalBucketAddress = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(logicalBucketAddress);
-                        long compare_word = target_entry_word;
-                        target_entry_word = logicalBucketAddress;
-                        target_entry_word |= compare_word & ~kAddressBitMask;
-
-                        long result_word = Interlocked.CompareExchange(
-                            ref hei.bucket->bucket_entries[Constants.kOverflowBucketIndex],
-                            target_entry_word,
-                            compare_word);
-
-                        if (compare_word != result_word)
-                        {
-                            // Install of new bucket failed; free the allocation and and continue the search using the winner's entry
-                            overflowBucketsAllocator.Free(logicalBucketAddress);
-                            target_entry_word = result_word;
-                            continue;
-                        }
-
-                        // Install of new overflow bucket succeeded; the tag was not found, so return the first slot of the new bucket
-                        hei.bucket = physicalBucketAddress;
-                        hei.slot = 0;
-                        hei.entry = default;
-                        return false;   // tag was not found
+                        // The tag was not found; if the new bucket is installed, return its first slot, else continue with the winner's bucket.
+                        if (TryAddOverflowBucket(ref hei, ref target_entry_word))
+                            return false;
+                        continue;
                     }
 
                     // Tag was not found and an empty slot was found, so return the empty slot
                     hei.bucket = entry_slot_bucket;
-                    hei.entry = default;
+                    hei.ClearEntry();
                     return false;       // tag was not found
                 }
 
                 // The next bucket was there or was allocated. Move to it.
-                hei.bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word & kAddressBitMask);
+                hei.bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word & kStoredAddressBitMask);
             } while (true);
+        }
+
+        /// <summary>
+        /// Allocate an overflow bucket and install it as the next bucket of <paramref name="hei"/>'s bucket, whose overflow word is
+        /// <paramref name="overflowWord"/>, with no next bucket.
+        /// </summary>
+        /// <returns>True if the new bucket was installed: <paramref name="hei"/> then holds its first slot and an empty entry. False if another
+        /// session installed a bucket first: the allocation is freed, and <paramref name="overflowWord"/> holds the winner's word.</returns>
+        /// <remarks>Not inlined: a bucket chain rarely fills, and the index lookups are inlined into every update.</remarks>
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private bool TryAddOverflowBucket(ref HashEntryInfo hei, ref long overflowWord)
+        {
+            var logicalBucketAddress = overflowBucketsAllocator.Allocate();
+            var physicalBucketAddress = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(logicalBucketAddress);
+            var compare_word = overflowWord;
+            var new_word = logicalBucketAddress | (compare_word & ~kStoredAddressBitMask);
+
+            var result_word = Interlocked.CompareExchange(ref hei.bucket->bucket_entries[Constants.kOverflowBucketIndex], new_word, compare_word);
+            if (compare_word != result_word)
+            {
+                // Install of new bucket failed; free the allocation, and the caller continues the search using the winner's entry
+                overflowBucketsAllocator.Free(logicalBucketAddress);
+                overflowWord = result_word;
+                return false;
+            }
+
+            // Install of new overflow bucket succeeded; the tag was not found, so the caller returns the first slot of the new bucket
+            hei.bucket = physicalBucketAddress;
+            hei.slot = 0;
+            hei.ClearEntry();
+            return true;
         }
 
 
@@ -520,7 +716,7 @@ namespace Tsavorite.core
                 }
 
                 // Go to next bucket in the chain (if it is a nonzero overflow allocation).
-                target_entry_word = *(((long*)bucket) + Constants.kOverflowBucketIndex) & kAddressBitMask;
+                target_entry_word = *(((long*)bucket) + Constants.kOverflowBucketIndex) & kStoredAddressBitMask;
                 if (target_entry_word == 0)
                     return false;
                 bucket = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(target_entry_word);

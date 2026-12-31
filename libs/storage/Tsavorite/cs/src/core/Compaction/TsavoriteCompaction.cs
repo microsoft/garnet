@@ -1,6 +1,7 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.Runtime.CompilerServices;
 
 namespace Tsavorite.core
@@ -17,9 +18,14 @@ namespace Tsavorite.core
         /// is not deleted from disk. Caller is responsible for truncating the physical log on disk by taking a checkpoint or calling Log.Truncate
         /// </summary>
         /// <remarks>
-        /// <paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
-        /// which is the returned address.
+        /// <para><paramref name="untilAddress"/> need not be a record boundary; compaction snaps it to the end of the last record that starts below it,
+        /// whether that record is live or closed (sealed or invalid), which is the returned address.</para>
+        /// <para>Compaction copies may use the space below <see cref="AllocationLimitAddress"/> that appends by user operations may not. To keep its
+        /// copies within that space, compaction may run in chunks, shifting BeginAddress after each; see <see cref="GetCompactionChunkEnd"/>.</para>
+        /// <para>Compaction must not be called from an epoch-protected thread: each copy to the tail acquires the epoch, which is not reentrant, and
+        /// an index cleanup between chunks needs every thread's epoch to advance.</para>
         /// </remarks>
+        /// <exception cref="TsavoriteException">The calling thread holds the store's epoch.</exception>
         /// <param name="cf">User provided compaction functions (see <see cref="ICompactionFunctions"/>).</param>
         /// <param name="untilAddress">Compact log until this address</param>
         /// <param name="compactionType">Compaction type (whether we lookup records or scan log for liveness checking)</param>
@@ -27,12 +33,85 @@ namespace Tsavorite.core
         internal long Compact<TInput, TOutput, TContext, TCompactionFunctions>(TCompactionFunctions cf, long untilAddress, CompactionType compactionType)
             where TCompactionFunctions : ICompactionFunctions
         {
-            return compactionType switch
+            if (compactionType is not CompactionType.Scan and not CompactionType.Lookup)
+                throw new TsavoriteException("Invalid compaction type");
+            if (epoch.ThisInstanceProtected())
+                throw new TsavoriteException("Cannot compact from an epoch-protected thread");
+
+            while (true)
             {
-                CompactionType.Scan => CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(cf, untilAddress),
-                CompactionType.Lookup => CompactLookup<TInput, TOutput, TContext, TCompactionFunctions>(cf, untilAddress),
-                _ => throw new TsavoriteException("Invalid compaction type"),
-            };
+                var beginAddress = hlogBase.BeginAddress;
+                var chunkUntilAddress = GetCompactionChunkEnd(untilAddress, compactionType);
+                var compactedUntilAddress = compactionType == CompactionType.Scan
+                    ? CompactScan<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress)
+                    : CompactLookup<TInput, TOutput, TContext, TCompactionFunctions>(cf, chunkUntilAddress);
+
+                // A chunk ends where its scan stopped, which is above BeginAddress unless the scan stopped early, as it does when a Reset
+                // starts; then stop rather than scan the same chunk again.
+                if (chunkUntilAddress >= untilAddress || compactedUntilAddress >= untilAddress || compactedUntilAddress <= beginAddress)
+                    return compactedUntilAddress;
+            }
+        }
+
+        /// <summary>
+        /// The end of the next compaction chunk, which starts at BeginAddress: a page boundary, or <paramref name="untilAddress"/> if that is no higher.
+        /// </summary>
+        /// <remarks>
+        /// <para>The copies of a chunk must fit in the room that <see cref="GetCompactionCopyRoom"/> returns. They take less than twice the bytes of the
+        /// records that the chunk compacts: copies are appended one after another, and a copy that does not fit in the rest of the tail's page starts
+        /// the next page, leaving that rest of the page empty, and the empty space is smaller than the copy. So a chunk spans at most half the room.</para>
+        /// <para>A chunk ends on a page boundary. Its scan returns, whole, each record that starts below the chunk's end, even one that ends above it;
+        /// but no record crosses a page boundary, so every record that the chunk compacts lies below its end. The last chunk ends at
+        /// <paramref name="untilAddress"/>, which may be within a page; a record that starts below that address and ends above it still ends within
+        /// that page, so at or below the page boundary that bounds the chunk.</para>
+        /// <para>When the room is less than four pages and BeginAddress is above the index floor, an index cleanup first raises the limits. A chunk
+        /// extends at least to the end of the page after BeginAddress's page, so every chunk advances BeginAddress.</para>
+        /// </remarks>
+        /// <param name="untilAddress">The address to which the whole compaction runs.</param>
+        /// <param name="compactionType">The compaction's type, which sets the room for the chunk's copies (see <see cref="GetCompactionCopyRoom"/>).</param>
+        /// <returns>The address to which the next chunk compacts: <paramref name="untilAddress"/> if it is at or below BeginAddress.</returns>
+        internal long GetCompactionChunkEnd(long untilAddress, CompactionType compactionType)
+        {
+            var beginAddress = hlogBase.BeginAddress;
+            if (untilAddress <= beginAddress)
+                return untilAddress;
+
+            var pageSize = hlogBase.GetPageSize();
+            var room = GetCompactionCopyRoom(compactionType);
+            if (room < 4 * pageSize && beginAddress > IndexFloor)
+            {
+                _ = RunIndexCleanupAsync().GetAwaiter().GetResult();
+                beginAddress = hlogBase.BeginAddress;
+                if (untilAddress <= beginAddress)
+                    return untilAddress;
+                room = GetCompactionCopyRoom(compactionType);
+            }
+
+            var chunkEnd = Math.Max(RoundDownToPage(beginAddress + room / 2), RoundDownToPage(beginAddress) + 2 * pageSize);
+            return Math.Min(untilAddress, chunkEnd);
+        }
+
+        /// <summary>
+        /// The room for the copies of the next compaction chunk.
+        /// </summary>
+        /// <remarks>
+        /// <para>The guaranteed room is the space below the allocation limit that appends by user operations cannot take. Those appends stop at the
+        /// write limit, and tombstones at the delete limit, so the room starts at the delete limit, or at the tail if that is higher. An append is
+        /// refused only once the tail's page starts at or above its limit, so a tombstone can still move the tail onto the page that starts at the
+        /// delete limit, and appends that passed the limit check before the tail moved can add a few records more; the room leaves two pages for
+        /// them. A Lookup compaction uses only the guaranteed room, so its copies always fit below the allocation limit.</para>
+        /// <para>A Scan compaction rescans the log above each chunk, so it also uses the space below the write limit less the compaction reserve, if
+        /// that is larger. Its copies can then reach the allocation limit, which fails the compaction, but only if appends by user operations during
+        /// the chunk take more than twice the reserve.</para>
+        /// </remarks>
+        /// <param name="compactionType">The compaction's type: Lookup compaction uses only the guaranteed room, and Scan compaction may use more.</param>
+        private long GetCompactionCopyRoom(CompactionType compactionType)
+        {
+            var tailAddress = hlogBase.GetTailAddress();
+            var guaranteedRoom = AllocationLimitAddress - Math.Max(tailAddress, DeleteLimitAddress) - 2 * hlogBase.GetPageSize();
+            return compactionType == CompactionType.Scan
+                ? Math.Max(guaranteedRoom, WriteLimitAddress - compactionReserve - tailAddress)
+                : guaranteedRoom;
         }
 
         /// <summary>
@@ -84,6 +163,7 @@ namespace Tsavorite.core
                 throw new TsavoriteException("Can compact only until Log.SafeReadOnlyAddress");
 
             using var storeSession = NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new());
+            storeSession.ctx.isCompactionSession = true;
             var storebContext = storeSession.BasicContext;
 
             using (var iter1 = Log.Scan(Log.BeginAddress, untilAddress))
@@ -108,13 +188,13 @@ namespace Tsavorite.core
                         else
                             VerifyCompactionCopyStatus(status);
                     }
-
-                    // Ensure address is at record boundary. The scan returns the last record that starts below untilAddress whole, even
-                    // if it ends above it, so this can advance untilAddress past what the caller asked for.
-                    untilAddress = iter1.NextAddress;
                 }
                 if (numPending > 0)
                     CompletePendingCompactionCopies(storeSession);
+
+                // End at a record boundary: the end of the last record that starts below untilAddress, whether the scan returned it or
+                // skipped it as closed (sealed or invalid). That record may end above the address the caller asked for.
+                untilAddress = iter1.NextAddress;
             }
 
             // Only reached when every record in the range was copied: a failed copy throws, leaving BeginAddress unchanged so no
@@ -136,6 +216,7 @@ namespace Tsavorite.core
             var originalUntilAddress = untilAddress;
 
             using var storeSession = NewSession<ITsavoriteScanIterator, TInput, TOutput, TContext, NoOpSessionFunctions<TInput, TOutput, TContext>>(new());
+            storeSession.ctx.isCompactionSession = true;
             var storebContext = storeSession.BasicContext;
 
             var tempKVSettings = new KVSettings(baseDir: null, loggerFactory: loggerFactory)

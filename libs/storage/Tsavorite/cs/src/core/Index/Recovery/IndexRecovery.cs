@@ -26,7 +26,11 @@ namespace Tsavorite.core
         /// for: the reads are writing into the in-memory table and reading from the checkpoint file, so this returns
         /// only once every issued read has called back. A device that never completes a read therefore makes a
         /// cancelled recovery wait indefinitely rather than returning promptly.</remarks>
-        internal async ValueTask RecoverFuzzyIndexAsync(IndexCheckpointInfo info, CancellationToken cancellationToken)
+        /// <param name="info">The index checkpoint.</param>
+        /// <param name="cancellationToken">Cancels the wait for the reads.</param>
+        /// <param name="recoveredBeginAddress">The BeginAddress that recovery restores. The entries below it are dead and are deleted, so that the
+        /// index floor can be set to it.</param>
+        internal async ValueTask RecoverFuzzyIndexAsync(IndexCheckpointInfo info, CancellationToken cancellationToken, long recoveredBeginAddress = 0)
         {
             try
             {
@@ -46,7 +50,7 @@ namespace Tsavorite.core
                 info.main_ht_device?.Dispose();
                 throw;
             }
-            FinalizeMainIndexRecovery(info);
+            FinalizeMainIndexRecovery(info, recoveredBeginAddress);
         }
 
         private ulong InitializeMainIndexRecovery(ref IndexCheckpointInfo info, bool isAsync)
@@ -86,13 +90,22 @@ namespace Tsavorite.core
             return alignedIndexSize;
         }
 
-        private void FinalizeMainIndexRecovery(IndexCheckpointInfo info)
+        /// <summary>
+        /// Finish recovering the main hash index: close the index checkpoint's device, then delete the tentative entries and the entries below
+        /// <paramref name="recoveredBeginAddress"/>.
+        /// </summary>
+        /// <param name="info">The index checkpoint being recovered; its final logical address bounds every main-log address in its entries.</param>
+        /// <param name="recoveredBeginAddress">The BeginAddress of the hybrid-log checkpoint recovered with the index, to which recovery sets the index floor.</param>
+        private void FinalizeMainIndexRecovery(IndexCheckpointInfo info, long recoveredBeginAddress)
         {
             // close index checkpoint files appropriately
             info.main_ht_device.Dispose();
 
-            // Delete all tentative entries!
-            DeleteTentativeEntries();
+            // Delete all tentative entries, and the entries below the recovered BeginAddress. While the checkpoint copied the index, every main-log
+            // address in it was at or above the index floor and below the tail, which stays less than 2^47 above the floor; so every entry is in the
+            // 2^47 addresses that end at the checkpoint's final tail.
+            var recoveryIndexFloor = Math.Max(0, info.info.finalLogicalAddress - LogAddress.kAddressLap + 1);
+            DeleteTentativeEntries(recoveryIndexFloor, recoveredBeginAddress);
         }
 
         // Test-only
@@ -227,7 +240,14 @@ namespace Tsavorite.core
                 recoveryCountdown.Decrement();
         }
 
-        internal unsafe void DeleteTentativeEntries()
+        /// <summary>
+        /// After an index checkpoint is loaded, delete its tentative entries, and the entries whose main-log address is below
+        /// <paramref name="beginAddress"/>. Every other entry keeps its stored bits, which an index floor of <paramref name="beginAddress"/> expands to
+        /// the same address.
+        /// </summary>
+        /// <param name="recoveryIndexFloor">An index floor that expands every entry of the checkpoint.</param>
+        /// <param name="beginAddress">The BeginAddress that recovery restores.</param>
+        internal unsafe void DeleteTentativeEntries(long recoveryIndexFloor = 0, long beginAddress = 0)
         {
             HashBucketEntry entry = default;
 
@@ -243,11 +263,11 @@ namespace Tsavorite.core
                     for (int bucket_entry = 0; bucket_entry < Constants.kOverflowBucketIndex; bucket_entry++)
                     {
                         entry.word = b->bucket_entries[bucket_entry];
-                        if (entry.Tentative)
+                        if (entry.Tentative || (entry.word != 0 && !entry.IsReadCache && ExpandMainLogAddressFromFloor(entry.StoredAddress, recoveryIndexFloor) < beginAddress))
                             b->bucket_entries[bucket_entry] = 0;
                     }
                     // Reset any ephemeral bucket level locks
-                    b->bucket_entries[Constants.kOverflowBucketIndex] &= (long)LogAddress.kAddressBitMask;
+                    b->bucket_entries[Constants.kOverflowBucketIndex] &= (long)LogAddress.kStoredAddressBitMask;
                     if (b->bucket_entries[Constants.kOverflowBucketIndex] == 0) break;
                     b = (HashBucket*)overflowBucketsAllocator.GetPhysicalAddress(b->bucket_entries[Constants.kOverflowBucketIndex]);
                 }

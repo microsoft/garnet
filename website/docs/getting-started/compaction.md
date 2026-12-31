@@ -35,3 +35,8 @@ Instead, the next checkpoint will automatically cause the deletion of the inacti
 In case you are not taking checkpoints and want to force the physical deletion of inactive segments immediately after the compaction strategy is applied, you can specify
 the override `CompactionForceDelete` or `--compaction-force-delete` switch. Note that this option can cause data loss when we recover to the previous 
 checkpoint, in case the AOF is disabled.
+
+## Compaction and the Log Address Space
+
+Compaction is also what lets the log keep growing. The main log can hold at most 2^47 bytes (128 TiB) between its oldest live records and its tail, and
+writes are refused as the log approaches that span, until compaction moves the start of the log forward. See [Log Address Space](log-address-space.md).

@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
@@ -286,29 +287,55 @@ namespace Garnet.server
                 return;
             }
 
-            var currIndexSize = storeWrapper.store.IndexSize;
-
             // Convert new index size to cache lines
-            // If the current index size is the same as the new index size, nothing to do
             adjNewIndexSize /= 64;
-            if (currIndexSize == adjNewIndexSize)
-                return;
 
-            // If the new index size is smaller than the current index size, return an error
-            if (currIndexSize > adjNewIndexSize)
+            // A request on another connection may wait for a running state machine and then grow the index; serialize the requests, so that
+            // each reads the index size and grows the index without another growing it in between, past the size that it requested.
+            await storeWrapper.indexResizeLock.WaitAsync().ConfigureAwait(false);
+            try
             {
-                AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeSmallerThanCurrent, CmdStrings.Index);
-                return;
-            }
+                // If the current index size is the same as the new index size, nothing to do
+                var currIndexSize = storeWrapper.store.IndexSize;
+                if (currIndexSize == adjNewIndexSize)
+                    return;
 
-            // Try to grow the index size by doubling it until it reaches the new size
-            for (; currIndexSize < adjNewIndexSize; currIndexSize *= 2)
-            {
-                if (!AsyncUtils.BlockingWait(storeWrapper.store.GrowIndexAsync()))
+                // If the new index size is smaller than the current index size, return an error
+                if (currIndexSize > adjNewIndexSize)
                 {
-                    AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeGrowFailed, CmdStrings.Index);
+                    AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeSmallerThanCurrent, CmdStrings.Index);
                     return;
                 }
+
+                // Grow the index by doubling it until it reaches the new size
+                while (storeWrapper.store.IndexSize < adjNewIndexSize)
+                {
+                    if (!await GrowIndexAfterRunningStateMachineAsync().ConfigureAwait(false))
+                    {
+                        AppendErrorWithTemplate(sbErrorMsg, CmdStrings.GenericErrIndexSizeGrowFailed, CmdStrings.Index);
+                        return;
+                    }
+                }
+            }
+            finally
+            {
+                _ = storeWrapper.indexResizeLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Double the index. If the store's state machine driver is running another state machine, such as a checkpoint or an index cleanup,
+        /// wait for it to end and try again, rather than fail.
+        /// </summary>
+        /// <returns>False if the server shut down while waiting</returns>
+        private async Task<bool> GrowIndexAfterRunningStateMachineAsync()
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                if (await storeWrapper.store.GrowIndexAsync().ConfigureAwait(false))
+                    return true;
+                if (!await GarnetDatabase.WaitToRetryStateMachineAsync(attempt, storeWrapper.ctsCommit?.Token ?? CancellationToken.None).ConfigureAwait(false))
+                    return false;
             }
         }
 

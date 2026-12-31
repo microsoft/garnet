@@ -173,6 +173,12 @@ namespace Garnet.server
         internal readonly CancellationTokenSource ctsCommit;
 
         /// <summary>
+        /// Serializes CONFIG SET index across connections, so that each request reads the index size and grows the index without another
+        /// request growing it in between.
+        /// </summary>
+        internal readonly SemaphoreSlim indexResizeLock = new(1, 1);
+
+        /// <summary>
         /// True if StoreWrapper instance is disposed
         /// </summary>
         bool disposed;

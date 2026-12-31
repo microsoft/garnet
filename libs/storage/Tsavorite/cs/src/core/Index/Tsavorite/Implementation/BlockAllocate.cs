@@ -43,6 +43,12 @@ namespace Tsavorite.core
 
             /// <summary>If true, the source record is elidable so we can try to elide from the tag chain (and transfer it to the FreeList if we're doing Revivification).</summary>
             internal bool elideSourceRecord;
+
+            /// <summary>If true, the record is a tombstone, which may be appended up to the delete limit rather than the write limit.</summary>
+            internal bool isTombstone;
+
+            /// <summary>If true, the record is a copy to the tail. A read's copy is skipped, rather than failing, at the write limit.</summary>
+            internal bool isCopyToTail;
         };
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -56,8 +62,10 @@ namespace Tsavorite.core
             // MinRevivAddress is also needed for operationState-based record reuse.
             var minRevivAddress = GetMinRevivifiableAddress();
 
-            // If are eliding the first record in the tag chain, then there can be no others; we are removing the only record in the chain. Otherwise, the new record must be above hei.Address.
-            if ((minRevivAddress <= stackCtx.hei.Address) && (!options.elideSourceRecord || stackCtx.hei.Address != stackCtx.recSrc.LogicalAddress))
+            // The new record must be above hei.Address. A tag chain's records are in decreasing address order, and when the source record is elided
+            // (it is the chain's only record, so it is hei.Address) an update must still not move its key to a lower address: a scan that has already
+            // passed that address would miss the key, while the source record it has yet to reach is elided.
+            if (minRevivAddress <= stackCtx.hei.Address)
                 minRevivAddress = stackCtx.hei.Address;
 
             // A (v+1) record must never land below the checkpoint's fuzzy-region start: the snapshot includes every record
@@ -84,6 +92,15 @@ namespace Tsavorite.core
                     new LogRecord(newPhysicalAddress).PrepareForRevivification(ref sizeInfo);
                     return true;
                 }
+            }
+
+            // An append that would move the tail is refused at the write limit, or at the delete limit for a tombstone, before it allocates, so that
+            // it cannot use the space reserved for compaction copies; those continue to the allocation limit.
+            if (hlogBase.GetTailPageStartAddress() >= (options.isTombstone ? deleteLimitAddress : writeLimitAddress) && !sessionFunctions.Ctx.isCompactionSession)
+            {
+                newLogicalAddress = 0;
+                newPhysicalAddress = 0;
+                return RefuseAppend(options.isCopyToTail, options.isTombstone, out status);
             }
 
             // Spin to make sure newLogicalAddress is > recSrc.LatestLogicalAddress (the .PreviousAddress and CAS comparison value).
@@ -174,7 +191,7 @@ namespace Tsavorite.core
             // TryAllocateRecord may stash this before WriteRecordInfo is called, leaving .PreviousAddress set to kInvalidAddress.
             // This is zero, and setting Invalid will result in recordInfo.IsNull being true, which will cause log-scan problems.
             // We don't need whatever .PreviousAddress was there, so set it to kTempInvalidAddress (which is nonzero).
-            recordInfo.PreviousAddress = kTempInvalidAddress;
+            recordInfo.SetPreviousAddress(kTempInvalidAddress);
             recordInfo.SetInvalid();    // Skip on log scan
 
             operationState.retryNewLogicalAddress = logicalAddress < hlogBase.HeadAddress ? kInvalidAddress : logicalAddress;

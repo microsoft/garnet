@@ -51,7 +51,7 @@ namespace Tsavorite.core
             // operationState.logicalAddress is NOT written here: it defaults to 0 (== kInvalidAddress) for a fresh operationState;
             //   the in-memory IPDelete and CreateNewRecordDelete paths overwrite it on success, and HandleRetryStatus resets it on retry.
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindTagAndTryEphemeralXLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out OperationStatus status))
@@ -219,17 +219,22 @@ namespace Tsavorite.core
             AllocateOptions allocOptions = new()
             {
                 recycle = true,
-                elideSourceRecord = stackCtx.recSrc.HasMainLogSrc && CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcLogRecord.Info)
+                elideSourceRecord = stackCtx.recSrc.HasMainLogSrc && CanElide<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, srcLogRecord.Info),
+                isTombstone = true
             };
 
-            // If the source record is elidable we will detach it from the tag chain below, after the CAS, by carrying its
-            // PreviousAddress on the new tombstone. CanElide() excludes checkpoint-frozen records.
+            // If the source record is elidable we will detach it from the tag chain below, after the CAS: the new tombstone takes its place
+            // in the chain and ends the chain. CanElide() excludes checkpoint-frozen records.
             if (!TryAllocateRecord(sessionFunctions, ref operationState, ref stackCtx, ref sizeInfo, allocOptions, out var newLogicalAddress, out var newPhysicalAddress, out var status))
                 return status;
 
             var newLogRecord = WriteNewRecordInfo(key, hlogBase, newLogicalAddress, newPhysicalAddress, in sizeInfo, sessionFunctions.Ctx.InNewVersion, previousAddress: stackCtx.recSrc.LatestLogicalAddress);
             if (allocOptions.elideSourceRecord)
-                newLogRecord.InfoRef.PreviousAddress = srcLogRecord.Info.PreviousAddress;
+            {
+                // CanElide found the source's previous address below BeginAddress, so the chain ends at the new tombstone. Its stored bits are not
+                // copied, because they expand relative to the record that holds them.
+                newLogRecord.InfoRef.SetPreviousAddress(LogAddress.kInvalidAddress);
+            }
             newLogRecord.InfoRef.SetTombstone();
             stackCtx.SetNewRecord(newLogicalAddress);
 
@@ -266,8 +271,8 @@ namespace Tsavorite.core
                 // Success should always Seal the old record. This may be readcache or readonly, which is OK.
                 if (allocOptions.elideSourceRecord)
                 {
-                    // The CAS above replaced the source in the HashBucketEntry with a tombstone that carries the source's
-                    // PreviousAddress, so the source is now detached from the tag chain and can be freelisted.
+                    // The CAS above replaced the source in the HashBucketEntry with a tombstone that ends the chain, so the source
+                    // is now detached from the tag chain and can be freelisted.
                     // Fire the Deleted disposal first so triggers keyed on deletion (e.g. range-index file cleanup and
                     // Vector Set deletion) still run; that releases and un-accounts the value. The elide/freelist disposal
                     // below then releases the key, which eviction would otherwise have accounted for.

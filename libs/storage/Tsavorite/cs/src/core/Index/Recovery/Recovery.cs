@@ -137,10 +137,19 @@ namespace Tsavorite.core
         internal readonly long fuzzyRegionStartAddress;
         internal readonly bool undoNextVersion;
 
-        internal RecoveryOptions(long fuzzyRegionStartAddress, bool undoNextVersion)
+        /// <summary>The recovered BeginAddress. Replay installs no index entry below it, because recovery sets the index floor to it.</summary>
+        internal readonly long beginAddress;
+
+        /// <summary>Create the options for recovering the log's records into the index.</summary>
+        /// <param name="fuzzyRegionStartAddress">The checkpoint's start address; a record at or above it may belong to the next version.</param>
+        /// <param name="undoNextVersion">Whether records of the next version at or above <paramref name="fuzzyRegionStartAddress"/> are undone:
+        /// invalidated, with their index entries restored to their previous addresses.</param>
+        /// <param name="beginAddress">The recovered BeginAddress; no index entry below it is installed.</param>
+        internal RecoveryOptions(long fuzzyRegionStartAddress, bool undoNextVersion, long beginAddress)
         {
             this.fuzzyRegionStartAddress = fuzzyRegionStartAddress;
             this.undoNextVersion = undoNextVersion;
+            this.beginAddress = beginAddress;
         }
     }
 
@@ -550,6 +559,9 @@ namespace Tsavorite.core
         /// <inheritdoc />
         public void Reset()
         {
+            // An index cleanup must not run while the index and log are rebuilt.
+            StopIndexCleanups();
+
             // Reset the hash index (backend-neutral: managed array vs direct-VM region).
             if (state[resizeInfo.version].tableRaw != null)
                 Array.Clear(state[resizeInfo.version].tableRaw, 0, state[resizeInfo.version].tableRaw.Length);
@@ -568,6 +580,11 @@ namespace Tsavorite.core
             // Reset the hybrid log
             hlogBase.Reset();
 
+            // The rewound log reuses addresses, so free records of the old log must not be revivified, and the index floor starts over.
+            RevivificationManager.ClearFreeRecordPool();
+            SetIndexFloor(0);
+            ReenableIndexCleanups();
+
             // Reset system state
             stateMachineDriver.SetSystemState(SystemState.Make(Phase.REST, 1));
             lastVersion = 0;
@@ -583,6 +600,7 @@ namespace Tsavorite.core
         /// <summary>Asynchronous recovery driver</summary>
         private async ValueTask<long> InternalRecoverAsync(IndexCheckpointInfo recoveredICInfo, HybridLogCheckpointInfo recoveredHLCInfo, int numPagesToPreload, bool undoNextVersion, CancellationToken cancellationToken)
         {
+            UndoTestLogStartForRecovery(recoveredHLCInfo.info.beginAddress);
             hlogBase.VerifyRecoveryInfo(recoveredHLCInfo, false);
 
             if (hlogBase.GetTailAddress() > hlogBase.GetFirstValidLogicalAddressOnPage(0))
@@ -591,8 +609,16 @@ namespace Tsavorite.core
                 Reset();
             }
 
+            // An index recovered by an earlier call is kept, and holds no entry below the BeginAddress that call recovered.
+            var recoveredBeginAddress = recoveredHLCInfo.info.beginAddress;
+            var keepRecoveredIndex = !recoveredICInfo.IsDefault && recoveryCountdown != null;
             if (!GetInitialRecoveryAddress(recoveredICInfo, recoveredHLCInfo, out long recoverFromAddress))
-                await RecoverFuzzyIndexAsync(recoveredICInfo, cancellationToken).ConfigureAwait(false);
+                await RecoverFuzzyIndexAsync(recoveredICInfo, cancellationToken, recoveredBeginAddress).ConfigureAwait(false);
+            else if (keepRecoveredIndex && IndexFloor < recoveredBeginAddress)
+                ClearIndexEntriesBelow(recoveredBeginAddress, cancellationToken);
+
+            // No main-log address in the index is below the recovered BeginAddress, and replay installs none, so it is the index floor.
+            SetIndexFloor(recoveredBeginAddress);
 
             // The restored index holds memory charged against the log budget, and the resizer that samples it does not
             // run during recovery. Sample here so the page ranges below size the log against the reduced budget.
@@ -600,7 +626,7 @@ namespace Tsavorite.core
 
             if (!SetRecoveryPageRanges(recoveredHLCInfo, numPagesToPreload, recoverFromAddress, out long tailAddress, out long headAddress, out long scanFromAddress))
                 return -1;
-            RecoveryOptions options = new(fuzzyRegionStartAddress: recoveredHLCInfo.info.startLogicalAddress, undoNextVersion);
+            RecoveryOptions options = new(fuzzyRegionStartAddress: recoveredHLCInfo.info.startLogicalAddress, undoNextVersion, beginAddress: recoveredBeginAddress);
 
             // Make index consistent for version v
             long readOnlyAddress;
@@ -1564,15 +1590,18 @@ namespace Tsavorite.core
                     continue;
                 }
 
-                if (!info.Invalid)
+                // A record below the recovered BeginAddress is dead. Its address is not installed in the index, whose entries expand from the index
+                // floor, which recovery sets to the recovered BeginAddress.
+                var recordAddress = pageStartLogicalAddress + recordOffset;
+                if (!info.Invalid && recordAddress >= options.beginAddress)
                 {
                     HashEntryInfo hei = new(storeFunctions.GetKeyHashCode64(logRecord));
                     FindOrCreateTag(ref hei, hlogBase.BeginAddress);
 
-                    if ((pageStartLogicalAddress + recordOffset) < options.fuzzyRegionStartAddress || !info.IsInNewVersion || !options.undoNextVersion)
+                    if (recordAddress < options.fuzzyRegionStartAddress || !info.IsInNewVersion || !options.undoNextVersion)
                     {
                         // Update the hash table with this record
-                        hei.entry.Set(pageStartLogicalAddress + recordOffset, hei.tag);
+                        hei.entry.Set(recordAddress, hei.tag);
                         hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
                     }
                     else
@@ -1580,9 +1609,11 @@ namespace Tsavorite.core
                         // Ignore this record
                         touched = true;
                         info.SetInvalid();
-                        if (info.PreviousAddress < recoverFromAddress)
+                        var previousAddress = info.ExpandMainLogPreviousAddress(recordAddress);
+                        if (previousAddress < recoverFromAddress)
                         {
-                            hei.entry.Set(info.PreviousAddress, hei.tag);
+                            // A previous address below the recovered BeginAddress is dead, and is not installed.
+                            hei.entry.Set(previousAddress < options.beginAddress ? LogAddress.kInvalidAddress : previousAddress, hei.tag);
                             hei.bucket->bucket_entries[hei.slot] = hei.entry.word;
                         }
                     }

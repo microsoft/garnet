@@ -64,7 +64,7 @@ namespace Tsavorite.core
             //   - logicalAddress defaults to 0 (== kInvalidAddress) for a fresh operationState; the in-memory match paths
             //     below overwrite it on success, and HandleRetryStatus resets it on retry, so the in-memory path needs no write here.
 
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))
@@ -108,7 +108,7 @@ namespace Tsavorite.core
                 status = OperationStatus.SUCCESS;
 
                 // V threads cannot access V+1 records. Use the latest logical address rather than the traced address (logicalAddress) per comments in AcquireCPRLatchRMW.
-                if (sessionFunctions.Ctx.phase == Phase.PREPARE && IsEntryVersionNew(ref stackCtx.hei.entry))
+                if (sessionFunctions.Ctx.phase == Phase.PREPARE && IsEntryVersionNew(stackCtx.hei.Address))
                     return OperationStatus.CPR_SHIFT_DETECTED; // Pivot thread; retry
 
                 operationState.logicalAddress = stackCtx.recSrc.LogicalAddress;
@@ -281,7 +281,7 @@ namespace Tsavorite.core
             }
 
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(localKeyHash);
-            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_GROW)
+            if (sessionFunctions.Ctx.phase == Phase.IN_PROGRESS_INDEX_GROW)
                 SplitBuckets(stackCtx.hei.hash);
 
             if (!FindTagAndTryEphemeralSLock<TInput, TOutput, TContext, TSessionFunctionsWrapper>(sessionFunctions, ref stackCtx, out var status))

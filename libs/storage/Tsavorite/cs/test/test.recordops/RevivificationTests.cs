@@ -167,7 +167,7 @@ namespace Tsavorite.test.Revivification
                 TsavoriteKV<TStoreFunctions, TAllocator> store, out long address, ref RevivificationStats revivStats)
             where TStoreFunctions : IStoreFunctions
             where TAllocator : IAllocator<TStoreFunctions>
-            => pool.bins[binIndex].TryTake(sizeInfo.ActualInlineRecordSize, minAddress, store, out address, ref revivStats);
+            => pool.bins[binIndex].TryTake(sizeInfo.ActualInlineRecordSize, minAddress, store.IndexFloor, store, out address, ref revivStats);
 
         internal static int GetSegmentStart<TStoreFunctions, TAllocator>(FreeRecordPool<TStoreFunctions, TAllocator> pool, int binIndex, int recordSize)
             where TStoreFunctions : IStoreFunctions
@@ -227,7 +227,16 @@ namespace Tsavorite.test.Revivification
             OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(store.storeFunctions.GetKeyHashCode64(key));
             ClassicAssert.IsTrue(store.FindTag(ref stackCtx.hei), $"AssertElidable: Cannot find ii {key.KeyBytes.ToShortString()}");
             var recordInfo = LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(stackCtx.hei.Address));
-            ClassicAssert.Less(recordInfo.PreviousAddress, store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
+            ClassicAssert.Less(recordInfo.ExpandMainLogPreviousAddress(stackCtx.hei.Address), store.hlogBase.BeginAddress, "AssertElidable: expected elidable ii");
+        }
+
+        internal static long GetHashEntryAddress<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, TestSpanByteKey key)
+            where TStoreFunctions : IStoreFunctions
+            where TAllocator : IAllocator<TStoreFunctions>
+        {
+            OperationStackContext<TStoreFunctions, TAllocator> stackCtx = new(store.storeFunctions.GetKeyHashCode64(key));
+            ClassicAssert.IsTrue(store.FindTag(ref stackCtx.hei), $"GetHashEntryAddress: Cannot find {key.KeyBytes.ToShortString()}");
+            return stackCtx.hei.Address;
         }
 
         internal static int GetRevivifiableRecordCount<TStoreFunctions, TAllocator>(TsavoriteKV<TStoreFunctions, TAllocator> store, int numRecords)
@@ -489,6 +498,7 @@ namespace Tsavorite.test.Revivification
             internal bool deleteInNCU = false;
             internal bool deleteInCU = false;
             internal bool forceSkipIpu = false;
+            internal bool preserveCopyUpdaterSource = false;
 
             // This is a queue rather than a single value because there may be calls to, for example, InPlaceWriter with one length
             // followed by InitialWriter with another.
@@ -592,6 +602,7 @@ namespace Tsavorite.test.Revivification
                 ClassicAssert.AreEqual(expectedInputLength, input.Length);
 
                 CheckExpectedLengthsBefore(ref dstLogRecord, in sizeInfo, rmwInfo.Address);
+                rmwInfo.PreserveCopyUpdaterSourceRecord = preserveCopyUpdaterSource;
                 return dstLogRecord.TrySetValueSpanAndPrepareOptionals(input.ReadOnlySpan, in sizeInfo);
             }
 
@@ -913,6 +924,54 @@ namespace Tsavorite.test.Revivification
 
             _ = updateOp == UpdateOp.Upsert ? bContext.Upsert(TestSpanByteKey.FromPinnedSpan(key), ref pinnedInputSpan, input, ref output) : bContext.RMW(TestSpanByteKey.FromPinnedSpan(key), ref pinnedInputSpan);
             ClassicAssert.AreEqual(tailAddress, store.Log.TailAddress);
+        }
+
+        [Test]
+        [Category(RevivificationCategory)]
+        [Category(SmokeTestCategory)]
+        public void SpanByteElidableCopyUpdateMovesItsKeyOnlyUpward([Values] bool preserveCopyUpdaterSource)
+        {
+            Populate();
+
+            // Delete a key in the revivifiable range, so that its record is a free record below the updated key's record
+            var lowKeyId = RevivificationTestUtils.GetMinRevivifiableKey(store, NumRecords) + 10;
+            const int highKeyId = NumRecords - 10;
+            Span<byte> lowKey = stackalloc byte[KeyLength];
+            lowKey.Fill((byte)lowKeyId);
+            functions.expectedValueLengths.Enqueue(InitialLength);
+            ClassicAssert.IsTrue(bContext.Delete(TestSpanByteKey.FromPinnedSpan(lowKey)).Found);
+            RevivificationTestUtils.WaitForRecords(store, want: true);
+            ClassicAssert.AreEqual(1, RevivificationTestUtils.GetFreeRecordCount(store));
+
+            // Copy-update a key whose record is its chain's only record, so that the update can elide it
+            Span<byte> highKey = stackalloc byte[KeyLength];
+            highKey.Fill((byte)highKeyId);
+            var highTestKey = TestSpanByteKey.FromPinnedSpan(highKey);
+            RevivificationTestUtils.AssertElidable(store, highTestKey);
+            var sourceAddress = RevivificationTestUtils.GetHashEntryAddress(store, highTestKey);
+
+            Span<byte> input = stackalloc byte[InitialLength];
+            input.Fill((byte)highKeyId);
+            var pinnedInputSpan = PinnedSpanByte.FromPinnedSpan(input);
+            functions.expectedInputLength = InitialLength;
+            functions.expectedValueLengths.Enqueue(InitialLength);
+            functions.forceSkipIpu = true;
+            functions.preserveCopyUpdaterSource = preserveCopyUpdaterSource;
+            var status = bContext.RMW(highTestKey, ref pinnedInputSpan);
+            functions.forceSkipIpu = false;
+            functions.preserveCopyUpdaterSource = false;
+            ClassicAssert.IsTrue(status.Record.CopyUpdated, status.ToString());
+            ClassicAssert.IsEmpty(functions.expectedValueLengths);
+
+            // The free record below the source must not be used: a preserved source would be the new record's previous record, which expands
+            // only backward, and a scan that had passed the free record's address would miss the key.
+            var newAddress = RevivificationTestUtils.GetHashEntryAddress(store, highTestKey);
+            ClassicAssert.Greater(newAddress, sourceAddress, "An updated key must not move below its record");
+            if (preserveCopyUpdaterSource)
+            {
+                var recordInfo = LogRecord.GetInfo(store.hlogBase.GetPhysicalAddress(newAddress));
+                ClassicAssert.AreEqual(sourceAddress, recordInfo.ExpandMainLogPreviousAddress(newAddress), "The preserved source should be the new record's previous record");
+            }
         }
 
         [Test]
@@ -2093,7 +2152,7 @@ namespace Tsavorite.test.Revivification
                 RevivificationStats revivStats = new();
                 while (totalTaken < maxRecords)
                 {
-                    if (freeRecordPool.bins[0].TryTake(AddRecordSize, 0, store, out long address, ref revivStats))
+                    if (freeRecordPool.bins[0].TryTake(AddRecordSize, 0, store.IndexFloor, store, out long address, ref revivStats))
                     {
                         var addressBase = address - AddressIncrement;
                         var prevFlag = Interlocked.CompareExchange(ref flags[addressBase], RemovedBase + tid, Added);
