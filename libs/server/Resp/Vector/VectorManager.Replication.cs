@@ -834,7 +834,7 @@ namespace Garnet.server
 
                 var remRes = TryRemove(indexSpan, element.ReadOnlySpan);
 
-                if (remRes != VectorManagerResult.OK)
+                if (remRes is not (VectorManagerResult.OK or VectorManagerResult.MissingElement))
                 {
                     throw new GarnetException("Failed to remove from vector set index during AOF sync, this should never happen but will cause data loss if it does");
                 }
