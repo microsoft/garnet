@@ -11,7 +11,7 @@ namespace Garnet.cluster
 {
     internal sealed partial class ReplicationManager : IDisposable
     {
-        readonly object replicaReplayLifecycleLock = new();
+        readonly Lock replicaReplayLifecycleLock = new();
 
         /// <summary>
         /// Replica replay driver store instance

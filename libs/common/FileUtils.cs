@@ -10,6 +10,7 @@ using System.Runtime.Loader;
 using System.Security;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 
 namespace Garnet.common
 {
@@ -18,7 +19,7 @@ namespace Garnet.common
     /// </summary>
     public static class FileUtils
     {
-        static object AssemblyLoadLock = new();
+        static readonly Lock AssemblyLoadLock = new();
 
         /// <summary>
         /// Receives a list of paths and searches for files matching the extensions given in the input

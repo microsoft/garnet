@@ -360,7 +360,7 @@ namespace Garnet.server
         /// Serializes background primary-task lifecycle changes (start / kill / restart) so concurrent
         /// CONFIG SET calls and failover transitions cannot race on the same task.
         /// </summary>
-        readonly object taskLifecycleLock = new();
+        readonly Lock taskLifecycleLock = new();
         volatile Task primaryTaskDrain = Task.CompletedTask;
 
         bool CanStartPrimaryTasks => !disposed && !(clusterProvider?.IsWritePaused ?? false) && primaryTaskDrain.IsCompleted &&

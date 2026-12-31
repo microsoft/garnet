@@ -24,7 +24,7 @@ namespace Garnet.test
         readonly string storeCheckpointBaseDirectory;
         readonly string deferredFileName;
 
-        readonly object gate = new();
+        readonly Lock gate = new();
         readonly List<Action> deferred = [];
         int outstanding;
 

@@ -34,7 +34,7 @@ namespace Tsavorite.core
         /// <summary>Serializes retire-vs-drain and, for the caller that needs it, its own terminal-disposition
         /// teardown (the log allocator disposes its free-page pool under this gate so a block can never be enqueued
         /// into an already-drained pool).</summary>
-        internal readonly object Gate = new();
+        internal readonly Lock Gate = new();
 
         /// <summary>Count of in-flight device IO reading these blocks' raw pointers: a producer sentinel held for
         /// the duration of a flush's issuance, plus one unit per issued write, released by its completion callback

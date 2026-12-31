@@ -4,6 +4,7 @@
 using System;
 using System.IO;
 using System.Text;
+using System.Threading;
 using Microsoft.Extensions.Logging;
 
 namespace Garnet.common
@@ -38,7 +39,7 @@ namespace Garnet.common
     public class FileLoggerOutput : IDisposable
     {
         private readonly StreamWriter streamWriter;
-        private readonly object lockObj;
+        private readonly Lock lockObj;
 
         /// <summary>
         /// Create a file logger output
@@ -48,7 +49,7 @@ namespace Garnet.common
         public FileLoggerOutput(string filename, int flushInterval = default)
         {
             streamWriter = new StreamWriter(File.Open(filename, FileMode.Append, FileAccess.Write, FileShare.ReadWrite), Encoding.UTF8);
-            lockObj = new object();
+            lockObj = new();
         }
 
         /// <summary>

@@ -1824,7 +1824,7 @@ namespace Tsavorite.core
             base.Initialize(segmentSize, epoch, omitSegmentIdFromFilename);
         }
 
-        readonly object nativeCreateLock = new();
+        readonly Lock nativeCreateLock = new();
 
         /// <summary>
         /// Lazily creates the native device, spawns completion-drainer threads, and runs the

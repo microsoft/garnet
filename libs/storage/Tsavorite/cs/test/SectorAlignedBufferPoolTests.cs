@@ -614,7 +614,7 @@ namespace Tsavorite.test
             using var allRegistered = new CountdownEvent(threadCount);
             using var allParked = new CountdownEvent(threadCount);
             using var release = new ManualResetEventSlim();
-            var burstLock = new object();
+            var burstLock = new Lock();
             var parkedBytes = 0L;
             try
             {

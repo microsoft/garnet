@@ -8,6 +8,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
+using System.Threading;
 using NUnit.Framework;
 using Tsavorite.core;
 
@@ -97,7 +98,7 @@ namespace Garnet.test
         /// </summary>
         private static readonly List<FileStream> heldLeases = [];
 
-        private static readonly object reservationLock = new();
+        private static readonly Lock reservationLock = new();
 
         /// <summary>
         /// Blocks already reserved by this process, so a second request in the same host - a cluster project

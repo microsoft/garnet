@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System.Collections.Generic;
+using System.Threading;
 
 namespace Tsavorite.core
 {
@@ -24,7 +25,7 @@ namespace Tsavorite.core
         // where allocating is best avoided. When the finalizer runs the registry is unreachable, so no concurrent
         // Register can race.
         readonly List<DirectVmBlock> blocks = new();
-        readonly object gate = new();
+        readonly Lock gate = new();
 
         /// <summary>Record a block so it is freed when this registry is finalized.</summary>
         internal void Register(in DirectVmBlock block)

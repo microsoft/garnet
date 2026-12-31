@@ -248,7 +248,7 @@ namespace Tsavorite.core
 
         /// <summary>Held by a truncation from its check of <see cref="resetCount"/> through the device truncation, and by
         /// <see cref="ResetCore"/> while it resets the device, so the device cannot be reset between the check and the truncation</summary>
-        readonly object truncationLock = new();
+        readonly Lock truncationLock = new();
         #endregion
 
         #region Private page metadata

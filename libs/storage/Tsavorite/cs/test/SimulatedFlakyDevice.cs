@@ -874,7 +874,7 @@ namespace Tsavorite.test
 
         private readonly IDevice underlying;
         private readonly List<PendingIo> pending = [];
-        private readonly object gateLock = new();
+        private readonly Lock gateLock = new();
         private readonly ManualResetEventSlim callerGate = new(true);
         private volatile bool holdCallers;
         private int sequence;

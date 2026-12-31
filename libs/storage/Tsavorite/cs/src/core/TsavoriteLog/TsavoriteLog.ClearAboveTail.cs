@@ -2,6 +2,7 @@
 // Licensed under the MIT license.
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 
@@ -21,7 +22,7 @@ namespace Tsavorite.core
         /// <summary>Largest device read or write issued while clearing above the tail</summary>
         const int ClearIoChunkSize = 1 << 20;
 
-        readonly object clearAboveTailLock = new();
+        readonly Lock clearAboveTailLock = new();
 
         /// <summary>The tail when the log was last positioned by construction, recovery, Initialize or Reset</summary>
         long positionedTailAddress;

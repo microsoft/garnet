@@ -59,7 +59,7 @@ namespace Garnet.server
     /// <typeparam name="TOptions">Immutable value type the group materializes from its parameter slots.</typeparam>
     internal abstract class ConfigGroupBase<TOptions> : IConfigGroup<TOptions> where TOptions : struct
     {
-        readonly object gate = new();
+        readonly Lock gate = new();
         TOptions current;
         long version;
         bool dirty = true;

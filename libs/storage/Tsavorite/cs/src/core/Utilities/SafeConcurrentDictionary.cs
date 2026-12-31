@@ -6,6 +6,7 @@ using System.Collections;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
+using System.Threading;
 
 namespace Tsavorite.core
 {
@@ -20,7 +21,7 @@ namespace Tsavorite.core
     {
         private readonly ConcurrentDictionary<TKey, TValue> dictionary;
 
-        private readonly ConcurrentDictionary<TKey, object> keyLocks = new();
+        private readonly ConcurrentDictionary<TKey, Lock> keyLocks = new();
 
         public SafeConcurrentDictionary()
         {
@@ -250,9 +251,9 @@ namespace Tsavorite.core
         /// Retrieves lock associated with a key (creating it if it does not exist).
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        private object GetLock(TKey key)
+        private Lock GetLock(TKey key)
         {
-            return keyLocks.GetOrAdd(key, v => new object());
+            return keyLocks.GetOrAdd(key, static _ => new Lock());
         }
     }
 }

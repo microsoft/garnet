@@ -43,7 +43,7 @@ namespace Garnet.server
         static readonly ServerConfigType[] runtimeTypes = BuildRuntimeTypes();
 
         readonly long[] values = new long[TableSize];
-        readonly object checkpointTransferSettingsLock = new();
+        readonly Lock checkpointTransferSettingsLock = new();
 
         // Logical configuration groups indexed by (int)ServerConfigGroupType, mirroring the Meta[]/values[]
         // tables. Each group publishes its parameters together as one versioned, consistent unit so a reader
@@ -53,7 +53,7 @@ namespace Garnet.server
 
         // Serializes CONFIG SET batches: the slot writes, group validation, rollback, and publish of one batch
         // run as a unit, so a group snapshot never captures part of another batch's multi-parameter update.
-        readonly object setLock = new();
+        readonly Lock setLock = new();
 
         // Startup options are retained only to resolve read-only parameters that derive from live server
         // state. Runtime-adjustable values are seeded into the table at construction and are thereafter

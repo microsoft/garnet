@@ -180,7 +180,7 @@ namespace Tsavorite.core
         internal Func<AllocatorSettings, TStoreFunctions, TAllocator> allocatorFactory;
 
         internal readonly ManualResetEventSlim pauseRevivEvent = new(false);
-        private readonly object pauseRevivLock = new();
+        private readonly Lock pauseRevivLock = new();
 
         /// <summary>
         /// Pause Revivification

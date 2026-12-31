@@ -21,7 +21,7 @@ namespace Tsavorite.devices
 
         readonly Timer timer;
         readonly Entry[] schedule = new Entry[MaxDelay * TicksPerSecond];
-        public readonly object reentrancyLock = new object();
+        public readonly Lock reentrancyLock = new();
 
         readonly Stopwatch stopwatch = new Stopwatch();
         int performedSteps;
@@ -78,7 +78,7 @@ namespace Tsavorite.devices
 
         public void Run(object _)
         {
-            if (Monitor.TryEnter(reentrancyLock))
+            if (reentrancyLock.TryEnter())
             {
                 try
                 {
@@ -96,7 +96,7 @@ namespace Tsavorite.devices
                 }
                 finally
                 {
-                    Monitor.Exit(reentrancyLock);
+                    reentrancyLock.Exit();
                 }
             }
         }

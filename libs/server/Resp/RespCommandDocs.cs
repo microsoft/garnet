@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Linq;
 using System.Text.Json.Serialization;
+using System.Threading;
 using Garnet.common;
 using Garnet.server.Resp;
 using Microsoft.Extensions.Logging;
@@ -77,7 +78,7 @@ namespace Garnet.server
         private readonly string[] respFormatDocFlags;
 
         private static bool IsInitialized = false;
-        private static readonly object IsInitializedLock = new();
+        private static readonly Lock IsInitializedLock = new();
         private static IReadOnlyDictionary<string, RespCommandDocs> AllRespCommandsDocs = null;
         private static IReadOnlyDictionary<string, RespCommandDocs> AllRespSubCommandsDocs = null;
         private static IReadOnlyDictionary<string, RespCommandDocs> ExternalRespCommandsDocs = null;
