@@ -21,12 +21,7 @@ namespace Garnet.server.ACL
         /// <summary>
         /// Dictionary containing all <see cref="UserHandle"/>s defined in the ACL.
         /// </summary>
-        ConcurrentDictionary<string, UserHandle> _userHandles = new();
-
-        /// <summary>
-        /// The <see cref="UserHandle"/> for the currently configured default user (for fast default lookups).
-        /// </summary>
-        UserHandle _defaultUserHandle;
+        readonly ConcurrentDictionary<string, UserHandle> _userHandles = new();
 
         /// <summary>
         /// Creates a new Access Control List from an optional ACL configuration file
@@ -45,7 +40,7 @@ namespace Garnet.server.ACL
             else
             {
                 // If no ACL file is defined, only create the default user
-                _defaultUserHandle = CreateDefaultUserHandle(defaultPassword);
+                _ = CreateDefaultUserHandle(defaultPassword);
             }
         }
 
@@ -69,7 +64,7 @@ namespace Garnet.server.ACL
         /// <returns>The default user of this access control list.</returns>
         public UserHandle GetDefaultUserHandle()
         {
-            return _defaultUserHandle;
+            return GetUserHandle(DefaultUserName);
         }
 
         /// <summary>
@@ -77,9 +72,15 @@ namespace Garnet.server.ACL
         /// </summary>
         /// <param name="userHandle">User to add to the list.</param>
         /// <exception cref="ACLUserAlreadyExistsException">Thrown if a user with the given username already exists.</exception>
+        /// <exception cref="ACLException">Thrown if the handle has already been invalidated.</exception>
         public void AddUserHandle(UserHandle userHandle)
         {
             var username = userHandle?.User.Name;
+
+            if (userHandle?.IsValid == false)
+            {
+                throw new ACLException("An invalidated user handle cannot be added to the ACL");
+            }
 
             // If a user with the given name already exists in the ACL, the new user cannot be added
             if (!_userHandles.TryAdd(username, userHandle))
@@ -100,7 +101,12 @@ namespace Garnet.server.ACL
             {
                 throw new ACLException("The special 'default' user cannot be removed from the system");
             }
-            return _userHandles.TryRemove(username, out _);
+            if (!_userHandles.TryRemove(username, out var userHandle))
+            {
+                return false;
+            }
+            userHandle.Invalidate();
+            return true;
         }
 
         /// <summary>
@@ -108,7 +114,11 @@ namespace Garnet.server.ACL
         /// </summary>
         public void ClearUsers()
         {
-            _userHandles.Clear();
+            foreach (var username in _userHandles.Keys)
+            {
+                if (_userHandles.TryRemove(username, out var userHandle))
+                    userHandle.Invalidate();
+            }
         }
 
         /// <summary>
@@ -167,6 +177,7 @@ namespace Garnet.server.ACL
         /// <summary>
         /// Loads the given ACL configuration file and replaces all currently defined rules in this ACL.
         /// If the given ACL file contains errors, the old rules remain unmodified.
+        /// Valid rules are applied per user; concurrent readers can observe intermediate updates.
         /// </summary>
         /// <param name="defaultPassword">The password for the default user (if not defined in ACL configuration file)</param>
         /// <param name="aclConfigurationFile">ACL configuration file.</param>
@@ -179,7 +190,7 @@ namespace Garnet.server.ACL
                 throw new ACLException($"Cannot find ACL configuration file '{aclConfigurationFile}'");
             }
 
-            // Import file into a new temporary access control list to guarantee atomicity
+            // Parse the entire file before modifying any live rules.
             AccessControlList acl = new();
             StreamReader streamReader;
 
@@ -207,11 +218,35 @@ namespace Garnet.server.ACL
                 streamReader.Close();
             }
 
-            // Add back default user and update the cached default user handle
-            _defaultUserHandle = acl.CreateDefaultUserHandle(defaultPassword);
+            _ = acl.CreateDefaultUserHandle(defaultPassword);
+            foreach (var (username, replacement) in acl._userHandles)
+            {
+                while (true)
+                {
+                    if (_userHandles.TryGetValue(username, out var current))
+                    {
+                        if (username == DefaultUserName && current.IsValid &&
+                            current.User.HasSameConfiguration(replacement.User))
+                            break;
 
-            // Atomically replace the user list
-            _userHandles = acl._userHandles;
+                        if (!_userHandles.TryUpdate(username, replacement, current))
+                            continue;
+
+                        // Only invalidate the handle actually displaced by this update.
+                        current.Invalidate();
+                        break;
+                    }
+
+                    if (_userHandles.TryAdd(username, replacement))
+                        break;
+                }
+            }
+
+            foreach (var username in _userHandles.Keys)
+            {
+                if (!acl._userHandles.ContainsKey(username) && _userHandles.TryRemove(username, out var removed))
+                    removed.Invalidate();
+            }
         }
 
         /// <summary>

@@ -99,6 +99,15 @@ namespace Garnet.server.ACL
         /// </summary>
         public IReadOnlySet<string> CustomCommandsDenied => _enabledCommands.CustomDenied;
 
+        internal bool HasSameConfiguration(User other)
+        {
+            // Check both directions because the All permission set has special equivalence rules.
+            return Name == other.Name && IsEnabled == other.IsEnabled && IsPasswordless == other.IsPasswordless
+                && Passwords.SetEquals(other.Passwords)
+                && _enabledCommands.IsEquivalentTo(other._enabledCommands)
+                && other._enabledCommands.IsEquivalentTo(_enabledCommands);
+        }
+
         /// <summary>
         /// Adds the given category to the user.
         /// </summary>
