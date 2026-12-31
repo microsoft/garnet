@@ -579,6 +579,35 @@ namespace Garnet.test
         }
 
         [Test]
+        [TestCase("1000000000000000000", "1000000000000000000")]
+        [TestCase("1e18", "1000000000000000000")]
+        [TestCase("-0.0", "0")]
+        [TestCase("9007199254740993", "9007199254740993")]
+        [TestCase("9223372036854775807", "9223372036854775807")]
+        [TestCase("-9223372036854775808", "-9223372036854775808")]
+        public void HashIncrementFloatStoresIntegersForHashIncrement(string increment, string expected)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "key";
+
+            ClassicAssert.AreEqual(expected, (string)db.Execute("HINCRBYFLOAT", key, "field", increment));
+            ClassicAssert.AreEqual(long.Parse(expected), db.HashIncrement(key, "field", 0));
+        }
+
+        [Test]
+        public void HashIncrementFloatStoresLargeIntegerResultWithoutExponent()
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase(0);
+            var key = "key";
+            db.HashSet(key, "field", "1000000000000000000");
+
+            ClassicAssert.AreEqual("1000000000000000000", (string)db.Execute("HINCRBYFLOAT", key, "field", "0"));
+            ClassicAssert.AreEqual(1000000000000000001L, db.HashIncrement(key, "field"));
+        }
+
+        [Test]
         public async Task HINCRBYFLOATNormalizeFloatAsync()
         {
             await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
