@@ -6079,6 +6079,360 @@ namespace Garnet.test
             ClassicAssert.AreEqual("ERR Task configuration invalid", exc7.Message);
         }
 
+        [Test]
+        public Task VEMBReuseStressAsync()
+        => InternalIdReuseStressCommonAsync("VEMB");
+
+        [Test]
+        public Task VGETATTRReuseStressAsync()
+        => InternalIdReuseStressCommonAsync("VGETATTR");
+
+        [Test]
+        public Task VSIMGETATTRReuseStressAsync()
+        => InternalIdReuseStressCommonAsync("VSIM");
+
+        [Test]
+        public async Task RecoveryAfterFaultBeforeAofAppendAsync([Values("VADD", "VREM", "VSETATTR", "XVCREATE", "XVIMPORT")] string suspendOp)
+        {
+            const string VectorSet = nameof(RecoveryAfterFaultBeforeAofAppendAsync);
+            const string FirstPartialVectorSet = VectorSet + "_Partial";
+            const string SecondPartialVectorSet = FirstPartialVectorSet + "_2";
+
+            const string FirstElement = nameof(FirstElement);
+            const string SecondElement = nameof(SecondElement);
+            const string ThirdElement = nameof(ThirdElement);
+
+            float[] firstData = [1, 2, 3];
+            float[] secondData = [4, 5, 6];
+            float[] thirdData = [7, 8, 9];
+
+#if !DEBUG
+            Assert.Ignore($"Depends on {nameof(ExceptionInjectionHelper)}, which is disabled in non-Debug builds");
+#endif
+
+            // Initialize Vector Set
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false))
+            {
+                var db = redis.GetDatabase();
+
+                ClassicAssert.IsTrue(await db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(FirstElement, firstData)).ConfigureAwait(false));
+
+                ClassicAssert.AreEqual("OK", (string)await db.ExecuteAsync("XVCREATE", FirstPartialVectorSet, "DIM", 3, "NOQUANT", "M", 4, "START_POINT", 42).ConfigureAwait(false));
+            }
+
+            using var waitForSave = new SemaphoreSlim(0, 1);
+            using var saveComplete = new SemaphoreSlim(0, 1);
+
+            // Perform some interrupted op followed by another VADD
+            var operateTask = Task.Run(
+                async () =>
+                {
+                    await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+
+                    var db = redis.GetDatabase();
+
+                    // Start an op to interrupt
+                    Task interruptedOpTask;
+                    switch (suspendOp)
+                    {
+                        case "VREM":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof);
+
+                            interruptedOpTask = db.VectorSetRemoveAsync(VectorSet, FirstElement).ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "VADD":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof);
+
+                            interruptedOpTask = db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(ThirdElement, thirdData)).ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "VSETATTR":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof);
+
+                            interruptedOpTask = db.VectorSetSetAttributesJsonAsync(VectorSet, FirstElement, "{\"id\": 0}").ContinueWith(t => ClassicAssert.IsTrue(t.Result));
+                            break;
+
+                        case "XVIMPORT":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof);
+
+                            interruptedOpTask = db.ExecuteAsync("XVIMPORT", FirstPartialVectorSet, "VECTOR", new byte[] { 1, 0, 0, 0 }, MemoryMarshal.AsBytes(firstData).ToArray());
+                            break;
+
+                        case "XVCREATE":
+                            ExceptionInjectionHelper.EnableException(ExceptionInjectionType.VectorSet_Pause_Before_XVCREATE_Aof);
+
+                            interruptedOpTask = db.ExecuteAsync("XVCREATE", SecondPartialVectorSet, "DIM", 3, "NOQUANT", "M", 4, "START_POINT", 42);
+                            break;
+
+                        default:
+                            Assert.Fail("Unexpected suspended op");
+                            throw new Exception();
+                    }
+
+                    // Let our outer save task go
+                    waitForSave.Release();
+
+                    // Wait for save to complete, then op to unblock and complete
+                    await Task.WhenAll(interruptedOpTask, saveComplete.WaitAsync()).ConfigureAwait(false);
+
+                    // Add another op so we can tell if AOF replay was broken
+                    ClassicAssert.True(await db.VectorSetAddAsync(VectorSet, VectorSetAddRequest.Member(SecondElement, secondData)).ConfigureAwait(false));
+                }
+            );
+
+            await waitForSave.WaitAsync().ConfigureAwait(false);
+
+            // Force a save
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false))
+            {
+#pragma warning disable CS0618 // Synchronous save is the point
+                await redis.GetServers().Single().SaveAsync(SaveType.ForegroundSave).ConfigureAwait(false);
+#pragma warning restore CS0618
+            }
+
+            var exceptionType =
+                suspendOp switch
+                {
+                    "VADD" => ExceptionInjectionType.VectorSet_Pause_Before_VADD_Aof,
+                    "VREM" => ExceptionInjectionType.VectorSet_Pause_Before_VREM_Aof,
+                    "VSETATTR" => ExceptionInjectionType.VectorSet_Pause_Before_VSETATTR_Aof,
+                    "XVCREATE" => ExceptionInjectionType.VectorSet_Pause_Before_XVCREATE_Aof,
+                    "XVIMPORT" => ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof,
+                    _ => throw new InvalidOperationException("Unexpected suspendOp"),
+                };
+
+            ExceptionInjectionHelper.DisableException(exceptionType);
+
+            // Allow remove AOF addition and subsequent op to proceed
+            saveComplete.Release();
+            await operateTask.ConfigureAwait(false);
+
+            // Commit the AOF
+            await server.Store.CommitAOFAsync(default).ConfigureAwait(false);
+
+            // Recover
+            server.Dispose(deleteDir: false);
+            server = CreateGarnetServer(tryRecover: true);
+            server.Start();
+
+            // Check that AOF replay succeeded
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig(allowAdmin: true)).ConfigureAwait(false))
+            {
+                var db = redis.GetDatabase();
+
+                using var vemb = await db.VectorSetGetApproximateVectorAsync(VectorSet, SecondElement).ConfigureAwait(false);
+
+                ClassicAssert.IsTrue(secondData.SequenceEqual(vemb.Span));
+            }
+        }
+
+        /// <summary>
+        /// Common code for stressing different commands which access DiskANN data outside of diskann calls.
+        /// 
+        /// These require special handling to avoid observing id reuse.
+        /// </summary>
+        private static async Task InternalIdReuseStressCommonAsync(string command, [CallerMemberName] string caller = null, [CallerLineNumber] int line = -1)
+        {
+            const int Seed = 2026_12_16_00;
+            const int DurationMilliSeconds = 10_000;
+
+            const string FirstElement = nameof(FirstElement);
+            const string SecondElement = nameof(SecondElement);
+            const string FirstAttribute = "{\"id\": \"first\"}";
+            const string SecondAttribute = "{\"id\": \"second\"}";
+
+            float[] firstData = [0, 1, 2];
+            float[] secondData = [3, 4, 5];
+
+            // Initialize Vector Set
+            await using (var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false))
+            {
+                var db = redis.GetDatabase();
+
+                ClassicAssert.IsTrue(await db.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute)).ConfigureAwait(false));
+                ClassicAssert.IsTrue(await db.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute)).ConfigureAwait(false));
+            }
+
+            using var cancellation = new CancellationTokenSource();
+
+            // Constantly read to check for mixed results
+            var readTask =
+                Task.Run(
+                    async () =>
+                    {
+                        // Random but repeatable-ish order for operations
+                        var rand = new Random(Seed + line + 1);
+
+                        await using var redis = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                        var db = redis.GetDatabase();
+
+                        while (!cancellation.IsCancellationRequested)
+                        {
+                            if (command == "VEMB")
+                            {
+                                Task<Lease<float>> vemb0Task;
+                                Task<Lease<float>> vemb1Task;
+                                if (rand.Next(2) == 0)
+                                {
+                                    vemb0Task = db.VectorSetGetApproximateVectorAsync(caller, FirstElement);
+                                    vemb1Task = db.VectorSetGetApproximateVectorAsync(caller, SecondElement);
+                                }
+                                else
+                                {
+                                    vemb1Task = db.VectorSetGetApproximateVectorAsync(caller, SecondElement);
+                                    vemb0Task = db.VectorSetGetApproximateVectorAsync(caller, FirstElement);
+                                }
+
+                                var res = await Task.WhenAll(vemb0Task, vemb1Task).ConfigureAwait(false);
+
+                                using var vemb0 = res[0];
+                                using var vemb1 = res[1];
+
+                                ClassicAssert.IsTrue(vemb0.IsEmpty || vemb0.Span.SequenceEqual(firstData), $"Expected [{string.Join(", ", firstData)}] : Was [{string.Join(", ", vemb0.Span.ToArray())}]");
+                                ClassicAssert.IsTrue(vemb1.IsEmpty || vemb1.Span.SequenceEqual(secondData), $"Expected [{string.Join(", ", secondData)}] : Was [{string.Join(", ", vemb1.Span.ToArray())}]");
+                            }
+                            else if (command == "VGETATTR")
+                            {
+                                Task<string> vgetattr0Task;
+                                Task<string> vgetattr1Task;
+                                if (rand.Next(2) == 0)
+                                {
+                                    vgetattr0Task = db.VectorSetGetAttributesJsonAsync(caller, FirstElement);
+                                    vgetattr1Task = db.VectorSetGetAttributesJsonAsync(caller, SecondElement);
+                                }
+                                else
+                                {
+                                    vgetattr0Task = db.VectorSetGetAttributesJsonAsync(caller, FirstElement);
+                                    vgetattr1Task = db.VectorSetGetAttributesJsonAsync(caller, SecondElement);
+                                }
+
+                                var res = await Task.WhenAll(vgetattr0Task, vgetattr1Task).ConfigureAwait(false);
+
+                                var attr0 = res[0];
+                                var attr1 = res[1];
+
+                                ClassicAssert.IsTrue(attr0 == null || attr0.Equals(FirstAttribute), $"Expected {FirstAttribute} : Was {attr0}"); ;
+                                ClassicAssert.IsTrue(attr1 == null || attr1.Equals(SecondAttribute), $"Expected {SecondAttribute} : Was {attr1}");
+                            }
+                            else if (command == "VSIM")
+                            {
+                                var searchData = rand.Next(2) == 0 ? firstData : secondData;
+
+                                var search = VectorSetSimilaritySearchRequest.ByVector(searchData);
+                                search.WithAttributes = true;
+
+                                using var res = await db.VectorSetSimilaritySearchAsync(caller, search).ConfigureAwait(false);
+
+                                foreach (var item in res.Span)
+                                {
+                                    if (FirstElement.Equals(item.Member))
+                                    {
+                                        ClassicAssert.AreEqual(FirstAttribute, item.AttributesJson);
+                                    }
+                                    else if (SecondElement.Equals(item.Member))
+                                    {
+                                        ClassicAssert.AreEqual(SecondAttribute, item.AttributesJson);
+                                    }
+                                    else
+                                    {
+                                        ClassicAssert.Fail($"Unexpected member returned: {item.Member}");
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                Assert.Fail($"Unexpected command: {command}");
+                            }
+                        }
+                    }
+                );
+
+            // Constantly write to try and cause reuse issues
+            var writeTask =
+                Task.Run(
+                    async () =>
+                    {
+                        // Random but repeatable-ish order for operations
+                        var rand = new Random(Seed + line + 2);
+
+                        // Separate connections so operations on different elements are interleaved on server
+                        await using var redis0 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                        await using var redis1 = await ConnectionMultiplexer.ConnectAsync(TestUtils.GetConfig()).ConfigureAwait(false);
+                        var db0 = redis0.GetDatabase();
+                        var db1 = redis1.GetDatabase();
+
+                        while (!cancellation.IsCancellationRequested)
+                        {
+                            Task<bool> vrem0Task;
+                            Task<bool> vrem1Task;
+                            Task<bool> vadd0Task;
+                            Task<bool> vadd1Task;
+
+                            switch (rand.Next(6))
+                            {
+                                case 0:
+                                    // Remove 0 then 1, then add 0 then 1
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    break;
+                                case 1:
+                                    // Remove 1 then 0, then add 1 then 0
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    break;
+                                case 2:
+                                    // Remove 0 and add 0, then remove 1 and add 1
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    break;
+                                case 3:
+                                    // Remove 1 and add 1, then remove 0 and add 1
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    break;
+                                case 4:
+                                    // Remove 0 and then 1, then add 1 and add 0
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    break;
+                                case 5:
+                                    // Remove 1 and then 0, then add 0 and add 1
+                                    vrem1Task = db1.VectorSetRemoveAsync(caller, SecondElement);
+                                    vrem0Task = db0.VectorSetRemoveAsync(caller, FirstElement);
+                                    vadd0Task = db0.VectorSetAddAsync(caller, VectorSetAddRequest.Member(FirstElement, firstData, FirstAttribute));
+                                    vadd1Task = db1.VectorSetAddAsync(caller, VectorSetAddRequest.Member(SecondElement, secondData, SecondAttribute));
+                                    break;
+                                default:
+                                    Assert.Fail("Unexpected order");
+                                    return;
+                            }
+
+                            var res = await Task.WhenAll(vrem0Task, vrem1Task, vadd0Task, vadd1Task).ConfigureAwait(false);
+
+                            ClassicAssert.IsTrue(res[0], $"VREM0 failed");
+                            ClassicAssert.IsTrue(res[1], $"VREM1 failed");
+                            ClassicAssert.IsTrue(res[2], $"VADD0 failed");
+                            ClassicAssert.IsTrue(res[3], $"VADD1 failed");
+                        }
+                    }
+                );
+
+            cancellation.CancelAfter(DurationMilliSeconds);
+
+            await Task.WhenAll(readTask, writeTask).ConfigureAwait(false);
+        }
+
         /// <summary>
         /// Run XVIMPORT ... VERIFY on the given vector set.
         /// 

@@ -3,6 +3,7 @@
 
 using System;
 using System.Runtime.InteropServices;
+using Garnet.common;
 using Tsavorite.core;
 
 namespace Garnet.server
@@ -72,6 +73,8 @@ namespace Garnet.server
                     return GarnetStatus.OK;
                 }
 
+                ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_XVCREATE_Aof);
+
                 ReplicateVectorSetCreate(key, dims, reduceDims, quantizer, buildExplorationFactor, numLinks, distanceMetric, hasQuantState, quantState, startPointId);
             }
 
@@ -101,6 +104,8 @@ namespace Garnet.server
             {
                 SetFlags(key, VectorSetFlags.ImportPending, ref ActiveThreadSession.stringBasicContext, SetImportStateArg);
             }
+
+            ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof);
 
             ReplicateVectorSetImport(key, termType, id, value);
             return true;
@@ -139,12 +144,16 @@ namespace Garnet.server
 
             if (!Service.FinishImport(context, indexPtr))
             {
+                ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof);
+
                 ReplicateVectorSetFailedImport(key);
 
                 SetFlags(key, VectorSetFlags.ImportPending | VectorSetFlags.ImportFailed, ref ActiveThreadSession.stringBasicContext, SetImportStateArg);
                 errorMsg = "ERR Vector set import finish failed"u8;
                 return false;
             }
+
+            ExceptionInjectionHelper.WaitingOnClear(ExceptionInjectionType.VectorSet_Pause_Before_XVIMPORT_Aof);
 
             ReplicateVectorSetFinishImport(key);
 

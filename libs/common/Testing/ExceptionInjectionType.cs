@@ -339,5 +339,25 @@ namespace Garnet.common
         /// Signal after an AOF sync driver finishes attempting to remove itself from the store.
         /// </summary>
         Replication_Signal_After_AofSyncDriver_Removal,
+        /// <summary>
+        /// Pause AOF append for VREM.
+        /// </summary>
+        VectorSet_Pause_Before_VREM_Aof,
+        /// <summary>
+        /// Pause AOF append for VADD.
+        /// </summary>
+        VectorSet_Pause_Before_VADD_Aof,
+        /// <summary>
+        /// Pause AOF append for VSETATTR.
+        /// </summary>
+        VectorSet_Pause_Before_VSETATTR_Aof,
+        /// <summary>
+        /// Pause AOF append for XVIMPORT.
+        /// </summary>
+        VectorSet_Pause_Before_XVIMPORT_Aof,
+        /// <summary>
+        /// Pause AOF append for XVCREATE.
+        /// </summary>
+        VectorSet_Pause_Before_XVCREATE_Aof,
     }
 }
