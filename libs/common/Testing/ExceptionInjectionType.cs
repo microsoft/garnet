@@ -327,6 +327,19 @@ namespace Garnet.common
         /// </summary>
         Replication_Pause_Attach_Transfer,
         /// <summary>
+        /// Hold an AOF sync driver in its shutdown finally block before removing itself from the store.
+        /// Unlike a parked injection point, server shutdown does not release it.
+        /// </summary>
+        Replication_Hold_Before_AofSyncDriver_Removal,
+        /// <summary>
+        /// Signal that an AOF sync driver has reached its shutdown finally block before removing itself from the store.
+        /// </summary>
+        Replication_Signal_Before_AofSyncDriver_Removal,
+        /// <summary>
+        /// Signal after an AOF sync driver finishes attempting to remove itself from the store.
+        /// </summary>
+        Replication_Signal_After_AofSyncDriver_Removal,
+        /// <summary>
         /// Pause AOF append for VREM.
         /// </summary>
         VectorSet_Pause_Before_VREM_Aof,

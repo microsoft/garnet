@@ -57,7 +57,7 @@ Specify your subject name via the cert-subject-name command line argument, if ap
         [RedisOption("aclfile", nameof(Options.AclFile))]
         public Option<string> AclFile { get; set; }
 
-        [RedisOption("cluster-node-timeout", nameof(Options.ClusterTimeout))]
+        [RedisOption("cluster-node-timeout", nameof(Options.ClusterTimeout), garnetCustomTransformer: typeof(MillisecondsToSecondsTransformer))]
         public Option<int> ClusterNodeTimeout { get; set; }
 
         [RedisOption("tls-port", nameof(Options.EnableTLS), TlsPortWarning, typeof(NonDefaultObjectToBooleanTransformer<int>))]
