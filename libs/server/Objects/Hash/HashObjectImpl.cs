@@ -2,7 +2,6 @@
 // Licensed under the MIT license.
 
 using System;
-using System.Buffers;
 using System.Buffers.Text;
 using System.Diagnostics;
 using System.Globalization;
@@ -413,22 +412,17 @@ namespace Garnet.server
 
             if (!exists || IsExpired(key))
             {
-                // Exponent format can't be stored, so normalize it
-                if (incrSlice.ReadOnlySpan.ContainsAny((byte)'e', (byte)'E'))
-                {
-                    Span<byte> scratchSpace = stackalloc byte[30];
+                // Store the number in the same form as an increment of an existing field, not as it was typed.
+                // An integer is parsed as one, as a double cannot hold every Int64 value.
+                var formattedIncrement = (Span<byte>)stackalloc byte[NumUtils.MaximumFormatDoubleLength];
+                var isInt64 = Utf8Parser.TryParse(incrSlice.ReadOnlySpan, out long integer, out var bytesRead) && bytesRead == incrSlice.Length;
+                int bytesWritten;
+                var success = isInt64
+                    ? integer.TryFormat(formattedIncrement, out bytesWritten, provider: CultureInfo.InvariantCulture)
+                    : TryFormatFloatIncrement(incr, formattedIncrement, out bytesWritten);
+                Debug.Assert(success);
 
-                    if (!Utf8Formatter.TryFormat(incr, scratchSpace, out var written, new StandardFormat('R')))
-                    {
-                        throw new GarnetException("Could not format float point value");
-                    }
-
-                    hashValueRef = scratchSpace[..written].ToArray();
-                }
-                else
-                {
-                    hashValueRef = incrSlice.ToArray();
-                }
+                hashValueRef = formattedIncrement[..bytesWritten].ToArray();
 
                 UpdateSize(key, hashValueRef, add: true);
             }
@@ -456,7 +450,7 @@ namespace Garnet.server
                 }
 
                 var formattedValue = (Span<byte>)stackalloc byte[NumUtils.MaximumFormatDoubleLength];
-                var success = result.TryFormat(formattedValue, out var bytesWritten, provider: CultureInfo.InvariantCulture);
+                var success = TryFormatFloatIncrement(result, formattedValue, out var bytesWritten);
                 Debug.Assert(success);
 
                 formattedValue = formattedValue.Slice(0, bytesWritten);
@@ -478,6 +472,13 @@ namespace Garnet.server
 
             output.result1 = 1;
         }
+
+        // A whole number in the Int64 range is written as an integer, so that HINCRBY can read it:
+        // without an exponent and without a negative zero
+        private static bool TryFormatFloatIncrement(double value, Span<byte> destination, out int bytesWritten)
+            => double.IsInteger(value) && value >= long.MinValue && value < long.MaxValue
+                ? ((long)value).TryFormat(destination, out bytesWritten, provider: CultureInfo.InvariantCulture)
+                : value.TryFormat(destination, out bytesWritten, provider: CultureInfo.InvariantCulture);
 
         private void HashExpire(ref ObjectInput input, ref ObjectOutput output, byte respProtocolVersion)
         {
