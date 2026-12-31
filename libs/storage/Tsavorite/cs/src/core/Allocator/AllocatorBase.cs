@@ -259,6 +259,13 @@ namespace Tsavorite.core
         /// releases the resources of a flush from an earlier generation: its outcome would otherwise be recorded against the new log.
         /// </summary>
         long flushGeneration;
+
+        /// <summary>
+        /// The number of page-flush completions running in <see cref="AsyncFlushPageCallback"/>. Each holds it from before its generation check until
+        /// it has recorded its outcome, so <see cref="ResetCore"/>, once it has started a new <see cref="flushGeneration"/>, can wait for the completions
+        /// that passed the check before that: they would otherwise record their outcome against the new log.
+        /// </summary>
+        int flushCompletionsInProgress;
         #endregion
 
         #region Private page metadata
@@ -487,6 +494,10 @@ namespace Tsavorite.core
             var wasProtected = epoch.ThisInstanceProtected();
             if (wasProtected)
                 epoch.Suspend();
+
+            // A flush completion that passed its generation check before the increment above would record its outcome in the log that the
+            // phases below discard; wait for it to finish. Completions that start later see the new generation and return at once.
+            WaitForFlushCompletionsInProgress();
 
             // -------- Phase 1: ReadOnly -> wait for writer drain -> SafeReadOnly + FlushedUntil --------
             _ = MonotonicUpdate(ref ReadOnlyAddress, newBeginAddress, out _);
@@ -3249,6 +3260,8 @@ namespace Tsavorite.core
         [MethodImpl(MethodImplOptions.NoInlining)]
         private protected void AsyncFlushPageCallback(uint errorCode, uint numBytes, object context, Exception ioException)
         {
+            // Held until the outcome is recorded; see flushCompletionsInProgress
+            _ = Interlocked.Increment(ref flushCompletionsInProgress);
             try
             {
                 var result = (PageAsyncFlushResult<Empty>)context;
@@ -3261,6 +3274,8 @@ namespace Tsavorite.core
                     _ = result.Release();
                     return;
                 }
+
+                OnFlushCompletionPastGenerationCheckTestHook(result.untilAddress);    // Test only; compiled out of Release builds.
 
                 if (errorCode != 0)
                 {
@@ -3307,7 +3322,38 @@ namespace Tsavorite.core
                 }
             }
             catch when (disposed) { }
+            finally
+            {
+                _ = Interlocked.Decrement(ref flushCompletionsInProgress);
+            }
         }
+
+        /// <summary>
+        /// Wait until no page-flush completion is running in <see cref="AsyncFlushPageCallback"/>. A completion records its outcome within
+        /// microseconds unless it is preempted, and a Reset is rare, so the wait yields and then sleeps rather than spinning.
+        /// </summary>
+        private void WaitForFlushCompletionsInProgress()
+        {
+            var spinner = new SpinWait();
+            while (Volatile.Read(ref flushCompletionsInProgress) != 0)
+                spinner.SpinOnce();
+        }
+
+        /// <summary>Test only, compiled out of Release builds: invokes <c>testOnFlushCompletionPastGenerationCheck</c>.</summary>
+        /// <param name="untilAddress">The end address of the flush whose completion has passed its generation check.</param>
+        [Conditional("DEBUG")]
+        private void OnFlushCompletionPastGenerationCheckTestHook(long untilAddress)
+        {
+#if DEBUG
+            testOnFlushCompletionPastGenerationCheck?.Invoke(untilAddress);
+#endif
+        }
+
+#if DEBUG
+        /// <summary>Test only, DEBUG builds only: if set, <see cref="AsyncFlushPageCallback"/> invokes it with the flush's end address once the flush
+        /// has passed its generation check, before it records its outcome.</summary>
+        internal Action<long> testOnFlushCompletionPastGenerationCheck;
+#endif
 
         /// <summary>
         /// Throw <see cref="TsavoriteFlushFailedException"/> if a failed flush keeps FlushedUntilAddress from ever reaching
