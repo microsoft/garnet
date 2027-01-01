@@ -107,12 +107,11 @@ namespace Garnet.server
     internal class DefaultRespCommandsDataProvider<TData> : IRespCommandsDataProvider<TData> where TData : class, IRespCommandData<TData>
     {
         private static readonly Lazy<IRespCommandsDataProvider<TData>> LazyInstance;
+        private static readonly JsonTypeInfo<TData[]> CommandTypeInfo;
 
         public static IRespCommandsDataProvider<TData> Instance => LazyInstance.Value;
 
-        private static readonly JsonTypeInfo<TData[]> CommandMetadata = CreateMetadata();
-
-        private static JsonTypeInfo<TData[]> CreateMetadata()
+        static DefaultRespCommandsDataProvider()
         {
             var options = new JsonSerializerOptions
             {
@@ -133,11 +132,7 @@ namespace Garnet.server
             }
 
             options.MakeReadOnly();
-            return (JsonTypeInfo<TData[]>)options.GetTypeInfo(typeof(TData[]));
-        }
-
-        static DefaultRespCommandsDataProvider()
-        {
+            CommandTypeInfo = (JsonTypeInfo<TData[]>)options.GetTypeInfo(typeof(TData[]));
             LazyInstance = new(() => new DefaultRespCommandsDataProvider<TData>());
         }
 
@@ -155,7 +150,7 @@ namespace Garnet.server
             try
             {
                 var respJson = streamReader.ReadToEnd();
-                var respCommandsData = JsonSerializer.Deserialize(respJson, CommandMetadata)!;
+                var respCommandsData = JsonSerializer.Deserialize(respJson, CommandTypeInfo)!;
 
                 var tmpRespCommandsData = new Dictionary<string, TData>(StringComparer.OrdinalIgnoreCase);
                 foreach (var data in respCommandsData)
@@ -199,7 +194,7 @@ namespace Garnet.server
             var dataToSerialize = commandsData.Values.OrderBy(ci => ci.Name).ToArray();
             try
             {
-                jsonSettings = JsonSerializer.Serialize(dataToSerialize, CommandMetadata);
+                jsonSettings = JsonSerializer.Serialize(dataToSerialize, CommandTypeInfo);
             }
             catch (NotSupportedException e)
             {

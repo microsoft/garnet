@@ -31,8 +31,6 @@ namespace Garnet
         /// </summary>
         internal const string RedisProtocolVersion = "7.4.3";
 
-        private const string ExternalModulesNotSupportedMessage = "This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.";
-
         static readonly string version = GetVersion();
         static string GetVersion()
         {
@@ -102,7 +100,7 @@ namespace Garnet
             }
 
             if (!ModuleUtils.IsExternalModuleLoadingEnabled && serverSettings.LoadModuleCS?.Any() == true)
-                throw new PlatformNotSupportedException(ExternalModulesNotSupportedMessage);
+                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
 
             if (loggerFactory == null)
             {
@@ -154,7 +152,7 @@ namespace Garnet
         public GarnetServer(GarnetServerOptions opts, ILoggerFactory loggerFactory = null, IGarnetServer[] servers = null, bool cleanupDir = false)
         {
             if (!ModuleUtils.IsExternalModuleLoadingEnabled && opts.LoadModuleCS?.Any() == true)
-                throw new PlatformNotSupportedException(ExternalModulesNotSupportedMessage);
+                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
 
             this.servers = servers;
             this.opts = opts;
