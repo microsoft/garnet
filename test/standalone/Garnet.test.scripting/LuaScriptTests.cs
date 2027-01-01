@@ -2284,6 +2284,49 @@ return count";
             }
         }
 
+        // Redis formats all of these without a decimal part
+        [TestCase("cjson.decode('5')", "5")]
+        [TestCase("cjson.decode('-7')", "-7")]
+        [TestCase("cjson.decode('0')", "0")]
+        [TestCase("cjson.decode('5.0')", "5")]
+        [TestCase("cjson.decode('1e2')", "100")]
+        [TestCase("cjson.decode('1735689600000')", "1735689600000")]
+        [TestCase("cjson.decode('99999999999999')", "99999999999999")]
+        [TestCase("cjson.decode('{\"id\":5}').id", "5")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(5))", "5")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(200))", "200")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(70000))", "70000")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(4294967296))", "4294967296")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(-5))", "-5")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(-200))", "-200")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(-70000))", "-70000")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(-4294967296))", "-4294967296")]
+        // pack writes whole numbers as integers, so these are 5 as a float32 and as a float64
+        [TestCase("cmsgpack.unpack('\\202\\64\\160\\0\\0')", "5")]
+        [TestCase("cmsgpack.unpack('\\203\\64\\20\\0\\0\\0\\0\\0\\0')", "5")]
+        [TestCase("struct.unpack('b', struct.pack('b', -5))", "-5")]
+        [TestCase("struct.unpack('L', struct.pack('L', 5))", "5")]
+        [TestCase("struct.unpack('f', struct.pack('f', 5))", "5")]
+        [TestCase("struct.unpack('d', struct.pack('d', 5))", "5")]
+        [TestCase("struct.size('i')", "4")]
+        [TestCase("bit.tobit(5)", "5")]
+        [TestCase("bit.bnot(0)", "-1")]
+        [TestCase("bit.band(7, 13)", "5")]
+        [TestCase("bit.lshift(5, 1)", "10")]
+        [TestCase("bit.bswap(1)", "16777216")]
+        // These are not whole, or are formatted with an exponent
+        [TestCase("cjson.decode('1.5')", "1.5")]
+        [TestCase("cjson.decode('100000000000000')", "1e+14")]
+        [TestCase("cmsgpack.unpack(cmsgpack.pack(1.5))", "1.5")]
+        [TestCase("struct.unpack('d', struct.pack('d', -0.25))", "-0.25")]
+        public void NumbersAreFormattedLikeInRedis(string expression, string expected)
+        {
+            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
+            var db = redis.GetDatabase();
+
+            ClassicAssert.AreEqual($"job:{expected}", (string)db.ScriptEvaluate($"local n = {expression}; return 'job:' .. n"));
+        }
+
         [Test]
         public void CJson()
         {

@@ -884,7 +884,7 @@ namespace Garnet.server
             // Make space on the stack
             state.Pop(1);
 
-            state.PushNumber(LuaNumberToBitValue(rawValue));
+            state.PushInteger(LuaNumberToBitValue(rawValue));
 
             return 1;
         }
@@ -974,7 +974,7 @@ namespace Garnet.server
             state.Pop(1);
 
             var swapped = BinaryPrimitives.ReverseEndianness(value);
-            state.PushNumber(swapped);
+            state.PushInteger(swapped);
             return 1;
         }
 
@@ -1023,7 +1023,7 @@ namespace Garnet.server
                 var res = ~val;
                 state.Pop(2);
 
-                state.PushNumber(res);
+                state.PushInteger(res);
                 return 1;
             }
 
@@ -1074,7 +1074,7 @@ namespace Garnet.server
                 }
 
                 state.Pop(luaArgCount);
-                state.PushNumber(ret);
+                state.PushInteger(ret);
 
                 return 1;
             }
@@ -1098,7 +1098,7 @@ namespace Garnet.server
                 };
 
             state.Pop(luaArgCount);
-            state.PushNumber(shiftRes);
+            state.PushInteger(shiftRes);
             return 1;
         }
 
@@ -1615,7 +1615,7 @@ namespace Garnet.server
                     case JsonValueKind.Null: self.state.PushNil(); break;
                     case JsonValueKind.True: self.state.PushBoolean(true); break;
                     case JsonValueKind.False: self.state.PushBoolean(false); break;
-                    case JsonValueKind.Number: self.state.PushNumber(value.GetValue<double>()); break;
+                    case JsonValueKind.Number: self.state.PushWholeAsInteger(value.GetValue<double>()); break;
                     case JsonValueKind.String:
                         var str = value.GetValue<string>();
 
@@ -2520,7 +2520,7 @@ namespace Garnet.server
             // Decode a byte, moving past it in data and pushing it to the stack
             static bool TryDecodeUInt8(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(data[0]);
+                self.state.PushInteger(data[0]);
                 data = data[1..];
 
                 constStrErrId = -1;
@@ -2530,7 +2530,7 @@ namespace Garnet.server
             // Decode a positive 7-bit value, pushing it to the stack
             static bool TryDecodeTinyUInt(LuaRunner self, byte sigil, out int constStrErrId)
             {
-                self.state.PushNumber(sigil);
+                self.state.PushInteger(sigil);
 
                 constStrErrId = -1;
                 return true;
@@ -2539,7 +2539,7 @@ namespace Garnet.server
             // Decode a ushort, moving past it in data and pushing it to the stack
             static bool TryDecodeUInt16(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadUInt16BigEndian(data));
+                self.state.PushInteger(BinaryPrimitives.ReadUInt16BigEndian(data));
                 data = data[2..];
 
                 constStrErrId = -1;
@@ -2549,7 +2549,7 @@ namespace Garnet.server
             // Decode a uint, moving past it in data and pushing it to the stack
             static bool TryDecodeUInt32(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadUInt32BigEndian(data));
+                self.state.PushInteger(BinaryPrimitives.ReadUInt32BigEndian(data));
                 data = data[4..];
 
                 constStrErrId = -1;
@@ -2559,7 +2559,7 @@ namespace Garnet.server
             // Decode a ulong, moving past it in data and pushing it to the stack
             static bool TryDecodeUInt64(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadUInt64BigEndian(data));
+                self.state.PushWholeAsInteger(BinaryPrimitives.ReadUInt64BigEndian(data));
                 data = data[8..];
 
                 constStrErrId = -1;
@@ -2570,7 +2570,7 @@ namespace Garnet.server
             static bool TryDecodeTinyInt(LuaRunner self, byte sigil, out int constStrErrId)
             {
                 var signExtended = (int)(0xFFFF_FF00 | sigil);
-                self.state.PushNumber(signExtended);
+                self.state.PushInteger(signExtended);
 
                 constStrErrId = -1;
                 return true;
@@ -2579,7 +2579,7 @@ namespace Garnet.server
             // Decode a sbyte, moving past it in data and pushing it to the stack
             static bool TryDecodeInt8(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber((sbyte)data[0]);
+                self.state.PushInteger((sbyte)data[0]);
                 data = data[1..];
 
                 constStrErrId = -1;
@@ -2589,7 +2589,7 @@ namespace Garnet.server
             // Decode a short, moving past it in data and pushing it to the stack
             static bool TryDecodeInt16(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadInt16BigEndian(data));
+                self.state.PushInteger(BinaryPrimitives.ReadInt16BigEndian(data));
                 data = data[2..];
 
                 constStrErrId = -1;
@@ -2599,7 +2599,7 @@ namespace Garnet.server
             // Decode a int, moving past it in data and pushing it to the stack
             static bool TryDecodeInt32(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadInt32BigEndian(data));
+                self.state.PushInteger(BinaryPrimitives.ReadInt32BigEndian(data));
                 data = data[4..];
 
                 constStrErrId = -1;
@@ -2609,7 +2609,7 @@ namespace Garnet.server
             // Decode a long, moving past it in data and pushing it to the stack
             static bool TryDecodeInt64(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadInt64BigEndian(data));
+                self.state.PushWholeAsInteger(BinaryPrimitives.ReadInt64BigEndian(data));
                 data = data[8..];
 
                 constStrErrId = -1;
@@ -2619,7 +2619,7 @@ namespace Garnet.server
             // Decode a float, moving past it in data and pushing it to the stack
             static bool TryDecodeSingle(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadSingleBigEndian(data));
+                self.state.PushWholeAsInteger(BinaryPrimitives.ReadSingleBigEndian(data));
                 data = data[4..];
 
                 constStrErrId = -1;
@@ -2629,7 +2629,7 @@ namespace Garnet.server
             // Decode a double, moving past it in data and pushing it to the stack
             static bool TryDecodeDouble(LuaRunner self, ref ReadOnlySpan<byte> data, out int constStrErrId)
             {
-                self.state.PushNumber(BinaryPrimitives.ReadDoubleBigEndian(data));
+                self.state.PushWholeAsInteger(BinaryPrimitives.ReadDoubleBigEndian(data));
                 data = data[8..];
 
                 constStrErrId = -1;
