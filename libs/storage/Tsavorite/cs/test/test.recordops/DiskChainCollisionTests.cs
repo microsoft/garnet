@@ -268,6 +268,44 @@ namespace Tsavorite.test.Objects
 
         [Test]
         [Category(TsavoriteKVTestCategory), Category(ReadTestCategory), Category(OverflowFieldCategory)]
+        public void ReadKeyMovedToTailByCompaction([Values] ValueKind valueKind, [Values] bool overflowKeys)
+        {
+            var functions = new CollisionFunctions();
+            using var session = store.NewSession<TestSpanByteKey, PinnedSpanByte, CollisionOutput, Empty, CollisionFunctions>(functions);
+            var bContext = session.BasicContext;
+
+            var keyA = MakeKey(1, overflowKeys);
+            var keyB = MakeKey(2, overflowKeys);
+            Upsert(bContext, keyA, 1, valueKind);
+            Upsert(bContext, keyB, 2, valueKind);
+            store.Log.FlushAndEvict(wait: true);
+
+            // The read of A goes pending to B's record. While it is pending, compaction copies both records to the tail, so A is found in memory.
+            PinnedSpanByte input = default;
+            CollisionOutput output = default;
+            var status = bContext.Read(TestSpanByteKey.FromArray(keyA), ref input, ref output);
+            ClassicAssert.IsTrue(status.IsPending, $"Expected a pending read from disk; {status}");
+            using (var compactSession = store.NewSession<TestSpanByteKey, PinnedSpanByte, CollisionOutput, Empty, CollisionFunctions>(new CollisionFunctions()))
+                _ = compactSession.Compact(store.Log.TailAddress, CompactionType.Lookup);
+            disposals.Clear();
+
+            _ = bContext.CompletePendingWithOutputs(out var completedOutputs, wait: true);
+            (status, output) = GetSinglePendingResult(completedOutputs);
+            ClassicAssert.IsTrue(status.Found, $"Expected Found; {status}");
+            CollectionAssert.AreEqual(MakeValue(1, valueKind), output.value, "Value mismatch");
+            ClassicAssert.AreEqual(1, functions.completionCount, "Expected one ReadCompletionCallback");
+            CollectionAssert.AreEqual(keyA, functions.completionRecordKey, "ReadCompletionCallback received a record with the wrong key");
+            CollectionAssert.DoesNotContain(disposals.objectValues, 1 * 1000, "The in-memory record's value object was disposed");
+
+            // A is still intact in memory.
+            output = default;
+            status = bContext.Read(TestSpanByteKey.FromArray(keyA), ref input, ref output);
+            ClassicAssert.IsTrue(status.Found, $"Expected Found in memory; {status}");
+            CollectionAssert.AreEqual(MakeValue(1, valueKind), output.value, "Value mismatch");
+        }
+
+        [Test]
+        [Category(TsavoriteKVTestCategory), Category(ReadTestCategory), Category(OverflowFieldCategory)]
         public void OnDisposeDiskRecordReceivesMismatchedOverflowKeyRecord([Values] ValueKind valueKind, [Values] bool keyExists)
         {
             using var session = store.NewSession<TestSpanByteKey, PinnedSpanByte, CollisionOutput, Empty, CollisionFunctions>(new CollisionFunctions());
