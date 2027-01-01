@@ -46,7 +46,7 @@ namespace Tsavorite.test
         [Category("Smoke")]
         public void CommittedLogIsWrittenThroughWithUring()
         {
-            if (!NativeStorageDevice.GetAvailableBackends().uringAvailable)
+            if (!DeviceTests.s_uringWorks)
                 Assert.Ignore("io_uring does not work on this host");
             AssertWriteThrough(DeviceType.Native, NativeStorageDevice.IoBackend.Uring, deleteOnClose: false, expected: true);
         }

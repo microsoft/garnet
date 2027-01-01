@@ -1079,7 +1079,7 @@ namespace Tsavorite.test
         // One-time probe: does the loaded native library AND the host kernel support a real io_uring
         // submission? (GetAvailableBackends reports only library capability, not kernel support, so
         // we also drive one real submit.) Cached so the probe runs at most once per test process.
-        static readonly bool s_uringWorks = ProbeUringWorks();
+        internal static readonly bool s_uringWorks = ProbeUringWorks();
 
         static unsafe bool ProbeUringWorks()
         {
