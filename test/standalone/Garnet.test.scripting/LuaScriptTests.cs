@@ -2271,7 +2271,8 @@ return count";
 
                     // Extra args are allowed, but ignored
 
-                    for (var shift = 0; shift < 16; shift++)
+                    // Only the low 5 bits of the count are used, as C# does for an int
+                    for (var shift = -1; shift <= 33; shift++)
                     {
                         const int Value = 0x1234_5678;
 
@@ -2279,6 +2280,18 @@ return count";
                         var actual = (int)db.ScriptEvaluate($"return bit.{op.Name}({Value}, {shift})");
 
                         ClassicAssert.AreEqual(expected, actual, $"Incorrect value for bit.{op.Name}({Value}, {shift})");
+                    }
+
+                    // Like the value, a fractional count is rounded before it is masked
+                    (string Count, int Shift)[] fractional = [("1.5", 2), ("-1.5", 30), ("31.5", 0)];
+                    foreach (var (count, shift) in fractional)
+                    {
+                        const int Value = 0x1234_5678;
+
+                        var expected = op.Op(Value, shift);
+                        var actual = (int)db.ScriptEvaluate($"return bit.{op.Name}({Value}, {count})");
+
+                        ClassicAssert.AreEqual(expected, actual, $"Incorrect value for bit.{op.Name}({Value}, {count})");
                     }
                 }
             }
