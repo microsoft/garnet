@@ -31,6 +31,8 @@ namespace Garnet
         /// </summary>
         internal const string RedisProtocolVersion = "7.4.3";
 
+        private const string ExternalModulesNotSupportedMessage = "This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.";
+
         static readonly string version = GetVersion();
         static string GetVersion()
         {
@@ -99,7 +101,8 @@ namespace Garnet
                 throw new GarnetException("Encountered an error when initializing Garnet server. Please see log messages above for more details.");
             }
 
-            ValidateModuleLoading(serverSettings.LoadModuleCS);
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled && serverSettings.LoadModuleCS?.Any() == true)
+                throw new PlatformNotSupportedException(ExternalModulesNotSupportedMessage);
 
             if (loggerFactory == null)
             {
@@ -150,7 +153,8 @@ namespace Garnet
         /// <param name="cleanupDir">Whether to clean up data folders on dispose</param>
         public GarnetServer(GarnetServerOptions opts, ILoggerFactory loggerFactory = null, IGarnetServer[] servers = null, bool cleanupDir = false)
         {
-            ValidateModuleLoading(opts.LoadModuleCS);
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled && opts.LoadModuleCS?.Any() == true)
+                throw new PlatformNotSupportedException(ExternalModulesNotSupportedMessage);
 
             this.servers = servers;
             this.opts = opts;
@@ -447,12 +451,6 @@ namespace Garnet
             var aof = CreateAOF(dbId);
 
             return new GarnetDatabase(dbId, store, kvSettings, storeEpoch, stateMachineDriver, sizeTracker, aof, serverOptions.AdjustedIndexMaxCacheLines == 0, vectorManager, rangeIndexManager);
-        }
-
-        private static void ValidateModuleLoading(IEnumerable<string> modules)
-        {
-            if (!ModuleUtils.IsExternalModuleLoadingEnabled && modules?.Any() == true)
-                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
         }
 
         private void LoadModules(CustomCommandManager customCommandManager)
