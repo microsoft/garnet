@@ -1085,7 +1085,8 @@ namespace Garnet.server
             }
 
             var x = LuaNumberToBitValue(state.CheckNumber(2));
-            var n = ((int)state.CheckNumber(3)) & 0b1111;
+            // Values are 32 bits wide, so only the low 5 bits of the count are used
+            var n = LuaNumberToBitValue(state.CheckNumber(3)) & 0b1_1111;
 
             var shiftRes =
                 bitop switch

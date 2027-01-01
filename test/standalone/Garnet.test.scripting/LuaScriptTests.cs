@@ -2271,7 +2271,8 @@ return count";
 
                     // Extra args are allowed, but ignored
 
-                    for (var shift = 0; shift < 16; shift++)
+                    // Only the low 5 bits of the count are used, as C# does for an int
+                    for (var shift = -1; shift <= 33; shift++)
                     {
                         const int Value = 0x1234_5678;
 
