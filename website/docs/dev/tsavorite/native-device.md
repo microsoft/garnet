@@ -274,6 +274,7 @@ Rules for anyone changing this code:
 7. Deferred submissions are retried after every reap pass, a reap pass returns after at most 1,024 completions (`kMaxReapEventsPerRun`, in `file_linux.cc`) even when more are ready, and a drainer polls its rings while any is deferred.
 8. `Status::Pending` from the file layer means that nothing was submitted.
 9. Code that runs in an IO completion callback must not wait for IO progress on the same device, such as a later completion, a slot or ring room: on Linux it runs on a drainer.
+10. A completed write is durable, because log commits and checkpoints report success on completion. Segment files are opened with `O_DSYNC` as well as `O_DIRECT`, which alone leaves the block allocation and file size in memory and the data possibly in the disk's volatile cache. Files that are deleted on close are never recovered from, so they skip `O_DSYNC`.
 
 ## Defaults
 
