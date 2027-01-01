@@ -235,6 +235,26 @@ namespace Garnet.server
         }
 
         /// <summary>
+        /// Pushes a number for a script, as an integer if it is whole.
+        /// Redis scripts run on Lua 5.1, where 5 is always formatted as "5", but Lua 5.4 formats the float 5 as "5.0".
+        /// From 1e14 on, both versions format floats like "1e+14", so those are left as they are.
+        /// </summary>
+        internal void PushWholeAsInteger(double number)
+        {
+            var isWhole = Math.Abs(number) < 1e14 && Math.Floor(number) == number;
+
+            // An integer cannot hold negative zero
+            if (isWhole && !(number == 0 && double.IsNegative(number)))
+            {
+                PushInteger((long)number);
+            }
+            else
+            {
+                PushNumber(number);
+            }
+        }
+
+        /// <summary>
         /// This should be used for all PushInteger calls into Lua.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]

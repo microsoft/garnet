@@ -931,7 +931,7 @@ namespace Garnet.server
                     result = l;
                 }
 
-                self.state.PushNumber(result);
+                self.state.PushWholeAsInteger(result);
                 decodedCount++;
 
                 constStrErrId = -1;
@@ -960,7 +960,7 @@ namespace Garnet.server
                 }
 
 
-                self.state.PushNumber((double)value);
+                self.state.PushWholeAsInteger((double)value);
                 decodedCount++;
 
                 constStrErrId = -1;
@@ -989,7 +989,7 @@ namespace Garnet.server
                 }
 
 
-                self.state.PushNumber(value);
+                self.state.PushWholeAsInteger(value);
                 decodedCount++;
 
                 constStrErrId = -1;
@@ -1127,7 +1127,7 @@ namespace Garnet.server
                     totalSize += size;
                 }
 
-                state.PushNumber(totalSize);
+                state.PushInteger(totalSize);
                 return 1;
             }
             finally
