@@ -65,6 +65,25 @@ do { \
 #define DCHECK_ALIGNMENT(o, l, b) do {} while(0)
 #endif
 
+namespace {
+/// open(2) flags for a segment file.
+///
+/// O_DIRECT only bypasses the page cache. A completed O_DIRECT write can still be lost on power failure, because the block
+/// allocation and file size that make it reachable are in memory until the file system commits them, and the data may be in
+/// the disk's volatile cache. O_DSYNC makes each write complete only once both are durable, which is what the callers'
+/// completion callbacks (log commit, checkpoint) take a completion to mean. Files deleted on close have nothing to recover.
+int GetOpenFlags(const FileOptions& options) {
+  int flags = 0;
+  if(options.unbuffered) {
+    flags |= O_DIRECT;
+  }
+  if(!options.delete_on_close) {
+    flags |= O_DSYNC;
+  }
+  return flags;
+}
+} // anonymous namespace
+
 Status File::Open(int flags, FileCreateDisposition create_disposition, bool* exists) {
   if(exists) {
     *exists = false;
@@ -340,10 +359,7 @@ int QueueIoHandler::Wake(int idx) {
 
 Status QueueFile::Open(FileCreateDisposition create_disposition, const FileOptions& options,
                        QueueIoHandler* handler, bool* exists) {
-  int flags = 0;
-  if(options.unbuffered) {
-    flags |= O_DIRECT;
-  }
+  int flags = GetOpenFlags(options);
   RETURN_NOT_OK(File::Open(flags, create_disposition, exists));
   if(exists && !*exists) {
     return Status::Ok;
@@ -696,10 +712,7 @@ int UringIoHandler::Wake(int idx) {
 
 Status UringFile::Open(FileCreateDisposition create_disposition, const FileOptions& options,
                        UringIoHandler* handler, bool* exists) {
-  int flags = 0;
-  if(options.unbuffered) {
-    flags |= O_DIRECT;
-  }
+  int flags = GetOpenFlags(options);
   RETURN_NOT_OK(File::Open(flags, create_disposition, exists));
   if(exists && !*exists) {
     return Status::Ok;

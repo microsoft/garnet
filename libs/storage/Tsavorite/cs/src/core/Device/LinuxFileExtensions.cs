@@ -67,10 +67,10 @@ namespace Tsavorite.core
         /// <param name="path">File system path.</param>
         /// <param name="access">Access mode: Read, Write or ReadWrite.</param>
         /// <param name="createIfMissing">When true, opens with O_CREAT (mode 0644). When false, the file must already exist.</param>
-        /// <param name="dsync">When true, adds O_DSYNC. Most O_DIRECT writes are already on
-        /// the platter on completion so this is normally unnecessary; provided as an opt-in
-        /// for callers that use <see cref="FileOptions.WriteThrough"/> on the managed file
-        /// APIs and want the equivalent fsync-on-write semantics here.</param>
+        /// <param name="dsync">When true, adds O_DSYNC, so that a write completes only once its data and the metadata needed to
+        /// read it back (block allocation, file size) are durable. O_DIRECT alone guarantees neither: the metadata waits for the
+        /// file system's next journal commit, and the data may be in the disk's volatile cache. This is the counterpart of
+        /// <see cref="FileOptions.WriteThrough"/> in the managed file APIs.</param>
         /// <returns>An owning SafeFileHandle. Throws <see cref="IOException"/> if open fails.</returns>
         public static SafeFileHandle OpenDirect(string path, FileAccess access, bool createIfMissing, bool dsync = false)
         {

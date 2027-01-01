@@ -488,7 +488,10 @@ namespace Tsavorite.core
 
             try
             {
-                handle = LinuxFileExtensions.OpenDirect(GetSegmentName(segmentId), access == FileAccess.Read ? FileAccess.Read : FileAccess.ReadWrite, createIfMissing);
+                // dsync stands in for the FileOptions.WriteThrough of the File.OpenHandle path: without it a completed write can
+                // be lost on power failure. Files deleted on close have nothing to recover.
+                handle = LinuxFileExtensions.OpenDirect(GetSegmentName(segmentId), access == FileAccess.Read ? FileAccess.Read : FileAccess.ReadWrite, createIfMissing,
+                    dsync: access == FileAccess.Write && !deleteOnClose);
                 return true;
             }
             catch (IOException ex)
