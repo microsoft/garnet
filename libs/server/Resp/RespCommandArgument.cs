@@ -6,6 +6,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Garnet.common;
 
 namespace Garnet.server
@@ -395,7 +396,8 @@ namespace Garnet.server
 
                                                 while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                                                 {
-                                                    var item = JsonSerializer.Deserialize<RespCommandArgumentBase>(ref reader, options);
+                                                    var item = JsonSerializer.Deserialize(ref reader,
+                                                        (JsonTypeInfo<RespCommandArgumentBase>)options.GetTypeInfo(typeof(RespCommandArgumentBase)));
                                                     args.Add(item);
                                                 }
 
@@ -445,7 +447,8 @@ namespace Garnet.server
                         writer.WriteStartArray();
                         foreach (var arg in containerArg.Arguments)
                         {
-                            JsonSerializer.Serialize(writer, arg, options);
+                            JsonSerializer.Serialize(writer, arg,
+                                (JsonTypeInfo<RespCommandArgumentBase>)options.GetTypeInfo(typeof(RespCommandArgumentBase)));
                         }
                         writer.WriteEndArray();
                     }

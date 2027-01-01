@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
+using System.Diagnostics.CodeAnalysis;
 using System.Linq;
 
 namespace Garnet.common
@@ -42,7 +43,7 @@ namespace Garnet.common
         /// </summary>
         /// <typeparam name="T">Enum type</typeparam>
         /// <returns>A dictionary mapping between the enum's string value to its description</returns>
-        public static IDictionary<string, string> GetEnumNameToDescription<T>() where T : Enum
+        public static IDictionary<string, string> GetEnumNameToDescription<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields)] T>() where T : Enum
         {
             // Check if mapping is already in the cache. If not, add it to the cache.
             if (!EnumNameToDescriptionCache.ContainsKey(typeof(T)))
@@ -60,7 +61,7 @@ namespace Garnet.common
         /// <typeparam name="T">Enum type</typeparam>
         /// <param name="value">Enum value</param>
         /// <returns>Array of descriptions</returns>
-        public static string[] GetEnumDescriptions<T>(T value) where T : Enum
+        public static string[] GetEnumDescriptions<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields)] T>(T value) where T : Enum
         {
             var nameToDesc = GetEnumNameToDescription<T>();
             return [.. value.ToString().Split(',').Select(f => nameToDesc.ContainsKey(f.Trim()) ? nameToDesc[f.Trim()] : f)];
@@ -73,7 +74,7 @@ namespace Garnet.common
         /// <param name="strVal">Enum description</param>
         /// <param name="vals">Enum values</param>
         /// <returns>True if matched more than one value successfully</returns>
-        public static bool TryParseEnumsFromDescription<T>(string strVal, out IEnumerable<T> vals) where T : struct, Enum
+        public static bool TryParseEnumsFromDescription<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields)] T>(string strVal, out IEnumerable<T> vals) where T : struct, Enum
         {
             vals = new List<T>();
 
@@ -102,7 +103,7 @@ namespace Garnet.common
         /// <param name="strVal">Enum description</param>
         /// <param name="val">Enum value</param>
         /// <returns>True if successful</returns>
-        public static bool TryParseEnumFromDescription<T>(string strVal, out T val) where T : struct, Enum
+        public static bool TryParseEnumFromDescription<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields)] T>(string strVal, out T val) where T : struct, Enum
         {
             var isSuccessful = TryParseEnumsFromDescription(strVal, out IEnumerable<T> vals);
             val = isSuccessful ? vals.First() : default;
@@ -110,7 +111,7 @@ namespace Garnet.common
         }
 
 
-        private static void AddTypeToCache<T>()
+        private static void AddTypeToCache<[DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicFields)] T>()
         {
             var valToDesc = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             var descToVals = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);

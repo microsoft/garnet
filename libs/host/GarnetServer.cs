@@ -8,6 +8,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -449,6 +450,13 @@ namespace Garnet
         {
             if (opts.LoadModuleCS == null)
                 return;
+
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                if (opts.LoadModuleCS.Any())
+                    throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
+                return;
+            }
 
             foreach (var moduleCS in opts.LoadModuleCS)
             {

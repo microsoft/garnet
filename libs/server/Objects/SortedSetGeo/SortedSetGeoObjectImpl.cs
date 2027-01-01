@@ -254,7 +254,7 @@ namespace Garnet.server
                     innerArrayLength++;
                 }
 
-                var q = responseData.AsQueryable();
+                IEnumerable<GeoSearchData> q = responseData;
                 switch (opts.sort)
                 {
                     case GeoOrder.Descending:

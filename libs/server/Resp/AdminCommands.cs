@@ -411,6 +411,9 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.REGISTERCS, "enable-module-command");
             }
 
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+                return AbortWithErrorMessage(CmdStrings.RESP_ERR_DYNAMIC_CODE_UNSUPPORTED);
+
             var readPathsOnly = false;
             var optionalParamsRead = 0;
 
@@ -581,6 +584,9 @@ namespace Garnet.server
                 return AbortWithWrongNumberOfArguments($"{RespCommand.MODULE}|{Encoding.ASCII.GetString(CmdStrings.LOADCS)}");
             if (!CanRunModule())
                 return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.MODULE, "enable-module-command");
+
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+                return AbortWithErrorMessage(CmdStrings.RESP_ERR_DYNAMIC_CODE_UNSUPPORTED);
 
             // Read path to module file and module args
             var modulePath = parseState.GetArgSliceByRef(0).ToString();
