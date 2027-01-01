@@ -1,4 +1,4 @@
-﻿// Copyright (c) Microsoft Corporation.
+// Copyright (c) Microsoft Corporation.
 // The code is based on, not copied from, the Lua functions below.
 // Licensed under the MIT license.
 
@@ -539,26 +539,6 @@ namespace Garnet.server
                             break;
                         }
                     case 'i':
-                        {
-                            var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
-                            if (!allocSuccess)
-                            {
-                                constStrRegisteryIndex = self.constStrs.OutOfMemory;
-                                return false;
-                            }
-
-                            if (h.Endian == (int)Endian.BIG)
-                            {
-                                BinaryPrimitives.WriteInt32BigEndian(into[0..], (int)value);
-                            }
-                            else
-                            {
-                                BinaryPrimitives.WriteInt32LittleEndian(into[0..], (int)value);
-                            }
-
-                            self.scratchBufferBuilder.MoveOffset(size);
-                            break;
-                        }
                     case 'I':
                         {
                             var into = self.scratchBufferBuilder.TryViewRemainingArgSlice(out var allocSuccess, size).Span;
@@ -568,13 +548,22 @@ namespace Garnet.server
                                 return false;
                             }
 
+                            var uval = (ulong)value;
                             if (h.Endian == (int)Endian.BIG)
                             {
-                                BinaryPrimitives.WriteUInt32BigEndian(into[0..], (uint)value);
+                                for (var i = size - 1; i >= 0; i--)
+                                {
+                                    into[i] = (byte)(uval & 0xFF);
+                                    uval >>= 8;
+                                }
                             }
                             else
                             {
-                                BinaryPrimitives.WriteUInt32LittleEndian(into[0..], (uint)value);
+                                for (var i = 0; i < size; i++)
+                                {
+                                    into[i] = (byte)(uval & 0xFF);
+                                    uval >>= 8;
+                                }
                             }
 
                             self.scratchBufferBuilder.MoveOffset(size);
