@@ -2301,6 +2301,9 @@ return count";
         [TestCase("cmsgpack.unpack(cmsgpack.pack(-200))", "-200")]
         [TestCase("cmsgpack.unpack(cmsgpack.pack(-70000))", "-70000")]
         [TestCase("cmsgpack.unpack(cmsgpack.pack(-4294967296))", "-4294967296")]
+        // pack writes whole numbers as integers, so these are 5 as a float32 and as a float64
+        [TestCase("cmsgpack.unpack('\\202\\64\\160\\0\\0')", "5")]
+        [TestCase("cmsgpack.unpack('\\203\\64\\20\\0\\0\\0\\0\\0\\0')", "5")]
         [TestCase("struct.unpack('b', struct.pack('b', -5))", "-5")]
         [TestCase("struct.unpack('L', struct.pack('L', 5))", "5")]
         [TestCase("struct.unpack('f', struct.pack('f', 5))", "5")]
