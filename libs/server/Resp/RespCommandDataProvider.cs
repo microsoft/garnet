@@ -6,7 +6,6 @@ using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.IO;
 using System.Linq;
-using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -125,8 +124,8 @@ namespace Garnet.server
                 TypeInfoResolver = RespCommandJsonContext.Default
             };
 
-            // Preserve the open generic provider for third-party models on reflection-enabled runtimes.
-            if (RuntimeFeature.IsDynamicCodeSupported && JsonSerializer.IsReflectionEnabledByDefault &&
+            // JSON reflection can be available even when the runtime cannot generate code.
+            if (JsonSerializer.IsReflectionEnabledByDefault &&
                 typeof(TData) != typeof(RespCommandsInfo) && typeof(TData) != typeof(RespCommandDocs))
             {
                 options.TypeInfoResolver = new DefaultJsonTypeInfoResolver();

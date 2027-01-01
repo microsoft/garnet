@@ -100,6 +100,8 @@ namespace Garnet
                 throw new GarnetException("Encountered an error when initializing Garnet server. Please see log messages above for more details.");
             }
 
+            ValidateModuleLoading(serverSettings.LoadModuleCS);
+
             if (loggerFactory == null)
             {
                 // If the main logger factory is created by GarnetServer, it should be disposed when GarnetServer is disposed
@@ -149,6 +151,8 @@ namespace Garnet
         /// <param name="cleanupDir">Whether to clean up data folders on dispose</param>
         public GarnetServer(GarnetServerOptions opts, ILoggerFactory loggerFactory = null, IGarnetServer[] servers = null, bool cleanupDir = false)
         {
+            ValidateModuleLoading(opts.LoadModuleCS);
+
             this.servers = servers;
             this.opts = opts;
             this.loggerFactory = loggerFactory;
@@ -446,17 +450,16 @@ namespace Garnet
             return new GarnetDatabase(dbId, store, kvSettings, storeEpoch, stateMachineDriver, sizeTracker, aof, serverOptions.AdjustedIndexMaxCacheLines == 0, vectorManager, rangeIndexManager);
         }
 
+        private static void ValidateModuleLoading(IEnumerable<string> modules)
+        {
+            if (!RuntimeFeature.IsDynamicCodeSupported && modules?.Any() == true)
+                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
+        }
+
         private void LoadModules(CustomCommandManager customCommandManager)
         {
-            if (opts.LoadModuleCS == null)
+            if (!RuntimeFeature.IsDynamicCodeSupported || opts.LoadModuleCS == null)
                 return;
-
-            if (!RuntimeFeature.IsDynamicCodeSupported)
-            {
-                if (opts.LoadModuleCS.Any())
-                    throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
-                return;
-            }
 
             foreach (var moduleCS in opts.LoadModuleCS)
             {

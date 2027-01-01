@@ -5,6 +5,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Text.Json;
 using Garnet.common;
 using Garnet.server;
 using NUnit.Framework;
@@ -40,6 +41,33 @@ namespace Garnet.test
             Assert.That(copy["cluster"].SubCommands.Single(c => c.Name == "CLUSTER|NODES").Parent,
                 Is.SameAs(copy["CLUSTER"]));
             return copy;
+        }
+
+        sealed class CustomCommand : IRespCommandData<CustomCommand>
+        {
+            public RespCommand Command { get; init; }
+            public string Name { get; init; }
+            public CustomCommand[] SubCommands { get; init; }
+            public CustomCommand Parent { get; set; }
+        }
+
+        [Test]
+        public void CustomMetadataUsesJsonReflectionWhenAvailable()
+        {
+            if (!JsonSerializer.IsReflectionEnabledByDefault)
+                Assert.Ignore("Custom command models require JSON reflection.");
+
+            var provider = RespCommandsDataProviderFactory.GetRespCommandsDataProvider<CustomCommand>();
+            var stream = new InMemoryStream();
+            var commands = new Dictionary<string, CustomCommand>
+            {
+                ["custom"] = new() { Name = "custom", Command = RespCommand.GET }
+            };
+
+            Assert.That(provider.TryExportRespCommandsData("commands", stream, commands), Is.True);
+            Assert.That(Encoding.ASCII.GetString(stream.Data), Does.Contain("\"Command\": \"GET\""));
+            Assert.That(provider.TryImportRespCommandsData("commands", stream, out var copy), Is.True);
+            Assert.That(copy["custom"].Command, Is.EqualTo(RespCommand.GET));
         }
 
         [Test]

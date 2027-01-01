@@ -1,8 +1,10 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
+using System;
 using System.IO;
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -460,11 +462,21 @@ namespace Garnet.test
             File.Copy(noOpModulePath, spaceModulePath, overwrite: true);
             ClassicAssert.IsTrue(spaceModulePath.Contains(' '));
 
-            using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
+            var logDir = Path.Combine(TestUtils.MethodTestDir, "store");
+            GarnetServer CreateServer() => TestUtils.CreateGarnetServer(logDir,
                 disablePubSub: true,
                 extensionBinPaths: [spaceDir, binPath],
                 extensionAllowUnsignedAssemblies: true,
                 loadModulePaths: [$"\"{spaceModulePath}\""]);
+
+            if (!RuntimeFeature.IsDynamicCodeSupported)
+            {
+                Assert.Throws<PlatformNotSupportedException>(() => { using var unexpected = CreateServer(); });
+                Assert.That(Directory.Exists(logDir), Is.False);
+                return;
+            }
+
+            using var server = CreateServer();
             server.Start();
 
             using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
