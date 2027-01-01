@@ -8,7 +8,6 @@ using System.IO;
 using System.Linq;
 using System.Net.Sockets;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -452,13 +451,13 @@ namespace Garnet
 
         private static void ValidateModuleLoading(IEnumerable<string> modules)
         {
-            if (!RuntimeFeature.IsDynamicCodeSupported && modules?.Any() == true)
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled && modules?.Any() == true)
                 throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
         }
 
         private void LoadModules(CustomCommandManager customCommandManager)
         {
-            if (!RuntimeFeature.IsDynamicCodeSupported || opts.LoadModuleCS == null)
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled || opts.LoadModuleCS == null)
                 return;
 
             foreach (var moduleCS in opts.LoadModuleCS)

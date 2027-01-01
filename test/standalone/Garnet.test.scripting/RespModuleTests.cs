@@ -4,7 +4,6 @@
 using System;
 using System.IO;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
@@ -449,33 +448,28 @@ namespace Garnet.test
             ClassicAssert.AreEqual(err, ex.Message);
         }
 
-        [Test]
-        public void TestModuleLoadUsingLoadModuleCSWithSpaceInPath()
+        [TestCase("")]
+        [TestCase(" arg0 arg1")]
+        public void TestModuleLoadUsingLoadModuleCSWithSpaceInPath(string arguments)
         {
-            // Reproduces issue #1951: a quoted module path containing spaces must load correctly via --loadmodulecs.
-            var noOpModulePath = Path.Join(binPath, "NoOpModule.dll");
-
-            // Copy the module into a directory (and file) whose names contain spaces.
-            var spaceDir = Path.Combine(TestUtils.MethodTestDir, "Garnet Modules");
-            Directory.CreateDirectory(spaceDir);
-            var spaceModulePath = Path.Combine(spaceDir, "No Op Module.dll");
-            File.Copy(noOpModulePath, spaceModulePath, overwrite: true);
-            ClassicAssert.IsTrue(spaceModulePath.Contains(' '));
-
             var logDir = Path.Combine(TestUtils.MethodTestDir, "store");
+            var spaceDir = Path.Combine(TestUtils.MethodTestDir, "Garnet Modules");
+            var modulePath = Path.Combine(spaceDir, "No Op Module.dll");
             GarnetServer CreateServer() => TestUtils.CreateGarnetServer(logDir,
                 disablePubSub: true,
                 extensionBinPaths: [spaceDir, binPath],
                 extensionAllowUnsignedAssemblies: true,
-                loadModulePaths: [$"\"{spaceModulePath}\""]);
+                loadModulePaths: [$"\"{modulePath}\"{arguments}"]);
 
-            if (!RuntimeFeature.IsDynamicCodeSupported)
+            if (!Garnet.server.ModuleUtils.IsExternalModuleLoadingEnabled)
             {
                 Assert.Throws<PlatformNotSupportedException>(() => { using var unexpected = CreateServer(); });
                 Assert.That(Directory.Exists(logDir), Is.False);
                 return;
             }
 
+            Directory.CreateDirectory(spaceDir);
+            File.Copy(Path.Join(binPath, "NoOpModule.dll"), modulePath, overwrite: true);
             using var server = CreateServer();
             server.Start();
 
@@ -489,34 +483,6 @@ namespace Garnet.test
             ClassicAssert.AreEqual("OK", (string)retValue);
 
             retValue = db.Execute("NoOpModule.NOOPPROC");
-            ClassicAssert.AreEqual("OK", (string)retValue);
-        }
-
-        [Test]
-        public void TestModuleLoadUsingLoadModuleCSWithSpaceInPathAndArgs()
-        {
-            // A quoted module path containing spaces, followed by arguments, must load correctly (issue #1951).
-            var noOpModulePath = Path.Join(binPath, "NoOpModule.dll");
-
-            var spaceDir = Path.Combine(TestUtils.MethodTestDir, "Garnet Modules");
-            Directory.CreateDirectory(spaceDir);
-            var spaceModulePath = Path.Combine(spaceDir, "No Op Module.dll");
-            File.Copy(noOpModulePath, spaceModulePath, overwrite: true);
-
-            using var server = TestUtils.CreateGarnetServer(TestUtils.MethodTestDir,
-                disablePubSub: true,
-                extensionBinPaths: [spaceDir, binPath],
-                extensionAllowUnsignedAssemblies: true,
-                loadModulePaths: [$"\"{spaceModulePath}\" arg0 arg1"]);
-            server.Start();
-
-            using var redis = ConnectionMultiplexer.Connect(TestUtils.GetConfig());
-            var db = redis.GetDatabase(0);
-
-            var key = "mykey";
-            db.StringSet(key, "myval");
-
-            var retValue = db.Execute("NoOpModule.NOOPCMDREAD", key);
             ClassicAssert.AreEqual("OK", (string)retValue);
         }
     }

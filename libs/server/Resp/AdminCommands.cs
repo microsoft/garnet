@@ -411,7 +411,7 @@ namespace Garnet.server
                 return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.REGISTERCS, "enable-module-command");
             }
 
-            if (!RuntimeFeature.IsDynamicCodeSupported)
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled)
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_DYNAMIC_CODE_UNSUPPORTED);
 
             var readPathsOnly = false;
@@ -585,7 +585,7 @@ namespace Garnet.server
             if (!CanRunModule())
                 return AbortWithErrorMessage(CmdStrings.GenericErrCommandDisallowedWithOption, RespCommand.MODULE, "enable-module-command");
 
-            if (!RuntimeFeature.IsDynamicCodeSupported)
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled)
                 return AbortWithErrorMessage(CmdStrings.RESP_ERR_DYNAMIC_CODE_UNSUPPORTED);
 
             // Read path to module file and module args

@@ -8,7 +8,6 @@ using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection;
-using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -525,11 +524,13 @@ namespace Tsavorite.core
         /// when it is available. Falls back to the raw relative path if none of these exist, so
         /// dlopen's error message surfaces as before.
         /// </summary>
+        [UnconditionalSuppressMessage("SingleFile", "IL3000",
+            Justification = "Bundled assemblies have an empty Location, so the search continues with AppContext.BaseDirectory.")]
         static string ResolveNativeLibraryPath(Assembly assembly, string relativePath)
         {
             string[] searchRoots =
             [
-                GetAssemblyDirectory(assembly),
+                Path.GetDirectoryName(assembly?.Location),
                 AppContext.BaseDirectory,
                 TryGetCurrentDirectory(),
             ];
@@ -544,11 +545,6 @@ namespace Tsavorite.core
             }
 
             return relativePath;
-
-            [UnconditionalSuppressMessage("SingleFile", "IL3000",
-                Justification = "Bundled assemblies have an empty Location, so the search continues with AppContext.BaseDirectory.")]
-            static string GetAssemblyDirectory(Assembly assembly)
-                => RuntimeFeature.IsDynamicCodeSupported ? Path.GetDirectoryName(assembly?.Location) : null;
         }
 
         /// <summary>

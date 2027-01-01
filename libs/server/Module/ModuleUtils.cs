@@ -3,6 +3,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -15,6 +16,14 @@ namespace Garnet.server
 {
     public class ModuleUtils
     {
+        /// <summary>
+        /// Whether the external managed module loader is included in this build.
+        /// </summary>
+        // Native AOT folds this switch at publish time. On CoreCLR, disabling
+        // runtime code generation still allows loading precompiled assemblies.
+        [FeatureSwitchDefinition("System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported")]
+        public static bool IsExternalModuleLoadingEnabled => true;
+
         /// <summary>
         /// Parses a single module specification (as provided to the <c>--loadmodulecs</c> option) into its
         /// module path and optional arguments. The specification has the form
