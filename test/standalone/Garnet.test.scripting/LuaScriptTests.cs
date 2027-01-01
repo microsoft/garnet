@@ -2281,6 +2281,18 @@ return count";
 
                         ClassicAssert.AreEqual(expected, actual, $"Incorrect value for bit.{op.Name}({Value}, {shift})");
                     }
+
+                    // Like the value, a fractional count is rounded before it is masked
+                    (string Count, int Shift)[] fractional = [("1.5", 2), ("-1.5", 30), ("31.5", 0)];
+                    foreach (var (count, shift) in fractional)
+                    {
+                        const int Value = 0x1234_5678;
+
+                        var expected = op.Op(Value, shift);
+                        var actual = (int)db.ScriptEvaluate($"return bit.{op.Name}({Value}, {count})");
+
+                        ClassicAssert.AreEqual(expected, actual, $"Incorrect value for bit.{op.Name}({Value}, {count})");
+                    }
                 }
             }
         }
