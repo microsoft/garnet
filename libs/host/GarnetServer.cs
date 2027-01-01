@@ -99,6 +99,9 @@ namespace Garnet
                 throw new GarnetException("Encountered an error when initializing Garnet server. Please see log messages above for more details.");
             }
 
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled && serverSettings.LoadModuleCS?.Any() == true)
+                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
+
             if (loggerFactory == null)
             {
                 // If the main logger factory is created by GarnetServer, it should be disposed when GarnetServer is disposed
@@ -148,6 +151,9 @@ namespace Garnet
         /// <param name="cleanupDir">Whether to clean up data folders on dispose</param>
         public GarnetServer(GarnetServerOptions opts, ILoggerFactory loggerFactory = null, IGarnetServer[] servers = null, bool cleanupDir = false)
         {
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled && opts.LoadModuleCS?.Any() == true)
+                throw new PlatformNotSupportedException("This runtime cannot load external managed modules. Register compiled modules using Register.NewModule instead.");
+
             this.servers = servers;
             this.opts = opts;
             this.loggerFactory = loggerFactory;
@@ -447,7 +453,7 @@ namespace Garnet
 
         private void LoadModules(CustomCommandManager customCommandManager)
         {
-            if (opts.LoadModuleCS == null)
+            if (!ModuleUtils.IsExternalModuleLoadingEnabled || opts.LoadModuleCS == null)
                 return;
 
             foreach (var moduleCS in opts.LoadModuleCS)

@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using Garnet.common;
 using Microsoft.Extensions.Logging;
 using JsonSerializer = System.Text.Json.JsonSerializer;
@@ -95,27 +96,43 @@ namespace Garnet.server
         }
     }
 
+    [JsonSourceGenerationOptions(GenerationMode = JsonSourceGenerationMode.Metadata, UseStringEnumConverter = true)]
+    [JsonSerializable(typeof(RespCommandsInfo[]))]
+    [JsonSerializable(typeof(RespCommandDocs[]))]
+    internal partial class RespCommandJsonContext : JsonSerializerContext { }
+
     /// <summary>
     /// Default commands data provider (JSON serialized array of data objects)
     /// </summary>
     internal class DefaultRespCommandsDataProvider<TData> : IRespCommandsDataProvider<TData> where TData : class, IRespCommandData<TData>
     {
         private static readonly Lazy<IRespCommandsDataProvider<TData>> LazyInstance;
+        private static readonly JsonTypeInfo<TData[]> CommandTypeInfo;
 
         public static IRespCommandsDataProvider<TData> Instance => LazyInstance.Value;
 
-        private static readonly JsonSerializerOptions SerializerOptions = new()
-        {
-            WriteIndented = true,
-            // Emit literal characters (e.g. ' + `) rather than \uXXXX escapes so the generated
-            // resource JSON files stay human-readable and diff-friendly.
-            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-            DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault,
-            Converters = { new JsonStringEnumConverter(), new KeySpecConverter(), new RespCommandArgumentConverter() }
-        };
-
         static DefaultRespCommandsDataProvider()
         {
+            var options = new JsonSerializerOptions
+            {
+                WriteIndented = true,
+                // Keep the embedded resources human-readable and diff-friendly.
+                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingDefault,
+                Converters = { new KeySpecConverter(), new RespCommandArgumentConverter() },
+                TypeInfoResolver = RespCommandJsonContext.Default
+            };
+
+            // JSON reflection can be available even when the runtime cannot generate code.
+            if (JsonSerializer.IsReflectionEnabledByDefault &&
+                typeof(TData) != typeof(RespCommandsInfo) && typeof(TData) != typeof(RespCommandDocs))
+            {
+                options.TypeInfoResolver = new DefaultJsonTypeInfoResolver();
+                options.Converters.Add(new JsonStringEnumConverter());
+            }
+
+            options.MakeReadOnly();
+            CommandTypeInfo = (JsonTypeInfo<TData[]>)options.GetTypeInfo(typeof(TData[]));
             LazyInstance = new(() => new DefaultRespCommandsDataProvider<TData>());
         }
 
@@ -133,7 +150,7 @@ namespace Garnet.server
             try
             {
                 var respJson = streamReader.ReadToEnd();
-                var respCommandsData = JsonSerializer.Deserialize<TData[]>(respJson, SerializerOptions)!;
+                var respCommandsData = JsonSerializer.Deserialize(respJson, CommandTypeInfo)!;
 
                 var tmpRespCommandsData = new Dictionary<string, TData>(StringComparer.OrdinalIgnoreCase);
                 foreach (var data in respCommandsData)
@@ -177,7 +194,7 @@ namespace Garnet.server
             var dataToSerialize = commandsData.Values.OrderBy(ci => ci.Name).ToArray();
             try
             {
-                jsonSettings = JsonSerializer.Serialize(dataToSerialize, SerializerOptions);
+                jsonSettings = JsonSerializer.Serialize(dataToSerialize, CommandTypeInfo);
             }
             catch (NotSupportedException e)
             {

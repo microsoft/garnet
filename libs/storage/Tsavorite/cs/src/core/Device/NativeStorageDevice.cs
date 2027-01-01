@@ -4,6 +4,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -519,10 +520,12 @@ namespace Tsavorite.core
         /// <summary>
         /// Resolve <paramref name="relativePath"/> (a NuGet-style "runtimes/&lt;rid&gt;/native/&lt;lib&gt;"
         /// relative path) to an absolute filesystem path. We probe (in order) the assembly's own
-        /// directory, the application's base directory, and finally the current working directory
+        /// directory if available, the application's base directory, and finally the current working directory
         /// when it is available. Falls back to the raw relative path if none of these exist, so
         /// dlopen's error message surfaces as before.
         /// </summary>
+        [UnconditionalSuppressMessage("SingleFile", "IL3000",
+            Justification = "Bundled assemblies have an empty Location, so the search continues with AppContext.BaseDirectory.")]
         static string ResolveNativeLibraryPath(Assembly assembly, string relativePath)
         {
             string[] searchRoots =
